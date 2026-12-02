@@ -754,6 +754,7 @@ public:
     double getDDMCCompressionWorkLoss() const { return this->impl_.getDDMCCompressionWorkLoss(); }
     std::size_t getPostProcessSplitCopies() const { return this->impl_.getPostProcessSplitCopies(); }
     std::size_t getPostProcessSplitCapped() const { return this->impl_.getPostProcessSplitCapped(); }
+    std::size_t getPostProcessSplitFactorLimited() const { return this->impl_.getPostProcessSplitFactorLimited(); }
     // Steps heavier than the smallest window taken without a split
     // opportunity (DDMC resident or pending flux; no cell importance).
     std::size_t getPostProcessSplitSkippedResidentSteps() const { return this->impl_.getPostProcessSplitSkippedResidentSteps(); }

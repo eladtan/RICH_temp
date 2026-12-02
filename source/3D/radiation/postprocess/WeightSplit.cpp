@@ -270,18 +270,19 @@ unsigned long long PrintWeightSplitReport(
 {
     if(!(cfg.splitObserverFraction > 0.0))
         return 0;
-    unsigned long long counts[6] = {
+    unsigned long long counts[7] = {
         static_cast<unsigned long long>(physics.getPostProcessSplitEvents()),
         static_cast<unsigned long long>(physics.getPostProcessSplitCopies()),
         static_cast<unsigned long long>(physics.getPostProcessSplitCapped()),
         static_cast<unsigned long long>(physics.getPostProcessSplitRefused()),
         static_cast<unsigned long long>(physics.getPostProcessSplitSkippedResidentSteps()),
-        static_cast<unsigned long long>(physics.getPostProcessSplitSkippedNoImportanceSteps())};
+        static_cast<unsigned long long>(physics.getPostProcessSplitSkippedNoImportanceSteps()),
+        static_cast<unsigned long long>(physics.getPostProcessSplitFactorLimited())};
     // Rank maxima of the copies made and of the refusals, and the number of
     // ranks whose budget reduced or refused a split.
     unsigned long long rankExtremes[3] = {counts[1], counts[3], counts[3] > 0 ? 1ULL : 0ULL};
 #ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, counts, 6, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, counts, 7, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, rankExtremes, 2, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, rankExtremes + 2, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 #endif
@@ -317,7 +318,8 @@ unsigned long long PrintWeightSplitReport(
     std::ostringstream line;
     line << std::setprecision(4) << "WEIGHT_SPLIT " << label << " gen=" << generation
          << " max_weight=" << state.maxWeight << " erg important_cells=" << state.importantCells
-         << " split_events=" << counts[0] << " copies=" << counts[1] << " capped_events=" << counts[2] << " budget_refusals=" << counts[3]
+         << " split_events=" << counts[0] << " copies=" << counts[1] << " capped_events=" << counts[2]
+         << " split_factor_limited=" << counts[6] << " budget_refusals=" << counts[3]
          << " overweight_resident_steps=" << counts[4] << " overweight_no_importance_steps=" << counts[5]
          << " rank_max_copies=" << rankExtremes[0] << " rank_max_refusals=" << rankExtremes[1]
          << " ranks_with_refusals=" << rankExtremes[2];

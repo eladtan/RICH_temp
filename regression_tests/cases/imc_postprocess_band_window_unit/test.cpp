@@ -481,11 +481,28 @@ void TestSplitter()
         Packet floor2 = MakePacket(81.0, 3.5, 2);
         run(floor2, out, c, gc, &w);
         check(out.size() == 1 && gc.events[3] == 1, "importance floor makes zero-importance cells split above W_g / floor");
+        // A lineage at the exact float limit (2^24) keeps the rest of its
+        // weight: no copy, no stop, counted as limited.
         Packet huge = MakePacket(30.0, 3.5, 0);
         huge.splitFactor = 16777216.0f;
+        std::size_t const limitedBefore = c.factorLimited;
+        out.clear();
+        std::size_t const made = run(huge, out, c, gc, &w);
+        check(made == 0 && out.empty() && huge.weight == 30.0 && huge.splitFactor == 16777216.0f &&
+                  c.factorLimited == limitedBefore + 1,
+              "split factor at 2^24: the packet keeps its weight, no copy");
+        // Near the limit the split is reduced to the room left: 2^23 x 2.
+        Packet near = MakePacket(30.0, 3.5, 0);
+        near.splitFactor = 8388608.0f;
+        out.clear();
+        check(run(near, out, c, gc, &w) == 2 && out.size() == 1 && near.weight == 15.0 &&
+                  near.splitFactor == 16777216.0f && c.factorLimited == limitedBefore + 2,
+              "split factor near 2^24: copies reduced to the exact limit, weight conserved");
+        Packet beyond = MakePacket(30.0, 3.5, 0);
+        beyond.splitFactor = 33554432.0f;
         bool threw = false;
-        try { run(huge, out, c, gc, &w); } catch (STORM::StormError const&) { threw = true; }
-        check(threw, "split factor beyond 2^24 stops the run");
+        try { run(beyond, out, c, gc, &w); } catch (STORM::StormError const&) { threw = true; }
+        check(threw, "split factor beyond 2^24 is a data error");
     }
     {   // provenance candidates and fast-reject ordering
         Window w;

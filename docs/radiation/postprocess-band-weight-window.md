@@ -49,8 +49,10 @@ For the multigroup pass only:
 - The single per-rank copy budget (`split-copy-budget`) is kept; a run that
   reduces or refuses any split is not an accepted setting (`WEIGHT_SPLIT
   ranks_with_refusals`).
-- In the enabled mode `splitFactor x copies` must stay below 2^24 (exact float
-  integers); otherwise the run stops with the packet's diagnostics.
+- `splitFactor` (a float) stays an exact integer, at most 2^24: a packet whose
+  lineage would pass it splits into fewer copies (none at the limit) and keeps
+  the rest of its weight (`WEIGHT_SPLIT split_factor_limited`, all windows). A
+  stored factor outside [1, 2^24] is a data error and stops the run.
 - The split itself is `STORM::postprocess_split::apply`
   (`radiation/transport/PostProcessWeightSplit.hpp`), called by the transport
   before every step and exercised directly by the unit test.
@@ -187,7 +189,7 @@ stores split state.
   doubles, group edges, caps, partial and exhausted budgets, conservation of
   weight, initial weight and k w^2, Stokes copies, distinct RNG streams under
   repeated splits, DDMC/pending/zero-importance exclusions, importance floor,
-  the 2^24 guard, candidate flags and fast-reject order), a ballistic fixture
+  the 2^24 limit (no copy at it, fewer near it, an error beyond it), candidate flags and fast-reject order), a ballistic fixture
   (identical copies cut the raw sum w^2 tenfold while the generation variance
   stays the same, and are classified ballistic), seed offsets (scheduled and
   downstream per-rank seeds) and the unsigned option parser.
