@@ -474,6 +474,11 @@ public:
         return this->impl_.preStep(fullDt);
     }
 
+    void setGenerationBatchSink(GenerationBatchSink sink, std::size_t maxPerRank) override
+    {
+        this->impl_.setGenerationBatchSink(std::move(sink), maxPerRank);
+    }
+
     void updateGridData(void) override
     {
         this->impl_.updateGridData();

@@ -169,6 +169,11 @@ struct PostProcessConfig
         size_t splitMaxCopies = 1000;
         // At most this many copies per rank per generation (288 B each).
         size_t splitCopyBudget = 1000000;
+        // Packets of a generation are generated and transported in batches
+        // of about this many per rank (whole cells), so a generation never
+        // holds all its packets at once; the rank with the most packets sets
+        // the batch count. 0 generates the whole generation at once.
+        size_t generationBatchPackets = 4000000;
         // Per-group window (multigroup pass only): the window of a packet in
         // lab-frame group g is w_max x splitGroupScale x max(splitGroupFloor,
         // f_g), f_g the share of group g in the previous generation's

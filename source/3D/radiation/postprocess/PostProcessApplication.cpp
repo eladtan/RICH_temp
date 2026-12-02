@@ -181,6 +181,7 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.splitEscapeReference = publicConfig.transport.splitEscapeReference;
     cfg.splitMaxCopies = publicConfig.transport.splitMaxCopies;
     cfg.splitCopyBudget = publicConfig.transport.splitCopyBudget;
+    cfg.generationBatchPackets = publicConfig.transport.generationBatchPackets;
     cfg.splitPerGroup = publicConfig.transport.splitPerGroup;
     cfg.splitGroupScale = publicConfig.transport.splitGroupScale;
     cfg.splitGroupFloor = publicConfig.transport.splitGroupFloor;
@@ -655,6 +656,9 @@ int PostProcessIMC::RunPostProcessMain(
                       << "Provenance:       " << (cfg.packetProvenance ? "yes" : "no")
                       << ", generation Stokes records: " << (cfg.generationStokes ? "yes" : "no")
                       << ", band reports: " << (cfg.bandReports ? "yes" : "no") << "\n"
+                      << "Generation batches: " << (cfg.generationBatchPackets > 0
+                          ? "about " + std::to_string(cfg.generationBatchPackets) + " packets per rank per batch"
+                          : std::string("off (whole generation at once)")) << "\n"
                       << "Seed offset:      " << cfg.seedOffset << "\n"
                       << "Cooling limit:    " << (!cfg.volumeEmissionEnabled || !cfg.volumeEmissionCoolingLimit
                           ? std::string("no")
@@ -1212,14 +1216,17 @@ int PostProcessIMC::RunPostProcessMain(
         std::shared_ptr<MonteCarloManager3D> manager;
 #ifdef RICH_MPI
         MonteCarloConfig monteCarloConfig;
+        monteCarloConfig.maxGeneratedParticlesPerRank = cfg.generationBatchPackets;
         std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine =
             MakeCommunicationEngine(
                 tess, monteCarloConfig, cfg.communication, MPI_COMM_WORLD);
         manager = std::make_shared<MonteCarloManager3D>(
             tess, physics, popControl, boundary, monteCarloConfig, std::move(engine));
 #else
+        MonteCarloConfig monteCarloConfig;
+        monteCarloConfig.maxGeneratedParticlesPerRank = cfg.generationBatchPackets;
         manager = std::make_shared<MonteCarloManager3D>(
-            tess, physics, popControl, boundary);
+            tess, physics, popControl, boundary, monteCarloConfig);
 #endif
 
         if (rank == 0)

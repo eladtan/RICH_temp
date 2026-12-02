@@ -3133,10 +3133,19 @@ check_imc_postprocess_weight_split_case() {
         set_check_msg "imc_postprocess_weight_split reported pass=0; see the FAIL lines in stdout"
         return 1
     fi
-    local cap_grey cap_mg
+    # Run Bb must really have been generated in several batches.
+    local batches
+    batches=$(awk -F'batches=' '/^SOURCE_GENERATION_BATCHES/ { split($2, f, " "); if (f[1] + 0 > max) max = f[1] + 0 } END { print max + 0 }' "$stdout_log")
+    if [[ "${batches:-0}" -lt 2 ]]; then
+        set_check_msg "run Bb printed no SOURCE_GENERATION_BATCHES line with more than one batch"
+        return 1
+    fi
+    local cap_grey cap_mg batched_grey batched_mg
     cap_grey=$(awk '$1 == "grey_cap" { print "z=" $11 }' "$metrics_file")
     cap_mg=$(awk '$1 == "MG_cap" { print "z=" $11 }' "$metrics_file")
-    set_check_msg "weight window unbiased: grey ${grey:-?}, MG ${mg:-?}; learned cap unbiased: grey ${cap_grey:-?}, MG ${cap_mg:-?}"
+    batched_grey=$(awk '$1 == "grey_batched" { print "z=" $11 }' "$metrics_file")
+    batched_mg=$(awk '$1 == "MG_batched" { print "z=" $11 }' "$metrics_file")
+    set_check_msg "weight window unbiased: grey ${grey:-?}, MG ${mg:-?}; learned cap unbiased: grey ${cap_grey:-?}, MG ${cap_mg:-?}; generation batches (up to ${batches}) unbiased: grey ${batched_grey:-?}, MG ${batched_mg:-?}"
     return 0
 }
 

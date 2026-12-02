@@ -67,6 +67,7 @@ struct Config
     double splitEscapeReference = 0.1;
     size_t splitMaxCopies = 1000;
     size_t splitCopyBudget = 1000000;
+    size_t generationBatchPackets = 4000000;  // 0 = generate a generation at once
     bool splitPerGroup = false;
     double splitGroupScale = 1.0;
     double splitGroupFloor = 1e-3;

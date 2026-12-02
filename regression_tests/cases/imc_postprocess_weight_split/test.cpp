@@ -325,7 +325,7 @@ double RelDiff(double a, double b)
 // Scale and share floor of the per-group window here: the scenario's scalar
 // window is already 1e-4 of an observer share, so the plan's 0.2 / 1e-3
 // would make the dim group's window ~1e-5 of a typical packet and cascade
-// past the exact float split-factor range (the run stops by design).
+// into the exact float split-factor limit (splits then held back).
 constexpr double kGroupScale = 0.5;
 constexpr double kGroupFloor = 1e-2;
 
@@ -437,6 +437,16 @@ int main(int argc, char* argv[])
     try {
         auto const A = Run("A", 0.0);
         auto const B = Run("B", kSplitFraction);
+        // B generated and transported in batches of about kBatchPackets per
+        // rank (several per generation): the same emission, unbiased. Under
+        // MPI it runs on two-sided P2P, whose particle buffers are freed at
+        // the end of every batch and must come back for the next one (the
+        // other runs take the auto engine, usually RDMA).
+        constexpr size_t kBatchPackets = 300;
+        auto const Bb = Run("Bb", kSplitFraction, true, -1.0, [](PostProcessIMC::PostProcessConfig& c) {
+            c.transport.generationBatchPackets = kBatchPackets;
+            c.transport.communication = PostProcessIMC::MonteCarloCommunication::TwoSided;
+        });
         constexpr double kLowExploration = 3e-5;
         auto const C = Run("C", 0.0, true, kLowExploration);
         auto const D = Run("D", 0.0, false, kLowExploration);
@@ -505,6 +515,22 @@ int main(int argc, char* argv[])
                       label + ": generation error not worse with the window (" +
                       std::to_string(b.crossingLuminosityStderr / a.crossingLuminosityStderr) + " of off)");
             }
+            check(RelDiff(B.forward.emittedEnergy, Bb.forward.emittedEnergy) < 1e-9 &&
+                  RelDiff(B.grey.emittedEnergy, Bb.grey.emittedEnergy) < 1e-9,
+                  "emitted energy unchanged by generation batches");
+            check(Bb.forward.splitCopies > 0 && Bb.grey.splitCopies > 0,
+                  "generation batches: the window still splits (MG " + std::to_string(Bb.forward.splitCopies) +
+                  ", grey " + std::to_string(Bb.grey.splitCopies) + ")");
+            for (auto const& [label, a, b] : {std::make_tuple(std::string("grey"), A.grey, Bb.grey),
+                                             std::make_tuple(std::string("MG"), A.forward, Bb.forward)}) {
+                double const sigma = std::hypot(a.crossingLuminosityStderr, b.crossingLuminosityStderr);
+                double const z = sigma > 0.0 ? std::abs(a.crossingLuminosity - b.crossingLuminosity) / sigma : 0.0;
+                metrics << label << "_batched A " << a.crossingLuminosity << " +- " << a.crossingLuminosityStderr
+                        << " Bb " << b.crossingLuminosity << " +- " << b.crossingLuminosityStderr
+                        << " z " << z << "\n";
+                check(sigma > 0.0 && z < 4.0,
+                      label + ": luminosity with generation batches agrees with A (z=" + std::to_string(z) + ")");
+            }
             metrics << "cap_extra_photons C MG " << C.forward.weightCapExtraPhotons
                     << " grey " << C.grey.weightCapExtraPhotons
                     << " D MG " << D.forward.weightCapExtraPhotons
@@ -556,8 +582,14 @@ int main(int argc, char* argv[])
                     differing += std::string(" ") + path;
                 }
             }
-            check(identical, "provenance, generation records and band reports leave the science unchanged" +
-                  (differing.empty() ? std::string() : " (differs:" + differing + ")"));
+            // Bit identity needs one rank: under MPI the order in which
+            // packets arrive from other ranks varies between runs, and the
+            // split copies draw their random streams in that order.
+            if (gSize == 1)
+                check(identical, "provenance, generation records and band reports leave the science unchanged" +
+                      (differing.empty() ? std::string() : " (differs:" + differing + ")"));
+            else
+                std::cout << "SKIP provenance/diagnostics bit identity (needs one rank)" << std::endl;
             bool const recordsPresent =
                 Exists(fBd, "/passes/forward/diagnostics/packet_provenance/class") &&
                 Exists(fBd, "/passes/forward/diagnostics/generation_stokes/energy") &&
@@ -768,8 +800,11 @@ int main(int argc, char* argv[])
                 for (char const* path : {"/passes/forward/tally/multigroup/group_luminosity",
                                          "/passes/forward/statistics_state/group_energy/sum"})
                     same = same && ReadDoubles(f1, path) == ReadDoubles(f2, path);
-                check(same, "group windows from the energy-only reduction equal those from the full snapshot "
-                            "(V1E vs V1Er bit-identical)");
+                if (gSize == 1)   // bit identity needs one rank (see Bd above)
+                    check(same, "group windows from the energy-only reduction equal those from the full snapshot "
+                                "(V1E vs V1Er bit-identical)");
+                else
+                    std::cout << "SKIP V1E vs V1Er bit identity (needs one rank)" << std::endl;
             }
 
             // The load balance before the probe runs only with MPI; it must
