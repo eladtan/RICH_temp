@@ -19,6 +19,7 @@ RICH is a compressible hydrodynamic simulation code on a 3D moving Voronoi mesh,
 | [Post-process restart](radiation/postprocess-restart.md) | Adding Monte Carlo generations to an existing post-process result |
 | [Post-process cooling limit](radiation/postprocess-cooling-limit.md) | Capping volume emission of cells that cool faster than the hydro step |
 | [Post-process generation batches](radiation/postprocess-generation-batches.md) | Generating and transporting a generation in per-rank batches to bound packet memory |
+| [Post-process sharded learned scores](radiation/postprocess-sharded-learned-scores.md) | Learned-cell score maps held only by their owner rank: updates, Neyman plan, STORM hand-off and restart |
 | [Gravity](user-guide/gravity.md) | Self-gravity trees, TDE gravity |
 | [AMR](user-guide/amr.md) | Adaptive mesh refinement |
 | [Boundary Conditions](user-guide/boundary-conditions.md) | Rigid wall, periodic, inflow/outflow |

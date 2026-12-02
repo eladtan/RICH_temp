@@ -619,7 +619,8 @@ public:
                                      double observerBudgetMultiplier,
                                      std::size_t learnedMinPhotons = 0,
                                      std::size_t learnedMaxPhotons = 0,
-                                     double scorePower = 1.0)
+                                     double scorePower = 1.0,
+                                     double globalScoreSum = std::numeric_limits<double>::quiet_NaN())
     {
         this->impl_.setAdaptiveSourceCellScores(std::move(scores),
                                                 strength,
@@ -629,7 +630,8 @@ public:
                                                 observerBudgetMultiplier,
                                                 learnedMinPhotons,
                                                 learnedMaxPhotons,
-                                                scorePower);
+                                                scorePower,
+                                                globalScoreSum);
     }
 
     void clearAdaptiveSourceCellScores()
@@ -812,7 +814,8 @@ public:
                 control.adaptiveCells.observerBudgetMultiplier,
                 control.adaptiveCells.learnedMinPhotons,
                 control.adaptiveCells.learnedMaxPhotons,
-                control.adaptiveCells.scorePower);
+                control.adaptiveCells.scorePower,
+                control.adaptiveCells.globalScoreSum);
         }
         else
         {

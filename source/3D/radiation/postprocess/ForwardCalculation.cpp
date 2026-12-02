@@ -405,6 +405,7 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                     popControl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
 
                     MonteCarloConfig monteCarloConfig;
+                    monteCarloConfig.maxGeneratedParticlesPerRank = cfg.generationBatchPackets;
                     std::unique_ptr<STORM::CommunicationEngine<Vector3D>> rebuiltEngine =
                         MakeCommunicationEngine(
             tess, monteCarloConfig, cfg.communication, MPI_COMM_WORLD);
@@ -466,7 +467,7 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                 bool const adaptiveActiveThisGen =
                     cfg.adaptiveSourceCells &&
                     (learnedProbeThisGen || rampThisGen || finalThisGen) &&
-                    !mgAdaptive.scoreByCellID.empty();
+                    mgAdaptive.globalLearnedCells > 0;
                 size_t const photonsThisGen = firstBurninThisGen ? 1
                     : (uniformBurninThisGen ? 3
                        : (learnedProbeThisGen ? mgProbePhotons
@@ -565,10 +566,10 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                     ENERGY_GROUPS_NUM > 1 && !burninThisGen);
 
                 if (adaptiveActiveThisGen && cfg.adaptiveGroupFrequencySampling &&
-                    !mgGroupSourceState.scoreByCellGroup.empty()) {
+                    mgGroupSourceState.globalCellsWithGroupScores > 0) {
                     postProcessControl.adaptiveGroups.enabled = true;
                     postProcessControl.adaptiveGroups.scores = BuildGroupScoresForIMC(
-                        mgGroupSourceState, cells, static_cast<size_t>(ENERGY_GROUPS_NUM));
+                        mgGroupSourceState, cells, Ncells);
                     postProcessControl.adaptiveGroups.strength =
                         cfg.adaptiveGroupStrength;
                     postProcessControl.adaptiveGroups.pdfFloor =
@@ -578,6 +579,9 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                     postProcessControl.adaptiveGroups.maxWeightCorrection =
                         cfg.adaptiveGroupMaxWeightCorrection;
                 }
+                // The learned scores are sharded across ranks; STORM gets
+                // those of the local cells and the global normalization.
+                LocalizeAdaptiveCellsControl(postProcessControl, cells, Ncells);
                 physics->configurePostProcessControl(
                     std::move(postProcessControl));
                 if (cfg.fluxSourceCompare)
@@ -796,7 +800,7 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                     mgGroupUpdated ? &mgGroupUpdate : nullptr, gen, rank);
                 if (rank == 0 && cfg.adaptiveSourceCells)
                     std::cout << "MG learned cells after iteration " << (gen + 1)
-                              << ": " << mgAdaptive.scoreByCellID.size() << std::endl;
+                              << ": " << mgAdaptive.globalLearnedCells << std::endl;
                 observer->addBoxEscapeEnergy(boundary->getEscapedEnergy());
                 boundary->resetEscapedEnergy();
                 observer->printHeavyPacketReport("MG", gen + 1, 10);
@@ -970,6 +974,11 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
             if (cfg.splitPerGroup)
                 mgSavedSplit = GatherWeightSplitRestartState(mgSplit, cells, Ncells,
                                                              observer->getGroupBoundaries(), rank);
+            // The learned-cell maps are sharded across ranks; the restart file
+            // rank 0 writes below holds all of them (collective gather).
+            AdaptiveSourceState const mgAdaptiveAll = GatherAdaptiveSourceStateToRoot(mgAdaptive);
+            AdaptiveGroupSourceState const mgGroupSourceStateAll =
+                GatherGroupSourceStateToRoot(mgGroupSourceState);
 
             // ============================================================
             // Finish diagnostics
@@ -1086,9 +1095,9 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                 }
                 {
                     PassRestartState saved;
-                    saved.adaptive = mgAdaptive;
+                    saved.adaptive = mgAdaptiveAll;
                     saved.groupHistory = mgGroupHistory;
-                    saved.groupSourceState = mgGroupSourceState;
+                    saved.groupSourceState = mgGroupSourceStateAll;
                     saved.finalGroupSamplingDiag = mgFinalGroupSamplingDiag;
                     saved.finalGroupSourceSummary = mgFinalGroupSourceSummary;
                     saved.groupFallbackToIntegrated = mgGroupFallbackToIntegrated;

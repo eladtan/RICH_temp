@@ -10,6 +10,7 @@
 #include <limits>
 #include <numeric>
 #include <sstream>
+#include <type_traits>
 #include <unordered_set>
 
 #ifdef RICH_MPI
@@ -406,41 +407,6 @@ ExchangeSourceGroupStatsByCellOwner(
 #endif
 }
 
-std::vector<PackedAdaptiveCellGroupScoreDelta>
-AllgatherAdaptiveCellGroupScoreDeltas(
-    std::vector<PackedAdaptiveCellGroupScoreDelta> const& localDeltas)
-{
-#ifdef RICH_MPI
-    int ranks = 1;
-    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
-    int localBytes = CheckedByteCount(localDeltas.size(),
-                                      sizeof(PackedAdaptiveCellGroupScoreDelta),
-                                      "Adaptive source-group score delta packet");
-    std::vector<int> counts(static_cast<size_t>(ranks), 0);
-    MPI_Allgather(&localBytes, 1, MPI_INT, counts.data(), 1, MPI_INT,
-                  MPI_COMM_WORLD);
-
-    std::vector<int> displs(static_cast<size_t>(ranks), 0);
-    unsigned long long totalBytes64 = 0;
-    for (int r = 0; r < ranks; ++r) {
-        displs[static_cast<size_t>(r)] =
-            CheckedByteTotal(totalBytes64, "Adaptive source-group score delta");
-        totalBytes64 += static_cast<unsigned long long>(counts[static_cast<size_t>(r)]);
-    }
-    int const totalBytes =
-        CheckedByteTotal(totalBytes64, "Adaptive source-group score delta");
-
-    std::vector<PackedAdaptiveCellGroupScoreDelta> result(
-        static_cast<size_t>(totalBytes) / sizeof(PackedAdaptiveCellGroupScoreDelta));
-    MPI_Allgatherv(localDeltas.empty() ? nullptr : localDeltas.data(), localBytes,
-                   MPI_BYTE, result.empty() ? nullptr : result.data(),
-                   counts.data(), displs.data(), MPI_BYTE, MPI_COMM_WORLD);
-    return result;
-#else
-    return localDeltas;
-#endif
-}
-
 std::vector<PackedSourceEscapeStat>
 ExchangeSourceStatsByCellOwner(std::vector<SphericalObserver::SourceCellEscapeStat> const& localStats,
                                AdaptiveSourceUpdateSummary& summary)
@@ -606,35 +572,329 @@ ExchangeSourceCellEmissionByOwner(std::vector<SourceCellEmission> const& localEm
     return result;
 }
 
-std::vector<PackedAdaptiveScoreDelta>
-AllgatherAdaptiveScoreDeltas(std::vector<PackedAdaptiveScoreDelta> const& localDeltas)
+// ---------------------------------------------------------------------------
+// Sharded learned-cell maps
+//
+// The learned scores (AdaptiveSourceState::scoreByCellID and the group-layer
+// maps) live only on the rank AdaptiveCellOwner names for each cell ID, which
+// is also where their updates are computed. A rank that needs the value of
+// one of its own (decomposition-local) cells asks the owner for it.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Values of the sharded map `shard` for the cell IDs in `wanted`, fetched
+// from their owners; IDs without an entry at their owner are left out.
+// Collective. V must be trivially copyable.
+template <typename V>
+std::unordered_map<size_t, V> FetchShardedValues(
+    std::unordered_map<size_t, V> const& shard,
+    std::vector<size_t> const& wanted)
 {
+    static_assert(std::is_trivially_copyable<V>::value,
+                  "sharded values travel as raw bytes");
+    std::unordered_map<size_t, V> result;
 #ifdef RICH_MPI
     int ranks = 1;
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
-    int localBytes = CheckedByteCount(localDeltas.size(), sizeof(PackedAdaptiveScoreDelta),
-                                      "Adaptive source score delta packet");
-    std::vector<int> counts(static_cast<size_t>(ranks), 0);
-    MPI_Allgather(&localBytes, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
-
-    std::vector<int> displs(static_cast<size_t>(ranks), 0);
-    unsigned long long totalBytes64 = 0;
+    std::vector<int> requestCounts(static_cast<size_t>(ranks), 0);
+    for (size_t const id : wanted)
+        ++requestCounts[static_cast<size_t>(AdaptiveCellOwner(id, ranks))];
+    std::vector<int> servedCounts(static_cast<size_t>(ranks), 0);
+    MPI_Alltoall(requestCounts.data(), 1, MPI_INT, servedCounts.data(), 1, MPI_INT,
+                 MPI_COMM_WORLD);
+    std::vector<int> requestDispls(static_cast<size_t>(ranks), 0);
+    std::vector<int> servedDispls(static_cast<size_t>(ranks), 0);
+    unsigned long long requestTotal = 0;
+    unsigned long long servedTotal = 0;
     for (int r = 0; r < ranks; ++r) {
-        displs[static_cast<size_t>(r)] =
-            CheckedByteTotal(totalBytes64, "Adaptive source score delta");
-        totalBytes64 += static_cast<unsigned long long>(counts[static_cast<size_t>(r)]);
+        requestDispls[static_cast<size_t>(r)] =
+            CheckedByteTotal(requestTotal, "Learned-score request");
+        servedDispls[static_cast<size_t>(r)] =
+            CheckedByteTotal(servedTotal, "Learned-score request served");
+        requestTotal += static_cast<unsigned long long>(requestCounts[static_cast<size_t>(r)]);
+        servedTotal += static_cast<unsigned long long>(servedCounts[static_cast<size_t>(r)]);
     }
-    int const totalBytes = CheckedByteTotal(totalBytes64, "Adaptive source score delta");
+    std::vector<unsigned long long> requestIDs(static_cast<size_t>(requestTotal));
+    {
+        std::vector<int> next(requestDispls);
+        for (size_t const id : wanted) {
+            int const owner = AdaptiveCellOwner(id, ranks);
+            requestIDs[static_cast<size_t>(next[static_cast<size_t>(owner)]++)] =
+                static_cast<unsigned long long>(id);
+        }
+    }
+    std::vector<unsigned long long> servedIDs(static_cast<size_t>(servedTotal));
+    MPI_Alltoallv(requestIDs.empty() ? nullptr : requestIDs.data(), requestCounts.data(),
+                  requestDispls.data(), MPI_UNSIGNED_LONG_LONG,
+                  servedIDs.empty() ? nullptr : servedIDs.data(), servedCounts.data(),
+                  servedDispls.data(), MPI_UNSIGNED_LONG_LONG, MPI_COMM_WORLD);
 
-    std::vector<PackedAdaptiveScoreDelta> result(static_cast<size_t>(totalBytes) /
-                                                 sizeof(PackedAdaptiveScoreDelta));
-    MPI_Allgatherv(localDeltas.empty() ? nullptr : localDeltas.data(), localBytes, MPI_BYTE,
-                   result.empty() ? nullptr : result.data(), counts.data(), displs.data(),
-                   MPI_BYTE, MPI_COMM_WORLD);
-    return result;
+    // Answers in request order: a found flag and the value for every ID.
+    std::vector<unsigned char> servedFound(servedIDs.size(), 0);
+    std::vector<V> servedValues(servedIDs.size());
+    for (size_t i = 0; i < servedIDs.size(); ++i) {
+        auto const it = shard.find(static_cast<size_t>(servedIDs[i]));
+        if (it == shard.end())
+            continue;
+        servedFound[i] = 1;
+        servedValues[i] = it->second;
+    }
+    std::vector<unsigned char> requestFound(requestIDs.size(), 0);
+    MPI_Alltoallv(servedFound.empty() ? nullptr : servedFound.data(), servedCounts.data(),
+                  servedDispls.data(), MPI_UNSIGNED_CHAR,
+                  requestFound.empty() ? nullptr : requestFound.data(), requestCounts.data(),
+                  requestDispls.data(), MPI_UNSIGNED_CHAR, MPI_COMM_WORLD);
+    std::vector<int> servedBytes(static_cast<size_t>(ranks), 0);
+    std::vector<int> servedByteDispls(static_cast<size_t>(ranks), 0);
+    std::vector<int> requestBytes(static_cast<size_t>(ranks), 0);
+    std::vector<int> requestByteDispls(static_cast<size_t>(ranks), 0);
+    unsigned long long servedBytesTotal = 0;
+    unsigned long long requestBytesTotal = 0;
+    for (int r = 0; r < ranks; ++r) {
+        size_t const ur = static_cast<size_t>(r);
+        servedBytes[ur] = CheckedByteCount(static_cast<size_t>(servedCounts[ur]), sizeof(V),
+                                           "Learned-score answer");
+        requestBytes[ur] = CheckedByteCount(static_cast<size_t>(requestCounts[ur]), sizeof(V),
+                                            "Learned-score answer received");
+        servedByteDispls[ur] = CheckedByteTotal(servedBytesTotal, "Learned-score answer");
+        requestByteDispls[ur] = CheckedByteTotal(requestBytesTotal, "Learned-score answer received");
+        servedBytesTotal += static_cast<unsigned long long>(servedBytes[ur]);
+        requestBytesTotal += static_cast<unsigned long long>(requestBytes[ur]);
+    }
+    std::vector<V> requestValues(requestIDs.size());
+    MPI_Alltoallv(servedValues.empty() ? nullptr : static_cast<void*>(servedValues.data()),
+                  servedBytes.data(), servedByteDispls.data(), MPI_BYTE,
+                  requestValues.empty() ? nullptr : static_cast<void*>(requestValues.data()),
+                  requestBytes.data(), requestByteDispls.data(), MPI_BYTE, MPI_COMM_WORLD);
+    // Insert in the order of `wanted`, so the result does not depend on how
+    // the requests were grouped by owner.
+    std::vector<int> next(requestDispls);
+    result.reserve(wanted.size());
+    for (size_t const id : wanted) {
+        int const owner = AdaptiveCellOwner(id, ranks);
+        size_t const slot = static_cast<size_t>(next[static_cast<size_t>(owner)]++);
+        if (requestFound[slot])
+            result.emplace(id, requestValues[slot]);
+    }
 #else
-    return localDeltas;
+    result.reserve(wanted.size());
+    for (size_t const id : wanted) {
+        auto const it = shard.find(id);
+        if (it != shard.end())
+            result.emplace(id, it->second);
+    }
 #endif
+    return result;
+}
+
+int WorldSize()
+{
+    int ranks = 1;
+#ifdef RICH_MPI
+    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+#endif
+    return ranks;
+}
+
+std::vector<size_t> LocalCellIDs(std::vector<ComputationalCell3D> const& cells, size_t nCells)
+{
+    if (cells.size() < nCells) {
+        UniversalError eo("Learned-score lookup has fewer cells than the decomposition");
+        eo.addEntry("cells.size()", static_cast<double>(cells.size()));
+        eo.addEntry("Ncells", static_cast<double>(nCells));
+        throw eo;
+    }
+    std::vector<size_t> ids(nCells);
+    for (size_t i = 0; i < nCells; ++i)
+        ids[i] = cells[i].ID;
+    return ids;
+}
+
+unsigned long long GlobalSum(unsigned long long value)
+{
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    return value;
+}
+
+#ifdef RICH_MPI
+// Gathers a vector to rank 0 (in rank order); other ranks get an empty one.
+template <typename T>
+std::vector<T> GatherToRoot(std::vector<T> const& local, MPI_Datatype type, char const* label)
+{
+    int rank = 0;
+    int ranks = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+    // The gathered total must fit an int displacement; checked on every
+    // rank before the gather, so an overflow stops all of them together.
+    unsigned long long total64 = static_cast<unsigned long long>(local.size());
+    MPI_Allreduce(MPI_IN_PLACE, &total64, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    CheckedByteTotal(total64, label);
+    int const count = CheckedByteCount(local.size(), 1, label);
+    std::vector<int> counts(rank == 0 ? static_cast<size_t>(ranks) : 0, 0);
+    MPI_Gather(&count, 1, MPI_INT, rank == 0 ? counts.data() : nullptr, 1, MPI_INT, 0,
+               MPI_COMM_WORLD);
+    std::vector<int> displs(counts.size(), 0);
+    unsigned long long total = 0;
+    for (size_t r = 0; r < counts.size(); ++r) {
+        displs[r] = CheckedByteTotal(total, label);
+        total += static_cast<unsigned long long>(counts[r]);
+    }
+    std::vector<T> all(static_cast<size_t>(total));
+    MPI_Gatherv(local.empty() ? nullptr : local.data(), count, type,
+                all.empty() ? nullptr : all.data(), rank == 0 ? counts.data() : nullptr,
+                rank == 0 ? displs.data() : nullptr, type, 0, MPI_COMM_WORLD);
+    return all;
+}
+#endif
+
+} // namespace
+
+void RefreshGlobalLearnedCells(AdaptiveSourceState& state)
+{
+    state.globalLearnedCells = static_cast<size_t>(
+        GlobalSum(static_cast<unsigned long long>(state.scoreByCellID.size())));
+}
+
+void RefreshGlobalGroupScoreCells(AdaptiveGroupSourceState& groupState)
+{
+    groupState.globalCellsWithGroupScores = static_cast<size_t>(
+        GlobalSum(static_cast<unsigned long long>(groupState.scoreByCellGroup.size())));
+}
+
+std::unordered_map<size_t, double> LocalizeShardedCellValues(
+    std::unordered_map<size_t, double> shard,
+    std::vector<ComputationalCell3D> const& cells,
+    size_t nCells)
+{
+    std::vector<size_t> const ids = LocalCellIDs(cells, nCells);
+    if (WorldSize() == 1)
+        return shard;  // every cell is local: keep the map and its order
+    std::unordered_map<size_t, double> local = FetchShardedValues(shard, ids);
+    // Every learned cell must be some rank's local cell, or the values that
+    // reach STORM would no longer add up to the plan's totals.
+    unsigned long long counts[2] = {static_cast<unsigned long long>(shard.size()),
+                                    static_cast<unsigned long long>(local.size())};
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, counts, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    if (counts[0] != counts[1]) {
+        UniversalError eo("Learned cells missing from the current decomposition");
+        eo.addEntry("learned cells (all shards)", static_cast<double>(counts[0]));
+        eo.addEntry("learned cells found among local cells", static_cast<double>(counts[1]));
+        throw eo;
+    }
+    return local;
+}
+
+void LocalizeAdaptiveCellsControl(
+    IMCPostProcessControl& control,
+    std::vector<ComputationalCell3D> const& cells,
+    size_t nCells)
+{
+    auto& adaptive = control.adaptiveCells;
+    if (!adaptive.enabled)
+        return;
+    adaptive.scores = LocalizeShardedCellValues(std::move(adaptive.scores), cells, nCells);
+    // The sum STORM's learned allocation divides by (IMCSourceProcess.hpp),
+    // over the learned cells of every rank: same filter, power and map order.
+    double const power = (adaptive.scorePower > 0.0 && std::isfinite(adaptive.scorePower))
+        ? adaptive.scorePower : 1.0;
+    double sum = 0.0;
+    for (auto const& kv : adaptive.scores)
+        if (std::isfinite(kv.second) && kv.second > 0.0)
+            sum += std::pow(kv.second, power);
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    adaptive.globalScoreSum = sum;
+}
+
+AdaptiveSourceState GatherAdaptiveSourceStateToRoot(AdaptiveSourceState const& state)
+{
+    AdaptiveSourceState result = state;
+#ifdef RICH_MPI
+    if (WorldSize() == 1)
+        return result;
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    std::vector<unsigned long long> ids;
+    std::vector<double> values;
+    ids.reserve(state.scoreByCellID.size());
+    values.reserve(state.scoreByCellID.size());
+    for (auto const& kv : state.scoreByCellID) {
+        ids.push_back(static_cast<unsigned long long>(kv.first));
+        values.push_back(kv.second);
+    }
+    std::vector<unsigned long long> const allIDs =
+        GatherToRoot(ids, MPI_UNSIGNED_LONG_LONG, "Learned-score gather");
+    std::vector<double> const allValues = GatherToRoot(values, MPI_DOUBLE, "Learned-score gather");
+    if (rank == 0) {
+        result.scoreByCellID.clear();
+        result.scoreByCellID.reserve(allIDs.size());
+        for (size_t i = 0; i < allIDs.size(); ++i)
+            result.scoreByCellID.emplace(static_cast<size_t>(allIDs[i]), allValues[i]);
+    }
+#endif
+    return result;
+}
+
+AdaptiveGroupSourceState GatherGroupSourceStateToRoot(AdaptiveGroupSourceState const& groupState)
+{
+    AdaptiveGroupSourceState result = groupState;
+#ifdef RICH_MPI
+    if (WorldSize() == 1)
+        return result;
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    std::vector<unsigned long long> rowIDs;
+    std::vector<unsigned long long> rowLengths;
+    std::vector<double> rowValues;
+    for (auto const& kv : groupState.scoreByCellGroup) {
+        rowIDs.push_back(static_cast<unsigned long long>(kv.first));
+        rowLengths.push_back(static_cast<unsigned long long>(kv.second.size()));
+        rowValues.insert(rowValues.end(), kv.second.begin(), kv.second.end());
+    }
+    std::vector<unsigned long long> cellIDs;
+    std::vector<double> cellValues;
+    for (auto const& kv : groupState.cellScoreFromGroups) {
+        cellIDs.push_back(static_cast<unsigned long long>(kv.first));
+        cellValues.push_back(kv.second);
+    }
+    std::vector<unsigned long long> const allRowIDs =
+        GatherToRoot(rowIDs, MPI_UNSIGNED_LONG_LONG, "Group-score gather");
+    std::vector<unsigned long long> const allRowLengths =
+        GatherToRoot(rowLengths, MPI_UNSIGNED_LONG_LONG, "Group-score gather");
+    std::vector<double> const allRowValues = GatherToRoot(rowValues, MPI_DOUBLE, "Group-score gather");
+    std::vector<unsigned long long> const allCellIDs =
+        GatherToRoot(cellIDs, MPI_UNSIGNED_LONG_LONG, "Group-score gather");
+    std::vector<double> const allCellValues = GatherToRoot(cellValues, MPI_DOUBLE, "Group-score gather");
+    if (rank == 0) {
+        result.scoreByCellGroup.clear();
+        result.scoreByCellGroup.reserve(allRowIDs.size());
+        size_t at = 0;
+        for (size_t i = 0; i < allRowIDs.size(); ++i) {
+            size_t const length = static_cast<size_t>(allRowLengths[i]);
+            if (at + length > allRowValues.size())
+                throw UniversalError("Group-score gather: rows longer than the gathered values");
+            result.scoreByCellGroup.emplace(
+                static_cast<size_t>(allRowIDs[i]),
+                std::vector<double>(allRowValues.begin() + static_cast<std::ptrdiff_t>(at),
+                                    allRowValues.begin() + static_cast<std::ptrdiff_t>(at + length)));
+            at += length;
+        }
+        if (at != allRowValues.size())
+            throw UniversalError("Group-score gather: gathered values left over");
+        result.cellScoreFromGroups.clear();
+        result.cellScoreFromGroups.reserve(allCellIDs.size());
+        for (size_t i = 0; i < allCellIDs.size(); ++i)
+            result.cellScoreFromGroups.emplace(static_cast<size_t>(allCellIDs[i]), allCellValues[i]);
+    }
+#endif
+    return result;
 }
 
 std::vector<SphericalObserver::SourceCellEscapeStat>
@@ -1459,13 +1719,13 @@ AdaptiveSourceUpdateSummary UpdateAdaptiveSourceScoresDistributed(
     }
 
     if (!cfg.adaptiveSourceCells) {
-        summary.scoreMapCells = state.scoreByCellID.size();
+        summary.scoreMapCells = state.globalLearnedCells;
         return summary;
     }
 
     if (decayExistingScores) {
         double const decay = 1.0 - cfg.adaptiveSourceEma;
-        summary.decayedCells = state.scoreByCellID.size();
+        summary.decayedCells = state.globalLearnedCells;
         for (auto& kv : state.scoreByCellID) {
             kv.second *= decay;
         }
@@ -1631,22 +1891,60 @@ AdaptiveSourceUpdateSummary UpdateAdaptiveSourceScoresDistributed(
     std::unordered_set<size_t>().swap(touchedNewCells);
     std::vector<SphericalObserver::SourceCellEscapeStat>().swap(ownedStats);
 
+    // ownedStats held only cells this rank owns, so every delta belongs to
+    // this rank's shard of the scores: apply it here, nothing to send.
     size_t localDeltaCells = localDeltas.size();
-    std::vector<PackedAdaptiveScoreDelta> allDeltas = AllgatherAdaptiveScoreDeltas(localDeltas);
-    std::vector<PackedAdaptiveScoreDelta>().swap(localDeltas);
-    for (auto const& p : allDeltas) {
+    for (auto const& p : localDeltas) {
         if (!(p.delta > 0.0) || !std::isfinite(p.delta))
             continue;
         state.scoreByCellID[static_cast<size_t>(p.cellID)] += p.delta;
     }
-    size_t const scoreDeltaCells = allDeltas.size();
-    std::vector<PackedAdaptiveScoreDelta>().swap(allDeltas);
+    size_t const scoreDeltaCells = static_cast<size_t>(
+        GlobalSum(static_cast<unsigned long long>(localDeltas.size())));
+    std::vector<PackedAdaptiveScoreDelta>().swap(localDeltas);
 
     for (auto it = state.scoreByCellID.begin(); it != state.scoreByCellID.end(); ) {
         if (!(it->second > 0.0) || !std::isfinite(it->second))
             it = state.scoreByCellID.erase(it);
         else
             ++it;
+    }
+    RefreshGlobalLearnedCells(state);
+
+    // Scores of the top escaping cells for rank 0's report: their owners
+    // hold them.
+    {
+        int rank = 0;
+#ifdef RICH_MPI
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+#endif
+        unsigned long long topCount = rank == 0 ? summary.topStats.size() : 0;
+#ifdef RICH_MPI
+        MPI_Bcast(&topCount, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
+#endif
+        std::vector<unsigned long long> topIDs(static_cast<size_t>(topCount), 0);
+        if (rank == 0)
+            for (size_t i = 0; i < topIDs.size(); ++i)
+                topIDs[i] = static_cast<unsigned long long>(summary.topStats[i].cellID);
+#ifdef RICH_MPI
+        if (topCount > 0)
+            MPI_Bcast(topIDs.data(), static_cast<int>(topCount), MPI_UNSIGNED_LONG_LONG, 0,
+                      MPI_COMM_WORLD);
+#endif
+        std::vector<double> topScores(topIDs.size(), 0.0);
+        for (size_t i = 0; i < topIDs.size(); ++i) {
+            auto const it = state.scoreByCellID.find(static_cast<size_t>(topIDs[i]));
+            if (it != state.scoreByCellID.end())
+                topScores[i] = it->second;
+        }
+#ifdef RICH_MPI
+        // Scores are positive and held by one rank each.
+        if (topCount > 0)
+            MPI_Allreduce(MPI_IN_PLACE, topScores.data(), static_cast<int>(topCount), MPI_DOUBLE,
+                          MPI_MAX, MPI_COMM_WORLD);
+#endif
+        if (rank == 0)
+            summary.topStatScores = std::move(topScores);
     }
 
     unsigned long long localPassed = static_cast<unsigned long long>(summary.passedCells);
@@ -1664,7 +1962,7 @@ AdaptiveSourceUpdateSummary UpdateAdaptiveSourceScoresDistributed(
     summary.newCells = static_cast<size_t>(globalNew);
     summary.retainedCells = static_cast<size_t>(globalRetained);
     summary.scoreDeltaCells = scoreDeltaCells;
-    summary.scoreMapCells = state.scoreByCellID.size();
+    summary.scoreMapCells = state.globalLearnedCells;
 
     unsigned long long maxLocalDeltaCells = static_cast<unsigned long long>(localDeltaCells);
 #ifdef RICH_MPI
@@ -1672,8 +1970,7 @@ AdaptiveSourceUpdateSummary UpdateAdaptiveSourceScoresDistributed(
 #endif
     summary.maxPackedBytes = std::max(
         summary.maxPackedBytes,
-        (maxLocalDeltaCells + static_cast<unsigned long long>(scoreDeltaCells)) *
-            static_cast<unsigned long long>(sizeof(PackedAdaptiveScoreDelta)));
+        maxLocalDeltaCells * static_cast<unsigned long long>(sizeof(PackedAdaptiveScoreDelta)));
 
     return summary;
 }
@@ -1702,7 +1999,7 @@ void PrintAdaptiveGenerationStart(
               << "/" << totalGenerations
               << " mode=" << mode
               << " burnin_remaining=" << burninRemaining
-              << " learned_cells=" << state.scoreByCellID.size()
+              << " learned_cells=" << state.globalLearnedCells
               << " post_adaptive_LB="
               << postAdaptiveLB
               << std::endl;
@@ -1768,7 +2065,7 @@ void PrintAdaptiveIterationSummary(
               << "/" << avgPhotons << "/" << allocation.maxPhotons
               << " boosted_cells=" << allocation.boostedCells
               << " boosted_cell_frac=" << boostedFrac
-              << " learned_score_cells=" << state.scoreByCellID.size()
+              << " learned_score_cells=" << state.globalLearnedCells
               << " learned_cells_allocated=" << allocation.learnedCells
               << " learned_boosted_cells=" << allocation.learnedBoostedCells
               << " learned_photons=" << allocation.learnedPhotons
@@ -1835,7 +2132,7 @@ void PrintAdaptiveGenerationStats(
               << " source_cell_observer_pairs=" << update.sourceCellObserverPairs
               << " observers_with_crossings=" << update.observersWithCrossings
               << " cells_passing_filter=" << update.passedCells
-              << " learned_cells=" << state.scoreByCellID.size()
+              << " learned_cells=" << state.globalLearnedCells
               << " new=" << update.newCells
               << " retained=" << update.retainedCells
               << " decayed=" << update.decayedCells << "\n"
@@ -1867,7 +2164,7 @@ void PrintAdaptiveGenerationStats(
               << std::endl;
 
     std::cout << label << " emission learning effect: learned_score_cells="
-              << state.scoreByCellID.size()
+              << state.globalLearnedCells
               << " learned_cells_allocated=" << allocation.learnedCells
               << " learned_boosted_cells=" << allocation.learnedBoostedCells
               << " boosted_cells=" << allocation.boostedCells
@@ -1945,8 +2242,8 @@ void PrintAdaptiveGenerationStats(
         for (size_t i = 0; i < topN; ++i) {
             auto const& s = stats[i];
             double frac = (update.totalEscapedEnergy > 0.0) ? s.energy / update.totalEscapedEnergy : 0.0;
-            auto it = state.scoreByCellID.find(s.cellID);
-            double score = (it != state.scoreByCellID.end()) ? it->second : 0.0;
+            // The score lives on the cell's owner; the update fetched it.
+            double const score = i < update.topStatScores.size() ? update.topStatScores[i] : 0.0;
             double const sourceNeff = (s.weightSq > 0.0)
                 ? s.energy * s.energy / s.weightSq
                 : 0.0;
@@ -2559,6 +2856,7 @@ AdaptiveGroupSourceUpdateSummary UpdateAdaptiveSourceGroupScores(
     if (summary.fallbackToIntegratedPath) {
         groupState.scoreByCellGroup.clear();
         groupState.cellScoreFromGroups.clear();
+        groupState.globalCellsWithGroupScores = 0;  // every rank falls back
         return summary;
     }
 
@@ -2639,12 +2937,10 @@ AdaptiveGroupSourceUpdateSummary UpdateAdaptiveSourceGroupScores(
     }
     std::unordered_map<size_t, std::vector<double>>().swap(deltaByCellGroup);
 
+    // byGroupCell held only cells this rank owns (the stats were sent to
+    // their owners), so the deltas belong to this rank's shard.
     size_t const localDeltaCells = localDeltas.size();
-    std::vector<PackedAdaptiveCellGroupScoreDelta> allDeltas =
-        AllgatherAdaptiveCellGroupScoreDeltas(localDeltas);
-    std::vector<PackedAdaptiveCellGroupScoreDelta>().swap(localDeltas);
-
-    for (auto const& p : allDeltas) {
+    for (auto const& p : localDeltas) {
         if (!(p.delta > 0.0) || !std::isfinite(p.delta))
             continue;
         size_t const cellID = static_cast<size_t>(p.cellID);
@@ -2656,11 +2952,13 @@ AdaptiveGroupSourceUpdateSummary UpdateAdaptiveSourceGroupScores(
         gvec[groupIndex] += p.delta;
         groupState.cellScoreFromGroups[cellID] += p.delta;
     }
-    summary.scoreDeltaCells = allDeltas.size();
-    std::vector<PackedAdaptiveCellGroupScoreDelta>().swap(allDeltas);
+    summary.scoreDeltaCells = static_cast<size_t>(
+        GlobalSum(static_cast<unsigned long long>(localDeltaCells)));
+    std::vector<PackedAdaptiveCellGroupScoreDelta>().swap(localDeltas);
 
     DecayAndPruneGroupSourceState(groupState, 1.0, 1e-20);
-    summary.scoreMapCells = groupState.scoreByCellGroup.size();
+    RefreshGlobalGroupScoreCells(groupState);
+    summary.scoreMapCells = groupState.globalCellsWithGroupScores;
 
     unsigned long long maxLocalDeltaCells =
         static_cast<unsigned long long>(localDeltaCells);
@@ -2670,13 +2968,15 @@ AdaptiveGroupSourceUpdateSummary UpdateAdaptiveSourceGroupScores(
 #endif
     summary.maxPackedBytes = std::max(
         summary.maxPackedBytes,
-        (maxLocalDeltaCells + static_cast<unsigned long long>(summary.scoreDeltaCells)) *
+        maxLocalDeltaCells *
             static_cast<unsigned long long>(sizeof(PackedAdaptiveCellGroupScoreDelta)));
 
+    unsigned long long const cellsWithCellScore =
+        GlobalSum(static_cast<unsigned long long>(groupState.cellScoreFromGroups.size()));
     if (rank == 0 && cfg.adaptiveDiagnosticsVerbose) {
         std::cout << "GROUP_ADAPT source_group_state: cells_with_group_scores="
-                  << groupState.scoreByCellGroup.size()
-                  << " cells_with_cell_score=" << groupState.cellScoreFromGroups.size()
+                  << groupState.globalCellsWithGroupScores
+                  << " cells_with_cell_score=" << cellsWithCellScore
                   << " dropped_stats=" << summary.localStatsDropped
                   << " mpi_bytes_max=" << summary.maxPackedBytes
                   << std::endl;
@@ -2771,12 +3071,10 @@ void PrintBandScoreShares(
     size_t gen,
     int rank)
 {
-    // Both maps are replicated on every rank (their deltas are allgathered),
-    // so rank 0 sums them alone. These are raw score shares: the Neyman
-    // allocation takes a power of the combined score, with floors and caps,
-    // so they are not packet-budget fractions.
-    if (rank != 0)
-        return;
+    // Both maps are sharded by the same owner hash: each rank sums its
+    // shard and rank 0 prints the totals (collective). These are raw score
+    // shares: the Neyman allocation takes a power of the combined score,
+    // with floors and caps, so they are not packet-budget fractions.
     double integratedSum = 0.0;
     for (auto const& kv : integratedState.scoreByCellID)
         if (kv.second > 0.0 && std::isfinite(kv.second))
@@ -2794,15 +3092,28 @@ void PrintBandScoreShares(
         if (kv.second > integrated)
             ++groupDominatedCells;
     }
-    std::vector<double> byBand(ENERGY_GROUPS_NUM, 0.0);
-    double groupSum = 0.0;
+    unsigned long long bands = ENERGY_GROUPS_NUM;
+    for (auto const& kv : groupState.scoreByCellGroup)
+        bands = std::max<unsigned long long>(bands, kv.second.size());
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &bands, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+#endif
+    std::vector<double> byBand(static_cast<size_t>(bands), 0.0);
     for (auto const& kv : groupState.scoreByCellGroup) {
-        if (byBand.size() < kv.second.size())
-            byBand.resize(kv.second.size(), 0.0);
         for (size_t g = 0; g < kv.second.size(); ++g)
             if (kv.second[g] > 0.0 && std::isfinite(kv.second[g]))
                 byBand[g] += kv.second[g];
     }
+    unsigned long long dominated = static_cast<unsigned long long>(groupDominatedCells);
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &integratedSum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, byBand.data(), static_cast<int>(byBand.size()), MPI_DOUBLE,
+                  MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &dominated, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    if (rank != 0)
+        return;
+    double groupSum = 0.0;
     for (double const s : byBand)
         groupSum += s;
     double const combined = integratedSum + groupSum;
@@ -2814,9 +3125,9 @@ void PrintBandScoreShares(
          << " integrated_sum=" << integratedSum
          << " group_sum=" << groupSum
          << " group_share=" << (combined > 0.0 ? groupSum / combined : 0.0)
-         << " integrated_cells=" << integratedState.scoreByCellID.size()
-         << " group_cells=" << groupState.scoreByCellGroup.size()
-         << " group_dominated_cells=" << groupDominatedCells
+         << " integrated_cells=" << integratedState.globalLearnedCells
+         << " group_cells=" << groupState.globalCellsWithGroupScores
+         << " group_dominated_cells=" << dominated
          << " band_share_of_combined=" << BandList(bandShare);
     std::cout << line.str() << std::endl;
 }
@@ -2935,25 +3246,34 @@ std::unordered_map<size_t, std::array<double, ENERGY_GROUPS_NUM>>
 BuildGroupScoresForIMC(
     AdaptiveGroupSourceState const& groupState,
     std::vector<ComputationalCell3D> const& localCells,
-    size_t nGroups)
+    size_t nCells)
 {
-    std::unordered_set<size_t> localCellIDs;
-    localCellIDs.reserve(localCells.size());
-    for (auto const& cell : localCells)
-        localCellIDs.insert(cell.ID);
-
-    std::unordered_map<size_t, std::array<double, ENERGY_GROUPS_NUM>> result;
-    for (auto const& kv : groupState.scoreByCellGroup) {
-        if (localCellIDs.find(kv.first) == localCellIDs.end())
-            continue;
+    auto const toArray = [](std::vector<double> const& row) {
         std::array<double, ENERGY_GROUPS_NUM> arr{};
-        size_t const copyLen = std::min(kv.second.size(), static_cast<size_t>(ENERGY_GROUPS_NUM));
+        size_t const copyLen = std::min(row.size(), static_cast<size_t>(ENERGY_GROUPS_NUM));
         for (size_t g = 0; g < copyLen; ++g)
-            arr[g] = kv.second[g];
-        (void)nGroups;
-        result[kv.first] = arr;
+            arr[g] = row[g];
+        return arr;
+    };
+    std::vector<size_t> const ids = LocalCellIDs(localCells, nCells);
+    std::unordered_map<size_t, std::array<double, ENERGY_GROUPS_NUM>> result;
+    if (WorldSize() == 1) {
+        // The whole map is local: filter it in its own order, as before
+        // the maps were sharded.
+        std::unordered_set<size_t> localCellIDs;
+        localCellIDs.reserve(localCells.size());
+        for (auto const& cell : localCells)
+            localCellIDs.insert(cell.ID);
+        for (auto const& kv : groupState.scoreByCellGroup)
+            if (localCellIDs.count(kv.first) != 0)
+                result[kv.first] = toArray(kv.second);
+        return result;
     }
-    return result;
+    std::unordered_map<size_t, std::array<double, ENERGY_GROUPS_NUM>> shard;
+    shard.reserve(groupState.scoreByCellGroup.size());
+    for (auto const& kv : groupState.scoreByCellGroup)
+        shard.emplace(kv.first, toArray(kv.second));
+    return FetchShardedValues(shard, ids);
 }
 
 std::unordered_map<size_t, double>
@@ -3018,9 +3338,13 @@ SourceAllocationPlan BuildNeymanSourceAllocation(
         weight.push_back(w);
         isVolume.push_back(typed && faceCellIDs->count(kv.first) == 0 ? 1 : 0);
     }
+    // The scores are sharded: each rank allocates the cells it owns, while
+    // the budget, the free weight and the pinned packets are summed over all
+    // ranks, so every rank solves the same global problem (on one rank the
+    // sums run in the order they always did).
     size_t const n = ids.size();
-    plan.cells = n;
-    if (n == 0)
+    plan.cells = static_cast<size_t>(GlobalSum(static_cast<unsigned long long>(n)));
+    if (plan.cells == 0)
         return plan;
 
     // Per-cell floor, cap and budget share: face cells follow the adaptive
@@ -3044,10 +3368,15 @@ SourceAllocationPlan BuildNeymanSourceAllocation(
             ++plan.faceCells;
         }
     }
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &plan.budgetPhotons, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    plan.volumeCells = static_cast<size_t>(GlobalSum(static_cast<unsigned long long>(plan.volumeCells)));
+    plan.faceCells = static_cast<size_t>(GlobalSum(static_cast<unsigned long long>(plan.faceCells)));
 
     std::vector<double> photons(lo);
     std::vector<char> pinned(n, 0);
-    double pinnedSum = 0.0;
+    double pinnedSum = 0.0;  // this rank's pinned packets
     for (int iter = 0; iter < 64; ++iter) {
         double freeWeight = 0.0;
         size_t freeCells = 0;
@@ -3057,9 +3386,17 @@ SourceAllocationPlan BuildNeymanSourceAllocation(
             freeWeight += weight[i];
             ++freeCells;
         }
-        if (freeCells == 0 || !(freeWeight > 0.0))
+        // Free weight, pinned packets and free cells of all ranks (the cell
+        // count is exact in a double).
+        double totals[3] = {freeWeight, pinnedSum, static_cast<double>(freeCells)};
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, totals, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+        double const globalFreeWeight = totals[0];
+        if (!(totals[2] > 0.0) || !(globalFreeWeight > 0.0))
             break;
-        double const freeBudget = plan.budgetPhotons - pinnedSum;
+        double const freeBudget = plan.budgetPhotons - totals[1];
+        freeWeight = globalFreeWeight;
         bool changed = false;
         for (size_t i = 0; i < n; ++i) {
             if (pinned[i])
@@ -3079,7 +3416,11 @@ SourceAllocationPlan BuildNeymanSourceAllocation(
                 photons[i] = target;
             }
         }
-        if (!changed)
+        int anyChanged = changed ? 1 : 0;
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &anyChanged, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+        if (anyChanged == 0)
             break;
     }
 
@@ -3102,11 +3443,44 @@ SourceAllocationPlan BuildNeymanSourceAllocation(
         sumN += value;
         sumN2 += value * value;
     }
-    plan.minPhotons = Percentile(rounded, 0.0);
-    plan.medianPhotons = Percentile(rounded, 0.5);
-    plan.maxPhotons = Percentile(rounded, 1.0);
+#ifdef RICH_MPI
+    unsigned long long counts[5] = {plan.totalPhotons, plan.volumePhotons, plan.facePhotons,
+                                    static_cast<unsigned long long>(plan.flooredCells),
+                                    static_cast<unsigned long long>(plan.cappedCells)};
+    MPI_Allreduce(MPI_IN_PLACE, counts, 5, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    plan.totalPhotons = counts[0];
+    plan.volumePhotons = counts[1];
+    plan.facePhotons = counts[2];
+    plan.flooredCells = static_cast<size_t>(counts[3]);
+    plan.cappedCells = static_cast<size_t>(counts[4]);
+    double moments[2] = {sumN, sumN2};
+    MPI_Allreduce(MPI_IN_PLACE, moments, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    sumN = moments[0];
+    sumN2 = moments[1];
+    if (WorldSize() > 1) {
+        // Percentiles over all learned cells (rank 0), shared with the others.
+        int rank = 0;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        std::vector<double> const all = GatherToRoot(rounded, MPI_DOUBLE, "Neyman plan gather");
+        double percentiles[3] = {0.0, 0.0, 0.0};
+        if (rank == 0) {
+            percentiles[0] = Percentile(all, 0.0);
+            percentiles[1] = Percentile(all, 0.5);
+            percentiles[2] = Percentile(all, 1.0);
+        }
+        MPI_Bcast(percentiles, 3, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        plan.minPhotons = percentiles[0];
+        plan.medianPhotons = percentiles[1];
+        plan.maxPhotons = percentiles[2];
+    } else
+#endif
+    {
+        plan.minPhotons = Percentile(rounded, 0.0);
+        plan.medianPhotons = Percentile(rounded, 0.5);
+        plan.maxPhotons = Percentile(rounded, 1.0);
+    }
     plan.concentration = (sumN2 > 0.0)
-        ? sumN * sumN / (static_cast<double>(n) * sumN2)
+        ? sumN * sumN / (static_cast<double>(plan.cells) * sumN2)
         : 1.0;
     return plan;
 }
@@ -3131,6 +3505,10 @@ void ApplyNeymanAllocationToControl(
         control.adaptiveCells.scores[kv.first] = extra;
         extraBudget += extra;
     }
+    // The plan is sharded; the budget STORM divides is that of all ranks.
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &extraBudget, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
     control.adaptiveCells.strength = 1.0;
     // The plan already honoured each cell's own floor and cap; the allocator's
     // global bounds must not clip either type.
@@ -3919,6 +4297,9 @@ PredictedProbePackets PredictProbeSourcePackets(
         throw eo;
     }
     double const packetLimit = WeightBoundedPacketLimit(GlobalEmittingCells(runtime, nCells));
+    // The learned scores are sharded; fetch those of the local cells.
+    std::unordered_map<size_t, double> const localScores =
+        LocalizeShardedCellValues(learnedScores, cells, nCells);
     std::vector<size_t> predicted(nCells, 0);
     uint64_t localPredicted = 0;
     for (size_t i = 0; i < nCells; ++i) {
@@ -3927,8 +4308,8 @@ PredictedProbePackets PredictProbeSourcePackets(
             (i < runtime.fluxSourceCellLuminosity.size() ? runtime.fluxSourceCellLuminosity[i] : 0.0);
         size_t photons = i < burninPhotons.size() ? burninPhotons[i] : 0;
         if (luminosity > 0.0) {
-            auto const it = learnedScores.find(cells[i].ID);
-            bool const learned = it != learnedScores.end() &&
+            auto const it = localScores.find(cells[i].ID);
+            bool const learned = it != localScores.end() &&
                 std::isfinite(it->second) && it->second > 0.0;
             size_t const capped = static_cast<size_t>(std::clamp(
                 std::ceil(luminosity / capLuminosity), 1.0, packetLimit));
@@ -3977,6 +4358,9 @@ PredictedProbePackets PredictPlannedSourcePackets(
     bool const haveFace = runtime.fluxSourceCellLuminosity.size() == nCells;
     bool const bounded = capLuminosity > 0.0 && std::isfinite(capLuminosity);
     double const packetLimit = WeightBoundedPacketLimit(GlobalEmittingCells(runtime, nCells));
+    // The plan is sharded; fetch the counts of the local cells.
+    std::unordered_map<size_t, double> const localPlan =
+        LocalizeShardedCellValues(plan.photonsByCell, cells, nCells);
     std::vector<size_t> predicted(nCells, 0);
     uint64_t localPredicted = 0;
     for (size_t i = 0; i < nCells; ++i) {
@@ -3987,8 +4371,8 @@ PredictedProbePackets PredictPlannedSourcePackets(
             ? static_cast<size_t>(std::clamp(std::ceil(luminosity / capLuminosity), 1.0, packetLimit))
             : 1;
         size_t photons = 0;
-        auto const it = plan.photonsByCell.find(cells[i].ID);
-        if (it != plan.photonsByCell.end()) {
+        auto const it = localPlan.find(cells[i].ID);
+        if (it != localPlan.end()) {
             // ApplyNeymanAllocationToControl makes a learned cell with plan n
             // emit 1 + max(1, n - 1) packets.
             photons = 1 + static_cast<size_t>(std::max(1.0, it->second - 1.0));

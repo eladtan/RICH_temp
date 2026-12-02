@@ -152,14 +152,17 @@ ForwardPostprocessResult RunGreyPostprocess(
             std::shared_ptr<MonteCarloManager3D> greyManager;
     #ifdef RICH_MPI
             MonteCarloConfig monteCarloConfig;
+            monteCarloConfig.maxGeneratedParticlesPerRank = cfg.generationBatchPackets;
             std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine =
                 MakeCommunicationEngine(
                 tess, monteCarloConfig, cfg.communication, MPI_COMM_WORLD);
             greyManager = std::make_shared<MonteCarloManager3D>(
                 tess, greyPhysics, greyPopControl, greyBoundary, monteCarloConfig, std::move(engine));
     #else
+            MonteCarloConfig monteCarloConfig;
+            monteCarloConfig.maxGeneratedParticlesPerRank = cfg.generationBatchPackets;
             greyManager = std::make_shared<MonteCarloManager3D>(
-                tess, greyPhysics, greyPopControl, greyBoundary);
+                tess, greyPhysics, greyPopControl, greyBoundary, monteCarloConfig);
     #endif
 
             bool const greyMeasuredLBActive =
@@ -472,7 +475,7 @@ ForwardPostprocessResult RunGreyPostprocess(
                 bool const greyAdaptiveActiveThisGen =
                     cfg.adaptiveSourceCells &&
                     (greyLearnedProbeThisGen || greyRampThisGen || greyFinalThisGen) &&
-                    !greyAdaptive.scoreByCellID.empty();
+                    greyAdaptive.globalLearnedCells > 0;
                 size_t const greyPhotonsThisGen = greyFirstBurninThisGen ? 1
                     : (greyUniformBurninThisGen ? 3
                        : (greyLearnedProbeThisGen ? greyProbePhotons
@@ -556,6 +559,9 @@ ForwardPostprocessResult RunGreyPostprocess(
                     postProcessControl.emission.learnedBoostFactor = 1;
                     postProcessControl.emission.learnedExtraBudget = 0;
                 }
+                // The learned scores are sharded across ranks; STORM gets
+                // those of the local cells and the global normalization.
+                LocalizeAdaptiveCellsControl(postProcessControl, cells, Ncells);
                 greyPhysics->configurePostProcessControl(
                     std::move(postProcessControl));
                 if (cfg.fluxSourceCompare)
@@ -697,7 +703,7 @@ ForwardPostprocessResult RunGreyPostprocess(
                 }
                 if (rank == 0 && cfg.adaptiveSourceCells)
                     std::cout << "Grey learned cells after iteration " << (gen + 1)
-                              << ": " << greyAdaptive.scoreByCellID.size() << std::endl;
+                              << ": " << greyAdaptive.globalLearnedCells << std::endl;
                 greyObserver->addBoxEscapeEnergy(greyBoundary->getEscapedEnergy());
                 greyBoundary->resetEscapedEnergy();
                 greyObserver->printHeavyPacketReport("grey", gen + 1, 10);
@@ -872,6 +878,9 @@ ForwardPostprocessResult RunGreyPostprocess(
             LoadBalanceMeasurements greySavedLoadBalance = FinishPassLoadBalance(
                 greyLastFinalMeasurements, std::move(greyRestartLoadBalance),
                 greyIncludedFinalGenerations + greyDiscardedBurninGenerations > 0, rank);
+            // The learned scores are sharded across ranks; the restart state
+            // rank 0 writes below holds all of them (collective gather).
+            AdaptiveSourceState const greyAdaptiveAll = GatherAdaptiveSourceStateToRoot(greyAdaptive);
 
             if (rank == 0) {
                 greyObserver->loadStatisticalMeanTallies();
@@ -995,7 +1004,7 @@ ForwardPostprocessResult RunGreyPostprocess(
                 greyDiagnostics.adaptiveOnlyFinalOutput =
                     cfg.adaptiveSourceCells ? 1 : 0;
                 PassRestartState greySaved;
-                greySaved.adaptive = greyAdaptive;
+                greySaved.adaptive = greyAdaptiveAll;
                 greySaved.lastEscapingLuminosity = runtime.lastEscapingLuminosity;
                 greySaved.completedFinalGenerations =
                     greyCompletedFinalGenerations + greyIncludedFinalGenerations;

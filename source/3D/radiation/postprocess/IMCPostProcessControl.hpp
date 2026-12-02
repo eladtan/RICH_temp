@@ -98,6 +98,9 @@ struct IMCPostProcessControl
         size_t learnedMinPhotons = 0;
         size_t learnedMaxPhotons = 0;
         double scorePower = 1.0;
+        // Sum of score^scorePower over the learned cells of all ranks when
+        // `scores` holds only this rank's cells; NaN: STORM sums `scores`.
+        double globalScoreSum = std::numeric_limits<double>::quiet_NaN();
     } adaptiveCells;
 
     struct AdaptiveGroups

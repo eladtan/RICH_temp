@@ -17,9 +17,18 @@
 
 namespace imc_postprocess_tde {
 
+struct AdaptiveGroupSourceState;
+
 struct AdaptiveSourceState
 {
+    // Learned score of each cell this rank owns (AdaptiveCellOwner), not of
+    // every learned cell: the map is sharded across ranks by cell-ID hash,
+    // so its memory does not grow with the ranks per node. Code that needs
+    // the scores of its local cells fetches them (LocalizeShardedCellValues).
     std::unordered_map<size_t, double> scoreByCellID;
+    // Learned cells over all ranks (refreshed by every update and restart
+    // load; rank-0 prints and control flow read it, never .size() above).
+    size_t globalLearnedCells = 0;
     std::vector<double> observerDeficitByIndex;
     std::vector<double> cumulativeObserverEnergy;
     std::vector<double> cumulativeObserverEnergyWeightSq;
@@ -83,6 +92,30 @@ struct SourceCellEmission
 // Rank that holds the adaptive statistics of a cell ID (a hash, independent
 // of the decomposition).
 int AdaptiveCellOwner(size_t cellID, int ranks);
+
+// ---- Sharded learned-cell maps (collective on MPI_COMM_WORLD) ----
+// Recount the cells of the sharded maps over all ranks.
+void RefreshGlobalLearnedCells(AdaptiveSourceState& state);
+void RefreshGlobalGroupScoreCells(AdaptiveGroupSourceState& groupState);
+// The entries of a map sharded by AdaptiveCellOwner for this rank's first
+// nCells cells: each rank asks the owners for its cells' values. On one rank
+// the map is returned unchanged (same contents and iteration order).
+std::unordered_map<size_t, double> LocalizeShardedCellValues(
+    std::unordered_map<size_t, double> shard,
+    std::vector<ComputationalCell3D> const& cells,
+    size_t nCells);
+// Turns control.adaptiveCells.scores from a sharded map into the scores of
+// the local cells, and stores the global sum of score^scorePower that STORM
+// normalizes the learned allocation with (it would otherwise sum only the
+// local map). Call on every rank right before configurePostProcessControl.
+void LocalizeAdaptiveCellsControl(
+    IMCPostProcessControl& control,
+    std::vector<ComputationalCell3D> const& cells,
+    size_t nCells);
+// Full maps on rank 0 for the restart file (other ranks get their own
+// state back unchanged).
+AdaptiveSourceState GatherAdaptiveSourceStateToRoot(AdaptiveSourceState const& state);
+AdaptiveGroupSourceState GatherGroupSourceStateToRoot(AdaptiveGroupSourceState const& groupState);
 
 // Explicit per-cell packet counts for one final generation.
 struct SourceAllocationPlan
@@ -167,8 +200,11 @@ struct ObserverGroupQualityDiagnostics
 
 struct AdaptiveGroupSourceState
 {
+    // Sharded like AdaptiveSourceState::scoreByCellID (same owner hash).
     std::unordered_map<size_t, std::vector<double>> scoreByCellGroup;
     std::unordered_map<size_t, double> cellScoreFromGroups;
+    // Cells with group scores over all ranks.
+    size_t globalCellsWithGroupScores = 0;
 };
 
 struct AdaptiveSourceUpdateSummary
@@ -187,6 +223,9 @@ struct AdaptiveSourceUpdateSummary
     size_t scoreDeltaCells = 0;
     size_t scoreMapCells = 0;
     std::vector<SphericalObserver::SourceCellEscapeStat> topStats;
+    // Learned score of each topStats cell after the update (rank 0, like
+    // topStats; 0 for a cell without one).
+    std::vector<double> topStatScores;
     // Escaped energy of this generation summed over observers, for the
     // source cells this rank owns (filled only with the weight window on).
     std::unordered_map<size_t, double> ownedEscapedEnergyByCellID;
@@ -280,10 +319,14 @@ std::vector<SourceCellEmission> BuildLocalSourceCellEmission(
 // faceCellIDs: cells owning emitting faces; every other learned cell is a
 // volume emitter and uses the volume-emission budget and bounds. nullptr or
 // empty treats all cells as face cells.
+// Collective: `scores` is a sharded map; the plan's photonsByCell holds the
+// same shard, every count and statistic of the plan is global.
 SourceAllocationPlan BuildNeymanSourceAllocation(
     std::unordered_map<size_t, double> const& scores,
     Config const& cfg,
     std::unordered_set<size_t> const* faceCellIDs = nullptr);
+// Collective. control.adaptiveCells.scores is left sharded like the plan
+// (LocalizeAdaptiveCellsControl turns it into local scores).
 void ApplyNeymanAllocationToControl(
     IMCPostProcessControl& control,
     SourceAllocationPlan const& plan,
@@ -392,7 +435,7 @@ void PrintBandGenerationDiagnostics(
     int rank);
 // BAND_SCORE: the band-blind integrated cell scores and the group-layer cell
 // scores that BuildCombinedSourceScoresForIMC adds, with each band's share of
-// the combined sum (rank 0 prints; both maps are replicated).
+// the combined sum (collective; rank 0 prints the sums over all shards).
 void PrintBandScoreShares(
     std::string const& label,
     AdaptiveSourceState const& integratedState,
@@ -417,10 +460,14 @@ void PrintGroupPolarizationSummary(
     std::string const& label,
     SphericalObserver::ObserverGroupQualitySnapshot const& snap,
     int rank);
+// The group scores of this rank's first nCells cells, fetched from their
+// owners (collective).
 std::unordered_map<size_t, std::array<double, ENERGY_GROUPS_NUM>> BuildGroupScoresForIMC(
     AdaptiveGroupSourceState const& groupState,
     std::vector<ComputationalCell3D> const& localCells,
-    size_t nGroups);
+    size_t nCells);
+// Integrated plus group-layer score of every cell in this rank's shard (both
+// maps are sharded by the same owner hash, so this is local).
 std::unordered_map<size_t, double> BuildCombinedSourceScoresForIMC(
     AdaptiveSourceState const& integratedState,
     AdaptiveGroupSourceState const& groupState);

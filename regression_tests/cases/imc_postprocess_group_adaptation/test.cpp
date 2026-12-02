@@ -26,6 +26,32 @@ void Check(bool Passed, std::string const& Label) {
         std::cout << (Passed ? "PASS " : "FAIL ") << Label << '\n';
 }
 
+// The group scores are sharded across ranks (AdaptiveCellOwner): the value
+// checks run on rank 0 against the gathered maps, and every rank checks that
+// it holds only cells it owns.
+void CheckRoot(bool Passed, std::string const& Label) {
+    Check(Rank != 0 || Passed, Label);
+}
+
+AdaptiveGroupSourceState Full(AdaptiveGroupSourceState const& State) {
+    bool Owned = true;
+    for (auto const& Entry : State.scoreByCellGroup)
+        Owned = Owned && AdaptiveCellOwner(Entry.first, Ranks) == Rank;
+    for (auto const& Entry : State.cellScoreFromGroups)
+        Owned = Owned && AdaptiveCellOwner(Entry.first, Ranks) == Rank;
+    int AllOwned = Owned ? 1 : 0;
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &AllOwned, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    Check(AllOwned == 1, "each rank holds only the group scores of cells it owns");
+    AdaptiveGroupSourceState Gathered = GatherGroupSourceStateToRoot(State);
+    CheckRoot(State.globalCellsWithGroupScores == Gathered.scoreByCellGroup.size(),
+              "global group-score cell count matches the gathered maps");
+    if (Rank != 0)
+        return AdaptiveGroupSourceState{};  // only rank 0 checks values
+    return Gathered;
+}
+
 bool Close(double A, double B) {
     return std::isfinite(A) && std::abs(A - B) <= 1e-12 * std::max(1.0, std::abs(B));
 }
@@ -67,10 +93,11 @@ void TestSourceScores() {
             }
             AdaptiveGroupSourceState State;
             UpdateAdaptiveSourceGroupScores(Scaled, Quality, Settings, State, Rank, Ranks);
+            AdaptiveGroupSourceState const G = Full(State);
             // E fractions are 2/10,8/10; kw^2 fractions are 1/10,9/10.
-            Check(State.cellScoreFromGroups.size() == 2 &&
-                  Close(State.cellScoreFromGroups.at(10), Polarized ? 0.115 : 0.15) &&
-                  Close(State.cellScoreFromGroups.at(11), Polarized ? 0.885 : 0.85),
+            CheckRoot(G.cellScoreFromGroups.size() == 2 &&
+                  Close(G.cellScoreFromGroups.at(10), Polarized ? 0.115 : 0.15) &&
+                  Close(G.cellScoreFromGroups.at(11), Polarized ? 0.885 : 0.85),
                   "global energy/weight-square fractions and energy-unit invariance");
         }
     }
@@ -85,23 +112,28 @@ void TestSourceScores() {
     }
     AdaptiveGroupSourceState Filtered;
     UpdateAdaptiveSourceGroupScores(Invalid, Quality, Settings, Filtered, Rank, Ranks);
-    Check(Filtered.cellScoreFromGroups.size() == 2 && Close(Filtered.cellScoreFromGroups.at(10), 0.115) &&
-          Close(Filtered.cellScoreFromGroups.at(11), 0.885), "invalid energy does not contaminate global totals");
+    AdaptiveGroupSourceState const FilteredAll = Full(Filtered);
+    CheckRoot(FilteredAll.cellScoreFromGroups.size() == 2 && Close(FilteredAll.cellScoreFromGroups.at(10), 0.115) &&
+          Close(FilteredAll.cellScoreFromGroups.at(11), 0.885), "invalid energy does not contaminate global totals");
 
     auto MissingWeightSq = Records;
     for (auto& Stat : MissingWeightSq)
         Stat.weightSq = 0.0;
     AdaptiveGroupSourceState Fallback;
     UpdateAdaptiveSourceGroupScores(MissingWeightSq, Quality, Settings, Fallback, Rank, Ranks);
-    Check(Close(Fallback.cellScoreFromGroups.at(10), 0.03 + 0.85 / 17.0),
+    AdaptiveGroupSourceState const FallbackAll = Full(Fallback);
+    CheckRoot(FallbackAll.cellScoreFromGroups.count(10) == 1 &&
+          Close(FallbackAll.cellScoreFromGroups.at(10), 0.03 + 0.85 / 17.0),
           "missing weight-square uses energy-square fallback");
 
     Settings.adaptiveGroupScoreEma = 0.25;
     Quality.predictedPriority[0][0] = 3.0;
     AdaptiveGroupSourceState Weighted;
     UpdateAdaptiveSourceGroupScores(Records, Quality, Settings, Weighted, Rank, Ranks);
-    Check(Close(Weighted.cellScoreFromGroups.at(10), 0.25 * 3.0 * 0.115) &&
-          Close(Weighted.cellScoreFromGroups.at(11), 0.25 * 3.0 * 0.885), "priority and EMA scale source scores");
+    AdaptiveGroupSourceState const WeightedAll = Full(Weighted);
+    CheckRoot(WeightedAll.cellScoreFromGroups.size() == 2 &&
+          Close(WeightedAll.cellScoreFromGroups.at(10), 0.25 * 3.0 * 0.115) &&
+          Close(WeightedAll.cellScoreFromGroups.at(11), 0.25 * 3.0 * 0.885), "priority and EMA scale source scores");
 
     Settings.adaptiveGroupScoreEma = 1.0;
     Quality.predictedPriority[0][0] = 1.0;
@@ -110,8 +142,10 @@ void TestSourceScores() {
         Records = {Record(30, 0, 100.0, 10000.0), Record(31, 1, 1.0, 1.0)};
     AdaptiveGroupSourceState TwoGroups;
     UpdateAdaptiveSourceGroupScores(Records, Quality, Settings, TwoGroups, Rank, Ranks);
-    Check(Close(TwoGroups.cellScoreFromGroups.at(30), 1.0) &&
-          Close(TwoGroups.cellScoreFromGroups.at(31), 2.0), "each group uses its own normalization");
+    AdaptiveGroupSourceState const TwoGroupsAll = Full(TwoGroups);
+    CheckRoot(TwoGroupsAll.cellScoreFromGroups.size() == 2 &&
+          Close(TwoGroupsAll.cellScoreFromGroups.at(30), 1.0) &&
+          Close(TwoGroupsAll.cellScoreFromGroups.at(31), 2.0), "each group uses its own normalization");
 
     Records.clear();
     if (Rank == 0)
@@ -119,7 +153,8 @@ void TestSourceScores() {
     Settings.adaptiveGroupMaxLocalStats = 1;
     AdaptiveGroupSourceState Capped;
     auto Summary = UpdateAdaptiveSourceGroupScores(Records, Quality, Settings, Capped, Rank, Ranks);
-    Check(Capped.cellScoreFromGroups.size() == 1 && Close(Capped.cellScoreFromGroups.at(11), 0.885),
+    AdaptiveGroupSourceState const CappedAll = Full(Capped);
+    CheckRoot(CappedAll.cellScoreFromGroups.size() == 1 && Close(CappedAll.cellScoreFromGroups.at(11), 0.885),
           "legacy retention keeps bright record but scoring totals include pruned records");
     Check(Summary.capExceeded && Summary.totalStatsDropped == 1 && Close(Summary.keptEnergyFraction, 0.8),
           "overflow diagnostics preserve dropped count and retained energy");
@@ -127,7 +162,9 @@ void TestSourceScores() {
     auto IntegratedFallback = Capped;
     Summary = UpdateAdaptiveSourceGroupScores(Records, Quality, Settings, IntegratedFallback, Rank, Ranks);
     Check(Summary.fallbackToIntegratedPath && IntegratedFallback.scoreByCellGroup.empty() &&
-          IntegratedFallback.cellScoreFromGroups.empty(), "overflow fallback clears group scores on all ranks");
+          IntegratedFallback.cellScoreFromGroups.empty() &&
+          IntegratedFallback.globalCellsWithGroupScores == 0,
+          "overflow fallback clears group scores on all ranks");
 }
 } // namespace
 

@@ -67,19 +67,35 @@ void RunOnRankZero(int rank, std::function<void()> const& work)
 }
 
 #ifdef RICH_MPI
-void BroadcastSerializer(Serializer& buffer, int rank)
+// Point-to-point copy of a serialized buffer from rank 0 to rank `to`.
+constexpr int kRestartShardTag = 7301;
+
+void SendSerializer(Serializer const& buffer, int to)
 {
-    unsigned long long size = rank == 0 ? buffer.size() : 0;
-    MPI_Bcast(&size, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
-    if (rank != 0) {
-        // Serializer::resize appends, so start from an empty buffer.
-        buffer.reset();
-        buffer.resize(static_cast<size_t>(size));
-    }
+    unsigned long long size = buffer.size();
+    MPI_Send(&size, 1, MPI_UNSIGNED_LONG_LONG, to, kRestartShardTag, MPI_COMM_WORLD);
     size_t offset = 0;
     while (offset < static_cast<size_t>(size)) {
         size_t const chunk = std::min<size_t>(static_cast<size_t>(size) - offset, INT_MAX / 2);
-        MPI_Bcast(buffer.getData() + offset, static_cast<int>(chunk), MPI_CHAR, 0, MPI_COMM_WORLD);
+        MPI_Send(buffer.getData() + offset, static_cast<int>(chunk), MPI_CHAR, to,
+                 kRestartShardTag, MPI_COMM_WORLD);
+        offset += chunk;
+    }
+}
+
+void ReceiveSerializer(Serializer& buffer)
+{
+    unsigned long long size = 0;
+    MPI_Recv(&size, 1, MPI_UNSIGNED_LONG_LONG, 0, kRestartShardTag, MPI_COMM_WORLD,
+             MPI_STATUS_IGNORE);
+    // Serializer::resize appends, so start from an empty buffer.
+    buffer.reset();
+    buffer.resize(static_cast<size_t>(size));
+    size_t offset = 0;
+    while (offset < static_cast<size_t>(size)) {
+        size_t const chunk = std::min<size_t>(static_cast<size_t>(size) - offset, INT_MAX / 2);
+        MPI_Recv(buffer.getData() + offset, static_cast<int>(chunk), MPI_CHAR, 0, kRestartShardTag,
+                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
         offset += chunk;
     }
 }
@@ -98,11 +114,46 @@ std::vector<size_t> SortedKeys(Map const& map)
     return keys;
 }
 
-// Learned state (everything but the load-balance measurements), in a fixed
-// field order shared by the two functions below.
-void SerializeLearnedState(PassRestartState const& s, Serializer& out)
+// The sorted keys of the three learned-cell maps, all of them or one rank's
+// shard (AdaptiveCellOwner).
+struct LearnedKeys
 {
-    std::vector<size_t> const scoreKeys = SortedKeys(s.adaptive.scoreByCellID);
+    std::vector<size_t> score;
+    std::vector<size_t> group;
+    std::vector<size_t> cell;
+};
+
+LearnedKeys AllLearnedKeys(PassRestartState const& s)
+{
+    LearnedKeys keys;
+    keys.score = SortedKeys(s.adaptive.scoreByCellID);
+    keys.group = SortedKeys(s.groupSourceState.scoreByCellGroup);
+    keys.cell = SortedKeys(s.groupSourceState.cellScoreFromGroups);
+    return keys;
+}
+
+#ifdef RICH_MPI
+// One pass over each map: the sorted keys of every rank's shard.
+std::vector<LearnedKeys> ShardLearnedKeys(PassRestartState const& s, int ranks)
+{
+    std::vector<LearnedKeys> shards(static_cast<size_t>(ranks));
+    LearnedKeys const all = AllLearnedKeys(s);
+    for (size_t const key : all.score)
+        shards[static_cast<size_t>(AdaptiveCellOwner(key, ranks))].score.push_back(key);
+    for (size_t const key : all.group)
+        shards[static_cast<size_t>(AdaptiveCellOwner(key, ranks))].group.push_back(key);
+    for (size_t const key : all.cell)
+        shards[static_cast<size_t>(AdaptiveCellOwner(key, ranks))].cell.push_back(key);
+    return shards;  // sorted: filtered from sorted lists
+}
+#endif
+
+// Learned state (everything but the load-balance measurements), in a fixed
+// field order shared by the two functions below. `keys` picks the entries of
+// the learned-cell maps (all of them, or one rank's shard).
+void SerializeLearnedState(PassRestartState const& s, LearnedKeys const& keys, Serializer& out)
+{
+    std::vector<size_t> const& scoreKeys = keys.score;
     std::vector<double> scoreValues;
     scoreValues.reserve(scoreKeys.size());
     for (size_t key : scoreKeys)
@@ -141,14 +192,14 @@ void SerializeLearnedState(PassRestartState const& s, Serializer& out)
     out.insert(h.cumulativeSumKW2UU);
     out.insert(h.cumulativeCrossings);
 
-    std::vector<size_t> const groupKeys = SortedKeys(s.groupSourceState.scoreByCellGroup);
+    std::vector<size_t> const& groupKeys = keys.group;
     std::vector<std::vector<double>> groupRows;
     groupRows.reserve(groupKeys.size());
     for (size_t key : groupKeys)
         groupRows.push_back(s.groupSourceState.scoreByCellGroup.at(key));
     out.insert(groupKeys);
     out.insert(groupRows);
-    std::vector<size_t> const cellKeys = SortedKeys(s.groupSourceState.cellScoreFromGroups);
+    std::vector<size_t> const& cellKeys = keys.cell;
     std::vector<double> cellValues;
     cellValues.reserve(cellKeys.size());
     for (size_t key : cellKeys)
@@ -948,6 +999,12 @@ PassRestartState LoadPassRestartState(
 {
     PassRestartState state;
     Serializer bytes;
+    int ranks = 1;
+#ifdef RICH_MPI
+    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+    // Rank 0: the buffer of every other rank (index r - 1).
+    std::vector<Serializer> otherShards;
+#endif
     std::string const group = RestartPassGroup(pass);
     RunOnRankZero(rank, [&]() {
         HDF5Reader reader(path);
@@ -985,13 +1042,36 @@ PassRestartState LoadPassRestartState(
                 throw UniversalError("Restart weight-split spectrum of " + path +
                                      " was produced by a generation at or after the next one");
         }
-        SerializeLearnedState(state, bytes);
+        // Every rank gets the shared fields and its own shard of the
+        // learned-cell maps (AdaptiveCellOwner for the current number of
+        // ranks), rebuilt from sorted keys so the map order does not depend
+        // on the writing run. Built here so an error reaches every rank.
+        if (ranks == 1) {
+            SerializeLearnedState(state, AllLearnedKeys(state), bytes);
+        }
+#ifdef RICH_MPI
+        else {
+            std::vector<LearnedKeys> const shards = ShardLearnedKeys(state, ranks);
+            otherShards.resize(static_cast<size_t>(ranks - 1));
+            for (int r = 1; r < ranks; ++r)
+                SerializeLearnedState(state, shards[static_cast<size_t>(r)],
+                                      otherShards[static_cast<size_t>(r - 1)]);
+            SerializeLearnedState(state, shards[0], bytes);
+        }
+#endif
     });
 #ifdef RICH_MPI
-    BroadcastSerializer(bytes, rank);
+    if (ranks > 1) {
+        if (rank == 0) {
+            for (int r = 1; r < ranks; ++r) {
+                SendSerializer(otherShards[static_cast<size_t>(r - 1)], r);
+                otherShards[static_cast<size_t>(r - 1)] = Serializer();  // free it
+            }
+        } else {
+            ReceiveSerializer(bytes);
+        }
+    }
 #endif
-    // Every rank, rank 0 included, rebuilds the maps from the same sorted
-    // sequence, so their iteration order is identical across ranks.
     LoadBalanceMeasurements loadBalance = std::move(state.loadBalance);
     WeightSplitRestartState split = std::move(state.split);
     long nextGenerationID = state.nextGenerationID;
@@ -1000,6 +1080,8 @@ PassRestartState LoadPassRestartState(
 #endif
     state = PassRestartState{};
     DeserializeLearnedState(bytes, state);
+    RefreshGlobalLearnedCells(state.adaptive);
+    RefreshGlobalGroupScoreCells(state.groupSourceState);
     state.nextGenerationID = nextGenerationID;
     if (rank == 0) {
         state.loadBalance = std::move(loadBalance);
@@ -1195,7 +1277,7 @@ PassRestartState BeginPassRestart(
     char const* const name = pass == RestartPass::Forward ? "MG" : "Grey";
     PassRestartState state = LoadPassRestartState(
         cfg.restartFrom, pass, observer.getNumObservers(), observer.getNumGroups(), rank);
-    if (cfg.adaptiveSourceCells && state.adaptive.scoreByCellID.empty())
+    if (cfg.adaptiveSourceCells && state.adaptive.globalLearnedCells == 0)
         throw UniversalError(
             std::string("Restart file has no learned ") + name +
             " source cells; the burn-in is not rerun on a restart");
@@ -1203,7 +1285,7 @@ PassRestartState BeginPassRestart(
                            state.completedFinalGenerations, rank);
     if (rank == 0)
         std::cout << name << " restart: continuing " << state.completedFinalGenerations
-                  << " final generations with " << state.adaptive.scoreByCellID.size()
+                  << " final generations with " << state.adaptive.globalLearnedCells
                   << " learned cells; adding " << generationsToAdd
                   << " (burn-in and probe skipped)" << std::endl;
     return state;
