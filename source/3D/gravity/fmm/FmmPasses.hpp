@@ -32,7 +32,10 @@ void downward(const FmmTree& tree,
               std::vector<Vector3D>& acceleration,
               std::vector<double>* positiveKernelPotential,
               const std::vector<unsigned char>* nodeTargets = nullptr,
-              std::uint64_t* prunedLeaves = nullptr);
+              std::uint64_t* prunedLeaves = nullptr,
+              const std::vector<unsigned char>* particleTargetMask = nullptr,
+              std::vector<Vector3D>* verifyAcceleration = nullptr,
+              std::vector<double>* verifyPotential = nullptr);
 
 // Flags every node with a target particle (particleTargets, indexed like the
 // tree's particles) in its subtree.  Returns the number of flagged nodes.

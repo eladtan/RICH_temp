@@ -68,7 +68,8 @@ public:
                std::size_t maxLetWaveBytes,
                std::size_t multipoleCoefficientCount,
                bool geometryLog,
-               FmmSolveStats& stats);
+               FmmSolveStats& stats,
+               bool allowEmptyInternalNodes = false);
 
     // Number of payload waves every rank must execute. Collectively agreed in
     // build(), so all ranks call the neighborhood collective the same number of
@@ -99,6 +100,11 @@ public:
         targetNodeMask_ = mask;
     }
 
+    // Optional per-particle target mask (one flag per local particle; nullptr for none).
+    void setParticleTargetMask(const std::vector<unsigned char>* mask) {
+        particleTargetMask_ = mask;
+    }
+
     void finishExecute(std::size_t wave,
                        const FmmTree& localTree,
                        const std::vector<Vector3D>& positions,
@@ -109,7 +115,9 @@ public:
                        FmmM2LOperatorCache& operatorCache,
                        std::size_t maxRemoteBytes,
                        std::size_t maxOperatorCacheBytes,
-                       FmmSolveStats& stats);
+                       FmmSolveStats& stats,
+                       std::vector<Vector3D>* verifyAcceleration = nullptr,
+                       std::vector<double>* verifyPotential = nullptr);
 
     void execute(const FmmTree& localTree,
                  const std::vector<Vector3D>& positions,
@@ -264,6 +272,7 @@ private:
     bool quantizedParticlePayload_;
     bool compactMultipolePayload_;
     const std::vector<unsigned char>* targetNodeMask_ = nullptr;
+    const std::vector<unsigned char>* particleTargetMask_ = nullptr;
 };
 
 #endif // RICH_MPI

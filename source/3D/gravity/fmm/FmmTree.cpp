@@ -176,7 +176,8 @@ void FmmTree::buildPersistent(
     std::size_t splitCapacity,
     std::size_t mergeCapacity,
     bool initializeFromScratch,
-    FmmPersistentTreeStats& stats)
+    FmmPersistentTreeStats& stats,
+    bool allowEmptyInternalNodes)
 {
     if(!(options.persistentRadiusSlackFactor >= 1.0) ||
        !std::isfinite(options.persistentRadiusSlackFactor))
@@ -233,7 +234,8 @@ void FmmTree::buildPersistent(
         return;
 
     buildPersistentNode(0, positions, options, splitCapacity, mergeCapacity,
-                        initializeFromScratch, previousInternalKeys, stats);
+                        initializeFromScratch, previousInternalKeys, stats,
+                        allowEmptyInternalNodes);
     finishMetadata(positions);
 
     // Grow an envelope only when the actual radius breaches the previous one.
@@ -389,7 +391,8 @@ void FmmTree::buildPersistentNode(
     std::size_t mergeCapacity,
     bool initializeFromScratch,
     const std::vector<std::uint64_t>& previousInternalKeys,
-    FmmPersistentTreeStats& stats)
+    FmmPersistentTreeStats& stats,
+    bool allowEmptyInternalNodes)
 {
     const FmmNode node = nodes_[nodeIndex];
     const bool wasInternal = !initializeFromScratch &&
@@ -404,7 +407,8 @@ void FmmTree::buildPersistentNode(
     const bool shouldSplit = canSplit &&
         (sizeRequiresSplit ||
          (initializeFromScratch ? node.particleCount() > options.leafCapacity :
-         (wasInternal ? node.particleCount() > mergeCapacity :
+         (wasInternal ? (allowEmptyInternalNodes ||
+                         node.particleCount() > mergeCapacity) :
                         node.particleCount() > splitCapacity)));
 
     if(!shouldSplit)
@@ -428,7 +432,8 @@ void FmmTree::buildPersistentNode(
                 "FmmTree::buildPersistent: full child materialization failed");
         buildPersistentNode(child, positions, options, splitCapacity,
                             mergeCapacity, initializeFromScratch,
-                            previousInternalKeys, stats);
+                            previousInternalKeys, stats,
+                            allowEmptyInternalNodes);
     }
 }
 

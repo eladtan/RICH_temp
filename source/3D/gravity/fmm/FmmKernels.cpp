@@ -336,7 +336,8 @@ void FmmKernels::evaluateL2P(const FmmNode& leaf,
                              const FmmTaylorExpansion& layout,
                              const std::vector<double>& locals,
                              std::vector<Vector3D>& acceleration,
-                             std::vector<double>* positiveKernelPotential)
+                             std::vector<double>* positiveKernelPotential,
+                             const std::vector<unsigned char>* particleTargetMask)
 {
     std::vector<double> x;
     std::vector<double> y;
@@ -344,6 +345,8 @@ void FmmKernels::evaluateL2P(const FmmNode& leaf,
     for(std::size_t k = leaf.particleBegin; k < leaf.particleEnd; ++k)
     {
         const std::size_t particle = particleOrder[k];
+        if(particleTargetMask != nullptr && (*particleTargetMask)[particle] == 0)
+            continue;
         const Vector3D displacement = positions[particle] - leaf.center;
         fillPowers(displacement.x, layout.order(), x);
         fillPowers(displacement.y, layout.order(), y);
@@ -560,11 +563,14 @@ void FmmKernels::accumulateP2P(const std::vector<Vector3D>& targetPositions,
                                bool sameParticleSet,
                                std::vector<Vector3D>& acceleration,
                                std::vector<double>* positiveKernelPotential,
-                               std::uint64_t& evaluatedPairs)
+                               std::uint64_t& evaluatedPairs,
+                               const std::vector<unsigned char>* particleTargetMask)
 {
     for(std::size_t ti = targetBegin; ti < targetEnd; ++ti)
     {
         const std::size_t target = targetOrder[ti];
+        if(particleTargetMask != nullptr && (*particleTargetMask)[target] == 0)
+            continue;
         const Vector3D targetPosition = targetPositions[target];
         Vector3D targetAcceleration = acceleration[target];
         double targetPotential = positiveKernelPotential == nullptr ? 0.0 :

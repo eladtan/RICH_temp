@@ -2048,12 +2048,12 @@ long long ParseRadiationS49Count(char const* const Name)
 RadiationS49Switches ReadRadiationS49Switches()
 {
     RadiationS49Switches Result;
-    int constexpr NamedCount = 6;
+    int constexpr NamedCount = 7;
     char const* const Names[NamedCount] = {"RICH_D2_TIMERS", "RICH_MG_DISTRIBUTED_ACTIVE_TWO_STAGE",
         "RICH_RADIATION_ALL_ACTIVE_SKIP_PASSIVE", "RICH_RADIATION_REMAP_MINIMAL", "RICH_MG_CAPTURE_SYSTEMS",
-        "RICH_RADIATION_PARTIAL_SETUP_FAST"};
+        "RICH_RADIATION_PARTIAL_SETUP_FAST", "RICH_MG_DISTRIBUTED_SYMMETRIC_SCALING"};
     char const* const Allowed[NamedCount] = {"0 or 1", "0, 1 or 2", "0, 1 or 2", "0, 1 or 2", "a non-negative integer",
-        "0, 1 or 2"};
+        "0, 1 or 2", "0 or 1"};
     char const* const DirectoryText = std::getenv("RICH_MG_CAPTURE_DIR");
     std::string const Directory = DirectoryText == nullptr ? std::string() : std::string(DirectoryText);
     // FNV-1a of the directory, split into two non-negative halves so the max/min agreement below covers it.
@@ -2063,7 +2063,7 @@ RadiationS49Switches ReadRadiationS49Switches()
     int constexpr FieldCount = NamedCount + 2;
     long long Local[FieldCount] = {ParseRadiationS49Digit(Names[0], 1), ParseRadiationS49Digit(Names[1], 2),
         ParseRadiationS49Digit(Names[2], 2), ParseRadiationS49Digit(Names[3], 2), ParseRadiationS49Count(Names[4]),
-        ParseRadiationS49Digit(Names[5], 2), static_cast<long long>(Hash >> 33),
+        ParseRadiationS49Digit(Names[5], 2), ParseRadiationS49Digit(Names[6], 1), static_cast<long long>(Hash >> 33),
         static_cast<long long>(Hash & 0x1ffffffffULL)};
     // Maximum of each value and of its negation gives the maximum and minimum in one reduction.
     long long Extrema[2 * FieldCount];
@@ -2088,6 +2088,7 @@ RadiationS49Switches ReadRadiationS49Switches()
     Result.RemapMinimal = static_cast<int>(Extrema[6]);
     Result.CaptureSystems = Extrema[8];
     Result.PartialSetupFast = static_cast<int>(Extrema[10]);
+    Result.SymmetricScaling = static_cast<int>(Extrema[12]);
     Result.CaptureDirectory = Directory;
     if(Result.CaptureSystems > 0 && Directory.empty())
         AbortRadiationS49("RICH_MG_CAPTURE_SYSTEMS > 0 requires RICH_MG_CAPTURE_DIR");
@@ -4352,10 +4353,13 @@ bool solveDistributedActiveBiCGSTAB(
     CG::HistoricalMGResidualCorrectionDiagnostics& correction_diagnostics,
     bool const TwoStage = false,
     bool const Quiet = false,
-    DistributedSolveRecord* const Record = nullptr)
+    DistributedSolveRecord* const Record = nullptr,
+    bool const SymmetricScaling = false)
 {
     auto const total_start = std::chrono::steady_clock::now();
     ActiveBiCGSTABTiming timing;
+    bool const UseSymmetricScaling = SymmetricScaling && unknowns_per_cell == 1 &&
+        preconditioner_kind == CG::PreconditionerKind::ScalarJacobi;
     // D2 timers and the shadow's decision trace; both only record.
     bool const CollectTimers = Record != nullptr && Record->CollectTimers;
     double AcceptanceSeconds = 0;
@@ -4387,6 +4391,7 @@ bool solveDistributedActiveBiCGSTAB(
     CG::CellBlockJacobiPreconditioner direction_preconditioner;
     bool preconditioner_ready = false;
     unsigned long long preconditioner_applications = 0;
+    double SymmetricPreconditionerApplySeconds = 0;
     unsigned long long neighbor_correction_matvec_calls = 0;
     ActiveBiCGSTABMetrics last_metrics;
     double last_error = std::numeric_limits<double>::quiet_NaN();
@@ -4449,7 +4454,8 @@ bool solveDistributedActiveBiCGSTAB(
                 Record->ExchangeSeconds = timing.exchange_seconds;
                 Record->ReductionSeconds = timing.reduction_seconds;
                 Record->PreconditionerSeconds = timing.preconditioner_setup_seconds +
-                    (preconditioner_ready ? direction_preconditioner.ApplySeconds() : 0.0);
+                    (preconditioner_ready ? direction_preconditioner.ApplySeconds() : 0.0) +
+                    SymmetricPreconditionerApplySeconds;
                 Record->AcceptanceSeconds = AcceptanceSeconds;
                 Record->ReductionCalls = timing.dot_reductions + timing.exchange_validity_reductions +
                     timing.measure_collective_calls + timing.true_residual_reductions;
@@ -4476,13 +4482,15 @@ bool solveDistributedActiveBiCGSTAB(
         if(preconditioner_ready && detailed_report)
         {
             timing.preconditioner_apply_seconds =
-                direction_preconditioner.ApplySeconds();
+                direction_preconditioner.ApplySeconds() +
+                SymmetricPreconditionerApplySeconds;
             unsigned long long calls = static_cast<unsigned long long>(
                 direction_preconditioner.ApplyCalls());
             unsigned long long applications = preconditioner_applications;
             unsigned long long neighbor_matvec_calls =
                 neighbor_correction_matvec_calls;
-            double seconds = direction_preconditioner.ApplySeconds();
+            double seconds = direction_preconditioner.ApplySeconds() +
+                SymmetricPreconditionerApplySeconds;
             auto const reduction_start = std::chrono::steady_clock::now();
             requireDistributedMpiSuccess(
                 MPI_Allreduce(MPI_IN_PLACE, &calls, 1,
@@ -4684,6 +4692,17 @@ bool solveDistributedActiveBiCGSTAB(
     if(!globally_valid)
         return finish(false, "breakdown", "invalid_diagonal", 0,
                       last_error, last_metrics);
+    std::vector<double> SqrtDiagonal;
+    std::vector<double> InvSqrtDiagonal;
+    if(UseSymmetricScaling) {
+        SqrtDiagonal.resize(size);
+        InvSqrtDiagonal.resize(size);
+        for(std::size_t Row = 0; Row < size; ++Row) {
+            double const Root = std::sqrt(diagonal[Row]);
+            SqrtDiagonal[Row] = Root;
+            InvSqrtDiagonal[Row] = 1.0 / Root;
+        }
+    }
     unsigned long long global_row_nonzeros =
         static_cast<unsigned long long>(maximum_row_nonzeros);
     reduction_start = std::chrono::steady_clock::now();
@@ -4777,6 +4796,7 @@ bool solveDistributedActiveBiCGSTAB(
             return measure_metrics(values);
         });
     };
+    std::vector<double> scaled_values(size);
     auto const measure_update = [&](std::vector<double> const& values,
                                     std::vector<double> const& first_update,
                                     double const first_scale,
@@ -4795,24 +4815,38 @@ bool solveDistributedActiveBiCGSTAB(
                     previous_physical_solution[i] -=
                         second_scale * second_update[i];
             }
+            if(UseSymmetricScaling) {
+                for(std::size_t Index = 0; Index < size; ++Index)
+                    scaled_values[Index] = SqrtDiagonal[Index] * values[Index];
+                return measure_metrics(scaled_values);
+            }
             return measure_metrics(values);
         });
     };
 
     std::vector<double> product;
-    if(!multiplyDistributed(matrix, exchange, solution, product,
-                            timing))
+    if(!UseSymmetricScaling &&
+       !multiplyDistributed(matrix, exchange, solution, product, timing))
         return finish(false, "breakdown", "initial_matvec", 0,
                       last_error, last_metrics);
     std::vector<double> residual(size), shadow(size), direction(size, 0),
         preconditioned(size), matrix_direction(size), intermediate(size),
         preconditioned_intermediate(size), matrix_intermediate(size),
-        scaled_values(size), preconditioner_residual(size);
+        preconditioner_residual(size);
     auto apply_direction_preconditioner =
         [&](std::vector<double> const& input,
             std::vector<double>& output,
             std::vector<double>& matrix_output)
     {
+        if(UseSymmetricScaling) {
+            auto const ApplyStart = std::chrono::steady_clock::now();
+            for(std::size_t Index = 0; Index < size; ++Index)
+                output[Index] = InvSqrtDiagonal[Index] * input[Index];
+            SymmetricPreconditionerApplySeconds += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - ApplyStart).count();
+            ++preconditioner_applications;
+            return true;
+        }
         direction_preconditioner.Apply(input, output);
         ++preconditioner_applications;
         std::size_t const block_sweeps = CG::CellBlockJacobiSweepCount(
@@ -4829,9 +4863,11 @@ bool solveDistributedActiveBiCGSTAB(
         return true;
     };
     std::vector<double> const no_update;
-    for(std::size_t i = 0; i < size; ++i)
-        residual[i] = rhs[i] - product[i];
-    shadow = residual;
+    if(!UseSymmetricScaling) {
+        for(std::size_t i = 0; i < size; ++i)
+            residual[i] = rhs[i] - product[i];
+        shadow = residual;
+    }
 
     auto const scaled_norm = [&](std::vector<double> const& values)
     {
@@ -4865,9 +4901,14 @@ bool solveDistributedActiveBiCGSTAB(
                       0, last_error, last_metrics);
     // The distributed true residual exchanges canonical owner values.  At
     // delta=0 it is the correction RHS and must seed the Krylov recurrence.
-    residual = sampled_true_residual;
+    if(UseSymmetricScaling) {
+        for(std::size_t Index = 0; Index < size; ++Index)
+            residual[Index] = InvSqrtDiagonal[Index] * sampled_true_residual[Index];
+    }
+    else
+        residual = sampled_true_residual;
     shadow = residual;
-    last_metrics = measure_current(residual);
+    last_metrics = measure_current(sampled_true_residual);
     last_error = last_metrics.historical_error;
 
     auto const attempt_historical_final_correction_body =
@@ -4991,7 +5032,12 @@ bool solveDistributedActiveBiCGSTAB(
     auto const restart_from_true_residual = [&]()
     {
         RecordDecision(DecisionIteration, 1);
-        residual = sampled_true_residual;
+        if(UseSymmetricScaling) {
+            for(std::size_t Index = 0; Index < size; ++Index)
+                residual[Index] = InvSqrtDiagonal[Index] * sampled_true_residual[Index];
+        }
+        else
+            residual = sampled_true_residual;
         shadow = residual;
         std::fill(direction.begin(), direction.end(), 0);
         std::fill(matrix_direction.begin(), matrix_direction.end(), 0);
@@ -5096,6 +5142,9 @@ bool solveDistributedActiveBiCGSTAB(
             // The matvec's validity travels in the denominator's sum and is tested first, as before.
             bool const local_matvec_valid = multiplyDistributed(matrix, exchange, preconditioned,
                 matrix_direction, timing, false, false);
+            if(UseSymmetricScaling && local_matvec_valid)
+                for(std::size_t Index = 0; Index < size; ++Index)
+                    matrix_direction[Index] *= InvSqrtDiagonal[Index];
             double invalid_ranks = 0;
             denominator = distributedDotsWithValidity(shadow, matrix_direction, nullptr, local_matvec_valid, timing,
                 invalid_ranks).first;
@@ -5108,6 +5157,9 @@ bool solveDistributedActiveBiCGSTAB(
                                     matrix_direction, timing))
                 return finish(false, "breakdown", "direction_matvec",
                               iteration + 1, last_error, last_metrics);
+            if(UseSymmetricScaling)
+                for(std::size_t Index = 0; Index < size; ++Index)
+                    matrix_direction[Index] *= InvSqrtDiagonal[Index];
             denominator = distributedDot(shadow, matrix_direction,
                                          timing);
         }
@@ -5192,6 +5244,9 @@ bool solveDistributedActiveBiCGSTAB(
             // The matvec's validity travels in the first omega sum and is tested first, as before.
             bool const local_matvec_valid = multiplyDistributed(matrix, exchange, preconditioned_intermediate,
                 matrix_intermediate, timing, false, false);
+            if(UseSymmetricScaling && local_matvec_valid)
+                for(std::size_t Index = 0; Index < size; ++Index)
+                    matrix_intermediate[Index] *= InvSqrtDiagonal[Index];
             double invalid_ranks = 0;
             omega_products = distributedDotsWithValidity(matrix_intermediate, matrix_intermediate,
                 exchange.pair_omega_reduction ? &intermediate : nullptr, local_matvec_valid, timing, invalid_ranks);
@@ -5207,6 +5262,9 @@ bool solveDistributedActiveBiCGSTAB(
                                     matrix_intermediate, timing))
                 return finish(false, "breakdown", "intermediate_matvec",
                               iteration + 1, last_error, last_metrics);
+            if(UseSymmetricScaling)
+                for(std::size_t Index = 0; Index < size; ++Index)
+                    matrix_intermediate[Index] *= InvSqrtDiagonal[Index];
             omega_products =
                 distributedDotPair(matrix_intermediate, matrix_intermediate,
                                    intermediate, timing,
@@ -5370,7 +5428,7 @@ bool solveDistributedActiveTwoStageShadow(
     std::size_t const unknowns_per_cell, CG::PreconditionerKind const preconditioner_kind,
     std::vector<std::size_t> const& block_cell_ids, CG::MatrixBuilder const& matrix_builder,
     CG::HistoricalMGResidualCorrectionDiagnostics& correction_diagnostics, char const* const Kind,
-    DistributedSolveRecord& OldRecord, double& ShadowSeconds)
+    DistributedSolveRecord& OldRecord, double& ShadowSeconds, bool const SymmetricScaling = false)
 {
     static unsigned long long ShadowSolveCount = 0;
     unsigned long long const SolveIndex = ShadowSolveCount++;
@@ -5394,7 +5452,8 @@ bool solveDistributedActiveTwoStageShadow(
         OldResult = solveDistributedActiveBiCGSTAB(tolerance, total_iters, matrix, rhs, verification_rhs,
             verification_scale, base_solution, final_correction_volume, fixed_cell_maximum_absolute_Eg,
             fixed_maximum_positive_cell_energy, fixed_positive_energy, solution, exchange, unknowns_per_cell,
-            preconditioner_kind, block_cell_ids, matrix_builder, correction_diagnostics, false, false, &OldRecord);
+            preconditioner_kind, block_cell_ids, matrix_builder, correction_diagnostics, false, false, &OldRecord,
+            SymmetricScaling);
         OldSeconds = D2Now() - Start;
         OldRecord.WallSeconds = OldSeconds;
         OldRecord.MpiSeconds = mpi_wait_profiler::Seconds() - MpiStart;
@@ -5405,7 +5464,8 @@ bool solveDistributedActiveTwoStageShadow(
         solveDistributedActiveBiCGSTAB(tolerance, NewIterations, matrix, rhs, verification_rhs, verification_scale,
             base_solution, final_correction_volume, fixed_cell_maximum_absolute_Eg,
             fixed_maximum_positive_cell_energy, fixed_positive_energy, NewSolution, NewExchange, unknowns_per_cell,
-            preconditioner_kind, block_cell_ids, matrix_builder, NewDiagnostics, true, true, &NewRecord);
+            preconditioner_kind, block_cell_ids, matrix_builder, NewDiagnostics, true, true, &NewRecord,
+            SymmetricScaling);
         NewSeconds = D2Now() - Start;
     };
     if(NewFirst) {
@@ -8363,7 +8423,8 @@ bool RadiationDriver::stepIndividual(
             tolerance, total_iters, matrix, rhs, verification_rhs, verification_scale, base_solution,
             final_correction_volume, fixed_cell_maximum_absolute_Eg, fixed_positive_scale.maximum_cell_energy,
             fixed_positive_scale.total_energy, solution, exchange, unknowns_per_cell, GetPreconditionerKind(),
-            block_cell_ids, *this, correction_diagnostics, SystemKind, SolveRecord, TwoStageShadowSeconds);
+            block_cell_ids, *this, correction_diagnostics, SystemKind, SolveRecord, TwoStageShadowSeconds,
+            S49.SymmetricScaling != 0);
     else
         solver_converged = solveDistributedActiveBiCGSTAB(
             tolerance, total_iters, matrix, rhs, verification_rhs,
@@ -8374,7 +8435,8 @@ bool RadiationDriver::stepIndividual(
             solution, exchange, unknowns_per_cell,
             GetPreconditionerKind(), block_cell_ids,
             *this, correction_diagnostics, S49.TwoStage == 1, false,
-            S49.Timers != 0 ? &SolveRecord : nullptr);
+            S49.Timers != 0 ? &SolveRecord : nullptr,
+            S49.SymmetricScaling != 0);
     if(S49.Timers != 0) {
         RadiationD2Totals& D2Totals = RadiationD2EventTotals();
         double SolveWall = D2Now() - D2SolverStart;

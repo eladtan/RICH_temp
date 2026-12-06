@@ -67,7 +67,10 @@ void FmmPasses::downward(const FmmTree& tree,
                          std::vector<Vector3D>& acceleration,
                          std::vector<double>* positiveKernelPotential,
                          const std::vector<unsigned char>* nodeTargets,
-                         std::uint64_t* prunedLeaves)
+                         std::uint64_t* prunedLeaves,
+                         const std::vector<unsigned char>* particleTargetMask,
+                         std::vector<Vector3D>* verifyAcceleration,
+                         std::vector<double>* verifyPotential)
 {
     if(layout.coefficientCount() == 0 ||
        tree.nodes().size() > std::numeric_limits<std::size_t>::max() /
@@ -75,6 +78,16 @@ void FmmPasses::downward(const FmmTree& tree,
         throw UniversalError("FmmPasses::downward: expansion storage overflow");
     if(nodeTargets != nullptr && nodeTargets->size() != tree.nodes().size())
         throw UniversalError("FmmPasses::downward: target mask does not match the tree");
+    if(particleTargetMask != nullptr && particleTargetMask->size() != positions.size())
+        throw UniversalError("FmmPasses::downward: particle target mask does not match the particles");
+    if(verifyAcceleration == nullptr && verifyPotential != nullptr)
+        throw UniversalError("FmmPasses::downward: verify potential without verify acceleration");
+    if(verifyAcceleration != nullptr &&
+       (verifyAcceleration->size() != positions.size() ||
+        (positiveKernelPotential != nullptr &&
+         (verifyPotential == nullptr || verifyPotential->size() != positions.size())) ||
+        (positiveKernelPotential == nullptr && verifyPotential != nullptr)))
+        throw UniversalError("FmmPasses::downward: inconsistent verify output storage");
     const std::size_t expected = tree.nodes().size() * layout.coefficientCount();
     if(locals.size() != expected || tree.particleOrder().size() != positions.size() ||
        acceleration.size() != positions.size() ||
@@ -97,9 +110,15 @@ void FmmPasses::downward(const FmmTree& tree,
         if(node.parent != std::numeric_limits<std::size_t>::max())
             FmmKernels::translateL2L(tree.nodes()[node.parent], node,
                                      layout, locals);
-        if(node.isLeaf())
+        if(node.isLeaf()) {
             FmmKernels::evaluateL2P(node, positions, tree.particleOrder(), layout,
-                                    locals, acceleration, positiveKernelPotential);
+                                    locals, acceleration, positiveKernelPotential,
+                                    particleTargetMask);
+            if(verifyAcceleration != nullptr)
+                FmmKernels::evaluateL2P(node, positions, tree.particleOrder(), layout,
+                                        locals, *verifyAcceleration, verifyPotential,
+                                        nullptr);
+        }
     }
 }
 

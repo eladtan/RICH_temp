@@ -526,6 +526,8 @@ protected:
 //   RICH_MG_CAPTURE_DIR                     path   capture directory, required when N > 0
 //   RICH_RADIATION_PARTIAL_SETUP_FAST       0/1/2  skip per-cell work of partial radiation events that nothing
 //                                                  reads (2 = verify)
+//   RICH_MG_DISTRIBUTED_SYMMETRIC_SCALING   0/1    symmetric diagonal equilibration (D^{-1/2} A D^{-1/2}) in
+//                                                  distributed active BiCGSTAB (scalar Jacobi)
 struct RadiationS49Switches
 {
     int Timers = 0;
@@ -533,6 +535,7 @@ struct RadiationS49Switches
     int SkipPassive = 0;
     int RemapMinimal = 0;
     int PartialSetupFast = 0;
+    int SymmetricScaling = 0;
     long long CaptureSystems = 0;
     std::string CaptureDirectory;
 };

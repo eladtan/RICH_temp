@@ -50,7 +50,8 @@ double geometricRadius(const FmmNode& node)
         std::sqrt(3.0) * node.halfSize;
 }
 
-bool validRemoteDescriptor(const FmmRemoteNodeDescriptor& descriptor)
+bool validRemoteDescriptor(const FmmRemoteNodeDescriptor& descriptor,
+                           bool allowEmptyInternalNodes = false)
 {
     const Vector3D center = descriptor.centerVector();
     return finiteVector(center) &&
@@ -64,7 +65,8 @@ bool validRemoteDescriptor(const FmmRemoteNodeDescriptor& descriptor)
         std::isfinite(center.z - descriptor.halfSize) &&
         std::isfinite(center.z + descriptor.halfSize) &&
         descriptor.spatialKey != 0 &&
-        (descriptor.particleCount != 0 || descriptor.isLeaf != 0) &&
+        (allowEmptyInternalNodes || descriptor.particleCount != 0 ||
+         descriptor.isLeaf != 0) &&
         (descriptor.isLeaf == 0 || descriptor.isLeaf == 1) &&
         descriptor.childMask >= 0 && descriptor.childMask <= 255 &&
         ((descriptor.isLeaf != 0 && descriptor.childMask == 0) ||
@@ -373,7 +375,8 @@ void FmmLetPlan::build(const FmmTree& localTree,
                        std::size_t maxLetWaveBytes,
                        std::size_t multipoleCoefficientCount,
                        bool geometryLog,
-                       FmmSolveStats& stats)
+                       FmmSolveStats& stats,
+                       bool allowEmptyInternalNodes)
 {
     const Clock::time_point start = Clock::now();
     if(executePending_ || pendingExchange_.active())
@@ -712,7 +715,7 @@ void FmmLetPlan::build(const FmmTree& localTree,
                    reply.child.sourceRank != message.source ||
                    reply.child.patchId == 0 ||
                    reply.child.topologyEpoch != topologyEpoch_ ||
-                   !validRemoteDescriptor(reply.child) ||
+                   !validRemoteDescriptor(reply.child, allowEmptyInternalNodes) ||
                    (reply.child.spatialKey >> 3u) != reply.requestedParentKey)
                     throw UniversalError("FmmLetPlan::build: malformed descriptor reply");
                 const auto requestRank = requestSets.find(message.source);
@@ -1734,6 +1737,10 @@ void FmmLetPlan::beginExecute(
     if(targetNodeMask_ != nullptr &&
        targetNodeMask_->size() != localTree.nodes().size())
         throw UniversalError("FmmLetPlan::beginExecute: target mask does not match the tree");
+    if(particleTargetMask_ != nullptr &&
+       particleTargetMask_->size() != positions.size())
+        throw UniversalError(
+            "FmmLetPlan::beginExecute: particle target mask does not match the particles");
     // stats is reset per solve, but the plan survives warm solves that skip
     // build(), so restate the wave count here rather than only at build time.
     stats.letWaveCount = waveCount_;
@@ -2243,7 +2250,9 @@ void FmmLetPlan::finishExecute(
     FmmM2LOperatorCache& operatorCache,
     std::size_t maxRemoteBytes,
     std::size_t maxOperatorCacheBytes,
-    FmmSolveStats& stats)
+    FmmSolveStats& stats,
+    std::vector<Vector3D>* verifyAcceleration,
+    std::vector<double>* verifyPotential)
 {
     if(!executePending_ || maxRemoteBytes != pendingMaxRemoteBytes_)
         throw UniversalError(
@@ -2260,6 +2269,20 @@ void FmmLetPlan::finishExecute(
     stats.letCompletionProgressCall += pendingCompletionProgressCall_;
     stats.letCompletedBeforeFinishCount += completedBeforeFinish ? 1u : 0u;
     executePending_ = false;
+    if(particleTargetMask_ != nullptr &&
+       particleTargetMask_->size() != positions.size())
+        throw UniversalError(
+            "FmmLetPlan::finishExecute: particle target mask does not match the particles");
+    if(verifyAcceleration == nullptr && verifyPotential != nullptr)
+        throw UniversalError(
+            "FmmLetPlan::finishExecute: verify potential without verify acceleration");
+    if(verifyAcceleration != nullptr &&
+       (verifyAcceleration->size() != positions.size() ||
+        (positiveKernelPotential != nullptr &&
+         (verifyPotential == nullptr || verifyPotential->size() != positions.size())) ||
+        (positiveKernelPotential == nullptr && verifyPotential != nullptr)))
+        throw UniversalError(
+            "FmmLetPlan::finishExecute: inconsistent verify output storage");
     const std::size_t exchangeWorkspaceBytes = pendingExchange_.bytesOwned();
     const std::size_t receivedWorkspaceBytes = received.bytesOwned();
     stats.letMaxIncomingBytes = std::max(
@@ -2839,203 +2862,207 @@ void FmmLetPlan::finishExecute(
     const Clock::time_point m2pStart = Clock::now();
     const bool directOrder2M2P = layout.order() == 2;
     const bool directOrder3M2P = layout.order() == 3;
-    for(std::uint32_t interactionIndex : activeM2PInteractionIndices_)
-    {
-        const FmmLetM2PInteraction& interaction =
-            m2pInteractions_[interactionIndex];
-        const std::uint32_t sourceIndex = interaction.sourceIndex;
-        if(static_cast<std::size_t>(sourceIndex) >= resolvedM2LSources.size())
-            throw UniversalError(
-                "FmmLetPlan::execute: invalid resolved LET M2P source index");
-        if(resolvedM2LSourceActive[sourceIndex] == 0 ||
-           remoteMultipoleCoefficients[sourceIndex] == nullptr)
-        {
-            ++stats.letInactiveM2PCount;
-            continue;
-        }
-        const FmmNode& source = resolvedM2LSources[sourceIndex];
-        const FmmNode& targetNode = localTree.nodes()[interaction.targetNode];
-        if(!targetNode.isLeaf())
-            throw UniversalError("FmmLetPlan::execute: M2P target is not a leaf");
-        for(std::size_t k = targetNode.particleBegin;
-            k < targetNode.particleEnd; ++k)
-        {
-            const std::size_t body = localTree.particleOrder()[k];
-            const Vector3D displacement = positions[body] - source.center;
-            if(directOrder2M2P)
-            {
-                double* bodyPotential = positiveKernelPotential == nullptr ?
-                    nullptr : &(*positiveKernelPotential)[body];
-                FmmKernels::accumulateM2POrder2(
-                    displacement, remoteMultipoleCoefficients[sourceIndex],
-                    acceleration[body], bodyPotential);
-                ++stats.letM2PCount;
+    const auto RunM2P = [&](const std::vector<unsigned char>* BodyMask,
+                            std::vector<Vector3D>& OutAcceleration,
+                            std::vector<double>* OutPotential,
+                            bool UpdateStats) {
+        for(std::uint32_t interactionIndex : activeM2PInteractionIndices_) {
+            const FmmLetM2PInteraction& interaction =
+                m2pInteractions_[interactionIndex];
+            const std::uint32_t sourceIndex = interaction.sourceIndex;
+            if(static_cast<std::size_t>(sourceIndex) >= resolvedM2LSources.size())
+                throw UniversalError(
+                    "FmmLetPlan::execute: invalid resolved LET M2P source index");
+            if(resolvedM2LSourceActive[sourceIndex] == 0 ||
+               remoteMultipoleCoefficients[sourceIndex] == nullptr) {
+                if(UpdateStats)
+                    ++stats.letInactiveM2PCount;
                 continue;
             }
-
-            if(directOrder3M2P)
-            {
-                double* bodyPotential = positiveKernelPotential == nullptr ?
-                    nullptr : &(*positiveKernelPotential)[body];
-                FmmKernels::accumulateM2POrder3(
-                    displacement, remoteMultipoleCoefficients[sourceIndex],
-                    acceleration[body], bodyPotential);
-                ++stats.letM2PCount;
-                continue;
+            const FmmNode& source = resolvedM2LSources[sourceIndex];
+            const FmmNode& targetNode = localTree.nodes()[interaction.targetNode];
+            if(!targetNode.isLeaf())
+                throw UniversalError("FmmLetPlan::execute: M2P target is not a leaf");
+            for(std::size_t k = targetNode.particleBegin;
+                k < targetNode.particleEnd; ++k) {
+                const std::size_t body = localTree.particleOrder()[k];
+                if(BodyMask != nullptr && (*BodyMask)[body] == 0)
+                    continue;
+                const Vector3D displacement = positions[body] - source.center;
+                double* bodyPotential = OutPotential == nullptr ?
+                    nullptr : &(*OutPotential)[body];
+                if(directOrder2M2P) {
+                    FmmKernels::accumulateM2POrder2(
+                        displacement, remoteMultipoleCoefficients[sourceIndex],
+                        OutAcceleration[body], bodyPotential);
+                    if(UpdateStats)
+                        ++stats.letM2PCount;
+                    continue;
+                }
+                if(directOrder3M2P) {
+                    FmmKernels::accumulateM2POrder3(
+                        displacement, remoteMultipoleCoefficients[sourceIndex],
+                        OutAcceleration[body], bodyPotential);
+                    if(UpdateStats)
+                        ++stats.letM2PCount;
+                    continue;
+                }
+                FmmKernels::accumulateM2P(
+                    displacement, layout,
+                    remoteMultipoleCoefficients[sourceIndex], OutAcceleration[body],
+                    bodyPotential, derivativeScratch);
+                if(UpdateStats)
+                    ++stats.letM2PCount;
             }
-
-            double* bodyPotential = positiveKernelPotential == nullptr ?
-                nullptr : &(*positiveKernelPotential)[body];
-            FmmKernels::accumulateM2P(
-                displacement, layout,
-                remoteMultipoleCoefficients[sourceIndex], acceleration[body],
-                bodyPotential, derivativeScratch);
-            ++stats.letM2PCount;
         }
-    }
+    };
+    RunM2P(particleTargetMask_, acceleration, positiveKernelPotential, true);
     stats.letM2PSeconds += elapsed(m2pStart);
+    if(verifyAcceleration != nullptr)
+        RunM2P(nullptr, *verifyAcceleration, verifyPotential, false);
 
     std::vector<RemoteMultipolePayload>().swap(remoteMultipoles);
 
     const Clock::time_point p2pStart = Clock::now();
-    for(std::uint32_t interactionIndex : activeP2PInteractionIndices_)
-    {
-        const FmmLetP2PInteraction& interaction =
-            p2pInteractions_[interactionIndex];
-        if(interaction.sourceIndex >= p2pSources_.size())
-            throw UniversalError("FmmLetPlan::execute: invalid P2P source index");
-        const RemoteParticlePayload* particlePayload =
-            remoteParticlePayloads[interaction.sourceIndex];
-        if(particlePayload == nullptr)
-        {
-            ++stats.letInactiveP2PBlockCount;
-            continue;
-        }
-        const FmmNode& targetNode = localTree.nodes()[interaction.targetNode];
-        if(!targetNode.isLeaf())
-            throw UniversalError("FmmLetPlan::execute: P2P target is not a leaf");
-        if(particlePayload->particleCount == 0)
-        {
-            ++stats.letInactiveP2PBlockCount;
-            continue;
-        }
-        if(particlePayload->quantizedParticles != nullptr)
-        {
-            const double positionScale =
-                particlePayload->sourceHalfSize / 32767.0;
-            const double massScale = particlePayload->massScale / 32767.0;
-            for(std::size_t ti = targetNode.particleBegin;
-                ti < targetNode.particleEnd; ++ti)
-            {
-                const std::size_t target = localTree.particleOrder()[ti];
-                const Vector3D relativeTarget =
-                    positions[target] - particlePayload->sourceCenter;
-                for(std::size_t sourceIndex = 0;
-                    sourceIndex < particlePayload->particleCount; ++sourceIndex)
-                {
-                    const FmmQuantizedPatchWireParticle& source =
-                        particlePayload->quantizedParticles[sourceIndex];
-                    const Vector3D delta(
-                        relativeTarget.x -
-                            static_cast<double>(source.offset[0]) * positionScale,
-                        relativeTarget.y -
-                            static_cast<double>(source.offset[1]) * positionScale,
-                        relativeTarget.z -
-                            static_cast<double>(source.offset[2]) * positionScale);
-                    const double r2 = delta.x * delta.x + delta.y * delta.y +
-                                      delta.z * delta.z;
-                    if(r2 == 0.0)
-                    {
-                        abortLetInvariant(comm_,
-                            "FmmLetPlan::execute: coincident distinct MPI bodies");
-                    }
-                    const double mass =
-                        static_cast<double>(source.mass) * massScale;
-                    const double invR = 1.0 / std::sqrt(r2);
-                    const double invR3 = invR * invR * invR;
-                    acceleration[target] -= mass * delta * invR3;
-                    if(positiveKernelPotential != nullptr)
-                        (*positiveKernelPotential)[target] += mass * invR;
-                    ++stats.p2pPairCount;
-                    ++stats.letP2PPairCount;
-                }
+    const auto RunP2P = [&](const std::vector<unsigned char>* BodyMask,
+                            std::vector<Vector3D>& OutAcceleration,
+                            std::vector<double>* OutPotential,
+                            bool UpdateStats) {
+        for(std::uint32_t interactionIndex : activeP2PInteractionIndices_) {
+            const FmmLetP2PInteraction& interaction =
+                p2pInteractions_[interactionIndex];
+            if(interaction.sourceIndex >= p2pSources_.size())
+                throw UniversalError("FmmLetPlan::execute: invalid P2P source index");
+            const RemoteParticlePayload* particlePayload =
+                remoteParticlePayloads[interaction.sourceIndex];
+            if(particlePayload == nullptr) {
+                if(UpdateStats)
+                    ++stats.letInactiveP2PBlockCount;
+                continue;
             }
-        }
-        else if(particlePayload->compactParticles != nullptr)
-        {
-            for(std::size_t ti = targetNode.particleBegin;
-                ti < targetNode.particleEnd; ++ti)
-            {
-                const std::size_t target = localTree.particleOrder()[ti];
-                const Vector3D relativeTarget =
-                    positions[target] - particlePayload->sourceCenter;
-                for(std::size_t sourceIndex = 0;
-                    sourceIndex < particlePayload->particleCount; ++sourceIndex)
-                {
-                    const FmmCompactPatchWireParticle& source =
-                        particlePayload->compactParticles[sourceIndex];
-                    const Vector3D delta(
-                        relativeTarget.x - static_cast<double>(source.offset[0]),
-                        relativeTarget.y - static_cast<double>(source.offset[1]),
-                        relativeTarget.z - static_cast<double>(source.offset[2]));
-                    const double r2 = delta.x * delta.x + delta.y * delta.y +
-                                      delta.z * delta.z;
-                    if(r2 == 0.0)
-                    {
-                        abortLetInvariant(comm_,
-                            "FmmLetPlan::execute: coincident distinct MPI bodies");
-                    }
-                    const double mass = static_cast<double>(source.mass);
-                    const double invR = 1.0 / std::sqrt(r2);
-                    const double invR3 = invR * invR * invR;
-                    acceleration[target] -= mass * delta * invR3;
-                    if(positiveKernelPotential != nullptr)
-                        (*positiveKernelPotential)[target] += mass * invR;
-                    ++stats.p2pPairCount;
-                    ++stats.letP2PPairCount;
-                }
+            const FmmNode& targetNode = localTree.nodes()[interaction.targetNode];
+            if(!targetNode.isLeaf())
+                throw UniversalError("FmmLetPlan::execute: P2P target is not a leaf");
+            if(particlePayload->particleCount == 0) {
+                if(UpdateStats)
+                    ++stats.letInactiveP2PBlockCount;
+                continue;
             }
-        }
-        else
-        {
-            for(std::size_t ti = targetNode.particleBegin;
-                ti < targetNode.particleEnd; ++ti)
-            {
-                const std::size_t target = localTree.particleOrder()[ti];
-                for(std::size_t sourceIndex = 0;
-                    sourceIndex < particlePayload->particleCount; ++sourceIndex)
-                {
-                    const FmmWireParticle& source =
-                        particlePayload->particles[sourceIndex];
-                    if(source.ownerRank == rank_ &&
-                       source.ownerLocalIndex == static_cast<std::uint64_t>(target))
+            std::uint64_t EvaluatedPairs = 0;
+            if(particlePayload->quantizedParticles != nullptr) {
+                const double positionScale =
+                    particlePayload->sourceHalfSize / 32767.0;
+                const double massScale = particlePayload->massScale / 32767.0;
+                for(std::size_t ti = targetNode.particleBegin;
+                    ti < targetNode.particleEnd; ++ti) {
+                    const std::size_t target = localTree.particleOrder()[ti];
+                    if(BodyMask != nullptr && (*BodyMask)[target] == 0)
                         continue;
-                    if(source.ownerRank == rank_)
-                        throw UniversalError(
-                            "FmmLetPlan::execute: remote payload carries local body token");
-                    const Vector3D delta =
-                        positions[target] - source.positionVector();
-                    const double r2 = delta.x * delta.x + delta.y * delta.y +
-                                      delta.z * delta.z;
-                    if(r2 == 0.0)
-                    {
-                        abortLetInvariant(comm_,
-                            "FmmLetPlan::execute: coincident distinct MPI bodies");
+                    const Vector3D relativeTarget =
+                        positions[target] - particlePayload->sourceCenter;
+                    for(std::size_t sourceIndex = 0;
+                        sourceIndex < particlePayload->particleCount; ++sourceIndex) {
+                        const FmmQuantizedPatchWireParticle& source =
+                            particlePayload->quantizedParticles[sourceIndex];
+                        const Vector3D delta(
+                            relativeTarget.x -
+                                static_cast<double>(source.offset[0]) * positionScale,
+                            relativeTarget.y -
+                                static_cast<double>(source.offset[1]) * positionScale,
+                            relativeTarget.z -
+                                static_cast<double>(source.offset[2]) * positionScale);
+                        const double r2 = delta.x * delta.x + delta.y * delta.y +
+                                          delta.z * delta.z;
+                        if(r2 == 0.0) {
+                            abortLetInvariant(comm_,
+                                "FmmLetPlan::execute: coincident distinct MPI bodies");
+                        }
+                        const double mass =
+                            static_cast<double>(source.mass) * massScale;
+                        const double invR = 1.0 / std::sqrt(r2);
+                        const double invR3 = invR * invR * invR;
+                        OutAcceleration[target] -= mass * delta * invR3;
+                        if(OutPotential != nullptr)
+                            (*OutPotential)[target] += mass * invR;
+                        ++EvaluatedPairs;
                     }
-                    const double invR = 1.0 / std::sqrt(r2);
-                    const double invR3 = invR * invR * invR;
-                    acceleration[target] -= source.mass * delta * invR3;
-                    if(positiveKernelPotential != nullptr)
-                        (*positiveKernelPotential)[target] += source.mass * invR;
-                    ++stats.p2pPairCount;
-                    ++stats.letP2PPairCount;
+                }
+            } else if(particlePayload->compactParticles != nullptr) {
+                for(std::size_t ti = targetNode.particleBegin;
+                    ti < targetNode.particleEnd; ++ti) {
+                    const std::size_t target = localTree.particleOrder()[ti];
+                    if(BodyMask != nullptr && (*BodyMask)[target] == 0)
+                        continue;
+                    const Vector3D relativeTarget =
+                        positions[target] - particlePayload->sourceCenter;
+                    for(std::size_t sourceIndex = 0;
+                        sourceIndex < particlePayload->particleCount; ++sourceIndex) {
+                        const FmmCompactPatchWireParticle& source =
+                            particlePayload->compactParticles[sourceIndex];
+                        const Vector3D delta(
+                            relativeTarget.x - static_cast<double>(source.offset[0]),
+                            relativeTarget.y - static_cast<double>(source.offset[1]),
+                            relativeTarget.z - static_cast<double>(source.offset[2]));
+                        const double r2 = delta.x * delta.x + delta.y * delta.y +
+                                          delta.z * delta.z;
+                        if(r2 == 0.0) {
+                            abortLetInvariant(comm_,
+                                "FmmLetPlan::execute: coincident distinct MPI bodies");
+                        }
+                        const double mass = static_cast<double>(source.mass);
+                        const double invR = 1.0 / std::sqrt(r2);
+                        const double invR3 = invR * invR * invR;
+                        OutAcceleration[target] -= mass * delta * invR3;
+                        if(OutPotential != nullptr)
+                            (*OutPotential)[target] += mass * invR;
+                        ++EvaluatedPairs;
+                    }
+                }
+            } else {
+                for(std::size_t ti = targetNode.particleBegin;
+                    ti < targetNode.particleEnd; ++ti) {
+                    const std::size_t target = localTree.particleOrder()[ti];
+                    if(BodyMask != nullptr && (*BodyMask)[target] == 0)
+                        continue;
+                    for(std::size_t sourceIndex = 0;
+                        sourceIndex < particlePayload->particleCount; ++sourceIndex) {
+                        const FmmWireParticle& source =
+                            particlePayload->particles[sourceIndex];
+                        if(source.ownerRank == rank_ &&
+                           source.ownerLocalIndex == static_cast<std::uint64_t>(target))
+                            continue;
+                        if(source.ownerRank == rank_)
+                            throw UniversalError(
+                                "FmmLetPlan::execute: remote payload carries local body token");
+                        const Vector3D delta =
+                            positions[target] - source.positionVector();
+                        const double r2 = delta.x * delta.x + delta.y * delta.y +
+                                          delta.z * delta.z;
+                        if(r2 == 0.0) {
+                            abortLetInvariant(comm_,
+                                "FmmLetPlan::execute: coincident distinct MPI bodies");
+                        }
+                        const double invR = 1.0 / std::sqrt(r2);
+                        const double invR3 = invR * invR * invR;
+                        OutAcceleration[target] -= source.mass * delta * invR3;
+                        if(OutPotential != nullptr)
+                            (*OutPotential)[target] += source.mass * invR;
+                        ++EvaluatedPairs;
+                    }
                 }
             }
+            if(UpdateStats) {
+                stats.p2pPairCount += EvaluatedPairs;
+                stats.letP2PPairCount += EvaluatedPairs;
+                ++stats.p2pBlockCount;
+                ++stats.letP2PBlockCount;
+            }
         }
-        ++stats.p2pBlockCount;
-        ++stats.letP2PBlockCount;
-    }
+    };
+    RunP2P(particleTargetMask_, acceleration, positiveKernelPotential, true);
     stats.letP2PSeconds += elapsed(p2pStart);
+    if(verifyAcceleration != nullptr)
+        RunP2P(nullptr, *verifyAcceleration, verifyPotential, false);
 }
 
 void FmmLetPlan::execute(const FmmTree& localTree,

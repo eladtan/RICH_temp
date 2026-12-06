@@ -17,13 +17,19 @@ struct FmmLocalInteractionPlan
         std::uint32_t targetNode = 0;
         std::uint32_t sourceNode = 0;
         std::uint32_t geometryIndex = 0;
-        float admissibleRadiusSum = 0.0f;
+        double admissibleRadiusSum = 0.0;
     };
 
     struct P2PPair
     {
         std::uint32_t targetNode = 0;
         std::uint32_t sourceNode = 0;
+    };
+
+    struct TargetRange {
+        std::uint32_t targetNode = 0;
+        std::uint32_t begin = 0;
+        std::uint32_t end = 0;
     };
 
     struct NodeGeometry
@@ -36,6 +42,8 @@ struct FmmLocalInteractionPlan
 
     std::vector<M2LPair> m2lPairs;
     std::vector<P2PPair> p2pPairs;
+    std::vector<TargetRange> m2lTargetRanges;
+    std::vector<TargetRange> p2pTargetRanges;
     std::vector<FmmM2LOperatorCache::PreparedGeometry> geometries;
     std::vector<std::uint64_t> geometryUseCounts;
     std::vector<NodeGeometry> nodeGeometry;
@@ -56,7 +64,8 @@ class FmmDualTreeTraversal
 public:
     static void buildLocalPlan(const FmmTree& tree,
                                double thetaCritical,
-                               FmmLocalInteractionPlan& plan);
+                               FmmLocalInteractionPlan& plan,
+                               bool usePlanSlack = false);
 
     static bool localPlanReusable(const FmmTree& tree,
                                   const FmmLocalInteractionPlan& plan);
@@ -75,7 +84,10 @@ public:
                              FmmSolveStats& stats,
                              FmmTraversalProgress progress = nullptr,
                              void* progressContext = nullptr,
-                             const std::vector<unsigned char>* targetNodeMask = nullptr);
+                             const std::vector<unsigned char>* targetNodeMask = nullptr,
+                             const std::vector<unsigned char>* particleTargetMask = nullptr,
+                             std::vector<Vector3D>* verifyAcceleration = nullptr,
+                             std::vector<double>* verifyPotential = nullptr);
 
     static void run(const FmmTree& targetTree,
                     const FmmTree& sourceTree,

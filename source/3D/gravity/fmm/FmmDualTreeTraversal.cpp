@@ -35,6 +35,10 @@ bool cubesOverlap(const FmmNode& first, const FmmNode& second)
            std::abs(first.center.z - second.center.z) <= first.halfSize + second.halfSize;
 }
 
+double localGeometricRadius(const FmmNode& node) {
+    return node.radius > 0.0 ? node.radius : std::sqrt(3.0) * node.halfSize;
+}
+
 RejectionReason admissibility(const FmmNode& target,
                               const FmmNode& source,
                               bool identicalNode,
@@ -47,6 +51,26 @@ RejectionReason admissibility(const FmmNode& target,
     const double separation = centerDistance(target, source);
     if(!(separation > 0.0) ||
        target.radius + source.radius > thetaCritical * separation)
+        return RejectionReason::Ratio;
+    return RejectionReason::None;
+}
+
+RejectionReason planAdmissibility(const FmmNode& target,
+                                  const FmmNode& source,
+                                  bool identicalNode,
+                                  double thetaCritical,
+                                  bool usePlanSlack) {
+    if(!usePlanSlack)
+        return admissibility(target, source, identicalNode, thetaCritical);
+    if(identicalNode)
+        return RejectionReason::SameNode;
+    if(cubesOverlap(target, source))
+        return RejectionReason::Overlap;
+    const double separation = centerDistance(target, source);
+    const double PlanTheta = 0.95 * thetaCritical;
+    if(!(separation > 0.0) ||
+       localGeometricRadius(target) + localGeometricRadius(source) >
+           PlanTheta * separation)
         return RejectionReason::Ratio;
     return RejectionReason::None;
 }
@@ -83,6 +107,8 @@ void FmmLocalInteractionPlan::clear()
 {
     std::vector<M2LPair>().swap(m2lPairs);
     std::vector<P2PPair>().swap(p2pPairs);
+    std::vector<TargetRange>().swap(m2lTargetRanges);
+    std::vector<TargetRange>().swap(p2pTargetRanges);
     std::vector<FmmM2LOperatorCache::PreparedGeometry>().swap(geometries);
     std::vector<std::uint64_t>().swap(geometryUseCounts);
     std::vector<NodeGeometry>().swap(nodeGeometry);
@@ -97,6 +123,8 @@ std::size_t FmmLocalInteractionPlan::bytesOwned() const
 {
     return m2lPairs.capacity() * sizeof(M2LPair) +
            p2pPairs.capacity() * sizeof(P2PPair) +
+           m2lTargetRanges.capacity() * sizeof(TargetRange) +
+           p2pTargetRanges.capacity() * sizeof(TargetRange) +
            geometries.capacity() *
                sizeof(FmmM2LOperatorCache::PreparedGeometry) +
            geometryUseCounts.capacity() * sizeof(std::uint64_t) +
@@ -106,7 +134,8 @@ std::size_t FmmLocalInteractionPlan::bytesOwned() const
 void FmmDualTreeTraversal::buildLocalPlan(
     const FmmTree& tree,
     double thetaCritical,
-    FmmLocalInteractionPlan& plan)
+    FmmLocalInteractionPlan& plan,
+    bool usePlanSlack)
 {
     plan.clear();
     const std::vector<FmmNode>& nodes = tree.nodes();
@@ -139,8 +168,8 @@ void FmmDualTreeTraversal::buildLocalPlan(
         stack.pop_back();
         const FmmNode& target = nodes[pair.first];
         const FmmNode& source = nodes[pair.second];
-        const RejectionReason reason = admissibility(
-            target, source, pair.first == pair.second, thetaCritical);
+        const RejectionReason reason = planAdmissibility(
+            target, source, pair.first == pair.second, thetaCritical, usePlanSlack);
         if(reason == RejectionReason::None)
         {
             const FmmM2LOperatorCache::PreparedGeometry geometry =
@@ -171,13 +200,17 @@ void FmmDualTreeTraversal::buildLocalPlan(
             const double separation = std::sqrt(delta.x * delta.x +
                 delta.y * delta.y + delta.z * delta.z);
             const double exactLimit = thetaCritical * separation;
-            float conservativeLimit = static_cast<float>(exactLimit);
-            if(static_cast<double>(conservativeLimit) > exactLimit)
-                conservativeLimit = std::nextafter(conservativeLimit, 0.0f);
+            double storedLimit = exactLimit;
+            if(!usePlanSlack) {
+                float conservativeLimit = static_cast<float>(exactLimit);
+                if(static_cast<double>(conservativeLimit) > exactLimit)
+                    conservativeLimit = std::nextafter(conservativeLimit, 0.0f);
+                storedLimit = static_cast<double>(conservativeLimit);
+            }
             plan.m2lPairs.push_back(FmmLocalInteractionPlan::M2LPair{
                 static_cast<std::uint32_t>(pair.first),
                 static_cast<std::uint32_t>(pair.second),
-                inserted.first->second, conservativeLimit});
+                inserted.first->second, storedLimit});
             if(plan.geometryUseCounts[inserted.first->second] ==
                std::numeric_limits<std::uint64_t>::max())
                 throw UniversalError(
@@ -202,7 +235,10 @@ void FmmDualTreeTraversal::buildLocalPlan(
         }
 
         const bool splitTarget = !target.isLeaf() &&
-            (source.isLeaf() || target.radius >= source.radius);
+            (source.isLeaf() ||
+             (usePlanSlack ?
+                 localGeometricRadius(target) >= localGeometricRadius(source) :
+                 target.radius >= source.radius));
         if(splitTarget)
         {
             for(int octant = 7; octant >= 0; --octant)
@@ -223,8 +259,47 @@ void FmmDualTreeTraversal::buildLocalPlan(
         }
     }
 
+    if(usePlanSlack) {
+        if(plan.m2lPairs.size() > static_cast<std::size_t>(
+               std::numeric_limits<std::uint32_t>::max()) ||
+           plan.p2pPairs.size() > static_cast<std::size_t>(
+               std::numeric_limits<std::uint32_t>::max()))
+            throw UniversalError(
+                "FmmDualTreeTraversal::buildLocalPlan: interaction plan exceeds compact range");
+        std::stable_sort(plan.m2lPairs.begin(), plan.m2lPairs.end(),
+            [](const FmmLocalInteractionPlan::M2LPair& First,
+               const FmmLocalInteractionPlan::M2LPair& Second) {
+                return First.targetNode < Second.targetNode;
+            });
+        std::stable_sort(plan.p2pPairs.begin(), plan.p2pPairs.end(),
+            [](const FmmLocalInteractionPlan::P2PPair& First,
+               const FmmLocalInteractionPlan::P2PPair& Second) {
+                return First.targetNode < Second.targetNode;
+            });
+        const auto BuildTargetRanges = [](
+            const auto& Pairs,
+            std::vector<FmmLocalInteractionPlan::TargetRange>& Ranges) {
+            Ranges.clear();
+            std::size_t Cursor = 0;
+            while(Cursor < Pairs.size()) {
+                const std::size_t Begin = Cursor;
+                const std::uint32_t Target = Pairs[Cursor].targetNode;
+                do {
+                    ++Cursor;
+                } while(Cursor < Pairs.size() && Pairs[Cursor].targetNode == Target);
+                Ranges.push_back(FmmLocalInteractionPlan::TargetRange{
+                    Target, static_cast<std::uint32_t>(Begin),
+                    static_cast<std::uint32_t>(Cursor)});
+            }
+        };
+        BuildTargetRanges(plan.m2lPairs, plan.m2lTargetRanges);
+        BuildTargetRanges(plan.p2pPairs, plan.p2pTargetRanges);
+    }
+
     plan.m2lPairs.shrink_to_fit();
     plan.p2pPairs.shrink_to_fit();
+    plan.m2lTargetRanges.shrink_to_fit();
+    plan.p2pTargetRanges.shrink_to_fit();
     plan.geometries.shrink_to_fit();
     plan.geometryUseCounts.shrink_to_fit();
     plan.nodeGeometry.shrink_to_fit();
@@ -285,7 +360,7 @@ bool FmmDualTreeTraversal::localPlanReusable(
            pair.geometryIndex >= plan.geometries.size())
             return false;
         if(nodes[pair.targetNode].radius + nodes[pair.sourceNode].radius >
-           static_cast<double>(pair.admissibleRadiusSum))
+           pair.admissibleRadiusSum)
             return false;
     }
     for(const FmmLocalInteractionPlan::P2PPair& pair : plan.p2pPairs)
@@ -312,7 +387,10 @@ void FmmDualTreeTraversal::runLocalPlan(
     FmmSolveStats& stats,
     FmmTraversalProgress progress,
     void* progressContext,
-    const std::vector<unsigned char>* targetNodeMask)
+    const std::vector<unsigned char>* targetNodeMask,
+    const std::vector<unsigned char>* particleTargetMask,
+    std::vector<Vector3D>* verifyAcceleration,
+    std::vector<double>* verifyPotential)
 {
     if(!plan.initialized)
         throw UniversalError(
@@ -321,6 +399,19 @@ void FmmDualTreeTraversal::runLocalPlan(
     if(targetNodeMask != nullptr && targetNodeMask->size() != nodes.size())
         throw UniversalError(
             "FmmDualTreeTraversal::runLocalPlan: target mask does not match the tree");
+    if(particleTargetMask != nullptr && particleTargetMask->size() != positions.size())
+        throw UniversalError(
+            "FmmDualTreeTraversal::runLocalPlan: particle target mask does not match the particles");
+    if(verifyAcceleration == nullptr && verifyPotential != nullptr)
+        throw UniversalError(
+            "FmmDualTreeTraversal::runLocalPlan: verify potential without verify acceleration");
+    if(verifyAcceleration != nullptr &&
+       (verifyAcceleration->size() != positions.size() ||
+        (positiveKernelPotential != nullptr &&
+         (verifyPotential == nullptr || verifyPotential->size() != positions.size())) ||
+        (positiveKernelPotential == nullptr && verifyPotential != nullptr)))
+        throw UniversalError(
+            "FmmDualTreeTraversal::runLocalPlan: inconsistent verify output storage");
     // With a target mask, an interaction whose target subtree holds no target
     // particle is skipped: its result would only reach particles whose
     // acceleration the caller does not use.
@@ -339,46 +430,95 @@ void FmmDualTreeTraversal::runLocalPlan(
     std::vector<std::uint32_t> activeP2PIndices;
     const std::size_t progressEvery = progressInterval();
     std::size_t progressCountdown = progressEvery;
+    const auto AdvanceProgress = [&](std::size_t Steps) {
+        if(progress == nullptr || Steps == 0)
+            return;
+        if(Steps >= progressCountdown) {
+            progress(progressContext);
+            progressCountdown = progressEvery;
+        } else {
+            progressCountdown -= Steps;
+        }
+    };
     if(plan.m2lPairs.size() > std::numeric_limits<std::uint32_t>::max() ||
        plan.p2pPairs.size() > std::numeric_limits<std::uint32_t>::max())
         throw UniversalError(
             "FmmDualTreeTraversal::runLocalPlan: interaction plan is too large");
     std::size_t activeM2LCount = 0;
-    for(std::size_t pairIndex = 0; pairIndex < plan.m2lPairs.size(); ++pairIndex)
-    {
-        const FmmLocalInteractionPlan::M2LPair& pair = plan.m2lPairs[pairIndex];
-        if(pair.targetNode >= nodes.size() || pair.sourceNode >= nodes.size() ||
-           pair.geometryIndex >= plan.geometries.size())
-            throw UniversalError(
-                "FmmDualTreeTraversal::runLocalPlan: invalid retained M2L pair");
-        if(nodes[pair.targetNode].particleCount() == 0 ||
-           nodes[pair.sourceNode].particleCount() == 0)
-        {
-            ++stats.localInactiveM2LCount;
-            if(progress != nullptr && --progressCountdown == 0)
-            {
-                progress(progressContext);
-                progressCountdown = progressEvery;
+    if(!plan.m2lTargetRanges.empty()) {
+        for(const FmmLocalInteractionPlan::TargetRange& Range : plan.m2lTargetRanges) {
+            if(Range.targetNode >= nodes.size() || Range.begin > Range.end ||
+               Range.end > plan.m2lPairs.size())
+                throw UniversalError(
+                    "FmmDualTreeTraversal::runLocalPlan: invalid retained M2L target range");
+            const std::size_t Span = static_cast<std::size_t>(Range.end - Range.begin);
+            if(nodes[Range.targetNode].particleCount() == 0) {
+                stats.localInactiveM2LCount += static_cast<std::uint64_t>(Span);
+                AdvanceProgress(Span);
+                continue;
             }
-            continue;
-        }
-        if(untargeted(pair.targetNode))
-        {
-            ++stats.localTargetPrunedM2LCount;
-            if(progress != nullptr && --progressCountdown == 0)
-            {
-                progress(progressContext);
-                progressCountdown = progressEvery;
+            if(untargeted(Range.targetNode)) {
+                stats.localTargetPrunedM2LCount += static_cast<std::uint64_t>(Span);
+                AdvanceProgress(Span);
+                continue;
             }
-            continue;
+            for(std::size_t pairIndex = Range.begin; pairIndex < Range.end; ++pairIndex) {
+                const FmmLocalInteractionPlan::M2LPair& pair = plan.m2lPairs[pairIndex];
+                if(pair.targetNode != Range.targetNode || pair.sourceNode >= nodes.size() ||
+                   pair.geometryIndex >= plan.geometries.size())
+                    throw UniversalError(
+                        "FmmDualTreeTraversal::runLocalPlan: invalid retained M2L pair");
+                if(nodes[pair.sourceNode].particleCount() == 0) {
+                    ++stats.localInactiveM2LCount;
+                    AdvanceProgress(1);
+                    continue;
+                }
+                activeM2LIndices.push_back(static_cast<std::uint32_t>(pairIndex));
+                if(activeGeometryUseCounts[pair.geometryIndex] ==
+                   std::numeric_limits<std::uint64_t>::max())
+                    throw UniversalError(
+                        "FmmDualTreeTraversal::runLocalPlan: active geometry count overflow");
+                ++activeGeometryUseCounts[pair.geometryIndex];
+                ++activeM2LCount;
+            }
         }
-        activeM2LIndices.push_back(static_cast<std::uint32_t>(pairIndex));
-        if(activeGeometryUseCounts[pair.geometryIndex] ==
-           std::numeric_limits<std::uint64_t>::max())
-            throw UniversalError(
-                "FmmDualTreeTraversal::runLocalPlan: active geometry count overflow");
-        ++activeGeometryUseCounts[pair.geometryIndex];
-        ++activeM2LCount;
+    } else {
+        for(std::size_t pairIndex = 0; pairIndex < plan.m2lPairs.size(); ++pairIndex)
+        {
+            const FmmLocalInteractionPlan::M2LPair& pair = plan.m2lPairs[pairIndex];
+            if(pair.targetNode >= nodes.size() || pair.sourceNode >= nodes.size() ||
+               pair.geometryIndex >= plan.geometries.size())
+                throw UniversalError(
+                    "FmmDualTreeTraversal::runLocalPlan: invalid retained M2L pair");
+            if(nodes[pair.targetNode].particleCount() == 0 ||
+               nodes[pair.sourceNode].particleCount() == 0)
+            {
+                ++stats.localInactiveM2LCount;
+                if(progress != nullptr && --progressCountdown == 0)
+                {
+                    progress(progressContext);
+                    progressCountdown = progressEvery;
+                }
+                continue;
+            }
+            if(untargeted(pair.targetNode))
+            {
+                ++stats.localTargetPrunedM2LCount;
+                if(progress != nullptr && --progressCountdown == 0)
+                {
+                    progress(progressContext);
+                    progressCountdown = progressEvery;
+                }
+                continue;
+            }
+            activeM2LIndices.push_back(static_cast<std::uint32_t>(pairIndex));
+            if(activeGeometryUseCounts[pair.geometryIndex] ==
+               std::numeric_limits<std::uint64_t>::max())
+                throw UniversalError(
+                    "FmmDualTreeTraversal::runLocalPlan: active geometry count overflow");
+            ++activeGeometryUseCounts[pair.geometryIndex];
+            ++activeM2LCount;
+        }
     }
     operatorCache.configure(maxOperatorCacheBytes, layout.m2lTerms().size(),
                             activeM2LCount);
@@ -430,33 +570,66 @@ void FmmDualTreeTraversal::runLocalPlan(
             progressCountdown = progressEvery;
         }
     }
-    for(std::size_t pairIndex = 0; pairIndex < plan.p2pPairs.size(); ++pairIndex)
-    {
-        const FmmLocalInteractionPlan::P2PPair& pair = plan.p2pPairs[pairIndex];
-        const FmmNode& target = nodes[pair.targetNode];
-        const FmmNode& source = nodes[pair.sourceNode];
-        if(target.particleCount() == 0 || source.particleCount() == 0)
-        {
-            ++stats.localInactiveP2PBlockCount;
-            if(progress != nullptr && --progressCountdown == 0)
-            {
-                progress(progressContext);
-                progressCountdown = progressEvery;
+    if(!plan.p2pTargetRanges.empty()) {
+        for(const FmmLocalInteractionPlan::TargetRange& Range : plan.p2pTargetRanges) {
+            if(Range.targetNode >= nodes.size() || Range.begin > Range.end ||
+               Range.end > plan.p2pPairs.size())
+                throw UniversalError(
+                    "FmmDualTreeTraversal::runLocalPlan: invalid retained P2P target range");
+            const std::size_t Span = static_cast<std::size_t>(Range.end - Range.begin);
+            if(nodes[Range.targetNode].particleCount() == 0) {
+                stats.localInactiveP2PBlockCount += static_cast<std::uint64_t>(Span);
+                AdvanceProgress(Span);
+                continue;
             }
-            continue;
-        }
-        if(untargeted(pair.targetNode))
-        {
-            ++stats.localTargetPrunedP2PBlockCount;
-            if(progress != nullptr && --progressCountdown == 0)
-            {
-                progress(progressContext);
-                progressCountdown = progressEvery;
+            if(untargeted(Range.targetNode)) {
+                stats.localTargetPrunedP2PBlockCount += static_cast<std::uint64_t>(Span);
+                AdvanceProgress(Span);
+                continue;
             }
-            continue;
+            for(std::size_t pairIndex = Range.begin; pairIndex < Range.end; ++pairIndex) {
+                const FmmLocalInteractionPlan::P2PPair& pair = plan.p2pPairs[pairIndex];
+                if(pair.targetNode != Range.targetNode || pair.sourceNode >= nodes.size())
+                    throw UniversalError(
+                        "FmmDualTreeTraversal::runLocalPlan: invalid retained P2P pair");
+                if(nodes[pair.sourceNode].particleCount() == 0) {
+                    ++stats.localInactiveP2PBlockCount;
+                    AdvanceProgress(1);
+                    continue;
+                }
+                activeP2PIndices.push_back(static_cast<std::uint32_t>(pairIndex));
+            }
         }
-        activeP2PIndices.push_back(static_cast<std::uint32_t>(pairIndex));
+    } else {
+        for(std::size_t pairIndex = 0; pairIndex < plan.p2pPairs.size(); ++pairIndex)
+        {
+            const FmmLocalInteractionPlan::P2PPair& pair = plan.p2pPairs[pairIndex];
+            const FmmNode& target = nodes[pair.targetNode];
+            const FmmNode& source = nodes[pair.sourceNode];
+            if(target.particleCount() == 0 || source.particleCount() == 0)
+            {
+                ++stats.localInactiveP2PBlockCount;
+                if(progress != nullptr && --progressCountdown == 0)
+                {
+                    progress(progressContext);
+                    progressCountdown = progressEvery;
+                }
+                continue;
+            }
+            if(untargeted(pair.targetNode))
+            {
+                ++stats.localTargetPrunedP2PBlockCount;
+                if(progress != nullptr && --progressCountdown == 0)
+                {
+                    progress(progressContext);
+                    progressCountdown = progressEvery;
+                }
+                continue;
+            }
+            activeP2PIndices.push_back(static_cast<std::uint32_t>(pairIndex));
+        }
     }
+    std::uint64_t VerifyPairs = 0;
     for(std::uint32_t pairIndex : activeP2PIndices)
     {
         const FmmLocalInteractionPlan::P2PPair& pair = plan.p2pPairs[pairIndex];
@@ -467,7 +640,17 @@ void FmmDualTreeTraversal::runLocalPlan(
             tree.particleOrder(), tree.particleOrder(),
             target.particleBegin, target.particleEnd,
             source.particleBegin, source.particleEnd,
-            true, acceleration, positiveKernelPotential, stats.p2pPairCount);
+            true, acceleration, positiveKernelPotential, stats.p2pPairCount,
+            particleTargetMask);
+        if(verifyAcceleration != nullptr) {
+            FmmKernels::accumulateP2P(
+                positions, positions, masses,
+                tree.particleOrder(), tree.particleOrder(),
+                target.particleBegin, target.particleEnd,
+                source.particleBegin, source.particleEnd,
+                true, *verifyAcceleration, verifyPotential, VerifyPairs,
+                nullptr);
+        }
         ++stats.p2pBlockCount;
         if(progress != nullptr && --progressCountdown == 0)
         {

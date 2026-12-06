@@ -87,6 +87,8 @@ double IndividualBinAnchorMargin()
 //   RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN  0/1/2  1: count each owned cell's final event-mesh target memberships
 //                                                  and score a target-weighted interleave beside every segmented
 //                                                  plan (RICH_TARGET_PLAN_SHADOW); 2: the ledger installs it (s53)
+//   RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE  0/1  1: signed CUSUM aging debt and defer non-safety segmented-aging
+//                                                  replans to a canonical mesh (s55)
 // One MPI_Allreduce on first use, which must be collective (stepIndividual calls it at every event entry).
 struct SchSwitches
 {
@@ -98,6 +100,7 @@ struct SchSwitches
     int Reanchor = 0;
     int SegmentWorkAuto = 0;
     int TargetPlan = 0;
+    int ActiveHilbertAgingMode = 0;
 };
 
 // -1: not an allowed value; -2: a reserved value.
@@ -125,7 +128,7 @@ SchSwitches const& AgreedSchSwitches(void)
             int Reserved;
             char const* Values;
         };
-        std::array<Entry, 8> const Entries{{
+        std::array<Entry, 9> const Entries{{
             {"RICH_D2_TIMERS", {0, 1}, -1, "0 or 1"},
             {"RICH_INDIVIDUAL_LAZY_GENERATORS", {0, 1, 2}, -1, "0, 1 or 2"},
             {"RICH_INDIVIDUAL_SKIP_UNREAD_REDUCTIONS", {0, 1}, -1, "0 or 1"},
@@ -133,7 +136,8 @@ SchSwitches const& AgreedSchSwitches(void)
             {"RICH_INDIVIDUAL_WAKE_SUMMARY_VECTOR", {0, 1, 2}, -1, "0, 1 or 2"},
             {"RICH_INDIVIDUAL_REANCHOR", {0, 2}, 1, "0 or 2 (1 is reserved)"},
             {"RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK_AUTO", {0, 1}, -1, "0 or 1"},
-            {"RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN", {0, 1, 2}, -1, "0, 1 or 2"}}};
+            {"RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN", {0, 1, 2}, -1, "0, 1 or 2"},
+            {"RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE", {0, 1}, -1, "0 or 1"}}};
         std::array<int, 2 * Entries.size()> Extrema{};
         for(std::size_t Index = 0; Index < Entries.size(); ++Index)
         {
@@ -163,6 +167,7 @@ SchSwitches const& AgreedSchSwitches(void)
         Result.Reanchor = Values[5];
         Result.SegmentWorkAuto = Values[6];
         Result.TargetPlan = Values[7];
+        Result.ActiveHilbertAgingMode = Values[8];
         return Result;
     }();
     return Switches;
@@ -6503,6 +6508,9 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
             bool const SegmentWorkAuto = AgreedSchSwitches().SegmentWorkAuto != 0 && !options.segment_bins;
             // RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN (agreed; stepIndividual checked that plans are interleaved).
             int const TargetPlan = AgreedSchSwitches().TargetPlan;
+            // RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE (agreed): signed CUSUM aging debt and canonical-mesh
+            // deferral for non-safety segmented-aging replans.
+            int const ActiveHilbertAgingMode = AgreedSchSwitches().ActiveHilbertAgingMode;
             // The previous event's ledger seconds (max over ranks); named
             // "mesh" for the debt baseline it also feeds.
             double last_event_mesh = this->lastIndividualEventLedgerLocalSeconds;
@@ -6634,6 +6642,11 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                         {
                             decision.age_base_sum[k] += last_event_mesh;
                             ++decision.age_base_count[k];
+                        }
+                        else if(ActiveHilbertAgingMode == 1) {
+                            double const Base = decision.age_base_sum[k] /
+                                static_cast<double>(decision.age_base_count[k]);
+                            decision.age_debt = std::max(0.0, decision.age_debt + (last_event_mesh - Base));
                         }
                         else
                             decision.age_debt += std::max(0.0, last_event_mesh -
@@ -6767,11 +6780,35 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     // 300 events at a constant cell balance): a fresh plan from
                     // the current positions once the same-class excess has
                     // paid for a migration.
-                    replan = true;
-                    replan_reason = "segmented-aging";
+                    if(ActiveHilbertAgingMode == 1) {
+                        bool CanonicalMesh = this->tess.GetPointNo() == this->cells.size();
+                        Tessellation3D::AllPointsMap const& BuildMap = this->tess.GetIndicesInAllPoints();
+                        for(std::size_t Index = 0; CanonicalMesh && Index < this->cells.size(); ++Index) {
+                            auto const Entry = BuildMap.find(Index);
+                            CanonicalMesh = Entry != BuildMap.end() && Entry->second == Index;
+                        }
+                        int CanonicalEverywhere = CanonicalMesh ? 1 : 0;
+                        MPI_Allreduce(MPI_IN_PLACE, &CanonicalEverywhere, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                        constexpr std::uint64_t MaxAgingDeferEvents = 32;
+                        if(CanonicalEverywhere != 0 || decision.age_defer_events >= MaxAgingDeferEvents) {
+                            replan = true;
+                            replan_reason = "segmented-aging";
+                            decision.age_defer_events = 0;
+                        }
+                        else {
+                            ++decision.age_defer_events;
+                            proposal_source = "none";
+                            action = "defer-segmented-aging";
+                        }
+                    }
+                    else {
+                        replan = true;
+                        replan_reason = "segmented-aging";
+                    }
                 }
                 else
                 {
+                    decision.age_defer_events = 0;
                     proposal_source = "none";
                     action = "keep-segmented";
                 }
@@ -7348,6 +7385,7 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                 decision.age_base_sum.fill(0);
                 decision.age_base_count.fill(0);
                 decision.age_debt = 0;
+                decision.age_defer_events = 0;
                 // The fresh plan is judged for at least one cooldown.
                 decision.cooldown_until_event = std::max(decision.cooldown_until_event,
                     decision.event_counter + static_cast<std::uint64_t>(

@@ -73,11 +73,17 @@ private:
         bool maskedOwned = false;                // RICH_FMM_TARGET_OWNED
         bool D2Timers = false;                   // RICH_D2_TIMERS
         int ForwardDedup = 0;                    // RICH_FMM_FORWARD_DEDUP
+        bool StructuralAllActiveOnly = false;    // RICH_FMM_STRUCTURAL_ALL_ACTIVE_ONLY
+        bool LocalPlanSlack = false;             // RICH_FMM_LOCAL_PLAN_SLACK
+        int ParticleTargetMask = 0;              // RICH_FMM_PARTICLE_TARGET_MASK
+        int CompactReturn = 0;                   // RICH_FMM_COMPACT_RETURN
     };
     void readRuntimeSettings();
 
     // Forward-redistribution storage kept across solves for RICH_FMM_FORWARD_DEDUP (defined in the .cpp file).
     struct ForwardBuffers;
+    // Return-redistribution storage kept across solves for RICH_FMM_COMPACT_RETURN (defined in the .cpp file).
+    struct ReturnBuffers;
 
     struct LocalTopologyChange
     {
@@ -120,6 +126,7 @@ private:
     LocalTopologyChange prepareLocalTree(const std::vector<Vector3D>& positions,
                                          const Vector3D& domainLower,
                                          const Vector3D& domainUpper);
+    bool structuralWindowOpen() const;
     void rebuildTopology(const std::vector<Vector3D>& positions,
                          bool rebuildProcessTopology);
     FmmPatchRootDescriptor localRootDescriptor() const;
@@ -153,6 +160,10 @@ private:
     // capacity-driven structural leaf changes are deferred until a window has
     // elapsed since then.
     std::uint64_t lastStructuralChangeSolve_;
+    std::uint64_t allActiveSolveCount_ = 0;
+    std::uint64_t lastAllActiveStructuralChangeSolve_ = 0;
+    bool currentSolveFullTargets_ = false;
+    bool currentSolveCompactReturnEligible_ = false;
     RuntimeSettings runtime_;
     // Domain the gravity-owner splitters were sampled for (the Hilbert keys
     // are normalized by it), and the ski-rental state deciding when a
@@ -183,6 +194,10 @@ private:
     std::unique_ptr<ForwardBuffers> ForwardBuffers_;
     std::uint64_t ForwardDedupVerifiedSolves_ = 0;
     std::uint64_t ForwardDedupUnorderedSolves_ = 0;
+    // RICH_FMM_COMPACT_RETURN and verify-mode counters.
+    std::unique_ptr<ReturnBuffers> ReturnBuffers_;
+    std::uint64_t ParticleTargetMaskVerifyChecks_ = 0;
+    std::uint64_t CompactReturnVerifyChecks_ = 0;
 
     FmmTree localTree_;
     FmmM2LOperatorCache operatorCache_;

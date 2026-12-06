@@ -55,7 +55,8 @@ void evaluateL2P(const FmmNode& leaf,
                  const FmmTaylorExpansion& layout,
                  const std::vector<double>& locals,
                  std::vector<Vector3D>& acceleration,
-                 std::vector<double>* positiveKernelPotential);
+                 std::vector<double>* positiveKernelPotential,
+                 const std::vector<unsigned char>* particleTargetMask = nullptr);
 
 // Evaluate the order-two Cartesian Taylor multipole directly at one point.
 // The coefficient order is the canonical FmmTaylorExpansion(2) order.  This
@@ -97,7 +98,8 @@ void accumulateP2P(const std::vector<Vector3D>& targetPositions,
                    bool sameParticleSet,
                    std::vector<Vector3D>& acceleration,
                    std::vector<double>* positiveKernelPotential,
-                   std::uint64_t& evaluatedPairs);
+                   std::uint64_t& evaluatedPairs,
+                   const std::vector<unsigned char>* particleTargetMask = nullptr);
 }
 
 #endif // FMM_KERNELS_HPP

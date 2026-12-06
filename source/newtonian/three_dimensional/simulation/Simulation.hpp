@@ -564,6 +564,9 @@ private:
         std::array<double, classes> age_base_sum{};
         std::array<std::uint64_t, classes> age_base_count{};
         double age_debt = 0;
+        // Consecutive events a non-safety segmented-aging replan was deferred
+        // while waiting for a canonical mesh (RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE=1).
+        std::uint64_t age_defer_events = 0;
         std::uint64_t measure_deadline_event = 0;
         // Planning seconds of a proposal awaiting its migration.
         double pending_planning_seconds = 0;
