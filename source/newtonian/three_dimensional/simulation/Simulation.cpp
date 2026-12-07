@@ -89,7 +89,13 @@ double IndividualBinAnchorMargin()
 //                                                  plan (RICH_TARGET_PLAN_SHADOW); 2: the ledger installs it (s53)
 //   RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE  0/1  1: signed CUSUM aging debt and defer non-safety segmented-aging
 //                                                  replans to a canonical mesh (s55)
-// One MPI_Allreduce on first use, which must be collective (stepIndividual calls it at every event entry).
+//   RICH_INDIVIDUAL_WAKE_FAST               0/1/2  1: flat leaf-32 BVH + compact per-rank multi-box routing + dp2c
+//                                                  cache + fused wake reductions; 2: both, compared bit-for-bit (s56)
+//   RICH_INDIVIDUAL_COMMIT_FAST             0/1/2  1: fast single-pass commit propagation + peer-only request exchange
+//                                                  + fused min-bin refresh + shared closure mesh cache; 2: verify (s56)
+//   RICH_ADAPTIVE_DWELL_FAST                0/1    1: median global-dwell CFL anchor reference and adaptive early
+//                                                  global-dwell exit on stable throughput (s56)
+// One MPI_Allreduce on first use, which must be collective (stepIndividual and adaptiveAfterStep call it collectively).
 struct SchSwitches
 {
     int D2Timers = 0;
@@ -101,6 +107,9 @@ struct SchSwitches
     int SegmentWorkAuto = 0;
     int TargetPlan = 0;
     int ActiveHilbertAgingMode = 0;
+    int WakeFast = 0;
+    int CommitFast = 0;
+    int AdaptiveDwellFast = 0;
 };
 
 // -1: not an allowed value; -2: a reserved value.
@@ -128,7 +137,7 @@ SchSwitches const& AgreedSchSwitches(void)
             int Reserved;
             char const* Values;
         };
-        std::array<Entry, 9> const Entries{{
+        std::array<Entry, 12> const Entries{{
             {"RICH_D2_TIMERS", {0, 1}, -1, "0 or 1"},
             {"RICH_INDIVIDUAL_LAZY_GENERATORS", {0, 1, 2}, -1, "0, 1 or 2"},
             {"RICH_INDIVIDUAL_SKIP_UNREAD_REDUCTIONS", {0, 1}, -1, "0 or 1"},
@@ -137,7 +146,10 @@ SchSwitches const& AgreedSchSwitches(void)
             {"RICH_INDIVIDUAL_REANCHOR", {0, 2}, 1, "0 or 2 (1 is reserved)"},
             {"RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK_AUTO", {0, 1}, -1, "0 or 1"},
             {"RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN", {0, 1, 2}, -1, "0, 1 or 2"},
-            {"RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE", {0, 1}, -1, "0 or 1"}}};
+            {"RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE", {0, 1}, -1, "0 or 1"},
+            {"RICH_INDIVIDUAL_WAKE_FAST", {0, 1, 2}, -1, "0, 1 or 2"},
+            {"RICH_INDIVIDUAL_COMMIT_FAST", {0, 1, 2}, -1, "0, 1 or 2"},
+            {"RICH_ADAPTIVE_DWELL_FAST", {0, 1}, -1, "0 or 1"}}};
         std::array<int, 2 * Entries.size()> Extrema{};
         for(std::size_t Index = 0; Index < Entries.size(); ++Index)
         {
@@ -168,6 +180,9 @@ SchSwitches const& AgreedSchSwitches(void)
         Result.SegmentWorkAuto = Values[6];
         Result.TargetPlan = Values[7];
         Result.ActiveHilbertAgingMode = Values[8];
+        Result.WakeFast = Values[9];
+        Result.CommitFast = Values[10];
+        Result.AdaptiveDwellFast = Values[11];
         return Result;
     }();
     return Switches;
@@ -224,6 +239,32 @@ void RequireNoS49Mismatch(char const* const Switch, unsigned long long const Loc
     if(D2Rank() == 0 && Entry.first % 128 == 1)
         std::cout << "RICH_S49_VERIFY switch=" << Switch << " calls=" << Entry.first << " compared=" << Entry.second
                   << " mismatches=0" << std::endl;
+}
+
+// Verify mode (value 2) for Wave 2A scheduler switches: collectively aggregates mismatches and compared entries across
+// all MPI ranks, aborts/throws on any mismatch, and logs RICH_SCH_VERIFY on check 1 and every 100th check on rank 0.
+void RequireNoSchVerifyMismatch(char const* const Switch, unsigned long long const LocalMismatches,
+                                unsigned long long const LocalCompared, std::string const& LocalExample)
+{
+    static std::map<std::string, unsigned long long> CheckCounts;
+    unsigned long long Totals[2] = {LocalMismatches, LocalCompared};
+    int FirstRank = LocalMismatches > 0 ? D2Rank() : std::numeric_limits<int>::max();
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, Totals, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    if(Totals[0] > 0)
+    {
+        if(D2Rank() == FirstRank)
+            std::cerr << "RICH_SCH_VERIFY_MISMATCH switch=" << Switch << " mismatches=" << Totals[0]
+                      << " compared=" << Totals[1] << " rank=" << FirstRank << " example: " << LocalExample
+                      << std::endl;
+        throw std::runtime_error(std::string(Switch) + "=2: fast path differs from reference");
+    }
+    unsigned long long& Checks = CheckCounts[Switch];
+    ++Checks;
+    if(D2Rank() == 0 && (Checks == 1 || Checks % 100 == 0))
+        std::cout << "RICH_SCH_VERIFY switch=" << Switch << " checks=" << Checks << " mismatches=0" << std::endl;
 }
 
 // Parts of an individual event timed under RICH_D2_TIMERS=1.  The AMR block (individual-amr): the generator copy,
@@ -1808,6 +1849,881 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
                       MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 #endif
     }
+    return report;
+}
+
+constexpr std::uint32_t WakeBvhLeafCapacity = 32;
+constexpr std::uint64_t WakeBvhRebuildInterval = 16;
+
+#ifdef RICH_MPI
+constexpr std::size_t WakeRouteMaxSubBoxes = 16;
+
+struct WakeRouteBox
+{
+    double MinPos[3] = {0.0, 0.0, 0.0};
+    double MaxPos[3] = {0.0, 0.0, 0.0};
+    double MinVel[3] = {0.0, 0.0, 0.0};
+    double MaxVel[3] = {0.0, 0.0, 0.0};
+    double MaxSoundSpeed = 0.0;
+    double MaxRemainingSleep = 0.0;
+};
+
+struct WakeRankRouteSummary
+{
+    WakeRouteBox Root;
+    WakeRouteBox SubBoxes[WakeRouteMaxSubBoxes];
+    std::uint64_t SubBoxCount = 0;
+    std::uint64_t Valid = 1;
+};
+static_assert(std::is_trivially_copyable<WakeRouteBox>::value, "WakeRouteBox must be trivially copyable");
+static_assert(std::is_trivially_copyable<WakeRankRouteSummary>::value,
+              "WakeRankRouteSummary must be trivially copyable");
+static_assert(sizeof(double) == sizeof(std::uint64_t), "IEEE754 64-bit double required");
+
+std::uint64_t NonNegativeFiniteDoubleToOrderedU64(double const Value)
+{
+    double const Normalized = Value > 0.0 ? Value : 0.0;
+    std::uint64_t Bits = 0;
+    std::memcpy(&Bits, &Normalized, sizeof(double));
+    return Bits;
+}
+
+double OrderedU64ToNonNegativeDouble(std::uint64_t const Bits)
+{
+    double Value = 0.0;
+    std::memcpy(&Value, &Bits, sizeof(double));
+    return Value;
+}
+
+WakeRouteBox MakeWakeRouteBox(Simulation::IndividualWakeFastCache::BvhNode const& Node)
+{
+    WakeRouteBox Box;
+    for(std::size_t d = 0; d < 3; ++d)
+    {
+        Box.MinPos[d] = Node.MinPos[d];
+        Box.MaxPos[d] = Node.MaxPos[d];
+        Box.MinVel[d] = Node.MinVel[d];
+        Box.MaxVel[d] = Node.MaxVel[d];
+    }
+    Box.MaxSoundSpeed = Node.MaxSoundSpeed;
+    Box.MaxRemainingSleep = Node.HasPassive != 0 ? Node.MaxRemainingSleep : 0.0;
+    return Box;
+}
+#endif
+
+// Conservative reachability test for both local BVH nodes and per-rank multi-box routing summaries.
+// Uses a (1 + 16*eps) safety margin so floating-point rounding in distance/closing speed can never drop a reachable
+// passive target or rank, guaranteeing 100% bit-identical signal_wake_deadlines.
+template<typename BoxT>
+bool WakeBoundsCanBeReached(IndividualWakeSource const& Source, BoxT const& Box)
+{
+    if(Box.MaxRemainingSleep <= 0.0)
+        return false;
+    double DistanceSquared = 0.0;
+    for(std::size_t Dimension = 0; Dimension < 3; ++Dimension)
+    {
+        double Separation = 0.0;
+        if(Source.position[Dimension] < Box.MinPos[Dimension])
+            Separation = Box.MinPos[Dimension] - Source.position[Dimension];
+        else if(Source.position[Dimension] > Box.MaxPos[Dimension])
+            Separation = Source.position[Dimension] - Box.MaxPos[Dimension];
+        DistanceSquared += Separation * Separation;
+    }
+    double RelativeSpeedSquared = 0.0;
+    for(std::size_t Dimension = 0; Dimension < 3; ++Dimension)
+    {
+        double const MaximumDifference = std::max(
+            std::abs(Box.MinVel[Dimension] - Source.velocity[Dimension]),
+            std::abs(Box.MaxVel[Dimension] - Source.velocity[Dimension]));
+        RelativeSpeedSquared += MaximumDifference * MaximumDifference;
+    }
+    double const MaxSignalSpeed = Source.sound_speed + Box.MaxSoundSpeed +
+        std::sqrt(std::max(RelativeSpeedSquared, 0.0));
+    if(std::isnan(MaxSignalSpeed) || MaxSignalSpeed < 0.0)
+        throw std::runtime_error("invalid node hydrodynamic signal speed");
+    if(MaxSignalSpeed <= 0.0)
+        return false;
+    if(!std::isfinite(MaxSignalSpeed))
+        return true;
+    if(DistanceSquared <= 0.0)
+        return true;
+    double const MinDistance = std::sqrt(std::max(DistanceSquared, 0.0));
+    constexpr double ConservativeFactor = 1.0 + 16.0 * std::numeric_limits<double>::epsilon();
+    double SafeSleep = Box.MaxRemainingSleep;
+    if(SafeSleep <= 0.5 * std::numeric_limits<double>::max())
+        SafeSleep *= ConservativeFactor;
+    double const SafeSpeed = std::max(MaxSignalSpeed, std::numeric_limits<double>::min());
+    double const SafeSleepLimit = std::numeric_limits<double>::max() / std::max(SafeSpeed, 1.0);
+    if(SafeSleep >= SafeSleepLimit)
+        return true;
+    return MinDistance < SafeSleep * SafeSpeed;
+}
+
+std::uint32_t BuildWakeBvhRecursive(std::uint32_t const Start, std::uint32_t const End,
+                                    std::vector<IndividualSignalSource> const& Sources,
+                                    Simulation::IndividualWakeFastCache& Cache)
+{
+    std::uint32_t const NodeIdx = static_cast<std::uint32_t>(Cache.BvhNodes.size());
+    Cache.BvhNodes.emplace_back();
+    std::uint32_t const Count = End - Start;
+    if(Count <= WakeBvhLeafCapacity)
+    {
+        Simulation::IndividualWakeFastCache::BvhNode& Leaf = Cache.BvhNodes[NodeIdx];
+        Leaf.IsLeaf = 1;
+        Leaf.LeftOrStart = Start;
+        Leaf.RightOrCount = Count;
+        return NodeIdx;
+    }
+
+    double Lo[3] = {Sources[Cache.BvhPermutation[Start]].position.x,
+                    Sources[Cache.BvhPermutation[Start]].position.y,
+                    Sources[Cache.BvhPermutation[Start]].position.z};
+    double Hi[3] = {Lo[0], Lo[1], Lo[2]};
+    for(std::uint32_t k = Start + 1; k < End; ++k)
+    {
+        Vector3D const& Pos = Sources[Cache.BvhPermutation[k]].position;
+        Lo[0] = std::min(Lo[0], Pos.x);
+        Lo[1] = std::min(Lo[1], Pos.y);
+        Lo[2] = std::min(Lo[2], Pos.z);
+        Hi[0] = std::max(Hi[0], Pos.x);
+        Hi[1] = std::max(Hi[1], Pos.y);
+        Hi[2] = std::max(Hi[2], Pos.z);
+    }
+    std::size_t Axis = 0;
+    double BestExtent = Hi[0] - Lo[0];
+    for(std::size_t d = 1; d < 3; ++d)
+    {
+        double const Extent = Hi[d] - Lo[d];
+        if(Extent > BestExtent)
+        {
+            BestExtent = Extent;
+            Axis = d;
+        }
+    }
+    if(!(BestExtent > 0.0))
+    {
+        Simulation::IndividualWakeFastCache::BvhNode& Leaf = Cache.BvhNodes[NodeIdx];
+        Leaf.IsLeaf = 1;
+        Leaf.LeftOrStart = Start;
+        Leaf.RightOrCount = Count;
+        return NodeIdx;
+    }
+
+    std::uint32_t const Mid = Start + Count / 2;
+    auto& Perm = Cache.BvhPermutation;
+    std::nth_element(Perm.begin() + static_cast<std::ptrdiff_t>(Start),
+                     Perm.begin() + static_cast<std::ptrdiff_t>(Mid),
+                     Perm.begin() + static_cast<std::ptrdiff_t>(End),
+                     [&Sources, Axis](std::uint32_t const LeftIdx, std::uint32_t const RightIdx)
+                     { return Sources[LeftIdx].position[Axis] < Sources[RightIdx].position[Axis]; });
+    std::uint32_t const LeftChild = BuildWakeBvhRecursive(Start, Mid, Sources, Cache);
+    std::uint32_t const RightChild = BuildWakeBvhRecursive(Mid, End, Sources, Cache);
+    Simulation::IndividualWakeFastCache::BvhNode& Node = Cache.BvhNodes[NodeIdx];
+    Node.IsLeaf = 0;
+    Node.LeftOrStart = LeftChild;
+    Node.RightOrCount = RightChild;
+    return NodeIdx;
+}
+
+void BuildWakeBvh(std::vector<IndividualSignalSource> const& Sources,
+                  std::vector<ComputationalCell3D> const& Cells,
+                  Simulation::IndividualWakeFastCache& Cache,
+                  std::uint64_t const OwnershipEpoch)
+{
+    std::size_t const CellCount = Cells.size();
+    Cache.BvhOwnershipEpoch = OwnershipEpoch;
+    Cache.BvhEventsSinceRebuild = 0;
+    Cache.BvhCellIds.resize(CellCount);
+    Cache.BvhPermutation.resize(CellCount);
+    for(std::size_t i = 0; i < CellCount; ++i)
+    {
+        Cache.BvhCellIds[i] = Cells[i].ID;
+        Cache.BvhPermutation[i] = static_cast<std::uint32_t>(i);
+    }
+    Cache.BvhNodes.clear();
+    if(CellCount == 0)
+        return;
+    Cache.BvhNodes.reserve((2 * CellCount) / WakeBvhLeafCapacity + 16);
+    BuildWakeBvhRecursive(0, static_cast<std::uint32_t>(CellCount), Sources, Cache);
+}
+
+void RefitWakeBvh(std::vector<IndividualSignalSource> const& Sources,
+                  std::vector<double> const& RemainingSleep,
+                  Simulation::IndividualWakeFastCache& Cache)
+{
+    using BvhNode = Simulation::IndividualWakeFastCache::BvhNode;
+    for(std::size_t NodeIdx = Cache.BvhNodes.size(); NodeIdx-- > 0; )
+    {
+        BvhNode& Node = Cache.BvhNodes[NodeIdx];
+        if(Node.IsLeaf != 0)
+        {
+            std::uint8_t HasPassive = 0;
+            double MinPos[3] = {0.0, 0.0, 0.0};
+            double MaxPos[3] = {0.0, 0.0, 0.0};
+            double MinVel[3] = {0.0, 0.0, 0.0};
+            double MaxVel[3] = {0.0, 0.0, 0.0};
+            double MaxSoundSpeed = 0.0;
+            double MaxSleep = 0.0;
+            for(std::uint32_t k = 0; k < Node.RightOrCount; ++k)
+            {
+                std::uint32_t const TargetIdx = Cache.BvhPermutation[Node.LeftOrStart + k];
+                double const Sleep = RemainingSleep[TargetIdx];
+                if(Sleep <= 0.0)
+                    continue;
+                IndividualSignalSource const& Target = Sources[TargetIdx];
+                if(HasPassive == 0)
+                {
+                    MinPos[0] = MaxPos[0] = Target.position.x;
+                    MinPos[1] = MaxPos[1] = Target.position.y;
+                    MinPos[2] = MaxPos[2] = Target.position.z;
+                    MinVel[0] = MaxVel[0] = Target.velocity.x;
+                    MinVel[1] = MaxVel[1] = Target.velocity.y;
+                    MinVel[2] = MaxVel[2] = Target.velocity.z;
+                    MaxSoundSpeed = Target.sound_speed;
+                    MaxSleep = Sleep;
+                    HasPassive = 1;
+                }
+                else
+                {
+                    MinPos[0] = std::min(MinPos[0], Target.position.x);
+                    MinPos[1] = std::min(MinPos[1], Target.position.y);
+                    MinPos[2] = std::min(MinPos[2], Target.position.z);
+                    MaxPos[0] = std::max(MaxPos[0], Target.position.x);
+                    MaxPos[1] = std::max(MaxPos[1], Target.position.y);
+                    MaxPos[2] = std::max(MaxPos[2], Target.position.z);
+                    MinVel[0] = std::min(MinVel[0], Target.velocity.x);
+                    MinVel[1] = std::min(MinVel[1], Target.velocity.y);
+                    MinVel[2] = std::min(MinVel[2], Target.velocity.z);
+                    MaxVel[0] = std::max(MaxVel[0], Target.velocity.x);
+                    MaxVel[1] = std::max(MaxVel[1], Target.velocity.y);
+                    MaxVel[2] = std::max(MaxVel[2], Target.velocity.z);
+                    MaxSoundSpeed = std::max(MaxSoundSpeed, Target.sound_speed);
+                    MaxSleep = std::max(MaxSleep, Sleep);
+                }
+            }
+            Node.HasPassive = HasPassive;
+            for(std::size_t d = 0; d < 3; ++d)
+            {
+                Node.MinPos[d] = MinPos[d];
+                Node.MaxPos[d] = MaxPos[d];
+                Node.MinVel[d] = MinVel[d];
+                Node.MaxVel[d] = MaxVel[d];
+            }
+            Node.MaxSoundSpeed = MaxSoundSpeed;
+            Node.MaxRemainingSleep = HasPassive != 0 ? MaxSleep : 0.0;
+        }
+        else
+        {
+            BvhNode const& Left = Cache.BvhNodes[Node.LeftOrStart];
+            BvhNode const& Right = Cache.BvhNodes[Node.RightOrCount];
+            if(Left.HasPassive == 0 && Right.HasPassive == 0)
+            {
+                Node.HasPassive = 0;
+                Node.MaxRemainingSleep = 0.0;
+            }
+            else if(Left.HasPassive != 0 && Right.HasPassive == 0)
+            {
+                Node.HasPassive = 1;
+                for(std::size_t d = 0; d < 3; ++d)
+                {
+                    Node.MinPos[d] = Left.MinPos[d];
+                    Node.MaxPos[d] = Left.MaxPos[d];
+                    Node.MinVel[d] = Left.MinVel[d];
+                    Node.MaxVel[d] = Left.MaxVel[d];
+                }
+                Node.MaxSoundSpeed = Left.MaxSoundSpeed;
+                Node.MaxRemainingSleep = Left.MaxRemainingSleep;
+            }
+            else if(Left.HasPassive == 0 && Right.HasPassive != 0)
+            {
+                Node.HasPassive = 1;
+                for(std::size_t d = 0; d < 3; ++d)
+                {
+                    Node.MinPos[d] = Right.MinPos[d];
+                    Node.MaxPos[d] = Right.MaxPos[d];
+                    Node.MinVel[d] = Right.MinVel[d];
+                    Node.MaxVel[d] = Right.MaxVel[d];
+                }
+                Node.MaxSoundSpeed = Right.MaxSoundSpeed;
+                Node.MaxRemainingSleep = Right.MaxRemainingSleep;
+            }
+            else
+            {
+                Node.HasPassive = 1;
+                for(std::size_t d = 0; d < 3; ++d)
+                {
+                    Node.MinPos[d] = std::min(Left.MinPos[d], Right.MinPos[d]);
+                    Node.MaxPos[d] = std::max(Left.MaxPos[d], Right.MaxPos[d]);
+                    Node.MinVel[d] = std::min(Left.MinVel[d], Right.MinVel[d]);
+                    Node.MaxVel[d] = std::max(Left.MaxVel[d], Right.MaxVel[d]);
+                }
+                Node.MaxSoundSpeed = std::max(Left.MaxSoundSpeed, Right.MaxSoundSpeed);
+                Node.MaxRemainingSleep = std::max(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
+            }
+        }
+    }
+}
+
+void EvaluateWakeBvh(IndividualWakeSource const& Source,
+                     Simulation::IndividualWakeFastCache const& Cache,
+                     std::vector<IndividualSignalSource> const& Targets,
+                     std::vector<double> const& RemainingSleep,
+                     double const MinimumWakeTime,
+                     std::vector<double>& SignalWakeDeadlines)
+{
+    if(Cache.BvhNodes.empty() || Cache.BvhNodes[0].HasPassive == 0)
+        return;
+    IndividualSignalSource const SourceState = individualWakeSourceState(Source);
+    using BvhNode = Simulation::IndividualWakeFastCache::BvhNode;
+    std::array<std::uint32_t, 128> Stack{};
+    std::size_t Top = 0;
+    Stack[Top++] = 0;
+    while(Top > 0)
+    {
+        BvhNode const& Node = Cache.BvhNodes[Stack[--Top]];
+        if(Node.HasPassive == 0 || !WakeBoundsCanBeReached(Source, Node))
+            continue;
+        if(Node.IsLeaf != 0)
+        {
+            for(std::uint32_t k = 0; k < Node.RightOrCount; ++k)
+            {
+                std::size_t const TargetIdx = Cache.BvhPermutation[Node.LeftOrStart + k];
+                if(RemainingSleep[TargetIdx] <= 0.0)
+                    continue;
+                if(Targets[TargetIdx].cell_id == Source.cell_id)
+                    continue;
+                double TargetDeadline = RemainingSleep[TargetIdx];
+                if(std::isfinite(SignalWakeDeadlines[TargetIdx]))
+                    TargetDeadline = std::min(TargetDeadline, SignalWakeDeadlines[TargetIdx]);
+                IndividualSignalQuery const Target = makeIndividualSignalQuery(Targets[TargetIdx], TargetDeadline);
+                double const ArrivalTime = individualPairSignalTimeStep(Target, SourceState, MinimumWakeTime);
+                if(ArrivalTime < TargetDeadline)
+                    SignalWakeDeadlines[TargetIdx] = std::min(SignalWakeDeadlines[TargetIdx], ArrivalTime);
+            }
+        }
+        else
+        {
+            if(Cache.BvhNodes[Node.RightOrCount].HasPassive != 0)
+                Stack[Top++] = Node.RightOrCount;
+            if(Cache.BvhNodes[Node.LeftOrStart].HasPassive != 0)
+                Stack[Top++] = Node.LeftOrStart;
+        }
+    }
+}
+
+#ifdef RICH_MPI
+WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastCache const& Cache)
+{
+    WakeRankRouteSummary Summary;
+    Summary.Valid = 1;
+    Summary.SubBoxCount = 0;
+    if(Cache.BvhNodes.empty() || Cache.BvhNodes[0].HasPassive == 0)
+        return Summary;
+    Summary.Root = MakeWakeRouteBox(Cache.BvhNodes[0]);
+    auto const DescendSinglePassive = [&Cache](std::uint32_t Idx)
+    {
+        while(Cache.BvhNodes[Idx].IsLeaf == 0)
+        {
+            std::uint32_t const Left = Cache.BvhNodes[Idx].LeftOrStart;
+            std::uint32_t const Right = Cache.BvhNodes[Idx].RightOrCount;
+            bool const HasLeft = Cache.BvhNodes[Left].HasPassive != 0;
+            bool const HasRight = Cache.BvhNodes[Right].HasPassive != 0;
+            if(HasLeft && !HasRight)
+                Idx = Left;
+            else if(!HasLeft && HasRight)
+                Idx = Right;
+            else
+                break;
+        }
+        return Idx;
+    };
+    std::array<std::uint32_t, WakeRouteMaxSubBoxes> Frontier{};
+    std::size_t FrontierCount = 1;
+    Frontier[0] = DescendSinglePassive(0);
+    while(FrontierCount < WakeRouteMaxSubBoxes)
+    {
+        std::size_t BestSlot = FrontierCount;
+        double BestScore = -1.0;
+        for(std::size_t Slot = 0; Slot < FrontierCount; ++Slot)
+        {
+            auto const& Node = Cache.BvhNodes[Frontier[Slot]];
+            if(Node.IsLeaf != 0)
+                continue;
+            double const Score = (Node.MaxPos[0] - Node.MinPos[0]) +
+                                 (Node.MaxPos[1] - Node.MinPos[1]) +
+                                 (Node.MaxPos[2] - Node.MinPos[2]);
+            if(Score > BestScore)
+            {
+                BestScore = Score;
+                BestSlot = Slot;
+            }
+        }
+        if(BestSlot == FrontierCount)
+            break;
+        std::uint32_t const SplitNode = Frontier[BestSlot];
+        Frontier[BestSlot] = DescendSinglePassive(Cache.BvhNodes[SplitNode].LeftOrStart);
+        Frontier[FrontierCount++] = DescendSinglePassive(Cache.BvhNodes[SplitNode].RightOrCount);
+    }
+    Summary.SubBoxCount = static_cast<std::uint64_t>(FrontierCount);
+    for(std::size_t k = 0; k < FrontierCount; ++k)
+        Summary.SubBoxes[k] = MakeWakeRouteBox(Cache.BvhNodes[Frontier[k]]);
+    return Summary;
+}
+#endif
+
+// RICH_INDIVIDUAL_WAKE_FAST (1, 2): bit-identical wake deadlines using fused prepare reductions, self-verifying
+// sound-speed caching, a persistent leaf-32 passive-target BVH with O(N) refit, and a single MPI_Allgather of
+// per-rank multi-box routing summaries replacing DistributedOctTree.
+IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
+    IndividualStepContext const& context,
+    Tessellation3D const& tess,
+    std::vector<ComputationalCell3D> const& cells,
+    EquationOfState const& eos,
+    std::vector<std::shared_ptr<PhysicsStep>> const& physics,
+    std::vector<CellTimeState> const& scheduler_states,
+    std::vector<double> const& physical_time_step_limits,
+    std::vector<double>& signal_wake_deadlines,
+    std::uint64_t const last_full_source_sweep_tick,
+    std::uint64_t const full_source_sweep_interval_minimum_steps,
+    Simulation::IndividualWakeFastCache& Cache,
+    std::uint64_t const OwnershipEpoch)
+{
+    auto const wake_start = std::chrono::steady_clock::now();
+    bool const OverdueNominal = IndividualOverdueActivationNominal();
+#ifdef RICH_MPI
+    static bool const OverdueAgreementChecked = [OverdueNominal]()
+    {
+        int Extrema[2] = {OverdueNominal ? 1 : 0, OverdueNominal ? -1 : 0};
+        MPI_Allreduce(MPI_IN_PLACE, Extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(Extrema[0] != -Extrema[1])
+            throw std::invalid_argument("RICH_INDIVIDUAL_OVERDUE_ACTIVATION_NOMINAL differs between ranks");
+        return true;
+    }();
+    (void)OverdueAgreementChecked;
+#endif
+    IndividualFullSourceSweepReport report;
+    bool hydrodynamic_signal = false;
+    std::vector<Vector3D> cell_centroids;
+    std::vector<IndividualSignalSource> sources;
+    std::vector<double> remaining_sleep;
+    std::vector<std::size_t> signal_source_indices;
+    signal_source_indices.reserve(context.active_indices.size());
+    std::uint64_t local_minimum_occupied_bin = std::numeric_limits<std::uint64_t>::max();
+    double local_maximum_remaining_sleep = 0.0;
+    std::string local_failure;
+
+    try
+    {
+        if(scheduler_states.size() != cells.size() ||
+           context.active_mask.size() != cells.size() ||
+           physical_time_step_limits.size() < cells.size() ||
+           signal_wake_deadlines.size() < cells.size())
+            throw std::logic_error("individual wake canonical state size mismatch");
+        if(cells.size() > std::numeric_limits<std::uint32_t>::max())
+            throw std::overflow_error("individual wake cell count exceeds 32-bit index range");
+        if(!std::isfinite(context.time_quantum) || context.time_quantum <= 0)
+            throw std::runtime_error("invalid time quantum in individual wake tree");
+        if(full_source_sweep_interval_minimum_steps == 0 ||
+           last_full_source_sweep_tick > context.event_tick)
+            throw std::logic_error("invalid individual full-source sweep cadence");
+
+        for(std::shared_ptr<PhysicsStep> const& step : physics)
+            hydrodynamic_signal = hydrodynamic_signal || step->contributesIndividualHydrodynamicSignal();
+
+        for(std::size_t const source_index : context.active_indices)
+        {
+            if(source_index >= scheduler_states.size())
+                throw std::out_of_range("individual wake source index is out of range");
+            CellTimeState const& source_state = scheduler_states[source_index];
+            if(source_state.time_bin > 62 || source_state.begin_tick > context.event_tick)
+                throw std::logic_error("invalid individual wake source scheduler state");
+            std::uint64_t const completed_ticks = context.event_tick - source_state.begin_tick;
+            std::uint64_t const physical_ticks = std::uint64_t(1) << source_state.time_bin;
+            if(source_state.end_tick == context.event_tick &&
+               (OverdueNominal ? completed_ticks >= physical_ticks : completed_ticks == physical_ticks))
+                signal_source_indices.push_back(source_index);
+        }
+
+        remaining_sleep.assign(cells.size(), 0.0);
+        for(std::size_t target = 0; target < cells.size(); ++target)
+        {
+            if(scheduler_states[target].cell_id != cells[target].ID)
+                throw std::logic_error("individual wake scheduler state order mismatch");
+            if(scheduler_states[target].time_bin > 62)
+                throw std::logic_error("invalid occupied bin in individual wake tree");
+            local_minimum_occupied_bin = std::min(
+                local_minimum_occupied_bin, static_cast<std::uint64_t>(scheduler_states[target].time_bin));
+            if(context.isActive(target))
+                continue;
+            if(scheduler_states[target].end_tick <= context.event_tick)
+                throw std::logic_error("inactive individual cell has no future wake tick");
+            double deadline = context.time_quantum *
+                static_cast<double>(scheduler_states[target].end_tick - context.event_tick);
+            double const proposed_limit = physical_time_step_limits[target];
+            if(!(std::isinf(proposed_limit) && proposed_limit > 0))
+            {
+                if(!std::isfinite(proposed_limit) || proposed_limit <= 0)
+                    throw std::runtime_error("invalid inactive timestep limit in wake tree");
+                deadline = std::min(deadline, proposed_limit);
+            }
+            if(!std::isfinite(deadline) || deadline <= 0)
+                throw std::runtime_error("invalid inactive deadline in wake tree");
+            remaining_sleep[target] = deadline;
+            local_maximum_remaining_sleep = std::max(local_maximum_remaining_sleep, deadline);
+        }
+    }
+    catch(std::exception const& error)
+    {
+        local_failure = error.what();
+    }
+    catch(...)
+    {
+        local_failure = "unknown failure preparing individual wake deadlines";
+    }
+
+    report.local_signal_sources = static_cast<std::uint64_t>(signal_source_indices.size());
+    std::uint64_t minimum_occupied_bin = local_minimum_occupied_bin;
+    std::uint64_t maximum_local_source_count = 0;
+    double maximum_remaining_sleep = local_maximum_remaining_sleep;
+    bool full_source_sweep = false;
+    std::uint64_t elapsed_minimum_steps = 0;
+
+#ifdef RICH_MPI
+    constexpr std::uint64_t MaxU64 = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t PrepareFlags[11] = {
+        local_failure.empty() ? 0u : 1u,
+        hydrodynamic_signal ? 1u : 0u,
+        hydrodynamic_signal ? 0u : 1u,
+        MaxU64 - local_minimum_occupied_bin,
+        last_full_source_sweep_tick,
+        MaxU64 - last_full_source_sweep_tick,
+        full_source_sweep_interval_minimum_steps,
+        MaxU64 - full_source_sweep_interval_minimum_steps,
+        static_cast<std::uint64_t>(signal_source_indices.size()),
+        static_cast<std::uint64_t>(cells.size()),
+        NonNegativeFiniteDoubleToOrderedU64(local_maximum_remaining_sleep)};
+    MPI_Allreduce(MPI_IN_PLACE, PrepareFlags, 11, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+    if(PrepareFlags[0] != 0)
+    {
+        if(local_failure.empty())
+            local_failure = "individual wake deadlines failed on another MPI rank";
+        throw std::runtime_error(local_failure);
+    }
+    if(PrepareFlags[1] != 0 && PrepareFlags[2] != 0)
+        throw std::runtime_error("individual hydro wake mode differs across MPI ranks");
+    if(!hydrodynamic_signal)
+    {
+        report.prepare_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - wake_start).count();
+        return report;
+    }
+    if(PrepareFlags[4] != MaxU64 - PrepareFlags[5] ||
+       PrepareFlags[6] != MaxU64 - PrepareFlags[7])
+        throw std::runtime_error("individual full-source sweep cadence differs across MPI ranks");
+    minimum_occupied_bin = MaxU64 - PrepareFlags[3];
+    if(minimum_occupied_bin > 62)
+        throw std::logic_error("individual full-source sweep found no occupied time bin");
+    std::uint64_t const elapsed_ticks = context.event_tick - last_full_source_sweep_tick;
+    std::uint64_t const minimum_bin_ticks = std::uint64_t(1) << minimum_occupied_bin;
+    elapsed_minimum_steps = elapsed_ticks / minimum_bin_ticks;
+    full_source_sweep = elapsed_minimum_steps >= full_source_sweep_interval_minimum_steps;
+    maximum_local_source_count = full_source_sweep ? PrepareFlags[9] : PrepareFlags[8];
+    maximum_remaining_sleep = OrderedU64ToNonNegativeDouble(PrepareFlags[10]);
+#else
+    if(!local_failure.empty())
+        throw std::runtime_error(local_failure);
+    if(!hydrodynamic_signal)
+    {
+        report.prepare_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - wake_start).count();
+        return report;
+    }
+    if(minimum_occupied_bin > 62)
+        throw std::logic_error("individual full-source sweep found no occupied time bin");
+    std::uint64_t const elapsed_ticks = context.event_tick - last_full_source_sweep_tick;
+    std::uint64_t const minimum_bin_ticks = std::uint64_t(1) << minimum_occupied_bin;
+    elapsed_minimum_steps = elapsed_ticks / minimum_bin_ticks;
+    full_source_sweep = elapsed_minimum_steps >= full_source_sweep_interval_minimum_steps;
+    maximum_local_source_count = static_cast<std::uint64_t>(
+        full_source_sweep ? cells.size() : signal_source_indices.size());
+#endif
+
+    if(maximum_local_source_count == 0)
+    {
+        report.prepare_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - wake_start).count();
+        return report;
+    }
+
+    if(full_source_sweep)
+    {
+        // Periodic full-source sweeps turn all owned cells into sources, where DistributedOctTree routing avoids
+        // coarse multi-box false positives (~12-17x fewer routed records and lower peak RSS on 256 ranks).
+        Cache.BvhEventsSinceRebuild = WakeBvhRebuildInterval;
+        return limitIndividualTreeWakeTimeSteps(
+            context, tess, cells, eos, physics, scheduler_states, physical_time_step_limits,
+            signal_wake_deadlines, last_full_source_sweep_tick, full_source_sweep_interval_minimum_steps);
+    }
+
+    if(maximum_remaining_sleep <= 0.0)
+    {
+        report.prepare_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - wake_start).count();
+        return report;
+    }
+
+    auto wake_phase_start = std::chrono::steady_clock::now();
+    report.prepare_seconds = std::chrono::duration<double>(wake_phase_start - wake_start).count();
+
+    local_failure.clear();
+    try
+    {
+        for(std::shared_ptr<PhysicsStep> const& step : physics)
+        {
+            std::vector<Vector3D> step_centroids;
+            if(step->getIndividualCellCentroids(step_centroids))
+            {
+                if(step_centroids.size() != cells.size())
+                    throw std::logic_error("individual cell centroid count mismatch");
+                if(cell_centroids.empty())
+                    cell_centroids = std::move(step_centroids);
+                else if(cell_centroids != step_centroids)
+                    throw std::logic_error("individual cell centroid providers disagree");
+            }
+        }
+        if(cell_centroids.empty())
+        {
+            if(tess.GetPointNo() != cells.size())
+                throw std::logic_error("individual cell centroids unavailable on partial mesh");
+            cell_centroids.resize(cells.size());
+            for(std::size_t cell = 0; cell < cells.size(); ++cell)
+                cell_centroids[cell] = tess.GetCellCM(cell);
+        }
+
+        std::size_t const CellCount = cells.size();
+        std::size_t const ActiveTracerCount = std::min<std::size_t>(
+            ComputationalCell3D::tracerNames.size(), MAX_TRACERS);
+        bool const SoundSpeedCacheUsable =
+            Cache.CachedEos == &eos &&
+            Cache.CachedTracerCount == ActiveTracerCount &&
+            Cache.SoundSpeedIds.size() == CellCount;
+        if(!SoundSpeedCacheUsable)
+        {
+            Cache.CachedEos = &eos;
+            Cache.CachedTracerCount = ActiveTracerCount;
+            Cache.SoundSpeedIds.resize(CellCount);
+            Cache.SoundSpeedDensity.resize(CellCount);
+            Cache.SoundSpeedPressure.resize(CellCount);
+            Cache.SoundSpeedTracers.resize(CellCount * ActiveTracerCount);
+            Cache.SoundSpeedValues.resize(CellCount);
+        }
+
+        sources.resize(CellCount);
+        for(std::size_t cell_index = 0; cell_index < CellCount; ++cell_index)
+        {
+            ComputationalCell3D const& cell = cells[cell_index];
+            IndividualSignalSource& source = sources[cell_index];
+            source.position = cell_centroids[cell_index];
+            source.velocity = cell.velocity;
+            source.cell_id = cell.ID;
+            if(!std::isfinite(source.position.x) ||
+               !std::isfinite(source.position.y) ||
+               !std::isfinite(source.position.z) ||
+               !std::isfinite(source.velocity.x) ||
+               !std::isfinite(source.velocity.y) ||
+               !std::isfinite(source.velocity.z) ||
+               !std::isfinite(cell.density) || cell.density <= 0)
+                throw std::runtime_error("invalid cell state in individual signal tree");
+
+            bool CacheHit = SoundSpeedCacheUsable &&
+                Cache.SoundSpeedIds[cell_index] == cell.ID &&
+                SameBits(Cache.SoundSpeedDensity[cell_index], cell.density) &&
+                SameBits(Cache.SoundSpeedPressure[cell_index], cell.pressure);
+            if(CacheHit && ActiveTracerCount > 0)
+                CacheHit = std::memcmp(&Cache.SoundSpeedTracers[cell_index * ActiveTracerCount],
+                                       cell.tracers.data(),
+                                       ActiveTracerCount * sizeof(double)) == 0;
+            if(CacheHit)
+            {
+                source.sound_speed = Cache.SoundSpeedValues[cell_index];
+            }
+            else
+            {
+                double const SoundSpeed = eos.dp2c(
+                    cell.density, cell.pressure, cell.tracers, ComputationalCell3D::tracerNames);
+                if(!std::isfinite(SoundSpeed) || SoundSpeed < 0)
+                    throw std::runtime_error("invalid sound speed in individual signal tree");
+                source.sound_speed = SoundSpeed;
+                Cache.SoundSpeedIds[cell_index] = cell.ID;
+                Cache.SoundSpeedDensity[cell_index] = cell.density;
+                Cache.SoundSpeedPressure[cell_index] = cell.pressure;
+                if(ActiveTracerCount > 0)
+                    std::memcpy(&Cache.SoundSpeedTracers[cell_index * ActiveTracerCount],
+                                cell.tracers.data(),
+                                ActiveTracerCount * sizeof(double));
+                Cache.SoundSpeedValues[cell_index] = SoundSpeed;
+            }
+        }
+    }
+    catch(std::exception const& error)
+    {
+        local_failure = error.what();
+    }
+    catch(...)
+    {
+        local_failure = "unknown failure preparing individual signal tree";
+    }
+
+    report.sources_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - wake_phase_start).count();
+    wake_phase_start = std::chrono::steady_clock::now();
+
+    bool const D2Timers = AgreedSchSwitches().D2Timers != 0;
+    if(local_failure.empty())
+    {
+        std::size_t const CellCount = cells.size();
+        bool CanReuseTopology =
+            context.active_indices.size() < CellCount &&
+            Cache.BvhOwnershipEpoch == OwnershipEpoch &&
+            Cache.BvhEventsSinceRebuild < WakeBvhRebuildInterval &&
+            !Cache.BvhNodes.empty() &&
+            Cache.BvhCellIds.size() == CellCount &&
+            Cache.BvhPermutation.size() == CellCount;
+        for(std::size_t i = 0; CanReuseTopology && i < CellCount; ++i)
+            if(Cache.BvhCellIds[i] != cells[i].ID)
+                CanReuseTopology = false;
+        if(CanReuseTopology)
+            ++Cache.BvhEventsSinceRebuild;
+        else
+            BuildWakeBvh(sources, cells, Cache, OwnershipEpoch);
+        double const RefitStart = D2Timers ? D2Now() : 0.0;
+        RefitWakeBvh(sources, remaining_sleep, Cache);
+        if(D2Timers)
+            report.TreeSummarySeconds = D2Now() - RefitStart;
+    }
+    report.tree_local_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - wake_phase_start).count();
+
+#ifdef RICH_MPI
+    int rank_count = 1;
+    int local_rank = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &rank_count);
+    MPI_Comm_rank(MPI_COMM_WORLD, &local_rank);
+
+    auto const distributed_start = std::chrono::steady_clock::now();
+    WakeRankRouteSummary LocalSummary;
+    if(local_failure.empty())
+        LocalSummary = ExtractWakeRankRouteSummary(Cache);
+    else
+        LocalSummary.Valid = 0;
+    std::vector<WakeRankRouteSummary> AllSummaries(static_cast<std::size_t>(rank_count));
+    MPI_Allgather(&LocalSummary, static_cast<int>(sizeof(WakeRankRouteSummary)), MPI_BYTE,
+                  AllSummaries.data(), static_cast<int>(sizeof(WakeRankRouteSummary)), MPI_BYTE,
+                  MPI_COMM_WORLD);
+    report.tree_distributed_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - distributed_start).count();
+    ++report.routing_rebuilds;
+
+    bool CollectiveValid = true;
+    for(int r = 0; r < rank_count; ++r)
+        if(AllSummaries[static_cast<std::size_t>(r)].Valid == 0)
+            CollectiveValid = false;
+    if(!CollectiveValid)
+    {
+        if(local_failure.empty())
+            local_failure = "individual signal tree failed on another MPI rank";
+        throw std::runtime_error(local_failure);
+    }
+
+    std::uint64_t const local_source_count = static_cast<std::uint64_t>(signal_source_indices.size());
+    constexpr std::uint64_t exchange_payload_budget = std::uint64_t(16) * 1024 * 1024;
+    std::uint64_t const payload_per_source_across_ranks = std::max<std::uint64_t>(
+        1, static_cast<std::uint64_t>(rank_count) * sizeof(IndividualWakeSource));
+    std::uint64_t const sources_per_round = std::max<std::uint64_t>(
+        1, exchange_payload_budget / payload_per_source_across_ranks);
+    std::uint64_t const exchange_rounds =
+        (maximum_local_source_count + sources_per_round - 1) / sources_per_round;
+    report.tree_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - wake_phase_start).count();
+
+    for(std::uint64_t round = 0; round < exchange_rounds; ++round)
+    {
+        auto round_phase_start = std::chrono::steady_clock::now();
+        std::uint64_t const first_source = round * sources_per_round;
+        std::uint64_t const last_source = std::min(local_source_count, first_source + sources_per_round);
+        std::vector<std::vector<IndividualWakeSource>> outgoing_wake_sources(
+            static_cast<std::size_t>(rank_count));
+        std::uint64_t outgoing_record_count = 0;
+        for(std::uint64_t ordinal = first_source; ordinal < last_source; ++ordinal)
+        {
+            std::size_t const source_index = signal_source_indices[static_cast<std::size_t>(ordinal)];
+            IndividualWakeSource const wake_source = makeIndividualWakeSource(sources[source_index]);
+            auto const eval_start = std::chrono::steady_clock::now();
+            EvaluateWakeBvh(wake_source, Cache, sources, remaining_sleep, context.time_quantum, signal_wake_deadlines);
+            auto const route_start = std::chrono::steady_clock::now();
+            report.local_eval_seconds += std::chrono::duration<double>(route_start - eval_start).count();
+
+            for(int destination = 0; destination < rank_count; ++destination)
+            {
+                if(destination == local_rank)
+                    continue;
+                WakeRankRouteSummary const& Remote = AllSummaries[static_cast<std::size_t>(destination)];
+                if(Remote.SubBoxCount == 0 || !WakeBoundsCanBeReached(wake_source, Remote.Root))
+                    continue;
+                bool Reached = false;
+                for(std::uint64_t BoxIdx = 0; BoxIdx < Remote.SubBoxCount; ++BoxIdx)
+                {
+                    if(WakeBoundsCanBeReached(wake_source, Remote.SubBoxes[BoxIdx]))
+                    {
+                        Reached = true;
+                        break;
+                    }
+                }
+                if(Reached)
+                {
+                    outgoing_wake_sources[static_cast<std::size_t>(destination)].push_back(wake_source);
+                    ++outgoing_record_count;
+                }
+            }
+            report.route_seconds += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - route_start).count();
+        }
+        report.local_route_seconds += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - round_phase_start).count();
+
+        round_phase_start = std::chrono::steady_clock::now();
+        std::vector<std::vector<IndividualWakeSource>> const incoming_wake_sources =
+            MPI_Exchange_all_to_all_sparse(outgoing_wake_sources, MPI_COMM_WORLD);
+        report.exchange_seconds += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - round_phase_start).count();
+
+        round_phase_start = std::chrono::steady_clock::now();
+        std::uint64_t incoming_record_count = 0;
+        for(std::vector<IndividualWakeSource> const& rank_sources : incoming_wake_sources)
+        {
+            incoming_record_count += rank_sources.size();
+            for(IndividualWakeSource const& wake_source : rank_sources)
+                EvaluateWakeBvh(wake_source, Cache, sources, remaining_sleep, context.time_quantum,
+                                signal_wake_deadlines);
+        }
+        report.remote_seconds += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - round_phase_start).count();
+        report.local_outgoing_records += outgoing_record_count;
+        report.local_incoming_records += incoming_record_count;
+    }
+#else
+    if(!local_failure.empty())
+        throw std::runtime_error(local_failure);
+    report.tree_seconds = report.tree_local_seconds;
+    auto const eval_start = std::chrono::steady_clock::now();
+    for(std::size_t const source_index : signal_source_indices)
+        EvaluateWakeBvh(makeIndividualWakeSource(sources[source_index]), Cache, sources, remaining_sleep,
+                        context.time_quantum, signal_wake_deadlines);
+    report.local_eval_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - eval_start).count();
+    report.local_route_seconds = report.local_eval_seconds;
+#endif
+
     return report;
 }
 
@@ -3620,6 +4536,13 @@ void Simulation::NotifyDomainChanged(void)
     // A saved stale-baseline probe compares against the domain it was
     // measured in only.
     a.StaleProbeValid = false;
+    a.GlobalDwellCflSteps.clear();
+    a.EarlyGlobalBlocks = 0;
+    a.EarlyGlobalBlockTau[0] = 0;
+    a.EarlyGlobalBlockTau[1] = 0;
+    a.EarlyGlobalBlockWall = 0;
+    a.EarlyGlobalBlockSim = 0;
+    a.EarlyGlobalBlockSteps = 0;
     if(a.enabled && this->rank == 0)
         std::cout << std::setprecision(12)
                   << "RICH_MODE_DOMAIN_CHANGE cycle=" << this->tracker.getCycle()
@@ -4197,6 +5120,12 @@ void Simulation::adaptiveResetWindow(void)
     this->adaptiveMode.wallTotalInMode = 0;
     this->adaptiveMode.wallMeasured = 0;
     this->adaptiveMode.simMeasured = 0;
+    this->adaptiveMode.EarlyGlobalBlocks = 0;
+    this->adaptiveMode.EarlyGlobalBlockTau[0] = 0;
+    this->adaptiveMode.EarlyGlobalBlockTau[1] = 0;
+    this->adaptiveMode.EarlyGlobalBlockWall = 0;
+    this->adaptiveMode.EarlyGlobalBlockSim = 0;
+    this->adaptiveMode.EarlyGlobalBlockSteps = 0;
 }
 
 void Simulation::adaptiveLogDecision(TimeIntegrationMode mode,
@@ -4359,6 +5288,7 @@ void Simulation::adaptiveEnterGlobal(std::string const& reason)
     for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
         physicsStep->beforeIndividualRebalance();
     this->individualScheduler.reset();
+    this->IndividualWakeCache.Clear();
     this->timeIntegrationMode = TimeIntegrationMode::Global;
     this->individualSynchronizedEventRequested = false;
     this->adaptiveMode.switchToGlobalRequested = false;
@@ -4383,6 +5313,7 @@ void Simulation::adaptiveEnterGlobal(std::string const& reason)
                   << " gain_bound=" << this->adaptiveMode.gainBound
                   << " first_global_dt=" << next_dt
                   << " switches=" << this->adaptiveMode.switches << std::endl;
+    this->adaptiveMode.GlobalDwellCflSteps.clear();
     this->adaptiveResetWindow();
 }
 
@@ -4420,6 +5351,7 @@ void Simulation::adaptiveEnterIndividual(std::string const& reason)
     this->tsc->SetTimeStep(dt);
     this->individualScheduler = std::make_unique<IndividualTimeStepScheduler>(
         this->adaptiveMode.individualOptions);
+    this->IndividualWakeCache.Clear();
     this->timeIntegrationMode = TimeIntegrationMode::Individual;
     this->individualSynchronizedEventRequested = false;
     ++this->adaptiveMode.switches;
@@ -4607,7 +5539,7 @@ double Simulation::adaptiveGainBound(void)
            std::isfinite(smallest[2 + index]) && smallest[2 + index] > 0)
             hydro_reference = hydro_reference > 0 ?
                 std::min(hydro_reference, smallest[2 + index]) : smallest[2 + index];
-    double const anchor_suggestion = this->adaptiveMode.anchorReferenceStep;
+    double const anchor_suggestion = this->adaptiveGlobalAnchorSuggestion();
     double const anchor_reference = anchor_suggestion > 0 && hydro_reference > 0 ?
         std::min(anchor_suggestion, hydro_reference) :
         (anchor_suggestion > 0 ? anchor_suggestion : hydro_reference);
@@ -4780,6 +5712,38 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
         }
     }
 
+    // RICH_ADAPTIVE_DWELL_FAST=1: track rolling consecutive global throughput
+    // blocks (after the ramp and outside stale-probe recheck) so a fresh global
+    // dwell with strong gain_bound can probe individual early once tau_global
+    // has stabilized across two consecutive blocks.
+    if(!individual && !a.probing && a.stepsInMode > ramp && a.dwellMultiplier == 1 &&
+       AgreedSchSwitches().AdaptiveDwellFast != 0)
+    {
+        std::size_t const BlockSteps = std::max<std::size_t>(8, o.minimum_samples);
+        a.EarlyGlobalBlockWall += this->lastStepSecondsMax;
+        a.EarlyGlobalBlockSim += this->lastStepAdvance;
+        ++a.EarlyGlobalBlockSteps;
+        if(a.EarlyGlobalBlockSteps >= BlockSteps)
+        {
+            double const SafeBlockWall = a.EarlyGlobalBlockWall > 0.0 ? a.EarlyGlobalBlockWall : 1.0;
+            double const SafeBlockSim = a.EarlyGlobalBlockWall > 0.0 ? a.EarlyGlobalBlockSim : 0.0;
+            double const BlockTau = SafeBlockSim / SafeBlockWall;
+            if(a.EarlyGlobalBlocks < 2)
+            {
+                a.EarlyGlobalBlockTau[a.EarlyGlobalBlocks] = BlockTau;
+                ++a.EarlyGlobalBlocks;
+            }
+            else
+            {
+                a.EarlyGlobalBlockTau[0] = a.EarlyGlobalBlockTau[1];
+                a.EarlyGlobalBlockTau[1] = BlockTau;
+            }
+            a.EarlyGlobalBlockWall = 0.0;
+            a.EarlyGlobalBlockSim = 0.0;
+            a.EarlyGlobalBlockSteps = 0;
+        }
+    }
+
     if(individual && a.switchToGlobalRequested)
     {
         if(this->IndividualStateSynchronized())
@@ -4916,6 +5880,8 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
             this->adaptiveLogDecision(mode,
                 (std::string("adopt_") + IntegrationModeName(mode)).c_str(),
                 tau);
+            if(!individual)
+                a.GlobalDwellCflSteps.clear();
             this->adaptiveResetWindow();
             return;
         }
@@ -4936,8 +5902,28 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
     bool const dwell_wall_elapsed = o.dwell_wall_max_seconds > 0 &&
         a.wallTotalInMode >= o.dwell_wall_max_seconds &&
         a.stepsInMode > ramp + o.minimum_samples;
-    if(a.stepsInMode < ramp + o.dwell_min_steps * a.dwellMultiplier && !dwell_wall_elapsed)
+    bool EarlyDwellComplete = false;
+    if(!individual && a.dwellMultiplier == 1 && a.EarlyGlobalBlocks >= 2 &&
+       AgreedSchSwitches().AdaptiveDwellFast != 0 &&
+       std::isfinite(a.gainBound) && a.gainBound >= 2.0 * o.gain_minimum)
+    {
+        double const Tau0 = a.EarlyGlobalBlockTau[0];
+        double const Tau1 = a.EarlyGlobalBlockTau[1];
+        double const MaxTau = std::max(Tau0, Tau1);
+        if(Tau0 > 0.0 && Tau1 > 0.0 && MaxTau > 0.0 &&
+           std::abs(Tau1 - Tau0) < 0.15 * MaxTau)
+            EarlyDwellComplete = true;
+    }
+    bool const NormalDwellPending =
+        a.stepsInMode < ramp + o.dwell_min_steps * a.dwellMultiplier && !dwell_wall_elapsed;
+    if(NormalDwellPending && !EarlyDwellComplete)
         return;
+    if(NormalDwellPending && EarlyDwellComplete && this->rank == 0)
+        std::cout << std::setprecision(12) << "RICH_MODE_EARLY_DWELL cycle=" << this->tracker.getCycle()
+                  << " time=" << this->tracker.getTime() << " steps=" << a.stepsInMode
+                  << " global_block_tau=" << a.EarlyGlobalBlockTau[0] << "," << a.EarlyGlobalBlockTau[1]
+                  << " gain_bound=" << a.gainBound << " gain_min=" << o.gain_minimum
+                  << " anchor_reference=" << this->adaptiveGlobalAnchorSuggestion() << std::endl;
     tau_here = tau;
     tau_here_epoch = a.domainEpoch;
     ++a.decisions;
@@ -4957,6 +5943,7 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
         a.dwellMultiplier = std::min(2 * a.dwellMultiplier,
                                      o.dwell_backoff_cap);
         this->adaptiveLogDecision(mode, "stay_global_little_to_gain", tau);
+        a.GlobalDwellCflSteps.clear();
         this->adaptiveResetWindow();
         return;
     }
@@ -4982,11 +5969,33 @@ double Simulation::individualEntryReference(void) const
     return reference;
 }
 
-// The anchor reference: the last global step's CFL/source suggestion, capped
-// by the tightest individual per-cell limit on the switch state.
+// Global-dwell anchor suggestion: the latest step at default 0, or the median
+// of the dwell's post-ramp CFL/source suggestions under RICH_ADAPTIVE_DWELL_FAST=1.
+double Simulation::adaptiveGlobalAnchorSuggestion(void) const
+{
+    if(AgreedSchSwitches().AdaptiveDwellFast == 0 || this->adaptiveMode.GlobalDwellCflSteps.empty())
+        return this->adaptiveMode.anchorReferenceStep;
+    std::vector<double> Samples = this->adaptiveMode.GlobalDwellCflSteps;
+    std::size_t const Ramp = adaptiveIntegrationRuntimeOptions().ramp_global_steps;
+    if(Samples.size() > Ramp)
+        Samples.erase(Samples.begin(), Samples.begin() + static_cast<std::ptrdiff_t>(Ramp));
+    std::size_t const Mid = Samples.size() / 2;
+    std::nth_element(Samples.begin(), Samples.begin() + static_cast<std::ptrdiff_t>(Mid), Samples.end());
+    double Median = Samples[Mid];
+    if(Samples.size() % 2 == 0)
+    {
+        double const Lower = *std::max_element(Samples.begin(), Samples.begin() + static_cast<std::ptrdiff_t>(Mid));
+        Median = 0.5 * Lower + 0.5 * Median;
+    }
+    return Median;
+}
+
+// The anchor reference: the global dwell's CFL/source suggestion (latest step
+// at default 0, median under RICH_ADAPTIVE_DWELL_FAST=1), capped by the
+// tightest individual per-cell limit on the switch state.
 double Simulation::individualAnchorReference(void) const
 {
-    double const global = this->adaptiveMode.anchorReferenceStep;
+    double const global = this->adaptiveGlobalAnchorSuggestion();
     double const entry = this->individualEntryReference();
     if(global > 0 && entry > 0)
         return std::min(global, entry);
@@ -5370,6 +6379,9 @@ void Simulation::step(void)
         MPI_Allreduce(MPI_IN_PLACE, &suggested, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
 #endif
         this->adaptiveMode.anchorReferenceStep = std::isfinite(suggested) && suggested > 0 ? suggested : 0;
+        if(this->adaptiveMode.enabled && !this->adaptiveMode.probing &&
+           this->adaptiveMode.anchorReferenceStep > 0 && AgreedSchSwitches().AdaptiveDwellFast != 0)
+            this->adaptiveMode.GlobalDwellCflSteps.push_back(this->adaptiveMode.anchorReferenceStep);
     }
     // The run's global post-step work follows the completed cycle, as in a
     // global driver's main loop, and is part of the timed step so that the
@@ -7989,14 +9001,69 @@ void Simulation::stepIndividual(void)
     this->lastLocalPhysicsTimes["individual-suggest"] = individual_suggest_seconds;
 
     auto const wake_start = std::chrono::high_resolution_clock::now();
-    IndividualFullSourceSweepReport const full_source_sweep =
-        limitIndividualTreeWakeTimeSteps(
+    int const WakeFastMode = S49Switches.WakeFast;
+    std::uint64_t const WakeOwnershipEpoch =
+#ifdef RICH_MPI
+        this->individualOwnershipEpoch;
+#else
+        0;
+#endif
+    IndividualFullSourceSweepReport full_source_sweep;
+    if(WakeFastMode == 0)
+        full_source_sweep = limitIndividualTreeWakeTimeSteps(
             context, this->tess, this->cells, this->eos, this->physics,
             scheduler_states, timeStepLimits,
             signalWakeDeadlines,
             this->individualScheduler->lastFullSourceSweepTick(),
             this->individualScheduler->options().
                 full_source_sweep_interval_minimum_steps);
+    else if(WakeFastMode == 1)
+        full_source_sweep = LimitIndividualTreeWakeTimeStepsFast(
+            context, this->tess, this->cells, this->eos, this->physics,
+            scheduler_states, timeStepLimits,
+            signalWakeDeadlines,
+            this->individualScheduler->lastFullSourceSweepTick(),
+            this->individualScheduler->options().
+                full_source_sweep_interval_minimum_steps,
+            this->IndividualWakeCache, WakeOwnershipEpoch);
+    else
+    {
+        std::vector<double> FastWakeDeadlines = signalWakeDeadlines;
+        IndividualFullSourceSweepReport const FastReport =
+            LimitIndividualTreeWakeTimeStepsFast(
+                context, this->tess, this->cells, this->eos, this->physics,
+                scheduler_states, timeStepLimits,
+                FastWakeDeadlines,
+                this->individualScheduler->lastFullSourceSweepTick(),
+                this->individualScheduler->options().
+                    full_source_sweep_interval_minimum_steps,
+                this->IndividualWakeCache, WakeOwnershipEpoch);
+        full_source_sweep = limitIndividualTreeWakeTimeSteps(
+            context, this->tess, this->cells, this->eos, this->physics,
+            scheduler_states, timeStepLimits,
+            signalWakeDeadlines,
+            this->individualScheduler->lastFullSourceSweepTick(),
+            this->individualScheduler->options().
+                full_source_sweep_interval_minimum_steps);
+        unsigned long long Mismatches = 0;
+        std::string Example;
+        std::size_t const Count = std::min(signalWakeDeadlines.size(), FastWakeDeadlines.size());
+        if(FastReport.performed != full_source_sweep.performed && Mismatches++ == 0)
+            Example = "full_source_sweep performed flag differs";
+        if(signalWakeDeadlines.size() != FastWakeDeadlines.size() && Mismatches++ == 0)
+            Example = "wake deadline vector sizes differ";
+        for(std::size_t Index = 0; Index < Count; ++Index)
+            if(!SameBits(signalWakeDeadlines[Index], FastWakeDeadlines[Index]) && Mismatches++ == 0)
+            {
+                std::ostringstream Text;
+                Text << std::setprecision(17) << "wake deadline of cell "
+                     << (Index < this->cells.size() ? this->cells[Index].ID : Index)
+                     << ": reference " << signalWakeDeadlines[Index]
+                     << ", fast " << FastWakeDeadlines[Index];
+                Example = Text.str();
+            }
+        RequireNoSchVerifyMismatch("RICH_INDIVIDUAL_WAKE_FAST", Mismatches, Count, Example);
+    }
 
     {
         double const wake_total = seconds_since(wake_start);
@@ -8326,9 +9393,19 @@ void Simulation::stepIndividual(void)
         // every scheduler state, ~0.16 s per late TDE event) reduces to its
         // final neighbour-bin closure.
         int any_individual_amr_applied = changes.empty() ? 0 : 1;
+        int any_individual_amr_mesh_built =
+            (changes.mesh_build_timing.builds > 0 || changes.mesh_build_timing.full_builds > 0) ? 1 : 0;
 #ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, &any_individual_amr_applied, 1, MPI_INT,
-                      MPI_MAX, MPI_COMM_WORLD);
+        if(S49Switches.CommitFast == 0)
+            MPI_Allreduce(MPI_IN_PLACE, &any_individual_amr_applied, 1, MPI_INT,
+                          MPI_MAX, MPI_COMM_WORLD);
+        else
+        {
+            int AmrFlags[2] = {any_individual_amr_applied, any_individual_amr_mesh_built};
+            MPI_Allreduce(MPI_IN_PLACE, AmrFlags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            any_individual_amr_applied = AmrFlags[0];
+            any_individual_amr_mesh_built = AmrFlags[1];
+        }
 #endif
         individual_amr_applied = any_individual_amr_applied != 0;
         if(D2Timers)
@@ -8341,8 +9418,12 @@ void Simulation::stepIndividual(void)
                 D2Seconds[D2ApplyChangeSet] = D2Now() - D2Mark;
         }
         else
+        {
+            if(S49Switches.CommitFast != 0 && any_individual_amr_mesh_built != 0)
+                this->individualScheduler->invalidateCachedClosureMesh();
             this->individualScheduler->enforceNeighborBinClosure(this->tess,
                                                                  this->cells);
+        }
         if(D2Timers)
         {
             double const Now = D2Now();

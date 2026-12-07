@@ -14,6 +14,15 @@ class STAgreyOpacity: public OpacityCalculator
 private:
     std::vector<double> rho_, T_;  // Vectors to store the density and temperature values
     std::vector<std::vector<double>> rossland_, planck_, scatter_;  // 2D vectors to store the opacity values
+    std::vector<double> FlatRossland_, FlatPlanck_, FlatScatter_;
+    double ExpRhoMin_ = 0.0;
+    double ExpRhoMax_ = 0.0;
+    double InvDT_ = 0.0;
+    double InvDRho_ = 0.0;
+    std::size_t NMatrix_ = 0;
+
+    double Interpolate2DFlatFast(double X, double Y, std::vector<double> const& FlatData,
+        double XHighSlope = 0.0, std::size_t SlopeLength = 7) const;
 
 public:
     /**
@@ -42,6 +51,11 @@ public:
      * @return The calculated scattering opacity.
      */
     double CalcScatteringOpacity(ComputationalCell3D const& cell) const override;
+
+    // Bitwise-exact fast lookups reusing precomputed log(density) and log(temperature) on flat tables.
+    double CalcDiffusionCoefficientFast(double Density, double LogDensity, double LogTemperature) const;
+    double CalcPlanckOpacityFast(double Density, double LogDensity, double LogTemperature) const;
+    double CalcScatteringOpacityFast(double Density, double LogDensity, double LogTemperature) const;
 };
 
 #endif // STA_OPACITY_HPP

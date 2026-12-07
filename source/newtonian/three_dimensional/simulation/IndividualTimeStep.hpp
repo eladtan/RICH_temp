@@ -452,6 +452,9 @@ public:
         const Tessellation3D& tess,
         const std::vector<ComputationalCell3D>& cells);
 
+    // Clears cached mesh topology/ownership tables built for RICH_INDIVIDUAL_COMMIT_FAST.
+    void invalidateCachedClosureMesh(void);
+
     // Smallest bin any rank holds (collective value, see minimum_occupied_bin_).
     std::uint8_t minimumOccupiedBin(void) const
     {return minimum_occupied_bin_;}
@@ -496,8 +499,10 @@ private:
     // that must end sooner than its own grid allows can be sent there without
     // creating a new event.
     std::uint8_t minimum_occupied_bin_ = 0;
-    // RICH_INDIVIDUAL_MAX_BIN_SPREAD (collective; no-op when off).
-    void applyBinSpreadCap(std::uint64_t event_tick);
+    // RICH_INDIVIDUAL_MAX_BIN_SPREAD (collective when RefreshMinimum is true; no-op when off).
+    void applyBinSpreadCap(std::uint64_t event_tick, bool RefreshMinimum = true, bool SuppressTrace = false);
+    // Local finest occupied bin (matching refreshMinimumOccupiedBin without MPI reduction).
+    unsigned int LocalMinimumOccupiedBin(void) const;
     // Passive merge recipients woken since the last finalizeChangeWakes.
     std::uint64_t merge_change_wakes_ = 0;
     // Spacing of the event being committed, for the reference wake rule.
@@ -536,6 +541,69 @@ private:
     void VerifyFastNeighborClosure(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
                                    std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
                                    ClosureSplit* Split);
+    // RICH_INDIVIDUAL_COMMIT_FAST=1/2 helpers: single-pass source-only propagation, post-wake commit path,
+    // full-closure verification against reference, and cached mesh topology/ownership reuse across commitEvent and
+    // non-AMR enforceNeighborBinClosure.
+    void CommitEventPostWakeFast(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
+                                 std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
+                                 bool SuppressTrace);
+#ifdef RICH_MPI
+    struct CachedClosureMesh
+    {
+        bool Valid = false;
+        Tessellation3D const* TessPtr = nullptr;
+        Vector3D const* MeshPointsData = nullptr;
+        std::uint64_t EventTick = 0;
+        std::size_t StateCount = 0;
+        std::size_t TargetCount = 0;
+        std::size_t MeshSize = 0;
+        std::size_t TotalFaces = 0;
+        std::size_t LocalToGlobalSize = 0;
+        std::size_t DuplicatedProcsSize = 0;
+        int Rank = 0;
+        int RankCount = 1;
+        bool InvalidTarget = false;
+        bool PeerExchangeSafe = false;
+        std::vector<std::size_t> NeighborStart;
+        std::vector<std::size_t> NeighborList;
+        std::vector<std::size_t> ReverseStart;
+        std::vector<std::size_t> ReverseList;
+        std::vector<unsigned char> Required;
+        std::vector<int> PointOwner;
+        std::vector<std::size_t> MeshCanonical;
+        std::vector<std::size_t> TargetCanonical;
+        std::vector<int> DuplicatedProcs;
+        std::vector<int> PeerIndexByRank;
+        std::vector<std::vector<std::size_t> > DuplicatedCanonical;
+        std::vector<std::vector<std::size_t> > GhostIndices;
+        std::vector<std::size_t> MeshIds;
+        std::vector<std::pair<std::size_t, std::size_t> > LocalMappings;
+    };
+    CachedClosureMesh ClosureMeshCache;
+    bool ClosureMeshMatches(const Tessellation3D& Tess, std::uint64_t EventTick) const;
+    static void SyncPeerBytes(CachedClosureMesh const& Mesh, const std::vector<std::uint8_t>& CanonicalBytes,
+                              std::vector<std::uint8_t>& MeshBytes);
+    static void SyncPeerBytePairs(CachedClosureMesh const& Mesh, const std::vector<std::uint8_t>& CanonicalBins,
+                                  const std::vector<std::uint8_t>& CanonicalSources,
+                                  std::vector<std::uint8_t>& MeshBins, std::vector<std::uint8_t>& MeshSources);
+    bool EnsureCachedClosureMesh(const Tessellation3D& Tess, std::uint64_t EventTick,
+                                 const std::vector<std::uint8_t>& CanonicalBins,
+                                 const std::vector<std::uint8_t>* SourceBins,
+                                 std::vector<std::uint8_t>& MeshBins,
+                                 std::vector<std::uint8_t>* MeshSourceBins,
+                                 ClosureSplit* Split, bool AssumeCacheCold);
+    void LimitNeighborBinsCommitFast(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
+                                     std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
+                                     ClosureSplit* Split, bool AssumeCacheCold = false,
+                                     std::uint8_t* OutMinAppliedBin = nullptr);
+    void LimitNeighborBinsSinglePassFast(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
+                                         std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
+                                         ClosureSplit* Split, bool AssumeCacheCold = false,
+                                         std::uint8_t* OutMinAppliedBin = nullptr);
+    void VerifyCommitFastFullClosure(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
+                                     std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
+                                     ClosureSplit* Split);
+#endif
     // RICH_INDIVIDUAL_CLOSURE_SCAN: 1 when some rank holds an owned mesh point and a neighbour that the full closure
     // would act on (a bin difference beyond the rule, or an entry it would report as an error).  Collective.
     int ScanNeighborBinClosure(const Tessellation3D& Tess, double& ExchangeSeconds) const;

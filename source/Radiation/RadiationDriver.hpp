@@ -154,6 +154,7 @@ public:
         {
             individual_passive_reference_time_steps_.assign(
                 canonical_cell_count, std::numeric_limits<double>::max());
+            IndividualPassiveWakeIndices.clear();
         }
 
         std::vector<double> const&
@@ -161,6 +162,14 @@ public:
         {
             return individual_passive_reference_time_steps_;
         }
+
+        std::vector<std::size_t> const&
+        GetIndividualPassiveWakeIndices() const
+        {
+            return IndividualPassiveWakeIndices;
+        }
+
+        bool UsesFrozenDirichletPolicy() const;
 
         // One individual radiation event: between these calls the canonical cell IDs passed to stepIndividual()
         // do not change, so the stable-ID index of the canonical cells is built once and reused by every candidate.
@@ -491,6 +500,7 @@ protected:
     mutable double individual_interval_fraction_ = 1.0;
     mutable std::vector<IndividualFaceCoefficient> individual_face_coefficients_;
     mutable std::vector<double> individual_passive_reference_time_steps_;
+    mutable std::vector<std::size_t> IndividualPassiveWakeIndices;
     mutable RadiationRepairAccounting standalone_repair_accounting_;
     mutable IndividualRadiationDefectAccounting
         standalone_defect_accounting_;
@@ -528,6 +538,9 @@ protected:
 //                                                  reads (2 = verify)
 //   RICH_MG_DISTRIBUTED_SYMMETRIC_SCALING   0/1    symmetric diagonal equilibration (D^{-1/2} A D^{-1/2}) in
 //                                                  distributed active BiCGSTAB (scalar Jacobi)
+//   RICH_RADIATION_MATRIX_FAST              0/1/2  fast gray matrix build, opacity lookup & CSR setup (2 = verify)
+//   RICH_RADIATION_POST_WRAPPER_FAST        0/1/2  fast radiation post-solve & RadiationStep wrappers (2 = verify)
+//   RICH_MG_SOLVER_FAST                     0/1/2  register SpMV, pruned Phase B & rho piggyback (2 = verify)
 struct RadiationS49Switches
 {
     int Timers = 0;
@@ -536,6 +549,9 @@ struct RadiationS49Switches
     int RemapMinimal = 0;
     int PartialSetupFast = 0;
     int SymmetricScaling = 0;
+    int MatrixFast = 0;
+    int PostWrapperFast = 0;
+    int SolverFast = 0;
     long long CaptureSystems = 0;
     std::string CaptureDirectory;
 };
@@ -553,6 +569,14 @@ void RecordRadiationRemapVerification();
 
 // Counts one matrix build whose inactive rows passed the RICH_RADIATION_PARTIAL_SETUP_FAST=2 check.
 void RecordRadiationPartialSetupRowCheck();
+
+// Wave 2A mode-2 verification progress (rank 0 logs check 1 and every 100th as RICH_RAD_VERIFY).
+void RecordRadiationMatrixFastCheck();
+void RecordRadiationPostWrapperFastCheck();
+void RecordRadiationSolverFastCheck();
+
+// Collectively verifies LocalOk across all MPI ranks; aborts identically on all ranks if any rank fails.
+void RequireRadiationVerifyCollective(bool LocalOk, std::string const& Message);
 
 using boost::math::pow;
 static inline double get_radiation_energy_density(double const T) { return CG::radiation_constant*pow<4>(T); }

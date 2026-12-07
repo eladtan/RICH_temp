@@ -63,7 +63,8 @@ public:
 
     void configure(std::size_t maxBytes,
                    std::size_t termCount,
-                   std::size_t entryHint)
+                   std::size_t entryHint,
+                   bool allowResetOnExhaustion = false)
     {
         if(termCount == 0)
             throw UniversalError(
@@ -86,7 +87,14 @@ public:
         if(termCount_ == termCount &&
            configuredMaxEntries_ == budgetMaxEntries &&
            budgetBytes_ == maxBytes)
+        {
+            if(allowResetOnExhaustion && entries_.empty() &&
+               maxEntries_ == 0 && budgetMaxEntries != 0)
+            {
+                maxEntries_ = budgetMaxEntries;
+            }
             return;
+        }
 
         std::unordered_map<Key, std::vector<double>, KeyHash>().swap(entries_);
         coefficientCapacityBytes_ = 0;
@@ -302,6 +310,81 @@ public:
             const std::uint64_t additionalHits = useCounts[i] - 1;
             hits_ = saturatingCounterAdd(hits_, additionalHits);
             if(geometries[i].integerKey)
+                integerKeyHits_ = saturatingCounterAdd(
+                    integerKeyHits_, additionalHits);
+        }
+        return true;
+    }
+
+    // Sparse counterpart to resolvePreparedBatch: activeIndices must be sorted
+    // strictly ascending and contain exactly the geometry indices with
+    // useCounts[idx] > 0. Populates coefficients[idx] in place on a persistent
+    // table (sized to geometries.size()) without scanning inactive entries.
+    bool resolvePreparedSparse(
+        const std::vector<PreparedGeometry>& geometries,
+        const std::vector<std::uint32_t>& activeIndices,
+        const std::vector<std::uint64_t>& useCounts,
+        const FmmTaylorExpansion& layout,
+        std::vector<double>& derivativeScratch,
+        std::vector<double>& uncachedOperator,
+        std::vector<const std::vector<double>*>& coefficients)
+    {
+        if(geometries.size() != useCounts.size())
+            throw UniversalError(
+                "FmmM2LOperatorCache::resolvePreparedSparse: count mismatch");
+        if(layout.m2lTerms().size() != termCount_)
+            throw UniversalError(
+                "FmmM2LOperatorCache::resolvePreparedSparse: cache/layout size mismatch");
+
+        if(entries_.size() > maxEntries_)
+            return false;
+        const std::size_t currentBytes = bytesOwned();
+        if(currentBytes > budgetBytes_)
+            return false;
+        if(activeIndices.empty())
+            return true;
+
+        const std::size_t availableEntries = maxEntries_ - entries_.size();
+        std::unordered_set<Key, KeyHash> missingKeys;
+        const std::size_t reserveMissing = std::min(
+            activeIndices.size(), availableEntries);
+        missingKeys.reserve(reserveMissing);
+        for(std::uint32_t idx : activeIndices) {
+            if(useCounts[idx] == 0)
+                continue;
+            const Key key = preparedKey(geometries[idx]);
+            if(entries_.find(key) == entries_.end()) {
+                missingKeys.insert(key);
+                if(missingKeys.size() > availableEntries)
+                    return false;
+            }
+        }
+
+        const std::size_t additionalBytes = saturatingMultiply(
+            missingKeys.size(), estimatedBytesPerEntry(termCount_));
+        if(additionalBytes > budgetBytes_ - currentBytes)
+            return false;
+
+        if(coefficients.size() < geometries.size())
+            coefficients.resize(geometries.size(), nullptr);
+        const std::uint64_t bypassesBefore = bypasses_;
+        for(std::uint32_t idx : activeIndices) {
+            if(useCounts[idx] == 0)
+                continue;
+            const Lookup lookup = getPrepared(
+                geometries[idx], layout, derivativeScratch, uncachedOperator);
+            if(lookup.coefficients == nullptr || bypasses_ != bypassesBefore)
+                throw UniversalError(
+                    "FmmM2LOperatorCache::resolvePreparedSparse: capacity preflight failed");
+            coefficients[idx] = lookup.coefficients;
+        }
+
+        for(std::uint32_t idx : activeIndices) {
+            if(useCounts[idx] == 0)
+                continue;
+            const std::uint64_t additionalHits = useCounts[idx] - 1;
+            hits_ = saturatingCounterAdd(hits_, additionalHits);
+            if(geometries[idx].integerKey)
                 integerKeyHits_ = saturatingCounterAdd(
                     integerKeyHits_, additionalHits);
         }

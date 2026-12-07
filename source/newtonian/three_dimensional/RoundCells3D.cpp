@@ -171,6 +171,64 @@ namespace
         throw std::runtime_error("RICH_INDIVIDUAL_HYDRO_TARGET_PASSES=2: the restricted point-motion passes differ "
             "from the full passes (" + std::to_string(Counts[1]) + " mismatches)");
     }
+
+    void VerifyCsCache(vector<Vector3D> const& Ref, vector<Vector3D> const& Cached,
+        std::vector<size_t> const* Active, size_t OwnedCount)
+    {
+        unsigned long long Counts[2] = {0, 0};
+        std::ostringstream Example;
+        Example.precision(17);
+        auto const CompareTarget = [&](size_t Target)
+        {
+            ++Counts[0];
+            bool const Same = Target < Ref.size() && Target < Cached.size() &&
+                SameBits(Ref[Target].x, Cached[Target].x) &&
+                SameBits(Ref[Target].y, Cached[Target].y) &&
+                SameBits(Ref[Target].z, Cached[Target].z);
+            if(Same || Counts[1]++ != 0)
+                return;
+            Example << " target=" << Target;
+            if(Target < Ref.size() && Target < Cached.size())
+                Example << " ref=" << Ref[Target].x << ',' << Ref[Target].y << ',' << Ref[Target].z
+                    << " cached=" << Cached[Target].x << ',' << Cached[Target].y << ','
+                    << Cached[Target].z;
+        };
+        if(Active != nullptr)
+        {
+            for(size_t const Target : *Active)
+                CompareTarget(Target);
+        }
+        else
+        {
+            for(size_t Target = 0; Target < OwnedCount; ++Target)
+                CompareTarget(Target);
+        }
+        unsigned long long const LocalMismatches = Counts[1];
+        int Rank = 0;
+        int RankCount = 1;
+#ifdef RICH_MPI
+        MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
+        MPI_Comm_size(MPI_COMM_WORLD, &RankCount);
+        MPI_Allreduce(MPI_IN_PLACE, Counts, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+        static unsigned long long VerifyChecks = 0;
+        ++VerifyChecks;
+        if(Rank == 0 && (VerifyChecks == 1 || VerifyChecks % 100 == 0 || Counts[1] != 0))
+            std::cout << "RICH_HYDRO_VERIFY switch=RICH_ROUND_CELLS_CS_CACHE checks="
+                << VerifyChecks << " mismatches=" << Counts[1] << std::endl;
+        if(Counts[1] == 0)
+            return;
+        int FirstRank = LocalMismatches != 0 ? Rank : RankCount;
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+        if(Rank == FirstRank)
+            std::cerr << "RICH_HYDRO_VERIFY_MISMATCH switch=RICH_ROUND_CELLS_CS_CACHE rank="
+                << Rank << " local=" << LocalMismatches << Example.str() << std::endl;
+        throw std::runtime_error(
+            "RICH_ROUND_CELLS_CS_CACHE=2: cached sound-speed point velocities differ from "
+            "uncached reference (" + std::to_string(Counts[1]) + " mismatches)");
+    }
 }
 
 int IndividualHydroTargetPassesMode(void)
@@ -191,6 +249,32 @@ int IndividualHydroTargetPassesMode(void)
 #endif
         if(Extrema[0] != -Extrema[1])
             throw std::invalid_argument(std::string(Name) + " differs across MPI ranks or is invalid on some rank");
+        if(Extrema[0] < 0)
+            throw std::invalid_argument(std::string(Name) + " must be 0, 1 or 2");
+        return Extrema[0];
+    }();
+    return Mode;
+}
+
+int RoundCellsCsCacheMode(void)
+{
+    static int const Mode = []()
+    {
+        char const* const Name = "RICH_ROUND_CELLS_CS_CACHE";
+        char const* const Value = std::getenv(Name);
+        std::string const Text = Value == nullptr ? "" : Value;
+        int Local = -1;
+        if(Text.empty())
+            Local = 0;
+        else if(Text.size() == 1 && Text[0] >= '0' && Text[0] <= '2')
+            Local = Text[0] - '0';
+        int Extrema[2] = {Local, -Local};
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, Extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+        if(Extrema[0] != -Extrema[1])
+            throw std::invalid_argument(std::string(Name) +
+                " differs across MPI ranks or is invalid on some rank");
         if(Extrema[0] < 0)
             throw std::invalid_argument(std::string(Name) + " must be 0, 1 or 2");
         return Extrema[0];
@@ -326,6 +410,24 @@ namespace
     }
 }
 
+double RoundCells3D::LookupSoundSpeed(size_t CellIndex,
+    vector<ComputationalCell3D> const& cells) const
+{
+    if(!UseCsCache_)
+        return eos_.dp2c(cells[CellIndex].density, cells[CellIndex].pressure,
+            cells[CellIndex].tracers, ComputationalCell3D::tracerNames);
+    if(CellIndex < CachedCsStamp_.size() && CachedCsStamp_[CellIndex] == CachedCsGeneration_)
+        return CachedCs_[CellIndex];
+    double const SoundSpeed = eos_.dp2c(cells[CellIndex].density, cells[CellIndex].pressure,
+        cells[CellIndex].tracers, ComputationalCell3D::tracerNames);
+    if(CellIndex < CachedCsStamp_.size())
+    {
+        CachedCs_[CellIndex] = SoundSpeed;
+        CachedCsStamp_[CellIndex] = CachedCsGeneration_;
+    }
+    return SoundSpeed;
+}
+
 void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& tess, const vector<ComputationalCell3D>& cells, const vector<Vector3D> & velocities, vector<char> const& nomove) const
 {
 	const Vector3D r = tess.GetMeshPoint(i);
@@ -350,8 +452,7 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 		try
 		{
 #endif
-			cs = std::max(cs, eos_.dp2c(cells[neigh[j]].density, cells[neigh[j]].pressure,
-					    cells[static_cast<size_t>(neigh[j])].tracers, ComputationalCell3D::tracerNames));
+			cs = std::max(cs, LookupSoundSpeed(neigh[j], cells));
 			cs = std::max(cs, fastabs(cells[neigh[j]].velocity));
 #ifdef RICH_DEBUG
 			if (!std::isfinite(cs))
@@ -367,7 +468,7 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 #endif
 		
 }
-	  cs =std::max(cs, std::max(fastabs(cells[i].velocity), std::max(eos_.dp2c(cells[i].density, cells[i].pressure,cells[i].tracers, ComputationalCell3D::tracerNames), min_dw_)));
+	  cs = std::max(cs, std::max(fastabs(cells[i].velocity), std::max(LookupSoundSpeed(i, cells), min_dw_)));
 #ifdef RICH_DEBUG
 	}
 	catch (UniversalError &eo)
@@ -403,7 +504,7 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 	try
 	{
 #endif
-	  cs = std::max(min_dw_, eos_.dp2c(cells[i].density, cells[i].pressure,	cells[i].tracers, ComputationalCell3D::tracerNames));
+	  cs = std::max(min_dw_, LookupSoundSpeed(i, cells));
 #ifdef RICH_DEBUG
 	}
 	catch (UniversalError &eo)
@@ -421,7 +522,7 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 		try
 		{
 #endif
-			cs = std::max(cs, eos_.dp2c(cells[neigh[j]].density, cells[neigh[j]].pressure, cells[neigh[j]].tracers, ComputationalCell3D::tracerNames));
+			cs = std::max(cs, LookupSoundSpeed(neigh[j], cells));
 			cs = std::max(cs, fastabs(cells[neigh[j]].velocity));
 #ifndef RICH_MPI
 			// A serial partial (individual-event) mesh has no cell geometry for
@@ -528,29 +629,66 @@ void RoundCells3D::ApplyFixImpl(
 	vector<Vector3D>& velocities,
 	vector<Vector3D>* all_velocities) const
 {
-    // RICH_INDIVIDUAL_HYDRO_TARGET_PASSES (B10): an active list is set only by the individual hydro step, on every
-    // rank, when the mode is 1 or 2.
+    // RICH_INDIVIDUAL_HYDRO_TARGET_PASSES (B10) and RICH_ROUND_CELLS_CS_CACHE:
+    // both are agreed across ranks on first use (every rank enters ApplyFixImpl).
     std::vector<size_t> const* const Active = ActiveTargets_;
     int const TargetPassesMode = Active != nullptr ? IndividualHydroTargetPassesMode() : 0;
-    if(TargetPassesMode != 2) {
+    int const CsCacheMode = RoundCellsCsCacheMode();
+    if(TargetPassesMode != 2 && CsCacheMode != 2) {
         ApplyFixPasses(tess, cells, all_cells, time, dt, velocities, all_velocities,
-            TargetPassesMode == 1 ? Active : nullptr);
+            TargetPassesMode == 1 ? Active : nullptr, CsCacheMode == 1);
         return;
     }
-    // Mode 2: the restricted passes on copies, then the s48 passes on the caller's arrays (their result is kept).
+    if(TargetPassesMode == 2 && CsCacheMode != 2) {
+        // Mode 2 of target passes: restricted passes on copies, then full passes on caller arrays.
+        vector<Vector3D> RestrictedVelocities = velocities;
+        vector<Vector3D> RestrictedAllVelocities;
+        if(all_velocities != nullptr)
+            RestrictedAllVelocities = *all_velocities;
+        ApplyFixPasses(tess, cells, all_cells, time, dt, RestrictedVelocities,
+            all_velocities != nullptr ? &RestrictedAllVelocities : nullptr, Active,
+            CsCacheMode == 1);
+        ApplyFixPasses(tess, cells, all_cells, time, dt, velocities, all_velocities, nullptr,
+            CsCacheMode == 1);
+        VerifyTargetPasses(velocities, RestrictedVelocities, *Active);
+        return;
+    }
+    if(TargetPassesMode != 2 && CsCacheMode == 2) {
+        // Mode 2 of sound-speed cache: cached pass on copies, then uncached reference on caller arrays.
+        std::vector<size_t> const* const EffectiveActive = TargetPassesMode == 1 ? Active : nullptr;
+        vector<Vector3D> CachedVelocities = velocities;
+        vector<Vector3D> CachedAllVelocities;
+        if(all_velocities != nullptr)
+            CachedAllVelocities = *all_velocities;
+        ApplyFixPasses(tess, cells, all_cells, time, dt, CachedVelocities,
+            all_velocities != nullptr ? &CachedAllVelocities : nullptr, EffectiveActive, true);
+        ApplyFixPasses(tess, cells, all_cells, time, dt, velocities, all_velocities,
+            EffectiveActive, false);
+        VerifyCsCache(velocities, CachedVelocities, EffectiveActive, tess.GetPointNo());
+        return;
+    }
+    // Both verify modes active: restricted uncached copy and full cached copy vs full uncached reference.
     vector<Vector3D> RestrictedVelocities = velocities;
     vector<Vector3D> RestrictedAllVelocities;
+    vector<Vector3D> CachedVelocities = velocities;
+    vector<Vector3D> CachedAllVelocities;
     if(all_velocities != nullptr)
+    {
         RestrictedAllVelocities = *all_velocities;
+        CachedAllVelocities = *all_velocities;
+    }
     ApplyFixPasses(tess, cells, all_cells, time, dt, RestrictedVelocities,
-        all_velocities != nullptr ? &RestrictedAllVelocities : nullptr, Active);
-    ApplyFixPasses(tess, cells, all_cells, time, dt, velocities, all_velocities, nullptr);
+        all_velocities != nullptr ? &RestrictedAllVelocities : nullptr, Active, false);
+    ApplyFixPasses(tess, cells, all_cells, time, dt, CachedVelocities,
+        all_velocities != nullptr ? &CachedAllVelocities : nullptr, nullptr, true);
+    ApplyFixPasses(tess, cells, all_cells, time, dt, velocities, all_velocities, nullptr, false);
     VerifyTargetPasses(velocities, RestrictedVelocities, *Active);
+    VerifyCsCache(velocities, CachedVelocities, nullptr, tess.GetPointNo());
 }
 
 void RoundCells3D::ApplyFixPasses(Tessellation3D const& tess, vector<ComputationalCell3D> const& cells,
     vector<ComputationalCell3D> const* all_cells, double time, double dt, vector<Vector3D>& velocities,
-    vector<Vector3D>* all_velocities, std::vector<size_t> const* Active) const
+    vector<Vector3D>* all_velocities, std::vector<size_t> const* Active, bool UseCsCache) const
 {
 	if(all_cells != nullptr)
 		pm_.ApplyFixIndividual(tess, cells, *all_cells, time, dt,
@@ -700,6 +838,28 @@ void RoundCells3D::ApplyFixPasses(Tessellation3D const& tess, vector<Computation
         LastTargetPassCounts_.Kicked = static_cast<size_t>(std::count(Kick.begin(), Kick.end(), 1));
         LastTargetPassCounts_.Slowed = SlowedCells.size();
         LastTargetPassCounts_.Sent = SentCount;
+    }
+    struct CsCacheGuard
+    {
+        bool& Flag;
+        bool Previous;
+        ~CsCacheGuard() { Flag = Previous; }
+    } const CsCacheReset{UseCsCache_, UseCsCache_};
+    UseCsCache_ = UseCsCache;
+    if(UseCsCache_)
+    {
+        size_t const CellCount = cells.size();
+        if(CachedCs_.size() < CellCount)
+        {
+            CachedCs_.resize(CellCount, 0.0);
+            CachedCsStamp_.resize(CellCount, 0);
+        }
+        ++CachedCsGeneration_;
+        if(CachedCsGeneration_ == 0)
+        {
+            std::fill(CachedCsStamp_.begin(), CachedCsStamp_.end(), 0);
+            CachedCsGeneration_ = 1;
+        }
     }
 	if (cold_)
 	{

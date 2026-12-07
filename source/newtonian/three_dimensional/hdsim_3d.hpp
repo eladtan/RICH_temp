@@ -478,6 +478,27 @@ private:
 	  // cell that migrates to another rank; the cell counts again from its next
 	  // activation there (the floor's report gives the coverage, not the age).
 	  mutable std::unordered_map<size_t, double> individual_hydro_limit_by_id_;
+	  // Indexed mirror of individual_hydro_limit_by_id_ aligned with cells_
+	  // (RICH_INDIVIDUAL_HYDRO_SYNC_FAST): avoids per-event hash lookups while
+	  // keeping individual_hydro_limit_by_id_ exact across AMR, migration and
+	  // synchronized evaluations via FlushIndividualHydroLimitCache().
+	  mutable std::vector<size_t> IndividualHydroLimitIds_;
+	  mutable std::vector<double> IndividualHydroLimitValues_;
+	  mutable bool IndividualHydroLimitIndexedValid_ = false;
+	  void FlushIndividualHydroLimitCache(void) const
+	  {
+	    if(!IndividualHydroLimitIndexedValid_)
+	      return;
+	    for(size_t Index = 0; Index < IndividualHydroLimitIds_.size(); ++Index)
+	    {
+	      double const Value = IndividualHydroLimitValues_[Index];
+	      if(std::isfinite(Value) && Value > 0)
+	        individual_hydro_limit_by_id_[IndividualHydroLimitIds_[Index]] = Value;
+	    }
+	    IndividualHydroLimitIds_.clear();
+	    IndividualHydroLimitValues_.clear();
+	    IndividualHydroLimitIndexedValid_ = false;
+	  }
 	  mutable double individual_global_step_reference_ = 0;
 	  /*! \brief Measured costs of individual event-mesh builds, for the
 	    adaptive per-rank closure threshold (RICH_INDIVIDUAL_PARTIAL_THRESHOLD_ADAPTIVE):

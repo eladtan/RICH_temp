@@ -1956,6 +1956,24 @@ namespace CG
         double* ReductionSeconds, bool ConcurrentReductions, unsigned long long* CollectiveCalls,
         unsigned long long* CausalRounds);
 
+    struct HistoricalMGFastOptions
+    {
+        bool PrecomputedRhsValid = false;
+        double PrecomputedWeightedRhsSquared = 0;
+        std::vector<double> const* ResidualScale = nullptr;
+        bool AllowSkipPhaseB = false;
+        std::size_t ZeroBasedIteration = 0;
+        double SquaredTolerance = historical_mg_squared_tolerance;
+        double* CompanionSum = nullptr;
+        bool PhaseBSkipped = false;
+    };
+
+    HistoricalMGMetrics MeasureHistoricalMGFast(std::vector<double> const& PhysicalSolution,
+        std::vector<double> const& PreviousPhysicalSolution, std::vector<double> const& RawResidual,
+        std::vector<double> const& PhysicalRhs, std::vector<double> const& Diagonal, std::size_t RuntimeGroupCount,
+        double* ReductionSeconds, bool ConcurrentReductions, unsigned long long* CollectiveCalls,
+        unsigned long long* CausalRounds, HistoricalMGFastOptions& Options);
+
     HistoricalMGDecision ClassifyHistoricalMG(
         HistoricalMGMetrics const& metrics,
         std::size_t zero_based_iteration,

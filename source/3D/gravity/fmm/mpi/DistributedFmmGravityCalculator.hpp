@@ -77,6 +77,11 @@ private:
         bool LocalPlanSlack = false;             // RICH_FMM_LOCAL_PLAN_SLACK
         int ParticleTargetMask = 0;              // RICH_FMM_PARTICLE_TARGET_MASK
         int CompactReturn = 0;                   // RICH_FMM_COMPACT_RETURN
+        int PartialDirectTraversal = 0;          // RICH_FMM_PARTIAL_DIRECT_TRAVERSAL
+        int LetM2LFast = 0;                      // RICH_FMM_LET_M2L_FAST
+        int Order2DirectM2L = 0;                 // RICH_FMM_ORDER2_DIRECT_M2L
+        int ForwardFast = 0;                     // RICH_FMM_FORWARD_FAST
+        int SimdP2P = 0;                         // RICH_FMM_SIMD_P2P
     };
     void readRuntimeSettings();
 
@@ -198,6 +203,11 @@ private:
     std::unique_ptr<ReturnBuffers> ReturnBuffers_;
     std::uint64_t ParticleTargetMaskVerifyChecks_ = 0;
     std::uint64_t CompactReturnVerifyChecks_ = 0;
+    std::uint64_t PartialDirectTraversalVerifyChecks_ = 0;
+    std::uint64_t LetM2LFastVerifyChecks_ = 0;
+    std::uint64_t Order2DirectM2LVerifyChecks_ = 0;
+    std::uint64_t ForwardFastVerifyChecks_ = 0;
+    std::uint64_t SimdP2PVerifyChecks_ = 0;
 
     FmmTree localTree_;
     FmmM2LOperatorCache operatorCache_;

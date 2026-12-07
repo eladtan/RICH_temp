@@ -10,6 +10,7 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <unordered_map>
 #include <unordered_set>
@@ -145,6 +146,15 @@ namespace
         return Mode;
     }
 
+    // RICH_INDIVIDUAL_COMMIT_FAST (0 reference commit/closure, 1 fast source-only 1-pass commit propagation +
+    // duplicated-peer exchange + empty-outgoing skip + fused min-bin refresh + shared closure mesh cache, 2 both on
+    // copies of the state, compared bit-for-bit).  Collective on first use.
+    int CommitFastMode()
+    {
+        static int const Mode = AgreedIntegerSwitch("RICH_INDIVIDUAL_COMMIT_FAST", 2);
+        return Mode;
+    }
+
     double D2Now()
     {
 #ifdef RICH_MPI
@@ -161,6 +171,32 @@ namespace
         MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
 #endif
         return Rank;
+    }
+
+    // Verify mode (value 2) for RICH_INDIVIDUAL_COMMIT_FAST: collective mismatch reduction, throw on mismatch, and
+    // periodic RICH_SCH_VERIFY line on rank 0 at check 1 and every 100th check.
+    void RequireNoCommitVerifyMismatch(unsigned long long const LocalMismatches,
+                                       unsigned long long const LocalCompared, std::string const& LocalExample)
+    {
+        static unsigned long long Checks = 0;
+        unsigned long long Totals[2] = {LocalMismatches, LocalCompared};
+        int FirstRank = LocalMismatches > 0 ? WorldRank() : std::numeric_limits<int>::max();
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, Totals, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+        if(Totals[0] > 0)
+        {
+            if(WorldRank() == FirstRank)
+                std::cerr << "RICH_SCH_VERIFY_MISMATCH switch=RICH_INDIVIDUAL_COMMIT_FAST mismatches=" << Totals[0]
+                          << " compared=" << Totals[1] << " rank=" << FirstRank << " example: " << LocalExample
+                          << std::endl;
+            throw std::runtime_error("RICH_INDIVIDUAL_COMMIT_FAST=2: fast path differs from reference");
+        }
+        ++Checks;
+        if(WorldRank() == 0 && (Checks == 1 || Checks % 100 == 0))
+            std::cout << "RICH_SCH_VERIFY switch=RICH_INDIVIDUAL_COMMIT_FAST checks=" << Checks << " mismatches=0"
+                      << std::endl;
     }
 
     // Process totals of the closure scan, printed in RICH_D2_CLOSURE.  Every rank holds the same values: they count
@@ -406,6 +442,51 @@ struct FastClosureEntry
     std::size_t CellId;
     std::uint8_t Bin;
 };
+
+// One canonical cell in the first mesh sync of RICH_INDIVIDUAL_COMMIT_FAST single-pass propagation.
+struct FastSinglePassEntry
+{
+    std::size_t CellId = 0;
+    std::uint8_t Bin = 0;
+    std::uint8_t SourceBin = std::numeric_limits<std::uint8_t>::max();
+    std::uint8_t Pad[6] = {0, 0, 0, 0, 0, 0};
+};
+static_assert(std::is_trivially_copyable<FastSinglePassEntry>::value,
+              "FastSinglePassEntry must be trivially copyable");
+static_assert(sizeof(FastSinglePassEntry) == sizeof(std::size_t) + 8,
+              "FastSinglePassEntry must have no implicit padding");
+
+struct NeighborBinRequestPod
+{
+    std::size_t CellId = 0;
+    std::uint8_t MaximumBin = 0;
+    std::uint8_t Pad[7] = {0, 0, 0, 0, 0, 0, 0};
+};
+static_assert(std::is_trivially_copyable<NeighborBinRequestPod>::value,
+              "NeighborBinRequestPod must be trivially copyable");
+static_assert(sizeof(NeighborBinRequestPod) == sizeof(std::size_t) + 8,
+              "NeighborBinRequestPod must have no implicit padding");
+
+constexpr int ClosureRequestCountTag = 18401;
+constexpr int ClosureRequestDataTag = 18402;
+constexpr int ClosureBinSyncTag = 18403;
+constexpr int ClosurePairSyncTag = 18404;
+
+void RecordPeerClosureRequests(
+    std::vector<std::vector<std::vector<std::pair<std::size_t, std::uint8_t> > > >& Log,
+    int const RankCount,
+    std::vector<int> const& DuplicatedProcs,
+    std::vector<std::vector<NeighborBinRequestPod> > const& PeerOutgoing)
+{
+    std::vector<std::vector<std::pair<std::size_t, std::uint8_t> > >& Iteration =
+        Log.emplace_back(static_cast<std::size_t>(RankCount));
+    for(std::size_t Peer = 0; Peer < DuplicatedProcs.size(); ++Peer)
+    {
+        std::size_t const Destination = static_cast<std::size_t>(DuplicatedProcs[Peer]);
+        for(NeighborBinRequestPod const& Request : PeerOutgoing[Peer])
+            Iteration[Destination].emplace_back(Request.CellId, Request.MaximumBin);
+    }
+}
 #endif
 }
 
@@ -636,6 +717,7 @@ void IndividualTimeStepScheduler::initialize(const std::vector<ComputationalCell
         state.radiation_accuracy_limit = 0;
     }
     rebuildIndex(cells);
+    invalidateCachedClosureMesh();
     initialized_ = true;
 }
 
@@ -765,6 +847,8 @@ void IndividualTimeStepScheduler::commitEvent(
         throw std::invalid_argument("Individual change-wake vector has the wrong size");
     // Collective on its first call (the switch agreement); a no-op once tracking runs or when the switch is 0.
     ActivateScheduleCounts();
+    invalidateCachedClosureMesh();
+    int const CommitFast = CommitFastMode();
     committed_event_spacing_ = context.event_tick - context.previous_event_tick;
     // Stored before the synchronized branch returns; finalizeChangeWakes
     // applies them once AMR and the load balance have set every endpoint.
@@ -968,31 +1052,136 @@ void IndividualTimeStepScheduler::commitEvent(
     ReportIndividualBinOverrun(bin_overruns, worst_bin_overrun,
                                worst_bin_overrun_id, context.event_tick);
 
-    refreshMinimumOccupiedBin();
-
-    if(needs_full_neighbor_closure_)
+    if(CommitFast == 0)
     {
-        std::vector<std::uint8_t> const no_sources(
-            states_.size(), no_pending_bin);
-        limitNeighborBins(
-            tess, cells, context.event_tick, no_sources, true);
-        needs_full_neighbor_closure_ = false;
-    }
+        refreshMinimumOccupiedBin();
 
-    int has_propagation_source = std::any_of(
-        propagation_bins.begin(), propagation_bins.end(),
-        [no_pending_bin](std::uint8_t const bin)
-        { return bin != no_pending_bin; }) ? 1 : 0;
+        if(needs_full_neighbor_closure_)
+        {
+            std::vector<std::uint8_t> const no_sources(
+                states_.size(), no_pending_bin);
+            limitNeighborBins(
+                tess, cells, context.event_tick, no_sources, true);
+            needs_full_neighbor_closure_ = false;
+        }
+
+        int has_propagation_source = std::any_of(
+            propagation_bins.begin(), propagation_bins.end(),
+            [no_pending_bin](std::uint8_t const bin)
+            { return bin != no_pending_bin; }) ? 1 : 0;
 #ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &has_propagation_source, 1,
-                  MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &has_propagation_source, 1,
+                      MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 #endif
-    if(has_propagation_source != 0)
-        limitNeighborBins(
-            tess, cells, context.event_tick, propagation_bins, false);
-    // Every bin of this event is final (the propagation above can still lower
-    // the minimum), so the spread cap goes last.
-    applyBinSpreadCap(context.event_tick);
+        if(has_propagation_source != 0)
+            limitNeighborBins(
+                tess, cells, context.event_tick, propagation_bins, false);
+        // Every bin of this event is final (the propagation above can still lower
+        // the minimum), so the spread cap goes last.
+        applyBinSpreadCap(context.event_tick);
+    }
+    else if(CommitFast == 1)
+    {
+        CommitEventPostWakeFast(tess, cells, context.event_tick, propagation_bins, false);
+    }
+    else
+    {
+        std::vector<CellTimeState> const SavedStates = states_;
+        std::uint8_t const SavedMinBin = minimum_occupied_bin_;
+        bool const SavedNeedsFull = needs_full_neighbor_closure_;
+        std::uint64_t SavedLowered[4];
+        std::uint64_t SavedOverdue[4];
+        double SavedRatio[4];
+        std::copy(lowered_, lowered_ + 4, SavedLowered);
+        std::copy(lowered_overdue_, lowered_overdue_ + 4, SavedOverdue);
+        std::copy(lowered_worst_ratio_, lowered_worst_ratio_ + 4, SavedRatio);
+        std::array<std::uint64_t, 256> const SavedBins = BinOccupancy;
+        std::map<std::uint64_t, std::uint64_t> const SavedEnds = EndTickOccupancy;
+        std::uint64_t const SavedCountsChecks = CountsChecks;
+
+        CommitEventPostWakeFast(tess, cells, context.event_tick, propagation_bins, true);
+
+        std::vector<CellTimeState> FastStates;
+        FastStates.swap(states_);
+        std::uint8_t const FastMinBin = minimum_occupied_bin_;
+        bool const FastNeedsFull = needs_full_neighbor_closure_;
+        std::uint64_t FastLowered[4];
+        std::uint64_t FastOverdue[4];
+        double FastRatio[4];
+        std::copy(lowered_, lowered_ + 4, FastLowered);
+        std::copy(lowered_overdue_, lowered_overdue_ + 4, FastOverdue);
+        std::copy(lowered_worst_ratio_, lowered_worst_ratio_ + 4, FastRatio);
+        std::array<std::uint64_t, 256> const FastBins = BinOccupancy;
+        std::map<std::uint64_t, std::uint64_t> const FastEnds = EndTickOccupancy;
+
+        states_ = SavedStates;
+        minimum_occupied_bin_ = SavedMinBin;
+        needs_full_neighbor_closure_ = SavedNeedsFull;
+        std::copy(SavedLowered, SavedLowered + 4, lowered_);
+        std::copy(SavedOverdue, SavedOverdue + 4, lowered_overdue_);
+        std::copy(SavedRatio, SavedRatio + 4, lowered_worst_ratio_);
+        BinOccupancy = SavedBins;
+        EndTickOccupancy = SavedEnds;
+        CountsChecks = SavedCountsChecks;
+
+        // Reference path is the one kept.
+        refreshMinimumOccupiedBin();
+        if(needs_full_neighbor_closure_)
+        {
+            std::vector<std::uint8_t> const no_sources(states_.size(), no_pending_bin);
+            LimitNeighborBinsReference(tess, cells, context.event_tick, no_sources, true, nullptr);
+            needs_full_neighbor_closure_ = false;
+        }
+        int has_propagation_source = std::any_of(
+            propagation_bins.begin(), propagation_bins.end(),
+            [no_pending_bin](std::uint8_t const bin)
+            { return bin != no_pending_bin; }) ? 1 : 0;
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &has_propagation_source, 1,
+                      MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+        if(has_propagation_source != 0)
+            LimitNeighborBinsReference(tess, cells, context.event_tick, propagation_bins, false, nullptr);
+        applyBinSpreadCap(context.event_tick);
+
+        unsigned long long LocalMismatches = 0;
+        std::ostringstream Example;
+        if(FastStates.size() != states_.size() && LocalMismatches++ == 0)
+            Example << "commit state_count fast=" << FastStates.size() << " reference=" << states_.size();
+        if(FastMinBin != minimum_occupied_bin_ && LocalMismatches++ == 0)
+            Example << "commit min_bin fast=" << unsigned(FastMinBin)
+                    << " reference=" << unsigned(minimum_occupied_bin_);
+        if(FastNeedsFull != needs_full_neighbor_closure_ && LocalMismatches++ == 0)
+            Example << "commit needs_full fast=" << FastNeedsFull
+                    << " reference=" << needs_full_neighbor_closure_;
+        std::size_t const StateCompareCount = std::min(FastStates.size(), states_.size());
+        for(std::size_t i = 0; i < StateCompareCount; ++i)
+        {
+            CellTimeState const& Fast = FastStates[i];
+            CellTimeState const& Kept = states_[i];
+            if(Fast.cell_id != Kept.cell_id || Fast.time_bin != Kept.time_bin ||
+               Fast.end_tick != Kept.end_tick || Fast.begin_tick != Kept.begin_tick ||
+               Fast.pending_neighbor_bin != Kept.pending_neighbor_bin)
+            {
+                if(LocalMismatches++ == 0)
+                    Example << "commit cell_id=" << Kept.cell_id << " fast_bin=" << unsigned(Fast.time_bin)
+                            << " ref_bin=" << unsigned(Kept.time_bin) << " fast_end=" << Fast.end_tick
+                            << " ref_end=" << Kept.end_tick << " fast_pending=" << unsigned(Fast.pending_neighbor_bin)
+                            << " ref_pending=" << unsigned(Kept.pending_neighbor_bin);
+            }
+        }
+        for(int Cause = 0; Cause < 4; ++Cause)
+            if(FastLowered[Cause] != lowered_[Cause] || FastOverdue[Cause] != lowered_overdue_[Cause] ||
+               std::memcmp(&FastRatio[Cause], &lowered_worst_ratio_[Cause], sizeof(double)) != 0)
+            {
+                if(LocalMismatches++ == 0)
+                    Example << "commit lowering cause=" << Cause << " fast=" << FastLowered[Cause]
+                            << " ref=" << lowered_[Cause];
+            }
+        if(CountsMode != 0 && (FastBins != BinOccupancy || FastEnds != EndTickOccupancy) && LocalMismatches++ == 0)
+            Example << "commit schedule_counts differ";
+        RequireNoCommitVerifyMismatch(LocalMismatches, StateCompareCount, Example.str());
+    }
     current_tick_ = context.event_tick;
     if(CountsMode == 2)
     {
@@ -1004,7 +1193,8 @@ void IndividualTimeStepScheduler::commitEvent(
     }
 }
 
-void IndividualTimeStepScheduler::applyBinSpreadCap(std::uint64_t const event_tick)
+void IndividualTimeStepScheduler::applyBinSpreadCap(std::uint64_t const event_tick, bool const RefreshMinimum,
+                                                    bool const SuppressTrace)
 {
     if(MaximumBinSpread() < 0)
         return;
@@ -1015,9 +1205,10 @@ void IndividualTimeStepScheduler::applyBinSpreadCap(std::uint64_t const event_ti
     // follows.  It is not tied to the finest bin: on the TDE continuation one
     // bin-26 cell (radiation retry limiter) held 8.9M cells at bin 28 under a
     // finest-bin + K cap (job 10222326, t ~ 30.35).  Cells may still take any
-    // finer bin their limits or the closure require.  Collective (the minimum
-    // is refreshed for the begin-aware ends).
-    refreshMinimumOccupiedBin();
+    // finer bin their limits or the closure require.  Collective when
+    // RefreshMinimum is true (the minimum is refreshed for the begin-aware ends).
+    if(RefreshMinimum)
+        refreshMinimumOccupiedBin();
     unsigned const cap = std::min<unsigned>(options_.maximum_bin,
         static_cast<unsigned>(options_.initial_bin) + static_cast<unsigned>(MaximumBinSpread()));
     // With tracked counts the loop below runs only when some state lies above the cap; for every other state it
@@ -1043,8 +1234,9 @@ void IndividualTimeStepScheduler::applyBinSpreadCap(std::uint64_t const event_ti
                 NoteScheduleChange(static_cast<std::uint8_t>(old_bin), old_end, state);
                 ++Capped;
             }
-            TraceSchedulerMutation("spread_cap", state.cell_id, event_tick, state.begin_tick, old_bin, capped,
-                old_end, state.end_tick);
+            if(!SuppressTrace)
+                TraceSchedulerMutation("spread_cap", state.cell_id, event_tick, state.begin_tick, old_bin, capped,
+                    old_end, state.end_tick);
         }
     if(CountsMode == 2)
     {
@@ -1169,6 +1361,7 @@ void IndividualTimeStepScheduler::rebuildIndex(const std::vector<ComputationalCe
     // the change-wake indices are rebuilt for the new order.
     if(CountsMode != 0)
         RebuildScheduleCounts();
+    invalidateCachedClosureMesh();
 }
 
 void IndividualTimeStepScheduler::restore(
@@ -1494,7 +1687,7 @@ IndividualTimeStepScheduler::finalizeChangeWakes(bool const collect_statistics)
     return result;
 }
 
-void IndividualTimeStepScheduler::refreshMinimumOccupiedBin(void)
+unsigned int IndividualTimeStepScheduler::LocalMinimumOccupiedBin(void) const
 {
     unsigned int smallest = options_.maximum_bin;
     if(CountsMode == 0)
@@ -1522,6 +1715,12 @@ void IndividualTimeStepScheduler::refreshMinimumOccupiedBin(void)
             ++CountsChecks;
         }
     }
+    return smallest;
+}
+
+void IndividualTimeStepScheduler::refreshMinimumOccupiedBin(void)
+{
+    unsigned int smallest = LocalMinimumOccupiedBin();
 #ifdef RICH_MPI
     MPI_Allreduce(MPI_IN_PLACE, &smallest, 1, MPI_UNSIGNED, MPI_MIN, MPI_COMM_WORLD);
 #endif
@@ -1935,6 +2134,13 @@ void IndividualTimeStepScheduler::enforceNeighborBinClosure(
         VerifyScheduleCounts("enforceNeighborBinClosure");
 }
 
+void IndividualTimeStepScheduler::invalidateCachedClosureMesh(void)
+{
+#ifdef RICH_MPI
+    ClosureMeshCache.Valid = false;
+#endif
+}
+
 int IndividualTimeStepScheduler::ScanNeighborBinClosure(const Tessellation3D& Tess, double& ExchangeSeconds) const
 {
     unsigned const MaximumBin = options_.maximum_bin;
@@ -1943,6 +2149,58 @@ int IndividualTimeStepScheduler::ScanNeighborBinClosure(const Tessellation3D& Te
     std::vector<std::size_t> Neighbors;
     int Violation = 0;
 #ifdef RICH_MPI
+    int const CommitFast = CommitFastMode();
+    int CachedViolation = -1;
+    if(CommitFast != 0)
+    {
+        int AnyCacheMiss = ClosureMeshMatches(Tess, current_tick_) ? 0 : 1;
+        double const CacheCheckStart = D2Now();
+        MPI_Allreduce(MPI_IN_PLACE, &AnyCacheMiss, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        ExchangeSeconds += D2Now() - CacheCheckStart;
+        if(AnyCacheMiss == 0)
+        {
+            std::vector<std::uint8_t> Canonical(states_.size());
+            for(std::size_t i = 0; i < states_.size(); ++i)
+                Canonical[i] = static_cast<std::uint8_t>(states_[i].time_bin + 1);
+            std::vector<std::uint8_t> MeshBins;
+            double const SyncStart = D2Now();
+            SyncPeerBytes(ClosureMeshCache, Canonical, MeshBins);
+            ExchangeSeconds += D2Now() - SyncStart;
+            CachedViolation = ClosureMeshCache.InvalidTarget ? 1 : 0;
+            for(std::size_t Target = 0; CachedViolation == 0 && Target < ClosureMeshCache.TargetCount; ++Target)
+            {
+                std::size_t const i = ClosureMeshCache.TargetCanonical[Target];
+                if(i >= states_.size())
+                {
+                    CachedViolation = 1;
+                    break;
+                }
+                unsigned const BinI = states_[i].time_bin;
+                unsigned const LimitFromI = std::min<unsigned>(MaximumBin, BinI + Difference);
+                for(std::size_t k = ClosureMeshCache.NeighborStart[Target];
+                    k < ClosureMeshCache.NeighborStart[Target + 1]; ++k)
+                {
+                    std::uint8_t const Encoded = MeshBins[ClosureMeshCache.NeighborList[k]];
+                    if(Encoded == 0)
+                    {
+                        CachedViolation = 1;
+                        break;
+                    }
+                    unsigned const BinNeighbor = static_cast<unsigned>(Encoded) - 1;
+                    if(BinI > std::min<unsigned>(MaximumBin, BinNeighbor + Difference) || BinNeighbor > LimitFromI)
+                    {
+                        CachedViolation = 1;
+                        break;
+                    }
+                }
+            }
+            double const ReduceStart = D2Now();
+            MPI_Allreduce(MPI_IN_PLACE, &CachedViolation, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            ExchangeSeconds += D2Now() - ReduceStart;
+            if(CommitFast == 1)
+                return CachedViolation;
+        }
+    }
     int RankCount = 1;
     MPI_Comm_size(MPI_COMM_WORLD, &RankCount);
     std::size_t const MeshSize = Tess.getMeshPoints().size();
@@ -2006,6 +2264,14 @@ int IndividualTimeStepScheduler::ScanNeighborBinClosure(const Tessellation3D& Te
     double const ReduceStart = D2Now();
     MPI_Allreduce(MPI_IN_PLACE, &Violation, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     ExchangeSeconds += D2Now() - ReduceStart;
+    if(CommitFast == 2 && CachedViolation >= 0)
+    {
+        unsigned long long const LocalMismatches = CachedViolation != Violation ? 1u : 0u;
+        std::string Example;
+        if(LocalMismatches != 0)
+            Example = "scan_cached=" + std::to_string(CachedViolation) + " scan_ref=" + std::to_string(Violation);
+        RequireNoCommitVerifyMismatch(LocalMismatches, 1, Example);
+    }
 #else
     // The serial closure's rule: both endpoints mapped, each limited by the other.
     for(std::size_t LocalI = 0; Violation == 0 && LocalI < Tess.GetPointNo(); ++LocalI)
@@ -2306,9 +2572,23 @@ void IndividualTimeStepScheduler::limitNeighborBins(
     bool full_closure,
     ClosureSplit* Split)
 {
-    // Collective on its first call, which every rank makes here.
+    // Collective on first use, which every rank makes here.
+    int const CommitMode = CommitFastMode();
     int const FastMode = ClosureFastMode();
 #ifdef RICH_MPI
+    if(CommitMode == 1)
+    {
+        if(full_closure)
+            LimitNeighborBinsCommitFast(tess, cells, event_tick, propagation_bins, Split, false);
+        else
+            LimitNeighborBinsSinglePassFast(tess, cells, event_tick, propagation_bins, Split, false);
+        return;
+    }
+    if(CommitMode == 2 && full_closure)
+    {
+        VerifyCommitFastFullClosure(tess, cells, event_tick, propagation_bins, Split);
+        return;
+    }
     if(full_closure && FastMode == 1)
     {
         LimitNeighborBinsFast(tess, cells, event_tick, propagation_bins, Split);
@@ -2320,6 +2600,7 @@ void IndividualTimeStepScheduler::limitNeighborBins(
         return;
     }
 #else
+    (void)CommitMode;
     (void)FastMode;
 #endif
     LimitNeighborBinsReference(tess, cells, event_tick, propagation_bins, full_closure, Split);
@@ -3248,4 +3529,1157 @@ void IndividualTimeStepScheduler::VerifyFastNeighborClosure(const Tessellation3D
              << " " << Names[k] << "_s_rank=" << Maxima[k].Rank;
     std::cout << Line.str() << std::endl;
 }
+
+bool IndividualTimeStepScheduler::ClosureMeshMatches(const Tessellation3D& Tess, std::uint64_t const EventTick) const
+{
+    std::vector<Vector3D> const& Points = Tess.getMeshPoints();
+    Vector3D const* const PointsData = Points.empty() ? nullptr : Points.data();
+    return ClosureMeshCache.Valid &&
+           ClosureMeshCache.TessPtr == &Tess &&
+           ClosureMeshCache.EventTick == EventTick &&
+           ClosureMeshCache.StateCount == states_.size() &&
+           ClosureMeshCache.TargetCount == Tess.GetPointNo() &&
+           ClosureMeshCache.MeshSize == Points.size() &&
+           ClosureMeshCache.TotalFaces == Tess.GetTotalFacesNumber() &&
+           ClosureMeshCache.LocalToGlobalSize == Tess.GetIndicesInAllPoints().size() &&
+           ClosureMeshCache.DuplicatedProcsSize == Tess.GetDuplicatedProcs().size() &&
+           ClosureMeshCache.MeshPointsData == PointsData;
+}
+
+void IndividualTimeStepScheduler::SyncPeerBytes(CachedClosureMesh const& Mesh,
+                                                const std::vector<std::uint8_t>& CanonicalBytes,
+                                                std::vector<std::uint8_t>& MeshBytes)
+{
+    MeshBytes.assign(Mesh.MeshSize, 0);
+    for(auto const& Entry : Mesh.LocalMappings)
+        MeshBytes[Entry.first] = CanonicalBytes[Entry.second];
+    if(Mesh.PeerExchangeSafe)
+    {
+        std::size_t const PeerCount = Mesh.DuplicatedProcs.size();
+        std::vector<std::vector<std::uint8_t> > SendBuf(PeerCount);
+        std::vector<std::vector<std::uint8_t> > RecvBuf(PeerCount);
+        std::vector<MPI_Request> Reqs;
+        Reqs.reserve(2 * PeerCount);
+        for(std::size_t p = 0; p < PeerCount; ++p)
+        {
+            if(Mesh.GhostIndices[p].empty())
+                continue;
+            RecvBuf[p].resize(Mesh.GhostIndices[p].size());
+            Reqs.emplace_back();
+            MPI_Irecv(RecvBuf[p].data(), static_cast<int>(RecvBuf[p].size()), MPI_UINT8_T,
+                      Mesh.DuplicatedProcs[p], ClosureBinSyncTag, MPI_COMM_WORLD, &Reqs.back());
+        }
+        for(std::size_t p = 0; p < PeerCount; ++p)
+        {
+            if(Mesh.DuplicatedCanonical[p].empty())
+                continue;
+            SendBuf[p].resize(Mesh.DuplicatedCanonical[p].size());
+            for(std::size_t j = 0; j < SendBuf[p].size(); ++j)
+                SendBuf[p][j] = CanonicalBytes[Mesh.DuplicatedCanonical[p][j]];
+            Reqs.emplace_back();
+            MPI_Isend(SendBuf[p].data(), static_cast<int>(SendBuf[p].size()), MPI_UINT8_T,
+                      Mesh.DuplicatedProcs[p], ClosureBinSyncTag, MPI_COMM_WORLD, &Reqs.back());
+        }
+        if(!Reqs.empty())
+            MPI_Waitall(static_cast<int>(Reqs.size()), Reqs.data(), MPI_STATUSES_IGNORE);
+        for(std::size_t p = 0; p < PeerCount; ++p)
+            for(std::size_t j = 0; j < RecvBuf[p].size(); ++j)
+                MeshBytes[Mesh.GhostIndices[p][j]] = RecvBuf[p][j];
+    }
+    else
+    {
+        std::vector<std::vector<std::uint8_t> > const Incoming =
+            MPI_exchange_data_indexed(Mesh.DuplicatedProcs, CanonicalBytes, Mesh.DuplicatedCanonical);
+        for(std::size_t p = 0; p < Incoming.size(); ++p)
+            for(std::size_t j = 0; j < Incoming[p].size(); ++j)
+                MeshBytes[Mesh.GhostIndices.at(p).at(j)] = Incoming[p][j];
+    }
+}
+
+void IndividualTimeStepScheduler::SyncPeerBytePairs(CachedClosureMesh const& Mesh,
+                                                    const std::vector<std::uint8_t>& CanonicalBins,
+                                                    const std::vector<std::uint8_t>& CanonicalSources,
+                                                    std::vector<std::uint8_t>& MeshBins,
+                                                    std::vector<std::uint8_t>& MeshSources)
+{
+    std::uint8_t const NoSource = std::numeric_limits<std::uint8_t>::max();
+    MeshBins.assign(Mesh.MeshSize, 0);
+    MeshSources.assign(Mesh.MeshSize, NoSource);
+    for(auto const& Entry : Mesh.LocalMappings)
+    {
+        MeshBins[Entry.first] = CanonicalBins[Entry.second];
+        MeshSources[Entry.first] = CanonicalSources[Entry.second];
+    }
+    if(Mesh.PeerExchangeSafe)
+    {
+        std::size_t const PeerCount = Mesh.DuplicatedProcs.size();
+        std::vector<std::vector<std::uint8_t> > SendBuf(PeerCount);
+        std::vector<std::vector<std::uint8_t> > RecvBuf(PeerCount);
+        std::vector<MPI_Request> Reqs;
+        Reqs.reserve(2 * PeerCount);
+        for(std::size_t p = 0; p < PeerCount; ++p)
+        {
+            if(Mesh.GhostIndices[p].empty())
+                continue;
+            RecvBuf[p].resize(2 * Mesh.GhostIndices[p].size());
+            Reqs.emplace_back();
+            MPI_Irecv(RecvBuf[p].data(), static_cast<int>(RecvBuf[p].size()), MPI_UINT8_T,
+                      Mesh.DuplicatedProcs[p], ClosurePairSyncTag, MPI_COMM_WORLD, &Reqs.back());
+        }
+        for(std::size_t p = 0; p < PeerCount; ++p)
+        {
+            if(Mesh.DuplicatedCanonical[p].empty())
+                continue;
+            std::size_t const Count = Mesh.DuplicatedCanonical[p].size();
+            SendBuf[p].resize(2 * Count);
+            for(std::size_t j = 0; j < Count; ++j)
+            {
+                std::size_t const CanonicalIdx = Mesh.DuplicatedCanonical[p][j];
+                SendBuf[p][2 * j] = CanonicalBins[CanonicalIdx];
+                SendBuf[p][2 * j + 1] = CanonicalSources[CanonicalIdx];
+            }
+            Reqs.emplace_back();
+            MPI_Isend(SendBuf[p].data(), static_cast<int>(SendBuf[p].size()), MPI_UINT8_T,
+                      Mesh.DuplicatedProcs[p], ClosurePairSyncTag, MPI_COMM_WORLD, &Reqs.back());
+        }
+        if(!Reqs.empty())
+            MPI_Waitall(static_cast<int>(Reqs.size()), Reqs.data(), MPI_STATUSES_IGNORE);
+        for(std::size_t p = 0; p < PeerCount; ++p)
+        {
+            std::size_t const Count = Mesh.GhostIndices[p].size();
+            for(std::size_t j = 0; j < Count; ++j)
+            {
+                std::size_t const Ghost = Mesh.GhostIndices[p][j];
+                MeshBins[Ghost] = RecvBuf[p][2 * j];
+                MeshSources[Ghost] = RecvBuf[p][2 * j + 1];
+            }
+        }
+    }
+    else
+    {
+        struct BinPair
+        {
+            std::uint8_t Bin;
+            std::uint8_t Source;
+        };
+        std::vector<BinPair> CanonicalPairs(CanonicalBins.size());
+        for(std::size_t i = 0; i < CanonicalBins.size(); ++i)
+        {
+            CanonicalPairs[i].Bin = CanonicalBins[i];
+            CanonicalPairs[i].Source = CanonicalSources[i];
+        }
+        std::vector<std::vector<BinPair> > const Incoming =
+            MPI_exchange_data_indexed(Mesh.DuplicatedProcs, CanonicalPairs, Mesh.DuplicatedCanonical);
+        for(std::size_t p = 0; p < Incoming.size(); ++p)
+            for(std::size_t j = 0; j < Incoming[p].size(); ++j)
+            {
+                std::size_t const Ghost = Mesh.GhostIndices.at(p).at(j);
+                MeshBins[Ghost] = Incoming[p][j].Bin;
+                MeshSources[Ghost] = Incoming[p][j].Source;
+            }
+    }
+}
+
+bool IndividualTimeStepScheduler::EnsureCachedClosureMesh(const Tessellation3D& Tess, std::uint64_t const EventTick,
+                                                          const std::vector<std::uint8_t>& CanonicalBins,
+                                                          const std::vector<std::uint8_t>* SourceBins,
+                                                          std::vector<std::uint8_t>& MeshBins,
+                                                          std::vector<std::uint8_t>* MeshSourceBins,
+                                                          ClosureSplit* Split, bool const AssumeCacheCold)
+{
+    auto const ExchangeStart = [Split]() { return Split != nullptr ? D2Now() : 0.0; };
+    auto const ExchangeStop = [Split](double const Start)
+    {
+        if(Split != nullptr)
+            Split->ExchangeSeconds += D2Now() - Start;
+    };
+
+    bool CacheHit = false;
+    if(!AssumeCacheCold)
+    {
+        int Flags[2] = {states_.empty() ? 0 : 1, ClosureMeshMatches(Tess, EventTick) ? 0 : 1};
+        double const CheckStart = ExchangeStart();
+        MPI_Allreduce(MPI_IN_PLACE, Flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        ExchangeStop(CheckStart);
+        if(Flags[0] == 0)
+            return false;
+        CacheHit = Flags[1] == 0;
+    }
+
+    if(CacheHit)
+    {
+        double const SyncStart = ExchangeStart();
+        if(SourceBins == nullptr)
+            SyncPeerBytes(ClosureMeshCache, CanonicalBins, MeshBins);
+        else
+            SyncPeerBytePairs(ClosureMeshCache, CanonicalBins, *SourceBins, MeshBins, *MeshSourceBins);
+        ExchangeStop(SyncStart);
+        return true;
+    }
+
+    // Build and verify mesh neighbor/ownership/ghost tables once for this event mesh.
+    CachedClosureMesh& Mesh = ClosureMeshCache;
+    Mesh.Valid = false;
+    std::size_t const NoIndex = std::numeric_limits<std::size_t>::max();
+    MPI_Comm_rank(MPI_COMM_WORLD, &Mesh.Rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &Mesh.RankCount);
+    Tessellation3D::AllPointsMap const& LocalToGlobal = Tess.GetIndicesInAllPoints();
+    std::vector<Vector3D> const& Points = Tess.getMeshPoints();
+    std::size_t const MeshSize = Points.size();
+    std::size_t const TargetCount = Tess.GetPointNo();
+    std::size_t const StateCount = states_.size();
+
+    Mesh.TessPtr = &Tess;
+    Mesh.MeshPointsData = Points.empty() ? nullptr : Points.data();
+    Mesh.EventTick = EventTick;
+    Mesh.StateCount = StateCount;
+    Mesh.TargetCount = TargetCount;
+    Mesh.MeshSize = MeshSize;
+    Mesh.TotalFaces = Tess.GetTotalFacesNumber();
+    Mesh.LocalToGlobalSize = LocalToGlobal.size();
+
+    Mesh.NeighborStart.assign(TargetCount + 1, 0);
+    Mesh.NeighborList.clear();
+    Mesh.NeighborList.reserve(16 * TargetCount);
+    Mesh.Required.assign(MeshSize, 0);
+    {
+        std::vector<std::size_t> Neighbors;
+        for(std::size_t LocalI = 0; LocalI < TargetCount; ++LocalI)
+        {
+            if(LocalI < MeshSize)
+                Mesh.Required[LocalI] = 1;
+            Neighbors.clear();
+            Tess.GetNeighbors(LocalI, Neighbors);
+            for(std::size_t const Neighbor : Neighbors)
+                if(Neighbor < MeshSize && !Tess.IsPointOutsideBox(Neighbor))
+                {
+                    Mesh.Required[Neighbor] = 1;
+                    Mesh.NeighborList.push_back(Neighbor);
+                }
+            Mesh.NeighborStart[LocalI + 1] = Mesh.NeighborList.size();
+        }
+    }
+
+    Mesh.PointOwner.assign(MeshSize, -1);
+    Mesh.MeshCanonical.assign(MeshSize, NoIndex);
+    Mesh.LocalMappings.clear();
+    Mesh.LocalMappings.reserve(LocalToGlobal.size());
+    unsigned LocalMappingIssues = LocalToGlobal.size() < TargetCount ? 1u : 0u;
+    for(auto const& Mapping : LocalToGlobal)
+    {
+        if(Mapping.first < MeshSize)
+            Mesh.MeshCanonical[Mapping.first] = Mapping.second;
+        if(Mapping.first >= MeshSize || Mapping.second >= StateCount)
+        {
+            LocalMappingIssues |= 2u;
+            continue;
+        }
+        Mesh.PointOwner[Mapping.first] = Mesh.Rank;
+        Mesh.LocalMappings.emplace_back(Mapping.first, Mapping.second);
+    }
+
+    Mesh.DuplicatedProcs = Tess.GetDuplicatedProcs();
+    Mesh.DuplicatedProcsSize = Mesh.DuplicatedProcs.size();
+    Mesh.GhostIndices = Tess.GetGhostIndeces();
+    if(Mesh.DuplicatedProcs.size() != Mesh.GhostIndices.size())
+        LocalMappingIssues |= 4u;
+
+    Mesh.PeerIndexByRank.assign(static_cast<std::size_t>(Mesh.RankCount), -1);
+    unsigned LocalPeerUnsafe = Mesh.DuplicatedProcs.size() == Mesh.GhostIndices.size() ? 0u : 1u;
+    for(std::size_t Peer = 0; Peer < Mesh.DuplicatedProcs.size() && Peer < Mesh.GhostIndices.size(); ++Peer)
+    {
+        int const PeerRank = Mesh.DuplicatedProcs[Peer];
+        if(PeerRank < 0 || PeerRank >= Mesh.RankCount)
+        {
+            LocalMappingIssues |= 8u;
+            LocalPeerUnsafe = 1u;
+        }
+        else if(PeerRank == Mesh.Rank || Mesh.PeerIndexByRank[static_cast<std::size_t>(PeerRank)] >= 0)
+        {
+            LocalPeerUnsafe = 1u;
+        }
+        else
+        {
+            Mesh.PeerIndexByRank[static_cast<std::size_t>(PeerRank)] = static_cast<int>(Peer);
+        }
+        for(std::size_t const Ghost : Mesh.GhostIndices[Peer])
+        {
+            if(Ghost >= Mesh.PointOwner.size())
+            {
+                LocalMappingIssues |= 16u;
+                LocalPeerUnsafe = 1u;
+                continue;
+            }
+            Mesh.PointOwner[Ghost] = PeerRank;
+        }
+    }
+    for(std::size_t Point = 0; Point < MeshSize; ++Point)
+        if(Mesh.Required[Point] != 0 && Mesh.PointOwner[Point] < 0)
+            LocalMappingIssues |= 32u;
+
+    Mesh.TargetCanonical.assign(TargetCount, NoIndex);
+    Mesh.InvalidTarget = false;
+    for(std::size_t LocalI = 0; LocalI < TargetCount; ++LocalI)
+    {
+        auto const Mapped = LocalToGlobal.find(LocalI);
+        if(Mapped == LocalToGlobal.end() || Mapped->second >= StateCount)
+            Mesh.InvalidTarget = true;
+        else
+            Mesh.TargetCanonical[LocalI] = Mapped->second;
+    }
+
+    Mesh.ReverseStart.assign(MeshSize + 1, 0);
+    for(std::size_t Target = 0; Target < TargetCount; ++Target)
+        if(Mesh.TargetCanonical[Target] != NoIndex)
+            for(std::size_t k = Mesh.NeighborStart[Target]; k < Mesh.NeighborStart[Target + 1]; ++k)
+                ++Mesh.ReverseStart[Mesh.NeighborList[k] + 1];
+    for(std::size_t Point = 0; Point < MeshSize; ++Point)
+        Mesh.ReverseStart[Point + 1] += Mesh.ReverseStart[Point];
+    Mesh.ReverseList.resize(Mesh.ReverseStart[MeshSize]);
+    {
+        std::vector<std::size_t> Cursor(Mesh.ReverseStart.begin(), Mesh.ReverseStart.end() - 1);
+        for(std::size_t Target = 0; Target < TargetCount; ++Target)
+            if(Mesh.TargetCanonical[Target] != NoIndex)
+                for(std::size_t k = Mesh.NeighborStart[Target]; k < Mesh.NeighborStart[Target + 1]; ++k)
+                    Mesh.ReverseList[Cursor[Mesh.NeighborList[k]]++] = Target;
+    }
+
+    if(SourceBins == nullptr)
+    {
+        std::vector<FastClosureEntry> Canonical(StateCount);
+        for(std::size_t i = 0; i < StateCount; ++i)
+        {
+            Canonical[i].CellId = states_[i].cell_id;
+            Canonical[i].Bin = CanonicalBins[i];
+        }
+        double const SyncStart = ExchangeStart();
+        std::vector<FastClosureEntry> const Synced = SyncCanonicalDataToMesh(Tess, LocalToGlobal, Canonical);
+        ExchangeStop(SyncStart);
+        MeshBins.resize(Synced.size());
+        Mesh.MeshIds.resize(Synced.size());
+        for(std::size_t Point = 0; Point < Synced.size(); ++Point)
+        {
+            MeshBins[Point] = Synced[Point].Bin;
+            Mesh.MeshIds[Point] = Synced[Point].CellId;
+        }
+    }
+    else
+    {
+        std::vector<FastSinglePassEntry> Canonical(StateCount);
+        for(std::size_t i = 0; i < StateCount; ++i)
+        {
+            Canonical[i].CellId = states_[i].cell_id;
+            Canonical[i].Bin = CanonicalBins[i];
+            Canonical[i].SourceBin = (*SourceBins)[i];
+        }
+        double const SyncStart = ExchangeStart();
+        std::vector<FastSinglePassEntry> const Synced = SyncCanonicalDataToMesh(Tess, LocalToGlobal, Canonical);
+        ExchangeStop(SyncStart);
+        MeshBins.resize(Synced.size());
+        MeshSourceBins->resize(Synced.size());
+        Mesh.MeshIds.resize(Synced.size());
+        for(std::size_t Point = 0; Point < Synced.size(); ++Point)
+        {
+            MeshBins[Point] = Synced[Point].Bin;
+            (*MeshSourceBins)[Point] = Synced[Point].SourceBin;
+            Mesh.MeshIds[Point] = Synced[Point].CellId;
+        }
+    }
+
+    for(std::size_t Point = 0; Point < MeshSize; ++Point)
+        if(Mesh.Required[Point] != 0 && (Point >= MeshBins.size() || MeshBins[Point] == 0))
+            LocalMappingIssues |= 64u;
+
+    std::vector<std::vector<std::size_t> > const& DuplicatedAllPoints = Tess.GetDuplicatedAllPointIndices();
+    if(DuplicatedAllPoints.size() != Mesh.DuplicatedProcs.size())
+        LocalPeerUnsafe = 1u;
+    unsigned MappingFlags[2] = {LocalMappingIssues, LocalPeerUnsafe};
+    double const MappingStart = ExchangeStart();
+    MPI_Allreduce(MPI_IN_PLACE, MappingFlags, 2, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
+    ExchangeStop(MappingStart);
+    if(MappingFlags[0] != 0)
+        throw std::logic_error(
+            "Individual timestep MPI neighbor ownership mapping is inconsistent (issue mask " +
+            std::to_string(MappingFlags[0]) + ")");
+
+    Mesh.DuplicatedCanonical.resize(DuplicatedAllPoints.size());
+    for(std::size_t Peer = 0; Peer < DuplicatedAllPoints.size(); ++Peer)
+    {
+        Mesh.DuplicatedCanonical[Peer].clear();
+        Mesh.DuplicatedCanonical[Peer].reserve(DuplicatedAllPoints[Peer].size());
+        for(std::size_t const AllPoint : DuplicatedAllPoints[Peer])
+            Mesh.DuplicatedCanonical[Peer].push_back(Tess.GetInputIndexForAllPoint(AllPoint));
+    }
+    Mesh.PeerExchangeSafe = MappingFlags[1] == 0;
+    Mesh.Valid = true;
+    return true;
+}
+
+void IndividualTimeStepScheduler::LimitNeighborBinsSinglePassFast(const Tessellation3D& Tess,
+                                                                  const std::vector<ComputationalCell3D>& Cells,
+                                                                  std::uint64_t const EventTick,
+                                                                  const std::vector<std::uint8_t>& PropagationBins,
+                                                                  ClosureSplit* Split, bool const AssumeCacheCold,
+                                                                  std::uint8_t* OutMinAppliedBin)
+{
+    struct SplitClock
+    {
+        ClosureSplit* Target;
+        double Start;
+        ~SplitClock()
+        {
+            if(Target != nullptr)
+                Target->TotalSeconds += D2Now() - Start;
+        }
+    } const Clock{Split, Split != nullptr ? D2Now() : 0.0};
+    auto const ExchangeStart = [Split]() { return Split != nullptr ? D2Now() : 0.0; };
+    auto const ExchangeStop = [Split](double const Start)
+    {
+        if(Split != nullptr)
+            Split->ExchangeSeconds += D2Now() - Start;
+    };
+
+    std::uint8_t const NoSource = std::numeric_limits<std::uint8_t>::max();
+    std::size_t const NoIndex = std::numeric_limits<std::size_t>::max();
+    if(Cells.size() != states_.size() || PropagationBins.size() != states_.size())
+        throw std::logic_error("Individual timestep neighbor limiter state size mismatch");
+    for(std::uint8_t const SourceBin : PropagationBins)
+        if(SourceBin != NoSource && SourceBin > options_.maximum_bin)
+            throw std::logic_error("Individual timestep neighbor propagation bin is invalid");
+
+    std::size_t const StateCount = states_.size();
+    std::vector<std::uint8_t> CanonicalBins(StateCount);
+    for(std::size_t i = 0; i < StateCount; ++i)
+        CanonicalBins[i] = static_cast<std::uint8_t>(states_[i].time_bin + 1);
+
+    std::vector<std::uint8_t> MeshBins;
+    std::vector<std::uint8_t> MeshSourceBins;
+    if(!EnsureCachedClosureMesh(Tess, EventTick, CanonicalBins, &PropagationBins, MeshBins, &MeshSourceBins,
+                                Split, AssumeCacheCold))
+        return;
+
+    CachedClosureMesh const& Mesh = ClosureMeshCache;
+    unsigned const MaximumBin = options_.maximum_bin;
+    unsigned const Difference = options_.maximum_neighbor_bin_difference;
+
+    // Only targets that are themselves propagation sources or adjacent to a mesh point carrying a propagation source
+    // can emit any request on this single pass.
+    std::vector<unsigned char> ActiveMark(Mesh.TargetCount, 0);
+    std::vector<std::size_t> ActiveTargets;
+    auto const MarkTarget = [&](std::size_t const Target)
+    {
+        if(ActiveMark[Target] == 0)
+        {
+            ActiveMark[Target] = 1;
+            ActiveTargets.push_back(Target);
+        }
+    };
+    for(std::size_t Point = 0; Point < Mesh.MeshSize; ++Point)
+    {
+        if(MeshBins[Point] == 0 || MeshSourceBins[Point] == NoSource)
+            continue;
+        if(Point < Mesh.TargetCount && Mesh.TargetCanonical[Point] != NoIndex)
+            MarkTarget(Point);
+        for(std::size_t k = Mesh.ReverseStart[Point]; k < Mesh.ReverseStart[Point + 1]; ++k)
+            MarkTarget(Mesh.ReverseList[k]);
+    }
+    std::sort(ActiveTargets.begin(), ActiveTargets.end());
+
+    std::vector<std::uint8_t> RequestedBins(StateCount, NoSource);
+    std::vector<std::size_t> Requested;
+    auto const Request = [&](std::size_t const Index, std::uint8_t const Bin)
+    {
+        if(RequestedBins[Index] == NoSource)
+            Requested.push_back(Index);
+        RequestedBins[Index] = std::min(RequestedBins[Index], Bin);
+    };
+
+    bool LocalRequestError = Mesh.InvalidTarget;
+    std::size_t const PeerCount = Mesh.DuplicatedProcs.size();
+    std::vector<std::vector<NeighborBinRequestPod> > PeerOutgoing;
+    std::vector<std::vector<NeighborBinRequest> > FallbackOutgoing;
+    if(Mesh.PeerExchangeSafe)
+        PeerOutgoing.resize(PeerCount);
+    else
+        FallbackOutgoing.resize(static_cast<std::size_t>(Mesh.RankCount));
+
+    bool LocalHasOutgoing = false;
+    for(std::size_t const Target : ActiveTargets)
+    {
+        std::size_t const i = Mesh.TargetCanonical[Target];
+        std::uint8_t const SourceI = PropagationBins[i];
+        unsigned const BinI = states_[i].time_bin;
+        std::uint8_t const LimitFromI = SourceI != NoSource ?
+            static_cast<std::uint8_t>(std::min<unsigned>(MaximumBin, static_cast<unsigned>(SourceI) + Difference)) :
+            NoSource;
+        for(std::size_t k = Mesh.NeighborStart[Target]; k < Mesh.NeighborStart[Target + 1]; ++k)
+        {
+            std::size_t const Neighbor = Mesh.NeighborList[k];
+            std::uint8_t const Encoded = MeshBins[Neighbor];
+            if(Encoded == 0)
+            {
+                LocalRequestError = true;
+                continue;
+            }
+            unsigned const BinNeighbor = static_cast<unsigned>(Encoded) - 1;
+            std::uint8_t const NeighborSource = MeshSourceBins[Neighbor];
+            if(NeighborSource != NoSource)
+            {
+                std::uint8_t const LimitFromNeighbor = static_cast<std::uint8_t>(
+                    std::min<unsigned>(MaximumBin, static_cast<unsigned>(NeighborSource) + Difference));
+                if(BinI > LimitFromNeighbor)
+                    Request(i, LimitFromNeighbor);
+            }
+            if(SourceI == NoSource || BinNeighbor <= LimitFromI)
+                continue;
+            std::size_t const Mapped = Mesh.MeshCanonical[Neighbor];
+            if(Mapped != NoIndex)
+            {
+                if(Mapped >= StateCount)
+                {
+                    LocalRequestError = true;
+                    continue;
+                }
+                Request(Mapped, LimitFromI);
+                continue;
+            }
+            int const Owner = Mesh.PointOwner[Neighbor];
+            if(Owner < 0 || Owner >= Mesh.RankCount)
+            {
+                LocalRequestError = true;
+                continue;
+            }
+            if(Mesh.PeerExchangeSafe)
+            {
+                int const PeerIdx = Mesh.PeerIndexByRank[static_cast<std::size_t>(Owner)];
+                if(PeerIdx < 0)
+                {
+                    LocalRequestError = true;
+                    continue;
+                }
+                NeighborBinRequestPod& Sent = PeerOutgoing[static_cast<std::size_t>(PeerIdx)].emplace_back();
+                Sent.CellId = Mesh.MeshIds[Neighbor];
+                Sent.MaximumBin = LimitFromI;
+                LocalHasOutgoing = true;
+            }
+            else
+            {
+                NeighborBinRequest& Sent = FallbackOutgoing[static_cast<std::size_t>(Owner)].emplace_back();
+                Sent.cell_id = Mesh.MeshIds[Neighbor];
+                Sent.maximum_bin = LimitFromI;
+                LocalHasOutgoing = true;
+            }
+        }
+    }
+
+    if(Split != nullptr)
+    {
+        ++Split->Iterations;
+        Split->Outgoing.push_back(LocalHasOutgoing ? 1.0 : 0.0);
+        if(Split->RecordRequests)
+        {
+            if(Mesh.PeerExchangeSafe)
+                RecordPeerClosureRequests(Split->Requests, Mesh.RankCount, Mesh.DuplicatedProcs, PeerOutgoing);
+            else
+                RecordClosureRequests(Split->Requests, FallbackOutgoing);
+        }
+    }
+
+    int GlobalHasOutgoing = LocalHasOutgoing ? 1 : 0;
+    double const ExStart = ExchangeStart();
+    MPI_Allreduce(MPI_IN_PLACE, &GlobalHasOutgoing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(GlobalHasOutgoing != 0)
+    {
+        if(Mesh.PeerExchangeSafe)
+        {
+            if(PeerCount > 0)
+            {
+                std::vector<int> SendCounts(PeerCount, 0);
+                std::vector<int> RecvCounts(PeerCount, 0);
+                std::vector<MPI_Request> Reqs(2 * PeerCount);
+                std::size_t const MaxPodCount =
+                    static_cast<std::size_t>(std::numeric_limits<int>::max()) / sizeof(NeighborBinRequestPod);
+                for(std::size_t p = 0; p < PeerCount; ++p)
+                {
+                    if(PeerOutgoing[p].size() > MaxPodCount)
+                        throw std::overflow_error("Neighbor bin request message exceeds MPI int byte limit");
+                    SendCounts[p] = static_cast<int>(PeerOutgoing[p].size());
+                    MPI_Irecv(&RecvCounts[p], 1, MPI_INT, Mesh.DuplicatedProcs[p], ClosureRequestCountTag,
+                              MPI_COMM_WORLD, &Reqs[p]);
+                    MPI_Isend(&SendCounts[p], 1, MPI_INT, Mesh.DuplicatedProcs[p], ClosureRequestCountTag,
+                              MPI_COMM_WORLD, &Reqs[PeerCount + p]);
+                }
+                MPI_Waitall(static_cast<int>(2 * PeerCount), Reqs.data(), MPI_STATUSES_IGNORE);
+                std::size_t TotalRecv = 0;
+                std::vector<std::size_t> RecvOffsets(PeerCount, 0);
+                for(std::size_t p = 0; p < PeerCount; ++p)
+                {
+                    RecvOffsets[p] = TotalRecv;
+                    TotalRecv += static_cast<std::size_t>(RecvCounts[p]);
+                }
+                std::vector<NeighborBinRequestPod> Incoming(TotalRecv);
+                Reqs.clear();
+                for(std::size_t p = 0; p < PeerCount; ++p)
+                {
+                    if(RecvCounts[p] <= 0)
+                        continue;
+                    Reqs.emplace_back();
+                    MPI_Irecv(&Incoming[RecvOffsets[p]],
+                              RecvCounts[p] * static_cast<int>(sizeof(NeighborBinRequestPod)), MPI_BYTE,
+                              Mesh.DuplicatedProcs[p], ClosureRequestDataTag, MPI_COMM_WORLD, &Reqs.back());
+                }
+                for(std::size_t p = 0; p < PeerCount; ++p)
+                {
+                    if(SendCounts[p] <= 0)
+                        continue;
+                    Reqs.emplace_back();
+                    MPI_Isend(PeerOutgoing[p].data(),
+                              SendCounts[p] * static_cast<int>(sizeof(NeighborBinRequestPod)), MPI_BYTE,
+                              Mesh.DuplicatedProcs[p], ClosureRequestDataTag, MPI_COMM_WORLD, &Reqs.back());
+                }
+                if(!Reqs.empty())
+                    MPI_Waitall(static_cast<int>(Reqs.size()), Reqs.data(), MPI_STATUSES_IGNORE);
+                ExchangeStop(ExStart);
+                for(NeighborBinRequestPod const& Received : Incoming)
+                {
+                    auto const Found = id_to_index_.find(Received.CellId);
+                    if(Found == id_to_index_.end())
+                    {
+                        LocalRequestError = true;
+                        continue;
+                    }
+                    Request(Found->second, Received.MaximumBin);
+                }
+            }
+            else
+                ExchangeStop(ExStart);
+        }
+        else
+        {
+            std::vector<std::vector<NeighborBinRequest> > const Incoming =
+                MPI_Exchange_all_to_all(FallbackOutgoing, MPI_COMM_WORLD);
+            ExchangeStop(ExStart);
+            for(auto const& RankRequests : Incoming)
+                for(NeighborBinRequest const& Received : RankRequests)
+                {
+                    auto const Found = id_to_index_.find(Received.cell_id);
+                    if(Found == id_to_index_.end())
+                    {
+                        LocalRequestError = true;
+                        continue;
+                    }
+                    Request(Found->second, Received.maximum_bin);
+                }
+        }
+    }
+    else
+        ExchangeStop(ExStart);
+
+    std::sort(Requested.begin(), Requested.end());
+    int LocalMinAppliedBin = 255;
+    for(std::size_t const Index : Requested)
+    {
+        std::uint8_t const RequestedBin = RequestedBins[Index];
+        CellTimeState& State = states_[Index];
+        if(RequestedBin == NoSource || State.time_bin <= RequestedBin)
+            continue;
+        noteLowering(1, State.begin_tick, EventTick, RequestedBin);
+        unsigned const OldBin = State.time_bin;
+        std::uint64_t const OldEnd = State.end_tick;
+        State.time_bin = RequestedBin;
+        State.end_tick = std::min(State.end_tick, binnedEndTick(State.begin_tick, EventTick, RequestedBin));
+        if(Split == nullptr || !Split->SuppressTrace)
+            TraceSchedulerMutation("closure", State.cell_id, EventTick, State.begin_tick, OldBin, RequestedBin,
+                                   OldEnd, State.end_tick);
+        if(CountsMode != 0)
+            NoteScheduleChange(static_cast<std::uint8_t>(OldBin), OldEnd, State);
+        if(Split != nullptr && Split->ExampleCellId == NoIndex)
+            Split->ExampleCellId = State.cell_id;
+        State.pending_neighbor_bin = std::min(State.pending_neighbor_bin, RequestedBin);
+        LocalMinAppliedBin = std::min(LocalMinAppliedBin, static_cast<int>(RequestedBin));
+    }
+
+    int Flags[2] = {LocalRequestError ? 1 : 0, 255 - LocalMinAppliedBin};
+    double const FlagsStart = ExchangeStart();
+    MPI_Allreduce(MPI_IN_PLACE, Flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    ExchangeStop(FlagsStart);
+    if(Flags[0] != 0)
+        throw std::logic_error("Individual timestep MPI neighbor-bin request mapping failed");
+    if(OutMinAppliedBin != nullptr)
+        *OutMinAppliedBin = static_cast<std::uint8_t>(std::min<int>(*OutMinAppliedBin, 255 - Flags[1]));
+}
+
+void IndividualTimeStepScheduler::LimitNeighborBinsCommitFast(const Tessellation3D& Tess,
+                                                              const std::vector<ComputationalCell3D>& Cells,
+                                                              std::uint64_t const EventTick,
+                                                              const std::vector<std::uint8_t>& PropagationBins,
+                                                              ClosureSplit* Split, bool const AssumeCacheCold,
+                                                              std::uint8_t* OutMinAppliedBin)
+{
+    struct SplitClock
+    {
+        ClosureSplit* Target;
+        double Start;
+        ~SplitClock()
+        {
+            if(Target != nullptr)
+                Target->TotalSeconds += D2Now() - Start;
+        }
+    } const Clock{Split, Split != nullptr ? D2Now() : 0.0};
+    auto const ExchangeStart = [Split]() { return Split != nullptr ? D2Now() : 0.0; };
+    auto const ExchangeStop = [Split](double const Start)
+    {
+        if(Split != nullptr)
+            Split->ExchangeSeconds += D2Now() - Start;
+    };
+
+    std::uint8_t const NoSource = std::numeric_limits<std::uint8_t>::max();
+    std::size_t const NoIndex = std::numeric_limits<std::size_t>::max();
+    if(Cells.size() != states_.size() || PropagationBins.size() != states_.size())
+        throw std::logic_error("Individual timestep neighbor limiter state size mismatch");
+    for(std::uint8_t const SourceBin : PropagationBins)
+        if(SourceBin != NoSource && SourceBin > options_.maximum_bin)
+            throw std::logic_error("Individual timestep neighbor propagation bin is invalid");
+
+    std::size_t const StateCount = states_.size();
+    unsigned const MaximumBin = options_.maximum_bin;
+    unsigned const Difference = options_.maximum_neighbor_bin_difference;
+
+    std::vector<std::uint8_t> CanonicalBins(StateCount);
+    std::vector<std::uint8_t> MeshBins;
+    std::vector<std::uint8_t> PreviousMeshBins;
+    std::vector<std::uint8_t> TargetBins;
+    std::vector<unsigned char> RescanMark;
+    std::vector<std::size_t> Rescan;
+    std::vector<std::uint8_t> RequestedBins(StateCount, NoSource);
+    std::vector<std::size_t> Requested;
+    auto const Request = [&](std::size_t const Index, std::uint8_t const Bin)
+    {
+        if(RequestedBins[Index] == NoSource)
+            Requested.push_back(Index);
+        RequestedBins[Index] = std::min(RequestedBins[Index], Bin);
+    };
+
+    int OverallLocalMinAppliedBin = 255;
+    bool KeepIterating = true;
+    unsigned Iteration = 0;
+    while(KeepIterating)
+    {
+        if(Iteration++ > MaximumBin + 2)
+            throw std::logic_error("Individual timestep MPI neighbor-bin closure failed to converge");
+        for(std::size_t i = 0; i < StateCount; ++i)
+            CanonicalBins[i] = static_cast<std::uint8_t>(states_[i].time_bin + 1);
+        Rescan.clear();
+        if(Iteration == 1)
+        {
+            if(!EnsureCachedClosureMesh(Tess, EventTick, CanonicalBins, nullptr, MeshBins, nullptr,
+                                        Split, AssumeCacheCold))
+                return;
+            CachedClosureMesh const& Mesh = ClosureMeshCache;
+            TargetBins.assign(Mesh.TargetCount, 0);
+            RescanMark.assign(Mesh.TargetCount, 0);
+            Rescan.reserve(Mesh.TargetCount);
+            for(std::size_t Target = 0; Target < Mesh.TargetCount; ++Target)
+                if(Mesh.TargetCanonical[Target] != NoIndex)
+                {
+                    TargetBins[Target] = states_[Mesh.TargetCanonical[Target]].time_bin;
+                    Rescan.push_back(Target);
+                }
+        }
+        else
+        {
+            CachedClosureMesh const& Mesh = ClosureMeshCache;
+            PreviousMeshBins = MeshBins;
+            double const SyncStart = ExchangeStart();
+            SyncPeerBytes(Mesh, CanonicalBins, MeshBins);
+            ExchangeStop(SyncStart);
+            std::fill(RescanMark.begin(), RescanMark.end(), static_cast<unsigned char>(0));
+            for(std::size_t Point = 0; Point < Mesh.MeshSize; ++Point)
+            {
+                if(MeshBins[Point] == PreviousMeshBins[Point])
+                    continue;
+                if(Point < Mesh.TargetCount)
+                    RescanMark[Point] = 1;
+                for(std::size_t k = Mesh.ReverseStart[Point]; k < Mesh.ReverseStart[Point + 1]; ++k)
+                    RescanMark[Mesh.ReverseList[k]] = 1;
+            }
+            for(std::size_t Target = 0; Target < Mesh.TargetCount; ++Target)
+            {
+                if(Mesh.TargetCanonical[Target] == NoIndex)
+                    continue;
+                std::uint8_t const Bin = states_[Mesh.TargetCanonical[Target]].time_bin;
+                if(Bin != TargetBins[Target])
+                {
+                    TargetBins[Target] = Bin;
+                    RescanMark[Target] = 1;
+                }
+                if(RescanMark[Target] != 0)
+                    Rescan.push_back(Target);
+            }
+        }
+
+        CachedClosureMesh const& Mesh = ClosureMeshCache;
+        bool LocalRequestError = Mesh.InvalidTarget;
+        std::size_t const PeerCount = Mesh.DuplicatedProcs.size();
+        std::vector<std::vector<NeighborBinRequestPod> > PeerOutgoing;
+        std::vector<std::vector<NeighborBinRequest> > FallbackOutgoing;
+        if(Mesh.PeerExchangeSafe)
+            PeerOutgoing.resize(PeerCount);
+        else
+            FallbackOutgoing.resize(static_cast<std::size_t>(Mesh.RankCount));
+
+        bool LocalHasOutgoing = false;
+        for(std::size_t const Target : Rescan)
+        {
+            std::size_t const i = Mesh.TargetCanonical[Target];
+            unsigned const BinI = states_[i].time_bin;
+            std::uint8_t const LimitFromI =
+                static_cast<std::uint8_t>(std::min<unsigned>(MaximumBin, BinI + Difference));
+            for(std::size_t k = Mesh.NeighborStart[Target]; k < Mesh.NeighborStart[Target + 1]; ++k)
+            {
+                std::size_t const Neighbor = Mesh.NeighborList[k];
+                std::uint8_t const Encoded = MeshBins[Neighbor];
+                if(Encoded == 0)
+                {
+                    LocalRequestError = true;
+                    continue;
+                }
+                unsigned const BinNeighbor = static_cast<unsigned>(Encoded) - 1;
+                std::uint8_t const LimitFromNeighbor =
+                    static_cast<std::uint8_t>(std::min<unsigned>(MaximumBin, BinNeighbor + Difference));
+                if(BinI > LimitFromNeighbor)
+                    Request(i, LimitFromNeighbor);
+                if(BinNeighbor <= LimitFromI)
+                    continue;
+                std::size_t const Mapped = Mesh.MeshCanonical[Neighbor];
+                if(Mapped != NoIndex)
+                {
+                    if(Mapped >= StateCount)
+                    {
+                        LocalRequestError = true;
+                        continue;
+                    }
+                    Request(Mapped, LimitFromI);
+                    continue;
+                }
+                int const Owner = Mesh.PointOwner[Neighbor];
+                if(Owner < 0 || Owner >= Mesh.RankCount)
+                {
+                    LocalRequestError = true;
+                    continue;
+                }
+                if(Mesh.PeerExchangeSafe)
+                {
+                    int const PeerIdx = Mesh.PeerIndexByRank[static_cast<std::size_t>(Owner)];
+                    if(PeerIdx < 0)
+                    {
+                        LocalRequestError = true;
+                        continue;
+                    }
+                    NeighborBinRequestPod& Sent = PeerOutgoing[static_cast<std::size_t>(PeerIdx)].emplace_back();
+                    Sent.CellId = Mesh.MeshIds[Neighbor];
+                    Sent.MaximumBin = LimitFromI;
+                    LocalHasOutgoing = true;
+                }
+                else
+                {
+                    NeighborBinRequest& Sent = FallbackOutgoing[static_cast<std::size_t>(Owner)].emplace_back();
+                    Sent.cell_id = Mesh.MeshIds[Neighbor];
+                    Sent.maximum_bin = LimitFromI;
+                    LocalHasOutgoing = true;
+                }
+            }
+        }
+
+        if(Split != nullptr)
+        {
+            ++Split->Iterations;
+            Split->Outgoing.push_back(LocalHasOutgoing ? 1.0 : 0.0);
+            if(Split->RecordRequests)
+            {
+                if(Mesh.PeerExchangeSafe)
+                    RecordPeerClosureRequests(Split->Requests, Mesh.RankCount, Mesh.DuplicatedProcs, PeerOutgoing);
+                else
+                    RecordClosureRequests(Split->Requests, FallbackOutgoing);
+            }
+        }
+
+        int GlobalHasOutgoing = LocalHasOutgoing ? 1 : 0;
+        double const ExStart = ExchangeStart();
+        MPI_Allreduce(MPI_IN_PLACE, &GlobalHasOutgoing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(GlobalHasOutgoing != 0)
+        {
+            if(Mesh.PeerExchangeSafe)
+            {
+                if(PeerCount > 0)
+                {
+                    std::vector<int> SendCounts(PeerCount, 0);
+                    std::vector<int> RecvCounts(PeerCount, 0);
+                    std::vector<MPI_Request> Reqs(2 * PeerCount);
+                    std::size_t const MaxPodCount =
+                        static_cast<std::size_t>(std::numeric_limits<int>::max()) / sizeof(NeighborBinRequestPod);
+                    for(std::size_t p = 0; p < PeerCount; ++p)
+                    {
+                        if(PeerOutgoing[p].size() > MaxPodCount)
+                            throw std::overflow_error("Neighbor bin request message exceeds MPI int byte limit");
+                        SendCounts[p] = static_cast<int>(PeerOutgoing[p].size());
+                        MPI_Irecv(&RecvCounts[p], 1, MPI_INT, Mesh.DuplicatedProcs[p], ClosureRequestCountTag,
+                                  MPI_COMM_WORLD, &Reqs[p]);
+                        MPI_Isend(&SendCounts[p], 1, MPI_INT, Mesh.DuplicatedProcs[p], ClosureRequestCountTag,
+                                  MPI_COMM_WORLD, &Reqs[PeerCount + p]);
+                    }
+                    MPI_Waitall(static_cast<int>(2 * PeerCount), Reqs.data(), MPI_STATUSES_IGNORE);
+                    std::size_t TotalRecv = 0;
+                    std::vector<std::size_t> RecvOffsets(PeerCount, 0);
+                    for(std::size_t p = 0; p < PeerCount; ++p)
+                    {
+                        RecvOffsets[p] = TotalRecv;
+                        TotalRecv += static_cast<std::size_t>(RecvCounts[p]);
+                    }
+                    std::vector<NeighborBinRequestPod> Incoming(TotalRecv);
+                    Reqs.clear();
+                    for(std::size_t p = 0; p < PeerCount; ++p)
+                    {
+                        if(RecvCounts[p] <= 0)
+                            continue;
+                        Reqs.emplace_back();
+                        MPI_Irecv(&Incoming[RecvOffsets[p]],
+                                  RecvCounts[p] * static_cast<int>(sizeof(NeighborBinRequestPod)), MPI_BYTE,
+                                  Mesh.DuplicatedProcs[p], ClosureRequestDataTag, MPI_COMM_WORLD, &Reqs.back());
+                    }
+                    for(std::size_t p = 0; p < PeerCount; ++p)
+                    {
+                        if(SendCounts[p] <= 0)
+                            continue;
+                        Reqs.emplace_back();
+                        MPI_Isend(PeerOutgoing[p].data(),
+                                  SendCounts[p] * static_cast<int>(sizeof(NeighborBinRequestPod)), MPI_BYTE,
+                                  Mesh.DuplicatedProcs[p], ClosureRequestDataTag, MPI_COMM_WORLD, &Reqs.back());
+                    }
+                    if(!Reqs.empty())
+                        MPI_Waitall(static_cast<int>(Reqs.size()), Reqs.data(), MPI_STATUSES_IGNORE);
+                    ExchangeStop(ExStart);
+                    for(NeighborBinRequestPod const& Received : Incoming)
+                    {
+                        auto const Found = id_to_index_.find(Received.CellId);
+                        if(Found == id_to_index_.end())
+                        {
+                            LocalRequestError = true;
+                            continue;
+                        }
+                        Request(Found->second, Received.MaximumBin);
+                    }
+                }
+                else
+                    ExchangeStop(ExStart);
+            }
+            else
+            {
+                std::vector<std::vector<NeighborBinRequest> > const Incoming =
+                    MPI_Exchange_all_to_all(FallbackOutgoing, MPI_COMM_WORLD);
+                ExchangeStop(ExStart);
+                for(auto const& RankRequests : Incoming)
+                    for(NeighborBinRequest const& Received : RankRequests)
+                    {
+                        auto const Found = id_to_index_.find(Received.cell_id);
+                        if(Found == id_to_index_.end())
+                        {
+                            LocalRequestError = true;
+                            continue;
+                        }
+                        Request(Found->second, Received.maximum_bin);
+                    }
+            }
+        }
+        else
+            ExchangeStop(ExStart);
+
+        std::sort(Requested.begin(), Requested.end());
+        bool LocallyChanged = false;
+        for(std::size_t const Index : Requested)
+        {
+            std::uint8_t const RequestedBin = RequestedBins[Index];
+            RequestedBins[Index] = NoSource;
+            CellTimeState& State = states_[Index];
+            if(RequestedBin == NoSource || State.time_bin <= RequestedBin)
+                continue;
+            noteLowering(1, State.begin_tick, EventTick, RequestedBin);
+            unsigned const OldBin = State.time_bin;
+            std::uint64_t const OldEnd = State.end_tick;
+            State.time_bin = RequestedBin;
+            State.end_tick = std::min(State.end_tick, binnedEndTick(State.begin_tick, EventTick, RequestedBin));
+            if(Split == nullptr || !Split->SuppressTrace)
+                TraceSchedulerMutation("closure", State.cell_id, EventTick, State.begin_tick, OldBin, RequestedBin,
+                                       OldEnd, State.end_tick);
+            if(CountsMode != 0)
+                NoteScheduleChange(static_cast<std::uint8_t>(OldBin), OldEnd, State);
+            if(Split != nullptr && Split->ExampleCellId == NoIndex)
+                Split->ExampleCellId = State.cell_id;
+            OverallLocalMinAppliedBin = std::min(OverallLocalMinAppliedBin, static_cast<int>(RequestedBin));
+            LocallyChanged = true;
+        }
+        Requested.clear();
+
+        int Flags[3] = {LocalRequestError ? 1 : 0, LocallyChanged ? 1 : 0, 255 - OverallLocalMinAppliedBin};
+        double const FlagsStart = ExchangeStart();
+        MPI_Allreduce(MPI_IN_PLACE, Flags, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        ExchangeStop(FlagsStart);
+        if(Flags[0] != 0)
+            throw std::logic_error("Individual timestep MPI neighbor-bin request mapping failed");
+        KeepIterating = Flags[1] != 0;
+        if(!KeepIterating && OutMinAppliedBin != nullptr)
+            *OutMinAppliedBin = static_cast<std::uint8_t>(std::min<int>(*OutMinAppliedBin, 255 - Flags[2]));
+    }
+}
+
+void IndividualTimeStepScheduler::VerifyCommitFastFullClosure(const Tessellation3D& Tess,
+                                                              const std::vector<ComputationalCell3D>& Cells,
+                                                              std::uint64_t const EventTick,
+                                                              const std::vector<std::uint8_t>& PropagationBins,
+                                                              ClosureSplit* Split)
+{
+    std::vector<CellTimeState> const SavedStates = states_;
+    std::uint8_t const SavedMinBin = minimum_occupied_bin_;
+    std::uint64_t SavedLowered[4];
+    std::uint64_t SavedOverdue[4];
+    double SavedRatio[4];
+    std::copy(lowered_, lowered_ + 4, SavedLowered);
+    std::copy(lowered_overdue_, lowered_overdue_ + 4, SavedOverdue);
+    std::copy(lowered_worst_ratio_, lowered_worst_ratio_ + 4, SavedRatio);
+    std::array<std::uint64_t, 256> const SavedBins = BinOccupancy;
+    std::map<std::uint64_t, std::uint64_t> const SavedEnds = EndTickOccupancy;
+
+    ClosureSplit FastSplit;
+    FastSplit.RecordRequests = true;
+    FastSplit.SuppressTrace = true;
+    LimitNeighborBinsCommitFast(Tess, Cells, EventTick, PropagationBins, &FastSplit, false);
+
+    std::vector<CellTimeState> FastStates;
+    FastStates.swap(states_);
+    std::uint64_t FastLowered[4];
+    std::uint64_t FastOverdue[4];
+    double FastRatio[4];
+    std::copy(lowered_, lowered_ + 4, FastLowered);
+    std::copy(lowered_overdue_, lowered_overdue_ + 4, FastOverdue);
+    std::copy(lowered_worst_ratio_, lowered_worst_ratio_ + 4, FastRatio);
+    std::array<std::uint64_t, 256> const FastBins = BinOccupancy;
+    std::map<std::uint64_t, std::uint64_t> const FastEnds = EndTickOccupancy;
+
+    states_ = SavedStates;
+    minimum_occupied_bin_ = SavedMinBin;
+    std::copy(SavedLowered, SavedLowered + 4, lowered_);
+    std::copy(SavedOverdue, SavedOverdue + 4, lowered_overdue_);
+    std::copy(SavedRatio, SavedRatio + 4, lowered_worst_ratio_);
+    BinOccupancy = SavedBins;
+    EndTickOccupancy = SavedEnds;
+
+    ClosureSplit LocalSplit;
+    ClosureSplit& Reference = Split != nullptr ? *Split : LocalSplit;
+    Reference.RecordRequests = true;
+    LimitNeighborBinsReference(Tess, Cells, EventTick, PropagationBins, true, &Reference);
+
+    unsigned long long LocalMismatches = 0;
+    std::ostringstream Example;
+    if((FastSplit.Iterations != Reference.Iterations || FastSplit.Requests.size() != Reference.Requests.size()) &&
+       LocalMismatches++ == 0)
+        Example << "closure iterations fast=" << FastSplit.Iterations << " ref=" << Reference.Iterations;
+    for(std::size_t k = 0; LocalMismatches == 0 && k < Reference.Requests.size(); ++k)
+    {
+        auto const& FastIteration = FastSplit.Requests[k];
+        auto const& ReferenceIteration = Reference.Requests[k];
+        for(std::size_t Destination = 0; LocalMismatches == 0 && Destination < ReferenceIteration.size();
+            ++Destination)
+        {
+            auto const& FastList = FastIteration.at(Destination);
+            auto const& ReferenceList = ReferenceIteration[Destination];
+            if(FastList != ReferenceList && LocalMismatches++ == 0)
+                Example << "closure requests iter=" << k + 1 << " dest=" << Destination
+                        << " fast_count=" << FastList.size() << " ref_count=" << ReferenceList.size();
+        }
+    }
+    if(FastStates.size() != states_.size() && LocalMismatches++ == 0)
+        Example << "closure state_count fast=" << FastStates.size() << " ref=" << states_.size();
+    std::size_t const StateCompareCount = std::min(FastStates.size(), states_.size());
+    for(std::size_t i = 0; i < StateCompareCount; ++i)
+    {
+        CellTimeState const& Fast = FastStates[i];
+        CellTimeState const& Kept = states_[i];
+        if(Fast.cell_id != Kept.cell_id || Fast.time_bin != Kept.time_bin || Fast.end_tick != Kept.end_tick ||
+           Fast.begin_tick != Kept.begin_tick || Fast.pending_neighbor_bin != Kept.pending_neighbor_bin)
+        {
+            if(LocalMismatches++ == 0)
+                Example << "closure cell_id=" << Kept.cell_id << " fast_bin=" << unsigned(Fast.time_bin)
+                        << " ref_bin=" << unsigned(Kept.time_bin) << " fast_end=" << Fast.end_tick
+                        << " ref_end=" << Kept.end_tick;
+        }
+    }
+    for(int Cause = 0; Cause < 4; ++Cause)
+        if(FastLowered[Cause] != lowered_[Cause] || FastOverdue[Cause] != lowered_overdue_[Cause] ||
+           std::memcmp(&FastRatio[Cause], &lowered_worst_ratio_[Cause], sizeof(double)) != 0)
+        {
+            if(LocalMismatches++ == 0)
+                Example << "closure lowering cause=" << Cause << " fast=" << FastLowered[Cause]
+                        << " ref=" << lowered_[Cause];
+        }
+    if(CountsMode != 0 && (FastBins != BinOccupancy || FastEnds != EndTickOccupancy) && LocalMismatches++ == 0)
+        Example << "closure schedule_counts differ";
+    RequireNoCommitVerifyMismatch(LocalMismatches, StateCompareCount, Example.str());
+}
 #endif
+
+void IndividualTimeStepScheduler::CommitEventPostWakeFast(const Tessellation3D& Tess,
+                                                          const std::vector<ComputationalCell3D>& Cells,
+                                                          std::uint64_t const EventTick,
+                                                          const std::vector<std::uint8_t>& PropagationBins,
+                                                          bool const SuppressTrace)
+{
+    std::uint8_t const NoPendingBin = std::numeric_limits<std::uint8_t>::max();
+    unsigned int const LocalMinBin = LocalMinimumOccupiedBin();
+    unsigned int const LocalHasProp = std::any_of(
+        PropagationBins.begin(), PropagationBins.end(),
+        [NoPendingBin](std::uint8_t const Bin) { return Bin != NoPendingBin; }) ? 1u : 0u;
+#ifdef RICH_MPI
+    unsigned int Fused[3] = {255u - LocalMinBin, LocalHasProp, states_.empty() ? 0u : 1u};
+    MPI_Allreduce(MPI_IN_PLACE, Fused, 3, MPI_UNSIGNED, MPI_MAX, MPI_COMM_WORLD);
+    minimum_occupied_bin_ = static_cast<std::uint8_t>(255u - Fused[0]);
+    bool const HasPropagationSource = Fused[1] != 0;
+    bool const AnyRankHasCells = Fused[2] != 0;
+
+    ClosureSplit QuietSplit;
+    QuietSplit.SuppressTrace = true;
+    ClosureSplit* const SplitPtr = SuppressTrace ? &QuietSplit : nullptr;
+
+    std::uint8_t TrackedMinBin = minimum_occupied_bin_;
+    bool BuiltClosureCacheThisCommit = false;
+    if(needs_full_neighbor_closure_)
+    {
+        if(AnyRankHasCells)
+        {
+            std::vector<std::uint8_t> const NoSources(states_.size(), NoPendingBin);
+            LimitNeighborBinsCommitFast(Tess, Cells, EventTick, NoSources, SplitPtr, true, &TrackedMinBin);
+            BuiltClosureCacheThisCommit = true;
+        }
+        needs_full_neighbor_closure_ = false;
+    }
+    if(HasPropagationSource && AnyRankHasCells)
+        LimitNeighborBinsSinglePassFast(Tess, Cells, EventTick, PropagationBins, SplitPtr,
+                                        !BuiltClosureCacheThisCommit, &TrackedMinBin);
+    // Match applyBinSpreadCap's refreshMinimumOccupiedBin() right before capping (no-op if spread cap is off).
+    if(MaximumBinSpread() >= 0)
+        minimum_occupied_bin_ = std::min(minimum_occupied_bin_, TrackedMinBin);
+    applyBinSpreadCap(EventTick, false, SuppressTrace);
+#else
+    minimum_occupied_bin_ = static_cast<std::uint8_t>(LocalMinBin);
+    if(needs_full_neighbor_closure_)
+    {
+        std::vector<std::uint8_t> const NoSources(states_.size(), NoPendingBin);
+        LimitNeighborBinsReference(Tess, Cells, EventTick, NoSources, true, nullptr);
+        needs_full_neighbor_closure_ = false;
+    }
+    if(LocalHasProp != 0)
+        LimitNeighborBinsReference(Tess, Cells, EventTick, PropagationBins, false, nullptr);
+    if(MaximumBinSpread() >= 0)
+        minimum_occupied_bin_ = static_cast<std::uint8_t>(LocalMinimumOccupiedBin());
+    applyBinSpreadCap(EventTick, false, SuppressTrace);
+#endif
+}

@@ -65,7 +65,8 @@ public:
     static void buildLocalPlan(const FmmTree& tree,
                                double thetaCritical,
                                FmmLocalInteractionPlan& plan,
-                               bool usePlanSlack = false);
+                               bool usePlanSlack = false,
+                               bool buildTargetRanges = false);
 
     static bool localPlanReusable(const FmmTree& tree,
                                   const FmmLocalInteractionPlan& plan);
@@ -87,7 +88,40 @@ public:
                              const std::vector<unsigned char>* targetNodeMask = nullptr,
                              const std::vector<unsigned char>* particleTargetMask = nullptr,
                              std::vector<Vector3D>* verifyAcceleration = nullptr,
-                             std::vector<double>* verifyPotential = nullptr);
+                             std::vector<double>* verifyPotential = nullptr,
+                             bool useOrder2DirectM2L = false,
+                             bool allowCacheReset = false,
+                             bool useSimdP2P = false,
+                             std::vector<double>* verifyDirectM2LLocals = nullptr,
+                             std::vector<Vector3D>* verifySimdP2PAcc = nullptr,
+                             std::vector<double>* verifySimdP2PPot = nullptr);
+
+    // Direct target-pruned DFS traversal of a single local tree at exact
+    // thetaCritical, skipping untargeted subtrees without building a full plan.
+    static void runDirectLocal(const FmmTree& tree,
+                               const std::vector<Vector3D>& positions,
+                               const std::vector<double>& masses,
+                               const FmmTaylorExpansion& layout,
+                               const std::vector<double>& multipoles,
+                               std::vector<double>& locals,
+                               double thetaCritical,
+                               std::vector<Vector3D>& acceleration,
+                               std::vector<double>* positiveKernelPotential,
+                               FmmM2LOperatorCache& operatorCache,
+                               std::size_t maxOperatorCacheBytes,
+                               FmmSolveStats& stats,
+                               FmmTraversalProgress progress = nullptr,
+                               void* progressContext = nullptr,
+                               const std::vector<unsigned char>* targetNodeMask = nullptr,
+                               const std::vector<unsigned char>* particleTargetMask = nullptr,
+                               std::vector<Vector3D>* verifyAcceleration = nullptr,
+                               std::vector<double>* verifyPotential = nullptr,
+                               bool useOrder2DirectM2L = false,
+                               bool allowCacheReset = false,
+                               bool useSimdP2P = false,
+                               std::vector<double>* verifyDirectM2LLocals = nullptr,
+                               std::vector<Vector3D>* verifySimdP2PAcc = nullptr,
+                               std::vector<double>* verifySimdP2PPot = nullptr);
 
     static void run(const FmmTree& targetTree,
                     const FmmTree& sourceTree,

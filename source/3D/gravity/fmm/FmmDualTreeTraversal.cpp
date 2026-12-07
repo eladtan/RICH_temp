@@ -7,6 +7,7 @@
 #include <limits>
 #include <map>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
 #include "3D/gravity/fmm/FmmKernels.hpp"
@@ -85,6 +86,33 @@ void recordRejection(RejectionReason reason, FmmSolveStats& stats)
         ++stats.rejectedRatio;
 }
 
+struct GeometryHashKey {
+    std::uint64_t KeyX = 0;
+    std::uint64_t KeyY = 0;
+    std::uint64_t KeyZ = 0;
+    std::uint64_t KeyKind = 0;
+    std::uint64_t InverseScaleBits = 0;
+
+    bool operator==(const GeometryHashKey& Other) const
+    {
+        return KeyX == Other.KeyX && KeyY == Other.KeyY &&
+               KeyZ == Other.KeyZ && KeyKind == Other.KeyKind &&
+               InverseScaleBits == Other.InverseScaleBits;
+    }
+};
+
+struct GeometryHashKeyHasher {
+    std::size_t operator()(const GeometryHashKey& Key) const
+    {
+        std::uint64_t H = Key.KeyX * 0x9e3779b97f4a7c15ull;
+        H ^= Key.KeyY + 0xbf58476d1ce4e5b9ull + (H << 6) + (H >> 2);
+        H ^= Key.KeyZ + 0x94d049bb133111ebull + (H << 6) + (H >> 2);
+        H ^= Key.KeyKind + 0x9e3779b97f4a7c15ull + (H << 6) + (H >> 2);
+        H ^= Key.InverseScaleBits + 0xbf58476d1ce4e5b9ull + (H << 6) + (H >> 2);
+        return static_cast<std::size_t>(H);
+    }
+};
+
 std::size_t progressInterval()
 {
     static const std::size_t interval = [] {
@@ -135,7 +163,8 @@ void FmmDualTreeTraversal::buildLocalPlan(
     const FmmTree& tree,
     double thetaCritical,
     FmmLocalInteractionPlan& plan,
-    bool usePlanSlack)
+    bool usePlanSlack,
+    bool buildTargetRanges)
 {
     plan.clear();
     const std::vector<FmmNode>& nodes = tree.nodes();
@@ -158,7 +187,12 @@ void FmmDualTreeTraversal::buildLocalPlan(
     typedef std::pair<std::size_t, std::size_t> NodePair;
     typedef std::tuple<std::uint64_t, std::uint64_t, std::uint64_t,
                        std::uint64_t, std::uint64_t> GeometryKey;
+    const bool UseHashDedup = buildTargetRanges || usePlanSlack;
     std::map<GeometryKey, std::uint32_t> geometryIndexByKey;
+    std::unordered_map<GeometryHashKey, std::uint32_t, GeometryHashKeyHasher>
+        geometryIndexByHash;
+    if(UseHashDedup)
+        geometryIndexByHash.reserve(std::min<std::size_t>(nodes.size() * 4, 32768));
     std::vector<NodePair> stack;
     stack.push_back(NodePair(0, 0));
     while(!stack.empty())
@@ -179,21 +213,42 @@ void FmmDualTreeTraversal::buildLocalPlan(
                           "prepared inverse scale must be 64-bit");
             std::memcpy(&inverseScaleBits, &geometry.inverseScale,
                         sizeof(inverseScaleBits));
-            const GeometryKey key = std::make_tuple(
-                geometry.keyX, geometry.keyY, geometry.keyZ,
-                geometry.keyKind, inverseScaleBits);
-            auto inserted = geometryIndexByKey.emplace(
-                key, static_cast<std::uint32_t>(plan.geometries.size()));
-            if(inserted.second)
-            {
-                if(plan.geometries.size() >= static_cast<std::size_t>(
-                        std::numeric_limits<std::uint32_t>::max()))
-                    throw UniversalError(
-                        "FmmDualTreeTraversal::buildLocalPlan: too many geometries");
-                inserted.first->second =
-                    static_cast<std::uint32_t>(plan.geometries.size());
-                plan.geometries.push_back(geometry);
-                plan.geometryUseCounts.push_back(0);
+            std::uint32_t geometryIndex = 0;
+            if(UseHashDedup) {
+                const GeometryHashKey hashKey{
+                    geometry.keyX, geometry.keyY, geometry.keyZ,
+                    geometry.keyKind, inverseScaleBits};
+                auto inserted = geometryIndexByHash.emplace(
+                    hashKey, static_cast<std::uint32_t>(plan.geometries.size()));
+                if(inserted.second) {
+                    if(plan.geometries.size() >= static_cast<std::size_t>(
+                            std::numeric_limits<std::uint32_t>::max()))
+                        throw UniversalError(
+                            "FmmDualTreeTraversal::buildLocalPlan: too many geometries");
+                    inserted.first->second =
+                        static_cast<std::uint32_t>(plan.geometries.size());
+                    plan.geometries.push_back(geometry);
+                    plan.geometryUseCounts.push_back(0);
+                }
+                geometryIndex = inserted.first->second;
+            } else {
+                const GeometryKey key = std::make_tuple(
+                    geometry.keyX, geometry.keyY, geometry.keyZ,
+                    geometry.keyKind, inverseScaleBits);
+                auto inserted = geometryIndexByKey.emplace(
+                    key, static_cast<std::uint32_t>(plan.geometries.size()));
+                if(inserted.second)
+                {
+                    if(plan.geometries.size() >= static_cast<std::size_t>(
+                            std::numeric_limits<std::uint32_t>::max()))
+                        throw UniversalError(
+                            "FmmDualTreeTraversal::buildLocalPlan: too many geometries");
+                    inserted.first->second =
+                        static_cast<std::uint32_t>(plan.geometries.size());
+                    plan.geometries.push_back(geometry);
+                    plan.geometryUseCounts.push_back(0);
+                }
+                geometryIndex = inserted.first->second;
             }
 
             const Vector3D delta = target.center - source.center;
@@ -210,12 +265,12 @@ void FmmDualTreeTraversal::buildLocalPlan(
             plan.m2lPairs.push_back(FmmLocalInteractionPlan::M2LPair{
                 static_cast<std::uint32_t>(pair.first),
                 static_cast<std::uint32_t>(pair.second),
-                inserted.first->second, storedLimit});
-            if(plan.geometryUseCounts[inserted.first->second] ==
+                geometryIndex, storedLimit});
+            if(plan.geometryUseCounts[geometryIndex] ==
                std::numeric_limits<std::uint64_t>::max())
                 throw UniversalError(
                     "FmmDualTreeTraversal::buildLocalPlan: geometry use count overflow");
-            ++plan.geometryUseCounts[inserted.first->second];
+            ++plan.geometryUseCounts[geometryIndex];
             continue;
         }
 
@@ -259,7 +314,7 @@ void FmmDualTreeTraversal::buildLocalPlan(
         }
     }
 
-    if(usePlanSlack) {
+    if(usePlanSlack || buildTargetRanges) {
         if(plan.m2lPairs.size() > static_cast<std::size_t>(
                std::numeric_limits<std::uint32_t>::max()) ||
            plan.p2pPairs.size() > static_cast<std::size_t>(
@@ -390,7 +445,13 @@ void FmmDualTreeTraversal::runLocalPlan(
     const std::vector<unsigned char>* targetNodeMask,
     const std::vector<unsigned char>* particleTargetMask,
     std::vector<Vector3D>* verifyAcceleration,
-    std::vector<double>* verifyPotential)
+    std::vector<double>* verifyPotential,
+    bool useOrder2DirectM2L,
+    bool allowCacheReset,
+    bool useSimdP2P,
+    std::vector<double>* verifyDirectM2LLocals,
+    std::vector<Vector3D>* verifySimdP2PAcc,
+    std::vector<double>* verifySimdP2PPot)
 {
     if(!plan.initialized)
         throw UniversalError(
@@ -412,6 +473,19 @@ void FmmDualTreeTraversal::runLocalPlan(
         (positiveKernelPotential == nullptr && verifyPotential != nullptr)))
         throw UniversalError(
             "FmmDualTreeTraversal::runLocalPlan: inconsistent verify output storage");
+    if(verifySimdP2PAcc == nullptr && verifySimdP2PPot != nullptr)
+        throw UniversalError(
+            "FmmDualTreeTraversal::runLocalPlan: verify SIMD potential without acceleration");
+    if(verifySimdP2PAcc != nullptr &&
+       (verifySimdP2PAcc->size() != positions.size() ||
+        (positiveKernelPotential != nullptr &&
+         (verifySimdP2PPot == nullptr || verifySimdP2PPot->size() != positions.size())) ||
+        (positiveKernelPotential == nullptr && verifySimdP2PPot != nullptr)))
+        throw UniversalError(
+            "FmmDualTreeTraversal::runLocalPlan: inconsistent verify SIMD output storage");
+    if(verifyDirectM2LLocals != nullptr && verifyDirectM2LLocals->size() != locals.size())
+        throw UniversalError(
+            "FmmDualTreeTraversal::runLocalPlan: inconsistent verify M2L locals storage");
     // With a target mask, an interaction whose target subtree holds no target
     // particle is skipped: its result would only reach particles whose
     // acceleration the caller does not use.
@@ -520,18 +594,26 @@ void FmmDualTreeTraversal::runLocalPlan(
             ++activeM2LCount;
         }
     }
-    operatorCache.configure(maxOperatorCacheBytes, layout.m2lTerms().size(),
-                            activeM2LCount);
-    operatorCache.beginPhase();
+    const bool DirectOrder2 = useOrder2DirectM2L && layout.order() == 2;
+    const bool NeedCachedM2L = !DirectOrder2;
     std::vector<double> derivativeScratch;
-    derivativeScratch.reserve(layout.coefficientCount());
     std::vector<double> uncachedOperator;
-    uncachedOperator.reserve(layout.m2lTerms().size());
-
     std::vector<const std::vector<double>*> resolvedOperators;
-    const bool operatorsResolved = operatorCache.resolvePreparedBatch(
-        plan.geometries, activeGeometryUseCounts, layout,
-        derivativeScratch, uncachedOperator, resolvedOperators);
+    bool operatorsResolved = false;
+    if(NeedCachedM2L) {
+        operatorCache.configure(maxOperatorCacheBytes, layout.m2lTerms().size(),
+                                activeM2LCount, allowCacheReset);
+        operatorCache.beginPhase();
+        derivativeScratch.reserve(layout.coefficientCount());
+        uncachedOperator.reserve(layout.m2lTerms().size());
+        operatorsResolved = operatorCache.resolvePreparedBatch(
+            plan.geometries, activeGeometryUseCounts, layout,
+            derivativeScratch, uncachedOperator, resolvedOperators);
+    } else if(verifyDirectM2LLocals != nullptr) {
+        operatorCache.beginPhase();
+        derivativeScratch.reserve(layout.coefficientCount());
+        uncachedOperator.reserve(layout.m2lTerms().size());
+    }
 
     stats.rejectedSameNode += plan.rejectedSameNode;
     stats.rejectedOverlap += plan.rejectedOverlap;
@@ -543,26 +625,43 @@ void FmmDualTreeTraversal::runLocalPlan(
         const FmmLocalInteractionPlan::M2LPair& pair = plan.m2lPairs[pairIndex];
         const FmmNode& target = nodes[pair.targetNode];
         const FmmNode& source = nodes[pair.sourceNode];
-        const std::vector<double>* coefficients = nullptr;
-        double inverseScale = plan.geometries[pair.geometryIndex].inverseScale;
-        if(operatorsResolved)
-        {
-            coefficients = resolvedOperators[pair.geometryIndex];
+        if(DirectOrder2) {
+            const Vector3D displacement = target.center - source.center;
+            FmmKernels::translateM2LOrder2Direct(
+                displacement,
+                multipoles.data() + source.multipoleOffset,
+                locals.data() + target.localOffset);
+            if(verifyDirectM2LLocals != nullptr) {
+                FmmKernels::computeM2LOperator(
+                    displacement, layout, derivativeScratch, uncachedOperator);
+                FmmKernels::translateM2L(
+                    source, target, layout, multipoles, *verifyDirectM2LLocals,
+                    uncachedOperator, 1.0);
+            }
+        } else {
+            const std::vector<double>* coefficients = nullptr;
+            double inverseScale = plan.geometries[pair.geometryIndex].inverseScale;
+            if(operatorsResolved) {
+                coefficients = resolvedOperators[pair.geometryIndex];
+            } else {
+                const FmmM2LOperatorCache::Lookup translationOperator =
+                    operatorCache.getPrepared(plan.geometries[pair.geometryIndex],
+                                              layout, derivativeScratch,
+                                              uncachedOperator);
+                coefficients = translationOperator.coefficients;
+                inverseScale = translationOperator.inverseScale;
+            }
+            if(coefficients == nullptr)
+                throw UniversalError(
+                    "FmmDualTreeTraversal::runLocalPlan: missing active M2L operator");
+            FmmKernels::translateM2L(source, target, layout, multipoles,
+                                     locals, *coefficients, inverseScale);
+            if(verifyDirectM2LLocals != nullptr) {
+                FmmKernels::translateM2L(source, target, layout, multipoles,
+                                         *verifyDirectM2LLocals, *coefficients,
+                                         inverseScale);
+            }
         }
-        else
-        {
-            const FmmM2LOperatorCache::Lookup translationOperator =
-                operatorCache.getPrepared(plan.geometries[pair.geometryIndex],
-                                          layout, derivativeScratch,
-                                          uncachedOperator);
-            coefficients = translationOperator.coefficients;
-            inverseScale = translationOperator.inverseScale;
-        }
-        if(coefficients == nullptr)
-            throw UniversalError(
-                "FmmDualTreeTraversal::runLocalPlan: missing active M2L operator");
-        FmmKernels::translateM2L(source, target, layout, multipoles, locals,
-                                 *coefficients, inverseScale);
         ++stats.m2lCount;
         if(progress != nullptr && --progressCountdown == 0)
         {
@@ -630,6 +729,7 @@ void FmmDualTreeTraversal::runLocalPlan(
         }
     }
     std::uint64_t VerifyPairs = 0;
+    std::uint64_t VerifySimdPairs = 0;
     for(std::uint32_t pairIndex : activeP2PIndices)
     {
         const FmmLocalInteractionPlan::P2PPair& pair = plan.p2pPairs[pairIndex];
@@ -641,7 +741,7 @@ void FmmDualTreeTraversal::runLocalPlan(
             target.particleBegin, target.particleEnd,
             source.particleBegin, source.particleEnd,
             true, acceleration, positiveKernelPotential, stats.p2pPairCount,
-            particleTargetMask);
+            particleTargetMask, useSimdP2P);
         if(verifyAcceleration != nullptr) {
             FmmKernels::accumulateP2P(
                 positions, positions, masses,
@@ -649,13 +749,241 @@ void FmmDualTreeTraversal::runLocalPlan(
                 target.particleBegin, target.particleEnd,
                 source.particleBegin, source.particleEnd,
                 true, *verifyAcceleration, verifyPotential, VerifyPairs,
-                nullptr);
+                nullptr, useSimdP2P);
+        }
+        if(verifySimdP2PAcc != nullptr) {
+            FmmKernels::accumulateP2P(
+                positions, positions, masses,
+                tree.particleOrder(), tree.particleOrder(),
+                target.particleBegin, target.particleEnd,
+                source.particleBegin, source.particleEnd,
+                true, *verifySimdP2PAcc, verifySimdP2PPot, VerifySimdPairs,
+                particleTargetMask, false);
         }
         ++stats.p2pBlockCount;
         if(progress != nullptr && --progressCountdown == 0)
         {
             progress(progressContext);
             progressCountdown = progressEvery;
+        }
+    }
+    if(progress != nullptr)
+        progress(progressContext);
+
+    stats.localOperatorCacheBytes = operatorCache.bytesOwned();
+    stats.localOperatorCacheEntries = operatorCache.entries();
+    stats.localOperatorCacheMaxEntries = operatorCache.maxEntries();
+    stats.localOperatorCacheHits = operatorCache.hits();
+    stats.localOperatorCacheMisses = operatorCache.misses();
+    stats.localOperatorCacheBypasses = operatorCache.bypasses();
+    stats.localOperatorIntegerKeyHits = operatorCache.integerKeyHits();
+    stats.localOperatorIntegerKeyMisses = operatorCache.integerKeyMisses();
+}
+
+void FmmDualTreeTraversal::runDirectLocal(
+    const FmmTree& tree,
+    const std::vector<Vector3D>& positions,
+    const std::vector<double>& masses,
+    const FmmTaylorExpansion& layout,
+    const std::vector<double>& multipoles,
+    std::vector<double>& locals,
+    double thetaCritical,
+    std::vector<Vector3D>& acceleration,
+    std::vector<double>* positiveKernelPotential,
+    FmmM2LOperatorCache& operatorCache,
+    std::size_t maxOperatorCacheBytes,
+    FmmSolveStats& stats,
+    FmmTraversalProgress progress,
+    void* progressContext,
+    const std::vector<unsigned char>* targetNodeMask,
+    const std::vector<unsigned char>* particleTargetMask,
+    std::vector<Vector3D>* verifyAcceleration,
+    std::vector<double>* verifyPotential,
+    bool useOrder2DirectM2L,
+    bool allowCacheReset,
+    bool useSimdP2P,
+    std::vector<double>* verifyDirectM2LLocals,
+    std::vector<Vector3D>* verifySimdP2PAcc,
+    std::vector<double>* verifySimdP2PPot)
+{
+    const std::vector<FmmNode>& nodes = tree.nodes();
+    if(targetNodeMask != nullptr && targetNodeMask->size() != nodes.size())
+        throw UniversalError(
+            "FmmDualTreeTraversal::runDirectLocal: target mask does not match the tree");
+    if(particleTargetMask != nullptr && particleTargetMask->size() != positions.size())
+        throw UniversalError(
+            "FmmDualTreeTraversal::runDirectLocal: particle target mask does not match the particles");
+    if(verifyAcceleration == nullptr && verifyPotential != nullptr)
+        throw UniversalError(
+            "FmmDualTreeTraversal::runDirectLocal: verify potential without verify acceleration");
+    if(verifyAcceleration != nullptr &&
+       (verifyAcceleration->size() != positions.size() ||
+        (positiveKernelPotential != nullptr &&
+         (verifyPotential == nullptr || verifyPotential->size() != positions.size())) ||
+        (positiveKernelPotential == nullptr && verifyPotential != nullptr)))
+        throw UniversalError(
+            "FmmDualTreeTraversal::runDirectLocal: inconsistent verify output storage");
+    if(verifySimdP2PAcc == nullptr && verifySimdP2PPot != nullptr)
+        throw UniversalError(
+            "FmmDualTreeTraversal::runDirectLocal: verify SIMD potential without acceleration");
+    if(verifySimdP2PAcc != nullptr &&
+       (verifySimdP2PAcc->size() != positions.size() ||
+        (positiveKernelPotential != nullptr &&
+         (verifySimdP2PPot == nullptr || verifySimdP2PPot->size() != positions.size())) ||
+        (positiveKernelPotential == nullptr && verifySimdP2PPot != nullptr)))
+        throw UniversalError(
+            "FmmDualTreeTraversal::runDirectLocal: inconsistent verify SIMD output storage");
+    if(verifyDirectM2LLocals != nullptr && verifyDirectM2LLocals->size() != locals.size())
+        throw UniversalError(
+            "FmmDualTreeTraversal::runDirectLocal: inconsistent verify M2L locals storage");
+
+    const auto untargeted = [targetNodeMask](std::size_t node) {
+        return targetNodeMask != nullptr && (*targetNodeMask)[node] == 0;
+    };
+    const bool DirectOrder2 = useOrder2DirectM2L && layout.order() == 2;
+    const bool NeedCachedM2L = !DirectOrder2;
+
+    if(nodes.empty() || nodes[0].particleCount() == 0 || untargeted(0)) {
+        if(NeedCachedM2L || verifyDirectM2LLocals != nullptr)
+            operatorCache.beginPhase();
+        if(progress != nullptr)
+            progress(progressContext);
+        stats.localOperatorCacheBytes = operatorCache.bytesOwned();
+        stats.localOperatorCacheEntries = operatorCache.entries();
+        stats.localOperatorCacheMaxEntries = operatorCache.maxEntries();
+        stats.localOperatorCacheHits = operatorCache.hits();
+        stats.localOperatorCacheMisses = operatorCache.misses();
+        stats.localOperatorCacheBypasses = operatorCache.bypasses();
+        stats.localOperatorIntegerKeyHits = operatorCache.integerKeyHits();
+        stats.localOperatorIntegerKeyMisses = operatorCache.integerKeyMisses();
+        return;
+    }
+
+    std::vector<double> derivativeScratch;
+    std::vector<double> uncachedOperator;
+    if(NeedCachedM2L) {
+        const std::size_t EntryHint = std::min<std::size_t>(nodes.size() * 4, 4096);
+        operatorCache.configure(maxOperatorCacheBytes, layout.m2lTerms().size(),
+                                EntryHint, allowCacheReset);
+        operatorCache.beginPhase();
+        derivativeScratch.reserve(layout.coefficientCount());
+        uncachedOperator.reserve(layout.m2lTerms().size());
+    } else if(verifyDirectM2LLocals != nullptr) {
+        operatorCache.beginPhase();
+        derivativeScratch.reserve(layout.coefficientCount());
+        uncachedOperator.reserve(layout.m2lTerms().size());
+    }
+
+    const std::size_t progressEvery = progressInterval();
+    std::size_t progressCountdown = progressEvery;
+    std::uint64_t VerifyPairs = 0;
+    std::uint64_t VerifySimdPairs = 0;
+
+    typedef std::pair<std::size_t, std::size_t> NodePair;
+    std::vector<NodePair> stack;
+    stack.reserve(256);
+    stack.push_back(NodePair(0, 0));
+
+    while(!stack.empty()) {
+        stats.maxTraversalStack = std::max(stats.maxTraversalStack, stack.size());
+        const NodePair pair = stack.back();
+        stack.pop_back();
+        const FmmNode& target = nodes[pair.first];
+        const FmmNode& source = nodes[pair.second];
+        if(target.particleCount() == 0 || source.particleCount() == 0 ||
+           untargeted(pair.first))
+            continue;
+
+        const RejectionReason reason = admissibility(
+            target, source, pair.first == pair.second, thetaCritical);
+        if(reason == RejectionReason::None) {
+            if(DirectOrder2) {
+                const Vector3D displacement = target.center - source.center;
+                FmmKernels::translateM2LOrder2Direct(
+                    displacement,
+                    multipoles.data() + source.multipoleOffset,
+                    locals.data() + target.localOffset);
+                if(verifyDirectM2LLocals != nullptr) {
+                    FmmKernels::computeM2LOperator(
+                        displacement, layout, derivativeScratch, uncachedOperator);
+                    FmmKernels::translateM2L(
+                        source, target, layout, multipoles, *verifyDirectM2LLocals,
+                        uncachedOperator, 1.0);
+                }
+            } else {
+                const FmmM2LOperatorCache::Lookup translationOperator =
+                    operatorCache.get(source, target, layout, derivativeScratch,
+                                      uncachedOperator);
+                FmmKernels::translateM2L(source, target, layout, multipoles,
+                                         locals,
+                                         *translationOperator.coefficients,
+                                         translationOperator.inverseScale);
+                if(verifyDirectM2LLocals != nullptr) {
+                    FmmKernels::translateM2L(source, target, layout, multipoles,
+                                             *verifyDirectM2LLocals,
+                                             *translationOperator.coefficients,
+                                             translationOperator.inverseScale);
+                }
+            }
+            ++stats.m2lCount;
+            if(progress != nullptr && --progressCountdown == 0) {
+                progress(progressContext);
+                progressCountdown = progressEvery;
+            }
+            continue;
+        }
+        recordRejection(reason, stats);
+
+        if(target.isLeaf() && source.isLeaf()) {
+            FmmKernels::accumulateP2P(
+                positions, positions, masses,
+                tree.particleOrder(), tree.particleOrder(),
+                target.particleBegin, target.particleEnd,
+                source.particleBegin, source.particleEnd,
+                true, acceleration, positiveKernelPotential, stats.p2pPairCount,
+                particleTargetMask, useSimdP2P);
+            if(verifyAcceleration != nullptr) {
+                FmmKernels::accumulateP2P(
+                    positions, positions, masses,
+                    tree.particleOrder(), tree.particleOrder(),
+                    target.particleBegin, target.particleEnd,
+                    source.particleBegin, source.particleEnd,
+                    true, *verifyAcceleration, verifyPotential, VerifyPairs,
+                    nullptr, useSimdP2P);
+            }
+            if(verifySimdP2PAcc != nullptr) {
+                FmmKernels::accumulateP2P(
+                    positions, positions, masses,
+                    tree.particleOrder(), tree.particleOrder(),
+                    target.particleBegin, target.particleEnd,
+                    source.particleBegin, source.particleEnd,
+                    true, *verifySimdP2PAcc, verifySimdP2PPot, VerifySimdPairs,
+                    particleTargetMask, false);
+            }
+            ++stats.p2pBlockCount;
+            if(progress != nullptr && --progressCountdown == 0) {
+                progress(progressContext);
+                progressCountdown = progressEvery;
+            }
+            continue;
+        }
+
+        const bool splitTarget = !target.isLeaf() &&
+            (source.isLeaf() || target.radius >= source.radius);
+        if(splitTarget) {
+            for(int octant = 7; octant >= 0; --octant) {
+                const std::size_t child = tree.childIndex(target, octant);
+                if(child != std::numeric_limits<std::size_t>::max() &&
+                   nodes[child].particleCount() != 0 && !untargeted(child))
+                    stack.push_back(NodePair(child, pair.second));
+            }
+        } else {
+            for(int octant = 7; octant >= 0; --octant) {
+                const std::size_t child = tree.childIndex(source, octant);
+                if(child != std::numeric_limits<std::size_t>::max() &&
+                   nodes[child].particleCount() != 0)
+                    stack.push_back(NodePair(pair.first, child));
+            }
         }
     }
     if(progress != nullptr)

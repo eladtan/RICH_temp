@@ -48,6 +48,12 @@ static_assert(sizeof(FmmLetP2PInteraction) == 8,
 static_assert(sizeof(FmmLetM2PInteraction) == 8,
               "LET M2P interaction must remain compact");
 
+struct FmmLetExecutionModes {
+    int LetM2LFast = 0;      // RICH_FMM_LET_M2L_FAST (0/1/2)
+    int Order2DirectM2L = 0; // RICH_FMM_ORDER2_DIRECT_M2L (0/1/2)
+    int SimdP2P = 0;         // RICH_FMM_SIMD_P2P (0/1/2)
+};
+
 class FmmLetPlan
 {
 public:
@@ -105,6 +111,10 @@ public:
         particleTargetMask_ = mask;
     }
 
+    void setExecutionModes(const FmmLetExecutionModes& modes) {
+        execModes_ = modes;
+    }
+
     void finishExecute(std::size_t wave,
                        const FmmTree& localTree,
                        const std::vector<Vector3D>& positions,
@@ -117,7 +127,11 @@ public:
                        std::size_t maxOperatorCacheBytes,
                        FmmSolveStats& stats,
                        std::vector<Vector3D>* verifyAcceleration = nullptr,
-                       std::vector<double>* verifyPotential = nullptr);
+                       std::vector<double>* verifyPotential = nullptr,
+                       std::vector<double>* verifyDirectM2LLocals = nullptr,
+                       std::vector<Vector3D>* verifySimdP2PAcc = nullptr,
+                       std::vector<double>* verifySimdP2PPot = nullptr,
+                       std::uint64_t* verifyLetM2LFastMismatches = nullptr);
 
     void execute(const FmmTree& localTree,
                  const std::vector<Vector3D>& positions,
@@ -273,6 +287,10 @@ private:
     bool compactMultipolePayload_;
     const std::vector<unsigned char>* targetNodeMask_ = nullptr;
     const std::vector<unsigned char>* particleTargetMask_ = nullptr;
+    FmmLetExecutionModes execModes_;
+    std::vector<std::uint64_t> sparseGeometryUseCounts_;
+    std::vector<std::uint32_t> sparseTouchedGeometries_;
+    std::vector<const std::vector<double>*> sparseResolvedOperators_;
 };
 
 #endif // RICH_MPI

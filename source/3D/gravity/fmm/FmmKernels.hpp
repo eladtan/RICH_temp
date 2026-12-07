@@ -44,6 +44,12 @@ void translateM2LRaw(const FmmNode& source,
                      const std::vector<double>& translationOperator,
                      double inverseDistanceScale = 1.0);
 
+// Direct closed-form order-two M2L translation in registers (displacement =
+// target.center - source.center), avoiding M2L operator cache lookup/storage.
+void translateM2LOrder2Direct(const Vector3D& displacement,
+                              const double* sourceCoefficients,
+                              double* targetLocals);
+
 void translateL2L(const FmmNode& parent,
                   const FmmNode& child,
                   const FmmTaylorExpansion& layout,
@@ -99,7 +105,28 @@ void accumulateP2P(const std::vector<Vector3D>& targetPositions,
                    std::vector<Vector3D>& acceleration,
                    std::vector<double>* positiveKernelPotential,
                    std::uint64_t& evaluatedPairs,
-                   const std::vector<unsigned char>* particleTargetMask = nullptr);
+                   const std::vector<unsigned char>* particleTargetMask = nullptr,
+                   bool useSimd = false);
+
+// SIMD-accelerated P2P from contiguous SoA source arrays onto active target
+// indices (subtracting targetOriginOffset from each target position). Returns
+// false on a non-self coincident pair (r2 <= 0), populating coincident indices.
+bool accumulateP2PSimdSoA(const std::vector<Vector3D>& targetPositions,
+                          const std::size_t* activeTargets,
+                          std::size_t activeTargetCount,
+                          const Vector3D& targetOriginOffset,
+                          const double* sourceX,
+                          const double* sourceY,
+                          const double* sourceZ,
+                          const double* sourceMass,
+                          const std::size_t* sourceIds,
+                          std::size_t sourceCount,
+                          bool sameParticleSet,
+                          std::vector<Vector3D>& acceleration,
+                          std::vector<double>* positiveKernelPotential,
+                          std::uint64_t& evaluatedPairs,
+                          std::size_t& coincidentTarget,
+                          std::size_t& coincidentSource);
 }
 
 #endif // FMM_KERNELS_HPP

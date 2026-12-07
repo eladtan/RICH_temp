@@ -52,6 +52,122 @@ struct PendingIndividualHydroDelta
 	Conserved3D delta;
 };
 
+bool SameDoubleBits(double First, double Second)
+{
+    return std::memcmp(&First, &Second, sizeof(double)) == 0;
+}
+
+bool SameConservedBits(Conserved3D const& First, Conserved3D const& Second)
+{
+    bool Same = SameDoubleBits(First.mass, Second.mass) &&
+        SameDoubleBits(First.momentum.x, Second.momentum.x) &&
+        SameDoubleBits(First.momentum.y, Second.momentum.y) &&
+        SameDoubleBits(First.momentum.z, Second.momentum.z) &&
+        SameDoubleBits(First.energy, Second.energy) &&
+        SameDoubleBits(First.internal_energy, Second.internal_energy) &&
+        SameDoubleBits(First.Erad, Second.Erad) &&
+        SameDoubleBits(First.Erad_dt, Second.Erad_dt) &&
+        SameDoubleBits(First.Erad_dt_dt, Second.Erad_dt_dt) &&
+        First.Eg.size() == Second.Eg.size();
+    for(std::size_t Group = 0; Same && Group < First.Eg.size(); ++Group)
+        Same = SameDoubleBits(First.Eg[Group], Second.Eg[Group]);
+    for(std::size_t Tracer = 0; Same && Tracer < First.tracers.size(); ++Tracer)
+        Same = SameDoubleBits(First.tracers[Tracer], Second.tracers[Tracer]);
+    return Same;
+}
+
+void VerifyExtensiveFast(
+    std::vector<Conserved3D> const& FastWork,
+    std::vector<Conserved3D> const& RefWork,
+    std::vector<Conserved3D> const* FastCanonical,
+    std::vector<Conserved3D> const* RefCanonical,
+    std::vector<IndividualCanonicalWrite> const& FastWrites,
+    bool FastWritesComplete,
+    std::vector<IndividualCanonicalWrite> const& RefWrites,
+    bool RefWritesComplete,
+    std::uint64_t EventTick)
+{
+    unsigned long long LocalMismatches = 0;
+    std::ostringstream Example;
+    Example << std::setprecision(17);
+    auto const CompareArray = [&](char const* Kind, std::vector<Conserved3D> const& Fast,
+        std::vector<Conserved3D> const& Ref)
+    {
+        if(Fast.size() != Ref.size()) {
+            if(LocalMismatches++ == 0)
+                Example << " kind=" << Kind << "_size fast=" << Fast.size() << " ref=" << Ref.size();
+            return;
+        }
+        for(std::size_t Index = 0; Index < Fast.size(); ++Index)
+            if(!SameConservedBits(Fast[Index], Ref[Index]) && LocalMismatches++ == 0)
+                Example << " kind=" << Kind << " index=" << Index
+                    << " fast_mass=" << Fast[Index].mass << " ref_mass=" << Ref[Index].mass
+                    << " fast_energy=" << Fast[Index].energy << " ref_energy=" << Ref[Index].energy;
+    };
+    CompareArray("work", FastWork, RefWork);
+    if(RefCanonical != nullptr && FastCanonical != nullptr)
+        CompareArray("canonical", *FastCanonical, *RefCanonical);
+    if(FastWritesComplete != RefWritesComplete && LocalMismatches++ == 0)
+        Example << " kind=writes_complete fast=" << (FastWritesComplete ? 1 : 0)
+            << " ref=" << (RefWritesComplete ? 1 : 0);
+    if(FastWrites.size() != RefWrites.size()) {
+        if(LocalMismatches++ == 0)
+            Example << " kind=writes_size fast=" << FastWrites.size() << " ref=" << RefWrites.size();
+    }
+    else if(RefCanonical != nullptr) {
+        std::size_t const CanonicalCount = RefCanonical->size();
+        std::vector<std::size_t> RefPos(CanonicalCount, std::numeric_limits<std::size_t>::max());
+        for(std::size_t i = 0; i < RefWrites.size(); ++i)
+            if(RefWrites[i].CanonicalIndex < CanonicalCount)
+                RefPos[RefWrites[i].CanonicalIndex] = i;
+        std::vector<unsigned char> Seen(CanonicalCount, 0);
+        for(IndividualCanonicalWrite const& Entry : FastWrites) {
+            std::size_t const Idx = Entry.CanonicalIndex;
+            if(Idx >= CanonicalCount || Seen[Idx] != 0 ||
+               RefPos[Idx] == std::numeric_limits<std::size_t>::max()) {
+                if(LocalMismatches++ == 0)
+                    Example << " kind=writes_entry canonical_index=" << Idx;
+                continue;
+            }
+            Seen[Idx] = 1;
+            IndividualCanonicalWrite const& RefEntry = RefWrites[RefPos[Idx]];
+            if(!SameDoubleBits(Entry.Mass, RefEntry.Mass) ||
+               !SameDoubleBits(Entry.Energy, RefEntry.Energy) ||
+               !SameDoubleBits(Entry.InternalEnergy, RefEntry.InternalEnergy)) {
+                if(LocalMismatches++ == 0)
+                    Example << " kind=writes_value canonical_index=" << Idx;
+            }
+        }
+    }
+    unsigned long long GlobalMismatches = LocalMismatches;
+    int Rank = 0;
+    int RankCount = 1;
+#ifdef RICH_MPI
+    MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &RankCount);
+    MPI_Allreduce(MPI_IN_PLACE, &GlobalMismatches, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+        MPI_COMM_WORLD);
+#endif
+    static unsigned long long VerifyChecks = 0;
+    ++VerifyChecks;
+    if(Rank == 0 && (VerifyChecks == 1 || VerifyChecks % 100 == 0 || GlobalMismatches != 0))
+        std::cout << "RICH_HYDRO_VERIFY switch=RICH_INDIVIDUAL_EXTENSIVE_FAST checks="
+            << VerifyChecks << " mismatches=" << GlobalMismatches << std::endl;
+    if(GlobalMismatches == 0)
+        return;
+    int FirstRank = LocalMismatches != 0 ? Rank : RankCount;
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    if(Rank == FirstRank)
+        std::cerr << "RICH_HYDRO_VERIFY_MISMATCH switch=RICH_INDIVIDUAL_EXTENSIVE_FAST"
+            << " event_tick=" << EventTick << " rank=" << Rank
+            << " local=" << LocalMismatches << Example.str() << std::endl;
+    throw std::runtime_error(
+        "RICH_INDIVIDUAL_EXTENSIVE_FAST=2: fast extensive update differs from reference (" +
+        std::to_string(GlobalMismatches) + " mismatches)");
+}
+
 #ifdef RICH_MPI
 struct IndividualHydroDelta : public Serializable
 {
@@ -157,9 +273,37 @@ std::vector<std::vector<T> > ExchangeWithDuplicatedPeers(std::vector<std::vector
     return Incoming;
 }
 
-bool SameDoubleBits(double First, double Second)
+// Same as ExchangeWithDuplicatedPeers, also routing any self-addressed packets
+// locally without MPI so partial meshes with same-rank non-target recipients
+// preserve the exact ascending-rank incoming layout of MPI_Exchange_all_to_all.
+template <class T>
+std::vector<std::vector<T> > ExchangeWithDuplicatedPeersAndSelf(
+    std::vector<std::vector<T> > const& Outgoing,
+    std::vector<int> const& Peers, int SelfRank, bool& Lost)
 {
-    return std::memcmp(&First, &Second, sizeof(double)) == 0;
+    std::vector<unsigned char> IsPeer(Outgoing.size(), 0);
+    if(SelfRank >= 0 && static_cast<std::size_t>(SelfRank) < Outgoing.size())
+        IsPeer[static_cast<std::size_t>(SelfRank)] = 1;
+    std::vector<std::vector<T> > PeerData(Peers.size());
+    for(std::size_t Index = 0; Index < Peers.size(); ++Index) {
+        std::size_t const Peer = static_cast<std::size_t>(Peers[Index]);
+        if(Peer < Outgoing.size()) {
+            IsPeer[Peer] = 1;
+            PeerData[Index] = Outgoing[Peer];
+        }
+    }
+    for(std::size_t Rank = 0; Rank < Outgoing.size(); ++Rank)
+        if(IsPeer[Rank] == 0 && !Outgoing[Rank].empty())
+            Lost = true;
+    std::vector<std::vector<T> > Received = MPI_exchange_data(Peers, PeerData);
+    std::vector<std::vector<T> > Incoming(Outgoing.size());
+    if(SelfRank >= 0 && static_cast<std::size_t>(SelfRank) < Outgoing.size())
+        Incoming[static_cast<std::size_t>(SelfRank)] =
+            Outgoing[static_cast<std::size_t>(SelfRank)];
+    for(std::size_t Index = 0; Index < Peers.size() && Index < Received.size(); ++Index)
+        if(static_cast<std::size_t>(Peers[Index]) < Incoming.size())
+            Incoming[static_cast<std::size_t>(Peers[Index])] = std::move(Received[Index]);
+    return Incoming;
 }
 
 // True when every conserved component of Own is the exact negation of Other's (thermal energy excluded: each side
@@ -476,6 +620,12 @@ int IndividualAllActiveIdentityMode(void)
     return Mode;
 }
 
+int IndividualExtensiveFastMode(void)
+{
+    static int const Mode = AgreedHydroStrictSwitch("RICH_INDIVIDUAL_EXTENSIVE_FAST", 2);
+    return Mode;
+}
+
 std::uint64_t IndividualHydroInvalidComponentMask(Conserved3D const& state)
 {
 	std::uint64_t mask = 0;
@@ -541,12 +691,52 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	const IndividualStepContext& context,
 	const vector<ComputationalCell3D>& cells,
 	vector<Conserved3D>& extensives,
-	double /*time*/,
+	double time,
 	const vector<Vector3D>& edge_velocities,
 	const vector<Vector3D>& point_velocities,
 	const std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> >& interp_values,
 	const vector<ComputationalCell3D>* canonical_cells,
 	vector<Conserved3D>* canonical_extensives) const
+{
+	int const FastMode = IndividualExtensiveFastMode();
+	if(FastMode != 2)
+	{
+		UpdateIndividualImpl(fluxes, tess, context, cells, extensives, time,
+			edge_velocities, point_velocities, interp_values,
+			canonical_cells, canonical_extensives, FastMode == 1);
+		return;
+	}
+	vector<Conserved3D> RefExtensives = extensives;
+	vector<Conserved3D> RefCanonical;
+	if(canonical_extensives != nullptr)
+		RefCanonical = *canonical_extensives;
+	UpdateIndividualImpl(fluxes, tess, context, cells, extensives, time,
+		edge_velocities, point_velocities, interp_values,
+		canonical_cells, canonical_extensives, true);
+	std::vector<CanonicalWrite> const FastWrites = LastCanonicalWrites_;
+	bool const FastWritesComplete = LastCanonicalWritesComplete_;
+	UpdateIndividualImpl(fluxes, tess, context, cells, RefExtensives, time,
+		edge_velocities, point_velocities, interp_values,
+		canonical_cells, canonical_extensives != nullptr ? &RefCanonical : nullptr, false);
+	VerifyExtensiveFast(extensives, RefExtensives, canonical_extensives,
+		canonical_extensives != nullptr ? &RefCanonical : nullptr,
+		FastWrites, FastWritesComplete, LastCanonicalWrites_,
+		LastCanonicalWritesComplete_, context.event_tick);
+}
+
+void DefaultExtensiveUpdater::UpdateIndividualImpl(
+	const vector<Conserved3D>& fluxes,
+	const Tessellation3D& tess,
+	const IndividualStepContext& context,
+	const vector<ComputationalCell3D>& cells,
+	vector<Conserved3D>& extensives,
+	double /*time*/,
+	const vector<Vector3D>& edge_velocities,
+	const vector<Vector3D>& point_velocities,
+	const std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> >& interp_values,
+	const vector<ComputationalCell3D>* canonical_cells,
+	vector<Conserved3D>* canonical_extensives,
+	bool FastPath) const
 {
 	LastCanonicalWrites_.clear();
 	LastCanonicalWritesComplete_ = false;
@@ -571,7 +761,60 @@ void DefaultExtensiveUpdater::UpdateIndividual(
     // canonical index answers every lookup the per-event target map would, and no cell is appended.
     int const IdentityMode = AllActiveIdentity_;
     bool const Identity = IdentityMode != 0;
+    bool const UseDirectCanonicalMap = FastPath && !Identity && canonical_cells != nullptr;
     constexpr std::size_t NoWorkIndex = std::numeric_limits<std::size_t>::max();
+    std::vector<std::pair<std::size_t, std::size_t> > canonical_work_indices;
+    std::unordered_map<std::size_t, std::size_t> const* canonical_index_by_id = nullptr;
+    std::vector<std::size_t> CanonicalToWork;
+    std::vector<std::size_t> WorkToCanonical;
+
+    if(UseDirectCanonicalMap)
+    {
+        CanonicalIdIndex& CanonicalIds = SharedCanonicalIdIndex();
+        CanonicalIds.Refresh(*canonical_cells, canonical_count);
+        canonical_index_by_id = &CanonicalIds.Map();
+        bool const CanonicalUnique = CanonicalIds.Unique();
+        if(!CanonicalUnique)
+            local_mapping_issues |= 256u;
+        CanonicalToWork.assign(canonical_count, NoWorkIndex);
+        WorkToCanonical.assign(extensives.size(), NoWorkIndex);
+        canonical_work_indices.reserve(norg);
+        Tessellation3D::AllPointsMap const& AllPointsMapRef = tess.GetIndicesInAllPoints();
+        auto MapIt = AllPointsMapRef.begin();
+        auto const MapEnd = AllPointsMapRef.end();
+        for(std::size_t i = 0; i < norg; ++i)
+        {
+            while(MapIt != MapEnd && MapIt->first < i)
+                ++MapIt;
+            std::size_t CanonicalIndex = NoWorkIndex;
+            if(CanonicalUnique && MapIt != MapEnd && MapIt->first == i &&
+               MapIt->second < canonical_count &&
+               (*canonical_cells)[MapIt->second].ID == cells[i].ID)
+                CanonicalIndex = MapIt->second;
+            else
+            {
+                auto const Found = canonical_index_by_id->find(cells[i].ID);
+                if(Found != canonical_index_by_id->end())
+                    CanonicalIndex = Found->second;
+            }
+            if(CanonicalIndex == NoWorkIndex)
+            {
+                local_mapping_issues |= 512u;
+                if(!owned_index_by_id.emplace(cells[i].ID, i).second)
+                    local_mapping_issues |= 128u;
+            }
+            else if(CanonicalToWork[CanonicalIndex] != NoWorkIndex)
+                local_mapping_issues |= 128u;
+            else
+            {
+                CanonicalToWork[CanonicalIndex] = i;
+                WorkToCanonical[i] = CanonicalIndex;
+                canonical_work_indices.emplace_back(i, CanonicalIndex);
+            }
+        }
+    }
+    else
+    {
     if(!Identity) {
 	owned_index_by_id.reserve(norg);
 	for(std::size_t i = 0; i < norg; ++i)
@@ -594,8 +837,6 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	// place below; appending it too (every owned cell, each event) only gave
 	// it the same validation and a donor scale of exactly 1.  Its stable-ID
 	// lookup is kept across events and rehashed only when the IDs change.
-	std::vector<std::pair<std::size_t, std::size_t> > canonical_work_indices;
-	std::unordered_map<std::size_t, std::size_t> const* canonical_index_by_id = nullptr;
 	if(canonical_cells != nullptr)
 	{
 		CanonicalIdIndex& CanonicalIds = SharedCanonicalIdIndex();
@@ -626,6 +867,7 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		}
         }
 	}
+    }
     // Work index of an owned (or appended) cell by stable ID, or NoWorkIndex.
     auto const FindOwned = [&](std::size_t CellId) -> std::size_t {
         if(Identity) {
@@ -633,6 +875,10 @@ void DefaultExtensiveUpdater::UpdateIndividual(
                 return NoWorkIndex;
             auto const Found = canonical_index_by_id->find(CellId);
             return Found == canonical_index_by_id->end() ? NoWorkIndex : Found->second;
+        }
+        if(UseDirectCanonicalMap) {
+            auto const Found = canonical_index_by_id->find(CellId);
+            return Found == canonical_index_by_id->end() ? NoWorkIndex : CanonicalToWork[Found->second];
         }
         auto const Found = owned_index_by_id.find(CellId);
         return Found == owned_index_by_id.end() ? NoWorkIndex : Found->second;
@@ -642,6 +888,11 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	// scale is exactly 1 (no outflow, validated state).
 	auto const IsPassiveCanonicalId = [&](std::size_t CellId)
 	{
+		if(UseDirectCanonicalMap) {
+			auto const Found = canonical_index_by_id->find(CellId);
+			return Found != canonical_index_by_id->end() &&
+				CanonicalToWork[Found->second] == NoWorkIndex;
+		}
 		return FindOwned(CellId) == NoWorkIndex &&
 			canonical_index_by_id != nullptr && canonical_index_by_id->count(CellId) != 0;
 	};
@@ -676,13 +927,19 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	const std::vector<std::vector<std::size_t> >& ghost_indices = tess.GetGhostIndeces();
 	if(duplicated_procs.size() != ghost_indices.size())
 		local_mapping_issues |= 4u;
-    // The identity exchange goes to each duplicated-point peer once.
-    if(Identity) {
+    // Duplicated-point peer exchange requires each peer to appear once and differ from rank.
+    unsigned LocalPeersInvalid = 0u;
+    if(Identity || FastPath) {
         std::vector<int> SortedPeers(duplicated_procs);
         std::sort(SortedPeers.begin(), SortedPeers.end());
         if(std::adjacent_find(SortedPeers.begin(), SortedPeers.end()) != SortedPeers.end() ||
             std::binary_search(SortedPeers.begin(), SortedPeers.end(), rank))
-            local_mapping_issues |= 2048u;
+        {
+            if(Identity)
+                local_mapping_issues |= 2048u;
+            else
+                LocalPeersInvalid = 1u;
+        }
     }
 	for(std::size_t i = 0; i < duplicated_procs.size() && i < ghost_indices.size(); ++i)
 	{
@@ -732,8 +989,17 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		}
 	}
 	unsigned mapping_issues = local_mapping_issues;
-	MPI_Allreduce(MPI_IN_PLACE, &mapping_issues, 1, MPI_UNSIGNED, MPI_BOR,
-		MPI_COMM_WORLD);
+	bool UsePeerExchange = Identity;
+	if(FastPath && !Identity)
+	{
+		unsigned Issues[2] = {local_mapping_issues, LocalPeersInvalid};
+		MPI_Allreduce(MPI_IN_PLACE, Issues, 2, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
+		mapping_issues = Issues[0];
+		UsePeerExchange = Issues[1] == 0u;
+	}
+	else
+		MPI_Allreduce(MPI_IN_PLACE, &mapping_issues, 1, MPI_UNSIGNED, MPI_BOR,
+			MPI_COMM_WORLD);
 	if(mapping_issues != 0)
 		throw std::runtime_error(
 			"Individual hydro MPI ownership mapping is inconsistent (issue mask " +
@@ -873,12 +1139,14 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	// failure record without adding per-correction state to the normal path.
 	const std::size_t locally_constructed_delta_count = local_deltas.size();
 #ifdef RICH_MPI
-    // Identity: only duplicated-point peers can receive deltas; the result is indexed by source rank, as the
-    // all-to-all's, so the deltas are appended in the same ascending rank order.
+    // Duplicated-point peer exchange: only duplicated-point peers (or self for same-rank supports)
+    // can receive deltas; the result is indexed by source rank, preserving ascending rank order.
     bool LostIdentityPackets = false;
 	std::vector<std::vector<IndividualHydroDelta> > incoming = Identity ?
         ExchangeWithDuplicatedPeers(outgoing, duplicated_procs, LostIdentityPackets) :
-		MPI_Exchange_all_to_all(outgoing, MPI_COMM_WORLD);
+        (UsePeerExchange ?
+            ExchangeWithDuplicatedPeersAndSelf(outgoing, duplicated_procs, rank, LostIdentityPackets) :
+            MPI_Exchange_all_to_all(outgoing, MPI_COMM_WORLD));
 	bool local_packet_error = LostIdentityPackets;
 	for(const auto& rank_packets : incoming)
 		for(const IndividualHydroDelta& packet : rank_packets)
@@ -899,7 +1167,13 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 			// First delta for a passive canonical recipient: append its extent.
 			std::size_t const WorkIndex = extensives.size();
 			extensives.push_back((*canonical_extensives)[canonical->second]);
-			owned_index_by_id.emplace(packet.cell_id, WorkIndex);
+			if(UseDirectCanonicalMap)
+			{
+				CanonicalToWork[canonical->second] = WorkIndex;
+				WorkToCanonical.push_back(canonical->second);
+			}
+			else
+				owned_index_by_id.emplace(packet.cell_id, WorkIndex);
 			canonical_work_indices.emplace_back(WorkIndex, canonical->second);
 		}
 	int packet_error = local_packet_error ? 1 : 0;
@@ -924,10 +1198,20 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	// The transaction is complete: owned targets, mesh slots, then the
 	// appended recipients.
 	const std::size_t work_count = extensives.size();
-	oldEk_.assign(work_count, 0);
-	oldEtherm_.assign(work_count, 0);
-	oldE_.assign(work_count, 0);
+	if(FastPath)
+	{
+		oldEk_.resize(work_count);
+		oldEtherm_.resize(work_count);
+		oldE_.resize(work_count);
+	}
+	else
+	{
+		oldEk_.assign(work_count, 0);
+		oldEtherm_.assign(work_count, 0);
+		oldE_.assign(work_count, 0);
+	}
 	std::vector<unsigned char> touched(work_count, 0);
+	std::vector<std::size_t> TouchedIndices;
 	std::vector<std::size_t> work_cell_ids(work_count, 0);
 	for(std::size_t i = 0; i < cells.size() && i < work_count; ++i)
 		work_cell_ids[i] = cells[i].ID;
@@ -952,8 +1236,18 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	std::vector<double> erad_loss(work_count, 0);
 	std::vector<double> group_loss(radiation_value_count, 0);
 	std::vector<double> radiation_scale(work_count, 1);
-	std::vector<std::vector<std::size_t> >
-		radiation_outflow_delta_indices(work_count);
+	std::vector<std::vector<std::size_t> > radiation_outflow_delta_indices;
+	std::vector<std::size_t> OutflowHead;
+	std::vector<std::size_t> OutflowTail;
+	std::vector<std::size_t> OutflowDeltaIndex;
+	std::vector<std::size_t> OutflowNext;
+	if(FastPath)
+	{
+		OutflowHead.assign(work_count, NoWorkIndex);
+		OutflowTail.assign(work_count, NoWorkIndex);
+	}
+	else
+		radiation_outflow_delta_indices.resize(work_count);
 	constexpr std::uint64_t nonfinite_delta_issue = 1;
 	constexpr std::uint64_t mixed_direction_issue = 2;
 	constexpr std::uint64_t invalid_erad_issue = 4;
@@ -1035,7 +1329,21 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		if(has_positive_radiation && has_negative_radiation)
 			record_radiation_issue(cell, mixed_direction_issue);
 		if(has_negative_radiation)
-			radiation_outflow_delta_indices[cell].push_back(pending_index);
+		{
+			if(FastPath)
+			{
+				std::size_t const Node = OutflowDeltaIndex.size();
+				OutflowDeltaIndex.push_back(pending_index);
+				OutflowNext.push_back(NoWorkIndex);
+				if(OutflowHead[cell] == NoWorkIndex)
+					OutflowHead[cell] = Node;
+				else
+					OutflowNext[OutflowTail[cell]] = Node;
+				OutflowTail[cell] = Node;
+			}
+			else
+				radiation_outflow_delta_indices[cell].push_back(pending_index);
+		}
 	}
 	auto const RecordStateIssues = [&](Conserved3D const& State, std::uint64_t CellId)
 	{
@@ -1059,6 +1367,11 @@ void DefaultExtensiveUpdater::UpdateIndividual(
         for(std::size_t Owned = 0; Owned < norg; ++Owned)
             RecordStateIssues(extensives[Owned], static_cast<std::uint64_t>(work_cell_ids[Owned]));
     }
+    else if(UseDirectCanonicalMap) {
+        for(auto const& Mapping : canonical_work_indices)
+            RecordStateIssues(extensives[Mapping.first],
+                static_cast<std::uint64_t>(work_cell_ids[Mapping.first]));
+    }
     else
 	for(auto const& owned : owned_index_by_id)
 		RecordStateIssues(extensives[owned.second], static_cast<std::uint64_t>(work_cell_ids[owned.second]));
@@ -1067,13 +1380,23 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	// depend on the order in which cells are checked.
 	if(canonical_cells != nullptr)
 	{
-		std::vector<unsigned char> InTransaction(canonical_count, 0);
-		for(auto const& mapping : canonical_work_indices)
-			InTransaction[mapping.second] = 1;
-		for(std::size_t canonical = 0; canonical < canonical_count; ++canonical)
-			if(InTransaction[canonical] == 0)
-				RecordStateIssues((*canonical_extensives)[canonical],
-					static_cast<std::uint64_t>((*canonical_cells)[canonical].ID));
+		if(UseDirectCanonicalMap)
+		{
+			for(std::size_t canonical = 0; canonical < canonical_count; ++canonical)
+				if(CanonicalToWork[canonical] == NoWorkIndex)
+					RecordStateIssues((*canonical_extensives)[canonical],
+						static_cast<std::uint64_t>((*canonical_cells)[canonical].ID));
+		}
+		else
+		{
+			std::vector<unsigned char> InTransaction(canonical_count, 0);
+			for(auto const& mapping : canonical_work_indices)
+				InTransaction[mapping.second] = 1;
+			for(std::size_t canonical = 0; canonical < canonical_count; ++canonical)
+				if(InTransaction[canonical] == 0)
+					RecordStateIssues((*canonical_extensives)[canonical],
+						static_cast<std::uint64_t>((*canonical_cells)[canonical].ID));
+		}
 	}
 
 	std::uint64_t radiation_issue_cell = local_radiation_issue_cell;
@@ -1141,6 +1464,117 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	// accepted states away from cancellation; the ordered replay below still
 	// verifies the actual double-precision additions before deltas are changed.
 	constexpr double radiation_reserve_fraction = 1e-12;
+	std::vector<double> predicted_groups(radiation_group_count, 0);
+	auto donor_application_is_safe =
+		[&extensives, &local_deltas, &radiation_outflow_delta_indices,
+			&OutflowHead, &OutflowDeltaIndex, &OutflowNext,
+			&predicted_groups, radiation_group_count, FastPath, NoWorkIndex](
+			std::size_t cell, double scale)
+	{
+		double predicted_erad = extensives[cell].Erad;
+		for(std::size_t group = 0; group < radiation_group_count; ++group)
+			predicted_groups[group] = extensives[cell].Eg[group];
+		if(FastPath)
+		{
+			for(std::size_t Node = OutflowHead[cell]; Node != NoWorkIndex;
+				Node = OutflowNext[Node])
+			{
+				const PendingIndividualHydroDelta& pending =
+					local_deltas[OutflowDeltaIndex[Node]];
+				predicted_erad += pending.delta.Erad * scale;
+				for(std::size_t group = 0;
+					group < radiation_group_count; ++group)
+					predicted_groups[group] +=
+						pending.delta.Eg[group] * scale;
+			}
+		}
+		else
+		{
+			for(const std::size_t pending_index :
+				radiation_outflow_delta_indices[cell])
+			{
+				const PendingIndividualHydroDelta& pending =
+					local_deltas[pending_index];
+				predicted_erad += pending.delta.Erad * scale;
+				for(std::size_t group = 0;
+					group < radiation_group_count; ++group)
+					predicted_groups[group] +=
+						pending.delta.Eg[group] * scale;
+			}
+		}
+		if(predicted_erad < 0 || !std::isfinite(predicted_erad))
+			return false;
+		for(std::size_t group = 0; group < radiation_group_count; ++group)
+			if(predicted_groups[group] < 0 ||
+				!std::isfinite(predicted_groups[group]))
+				return false;
+		return true;
+	};
+	int LocalAnyRadiationLimited = 0;
+	if(FastPath)
+	{
+		auto const ComputeCellRadiationScale = [&](std::size_t cell)
+		{
+			if(OutflowHead[cell] == NoWorkIndex)
+				return;
+			const double safe_erad =
+				std::nextafter(extensives[cell].Erad *
+					(1 - radiation_reserve_fraction), 0.0);
+			if(erad_loss[cell] > safe_erad)
+			{
+				const double ratio =
+					safe_erad > 0 ? safe_erad / erad_loss[cell] : 0;
+				radiation_scale[cell] = ratio > 0 ?
+					std::nextafter(std::min(1.0, ratio), 0.0) : 0;
+			}
+			for(std::size_t group = 0; group < radiation_group_count; ++group)
+			{
+				const std::size_t key = cell * radiation_group_count + group;
+				const double safe_group =
+					std::nextafter(extensives[cell].Eg[group] *
+						(1 - radiation_reserve_fraction), 0.0);
+				if(group_loss[key] > safe_group)
+				{
+					const double ratio =
+						safe_group > 0 ? safe_group / group_loss[key] : 0;
+					const double group_scale = ratio > 0 ?
+						std::nextafter(std::min(1.0, ratio), 0.0) : 0;
+					radiation_scale[cell] =
+						std::min(radiation_scale[cell], group_scale);
+				}
+			}
+			if(!donor_application_is_safe(cell, radiation_scale[cell]))
+			{
+				radiation_scale[cell] =
+					std::nextafter(radiation_scale[cell], 0.0);
+				if(!donor_application_is_safe(cell, radiation_scale[cell]))
+					radiation_scale[cell] = 0;
+				if(!donor_application_is_safe(cell, radiation_scale[cell]))
+					throw std::logic_error(
+						"Individual hydro radiation limiter could not preserve "
+						"the pre-event radiation state");
+			}
+			if(radiation_scale[cell] < 1.0)
+				LocalAnyRadiationLimited = 1;
+		};
+		if(Identity)
+		{
+			for(std::size_t Owned = 0; Owned < norg; ++Owned)
+				ComputeCellRadiationScale(Owned);
+		}
+		else if(UseDirectCanonicalMap)
+		{
+			for(auto const& Mapping : canonical_work_indices)
+				ComputeCellRadiationScale(Mapping.first);
+		}
+		else
+		{
+			for(auto const& owned : owned_index_by_id)
+				ComputeCellRadiationScale(owned.second);
+		}
+	}
+	else
+	{
     // Identity visits the targets in index order; otherwise the map's own order, as before.
     auto OwnedIterator = owned_index_by_id.begin();
     for(std::size_t OwnedStep = 0; Identity ? OwnedStep < norg : OwnedIterator != owned_index_by_id.end(); ++OwnedStep)
@@ -1173,35 +1607,6 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 			}
 		}
 	}
-
-	std::vector<double> predicted_groups(radiation_group_count, 0);
-	auto donor_application_is_safe =
-		[&extensives, &local_deltas, &radiation_outflow_delta_indices,
-			&predicted_groups, radiation_group_count](
-			std::size_t cell, double scale)
-	{
-		double predicted_erad = extensives[cell].Erad;
-		for(std::size_t group = 0; group < radiation_group_count; ++group)
-			predicted_groups[group] = extensives[cell].Eg[group];
-		for(const std::size_t pending_index :
-			radiation_outflow_delta_indices[cell])
-		{
-			const PendingIndividualHydroDelta& pending =
-				local_deltas[pending_index];
-			predicted_erad += pending.delta.Erad * scale;
-			for(std::size_t group = 0;
-				group < radiation_group_count; ++group)
-				predicted_groups[group] +=
-					pending.delta.Eg[group] * scale;
-		}
-		if(predicted_erad < 0 || !std::isfinite(predicted_erad))
-			return false;
-		for(std::size_t group = 0; group < radiation_group_count; ++group)
-			if(predicted_groups[group] < 0 ||
-				!std::isfinite(predicted_groups[group]))
-				return false;
-		return true;
-	};
     OwnedIterator = owned_index_by_id.begin();
     for(std::size_t OwnedStep = 0; Identity ? OwnedStep < norg : OwnedIterator != owned_index_by_id.end(); ++OwnedStep)
 	{
@@ -1217,7 +1622,20 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				"Individual hydro radiation limiter could not preserve "
 				"the pre-event radiation state");
 	}
+	}
 
+	bool RunRadiationScaleExchange = true;
+	if(FastPath)
+	{
+		int AnyRadiationLimited = LocalAnyRadiationLimited;
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, &AnyRadiationLimited, 1, MPI_INT, MPI_MAX,
+			MPI_COMM_WORLD);
+#endif
+		RunRadiationScaleExchange = AnyRadiationLimited != 0;
+	}
+	if(RunRadiationScaleExchange)
+	{
 	std::vector<double> radiation_counterpart_scale(local_deltas.size(), 1);
 #ifdef RICH_MPI
 	std::vector<std::vector<IndividualHydroScale> >
@@ -1272,7 +1690,9 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	const std::vector<std::vector<IndividualHydroScale> >
 		radiation_scale_incoming = Identity ?
         ExchangeWithDuplicatedPeers(radiation_scale_outgoing, duplicated_procs, LostIdentityScales) :
-        MPI_Exchange_all_to_all(radiation_scale_outgoing, MPI_COMM_WORLD);
+        (UsePeerExchange ?
+            ExchangeWithDuplicatedPeersAndSelf(radiation_scale_outgoing, duplicated_procs, rank, LostIdentityScales) :
+            MPI_Exchange_all_to_all(radiation_scale_outgoing, MPI_COMM_WORLD));
 	std::vector<unsigned char> received_radiation_scale(
 		local_deltas.size(), 0);
 	bool local_radiation_scale_packet_error = LostIdentityScales;
@@ -1355,6 +1775,7 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		pending.delta.Erad_dt *= face_scale;
 		pending.delta.Erad_dt_dt *= face_scale;
 	}
+	}
 #ifdef RICH_MPI
     // B9 mode 2: both sides of every cross-rank face must hold exactly opposite conserved deltas.
     if(IdentityMode == 2)
@@ -1368,6 +1789,8 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		if(!touched[index])
 		{
 			touched[index] = 1;
+			if(FastPath)
+				TouchedIndices.push_back(index);
 			oldEk_[index] = 0.5 * ScalarProd(extensives[index].momentum,
 				extensives[index].momentum) / extensives[index].mass;
 			oldEtherm_[index] = extensives[index].internal_energy;
@@ -1377,10 +1800,10 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	}
 
 	auto require_valid_updated_state =
-		[&extensives, &touched, &work_cell_ids, &local_deltas,
+		[&extensives, &touched, &TouchedIndices, &work_cell_ids, &local_deltas,
 			locally_constructed_delta_count, &fluxes, &tess, &context, &cells,
 			&edge_velocities, &point_velocities, &interp_values,
-			radiation_group_count, rank](char const* phase)
+			radiation_group_count, rank, FastPath](char const* phase)
 	{
 		std::uint64_t invalid_cell_id =
 			std::numeric_limits<std::uint64_t>::max();
@@ -1391,10 +1814,8 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		std::uint64_t invalid_component_mask = 0;
 		std::uint64_t invalid_group =
 			std::numeric_limits<std::uint64_t>::max();
-		for(std::size_t i = 0; i < touched.size(); ++i)
+		auto const CheckCell = [&](std::size_t i)
 		{
-			if(!touched[i])
-				continue;
 			std::uint64_t const component_mask = IndividualHydroInvalidComponentMask(extensives[i]);
 			std::uint64_t cell_invalid_group =
 				std::numeric_limits<std::uint64_t>::max();
@@ -1430,6 +1851,17 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 						std::min(invalid_group, cell_invalid_group);
 				}
 			}
+		};
+		if(FastPath)
+		{
+			for(std::size_t const i : TouchedIndices)
+				CheckCell(i);
+		}
+		else
+		{
+			for(std::size_t i = 0; i < touched.size(); ++i)
+				if(touched[i])
+					CheckCell(i);
 		}
 		const std::uint64_t local_invalid_mass_cell_id =
 			invalid_mass_cell_id;
@@ -1467,19 +1899,32 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 			}
 			if(invalid_mass_cell_id != invalid_cell_id)
 			{
-				for(std::size_t i = 0; i < work_cell_ids.size(); ++i)
-					if(work_cell_ids[i] == invalid_cell_id && touched[i])
-					{
-						const std::string record_id = std::to_string(rank) + ":" +
-							std::to_string(context.event_tick) + ":" + std::to_string(invalid_cell_id);
-						std::ostringstream record;
-						record << std::setprecision(17) << "INDIVIDUAL_HYDRO_INVALID_STATE"
-							<< " record_id=" << record_id << " phase=" << phase
-							<< " component_mask=" << invalid_component_mask
-							<< " state=" << extensives[i] << '\n';
-						PersistIndividualHydroDiagnosticRecord(record_id, record.str());
-						break;
-					}
+				auto const PersistInvalid = [&](std::size_t i) -> bool
+				{
+					if(work_cell_ids[i] != invalid_cell_id)
+						return false;
+					const std::string record_id = std::to_string(rank) + ":" +
+						std::to_string(context.event_tick) + ":" + std::to_string(invalid_cell_id);
+					std::ostringstream record;
+					record << std::setprecision(17) << "INDIVIDUAL_HYDRO_INVALID_STATE"
+						<< " record_id=" << record_id << " phase=" << phase
+						<< " component_mask=" << invalid_component_mask
+						<< " state=" << extensives[i] << '\n';
+					PersistIndividualHydroDiagnosticRecord(record_id, record.str());
+					return true;
+				};
+				if(FastPath)
+				{
+					for(std::size_t const i : TouchedIndices)
+						if(PersistInvalid(i))
+							break;
+				}
+				else
+				{
+					for(std::size_t i = 0; i < work_cell_ids.size(); ++i)
+						if(touched[i] && PersistInvalid(i))
+							break;
+				}
 			}
 #ifdef RICH_MPI
 			MPI_Barrier(MPI_COMM_WORLD);
@@ -1502,10 +1947,8 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	// estimates disagree so the overwrite is skipped, and how often the
 	// synchronized value would have been non-positive.
 	unsigned long long dual_energy_counts[4] = {0, 0, 0, 0};
-	for(std::size_t i = 0; i < touched.size(); ++i)
+	auto const SyncDualEnergyCell = [&](std::size_t i)
 	{
-		if(!touched[i])
-			continue;
 		++dual_energy_counts[0];
 		const double dEtherm = extensives[i].internal_energy - oldEtherm_[i];
 		const double Eknew = 0.5 * ScalarProd(extensives[i].momentum,
@@ -1530,6 +1973,17 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		}
 		else
 			++dual_energy_counts[2];
+	};
+	if(FastPath)
+	{
+		for(std::size_t const i : TouchedIndices)
+			SyncDualEnergyCell(i);
+	}
+	else
+	{
+		for(std::size_t i = 0; i < touched.size(); ++i)
+			if(touched[i])
+				SyncDualEnergyCell(i);
 	}
 	if(IndividualDualEnergyTraceEnabled())
 	{
@@ -1549,14 +2003,47 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	require_valid_updated_state("after_dual_energy_synchronization");
 	if(canonical_extensives != nullptr)
 	{
-		for(auto const& mapping : canonical_work_indices)
-			if(touched[mapping.first])
+		if(FastPath && (Identity || UseDirectCanonicalMap))
+		{
+			LastCanonicalWrites_.reserve(TouchedIndices.size());
+			if(Identity)
 			{
-				Conserved3D& Canonical = (*canonical_extensives)[mapping.second];
-				LastCanonicalWrites_.push_back({mapping.second, Canonical.mass, Canonical.energy,
-					Canonical.internal_energy});
-				Canonical = extensives[mapping.first];
+				for(std::size_t const WorkIndex : TouchedIndices)
+					if(WorkIndex < canonical_count)
+					{
+						Conserved3D& Canonical = (*canonical_extensives)[WorkIndex];
+						LastCanonicalWrites_.push_back({WorkIndex, Canonical.mass,
+							Canonical.energy, Canonical.internal_energy});
+						Canonical = extensives[WorkIndex];
+					}
 			}
+			else
+			{
+				for(std::size_t const WorkIndex : TouchedIndices)
+				{
+					if(WorkIndex >= WorkToCanonical.size())
+						continue;
+					std::size_t const CanonicalIndex = WorkToCanonical[WorkIndex];
+					if(CanonicalIndex == NoWorkIndex)
+						continue;
+					Conserved3D& Canonical = (*canonical_extensives)[CanonicalIndex];
+					LastCanonicalWrites_.push_back({CanonicalIndex, Canonical.mass,
+						Canonical.energy, Canonical.internal_energy});
+					Canonical = extensives[WorkIndex];
+				}
+			}
+		}
+		else
+		{
+			for(auto const& mapping : canonical_work_indices)
+				if(touched[mapping.first])
+				{
+					Conserved3D& Canonical = (*canonical_extensives)[mapping.second];
+					LastCanonicalWrites_.push_back({mapping.second, Canonical.mass, Canonical.energy,
+						Canonical.internal_energy});
+					Canonical = extensives[mapping.first];
+				}
+		}
 		LastCanonicalWritesComplete_ = true;
 	}
 	extensives.resize(norg);

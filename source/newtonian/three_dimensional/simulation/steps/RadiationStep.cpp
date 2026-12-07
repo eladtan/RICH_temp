@@ -16,6 +16,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #ifdef RICH_MPI
@@ -589,6 +590,48 @@ bool SameWakeInputs(ComputationalCell3D const& LeftCell, Conserved3D const& Left
     return Same;
 }
 
+bool SameCellBitsLocal(ComputationalCell3D const& Left, ComputationalCell3D const& Right)
+{
+    bool Same = SameBits(Left.density, Right.density) && SameBits(Left.pressure, Right.pressure) &&
+        SameBits(Left.internal_energy, Right.internal_energy) && SameBits(Left.temperature, Right.temperature) &&
+        Left.ID == Right.ID && SameBits(Left.velocity.x, Right.velocity.x) &&
+        SameBits(Left.velocity.y, Right.velocity.y) && SameBits(Left.velocity.z, Right.velocity.z) &&
+        SameBits(Left.dt, Right.dt) && SameBits(Left.Erad, Right.Erad) && SameBits(Left.Erad_dt, Right.Erad_dt) &&
+        SameBits(Left.Erad_dt_dt, Right.Erad_dt_dt) && SameBits(Left.cs, Right.cs) &&
+        Left.Eg.size() == Right.Eg.size() && Left.stickers == Right.stickers;
+    for(std::size_t Group = 0; Same && Group < Left.Eg.size(); ++Group)
+        Same = SameBits(Left.Eg[Group], Right.Eg[Group]);
+    for(std::size_t Tracer = 0; Same && Tracer < Left.tracers.size(); ++Tracer)
+        Same = SameBits(Left.tracers[Tracer], Right.tracers[Tracer]);
+    return Same;
+}
+
+bool SameExtensiveBitsLocal(Conserved3D const& Left, Conserved3D const& Right)
+{
+    bool Same = SameBits(Left.mass, Right.mass) && SameBits(Left.momentum.x, Right.momentum.x) &&
+        SameBits(Left.momentum.y, Right.momentum.y) && SameBits(Left.momentum.z, Right.momentum.z) &&
+        SameBits(Left.energy, Right.energy) && SameBits(Left.internal_energy, Right.internal_energy) &&
+        SameBits(Left.Erad, Right.Erad) && SameBits(Left.Erad_dt, Right.Erad_dt) &&
+        SameBits(Left.Erad_dt_dt, Right.Erad_dt_dt) && Left.Eg.size() == Right.Eg.size();
+    for(std::size_t Group = 0; Same && Group < Left.Eg.size(); ++Group)
+        Same = SameBits(Left.Eg[Group], Right.Eg[Group]);
+    for(std::size_t Tracer = 0; Same && Tracer < Left.tracers.size(); ++Tracer)
+        Same = SameBits(Left.tracers[Tracer], Right.tracers[Tracer]);
+    return Same;
+}
+
+struct PackedMinimalRadiationContextCell
+{
+    double CellTimeStep = std::numeric_limits<double>::infinity();
+    unsigned char ActiveMask = 0;
+    std::uint8_t CellTimeBin = 0;
+    unsigned char Padding[6] = {0, 0, 0, 0, 0, 0};
+};
+static_assert(std::is_trivially_copyable<PackedMinimalRadiationContextCell>::value,
+    "PackedMinimalRadiationContextCell must be trivially copyable for MPI serialization");
+static_assert(sizeof(PackedMinimalRadiationContextCell) == 16,
+    "PackedMinimalRadiationContextCell must have exact 16-byte layout without implicit padding");
+
 double D2Seconds()
 {
 #ifdef RICH_MPI
@@ -655,6 +698,124 @@ IndividualStepContext MinimalRadiationContext(ActiveMeshView const& View, Tessel
     (void)Tess;
 #endif
     return Local;
+}
+
+IndividualStepContext MinimalRadiationContextPacked(ActiveMeshView const& View, Tessellation3D const& Tess,
+    IndividualStepContext const& Global)
+{
+    int const BinsVote = Global.cell_time_steps.empty() ? 1 :
+        (Global.cell_time_bins.size() == Global.cell_time_steps.size() ? 1 : 0);
+    std::size_t const CanonicalSize = View.globalSize();
+    bool const ActiveEmpty = Global.active_mask.empty();
+    bool const StepsEmpty = Global.cell_time_steps.empty();
+    bool const BinsOk = BinsVote == 0 || Global.cell_time_bins.empty() ||
+        Global.cell_time_bins.size() >= CanonicalSize;
+    int const LocalCanPack = (ActiveEmpty || Global.active_mask.size() >= CanonicalSize) &&
+        (StepsEmpty || Global.cell_time_steps.size() >= CanonicalSize) && BinsOk ? 1 : 0;
+#ifdef RICH_MPI
+    int Votes[2] = {BinsVote, LocalCanPack};
+    MPI_Allreduce(MPI_IN_PLACE, Votes, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    bool const HaveBins = Votes[0] != 0;
+    if(Votes[1] == 0)
+        return MinimalRadiationContext(View, Tess, Global);
+#else
+    bool const HaveBins = BinsVote != 0;
+    (void)LocalCanPack;
+    (void)Tess;
+#endif
+    IndividualStepContext Local;
+    Local.previous_event_tick = Global.previous_event_tick;
+    Local.event_tick = Global.event_tick;
+    Local.time_origin = Global.time_origin;
+    Local.previous_event_time = Global.previous_event_time;
+    Local.event_time = Global.event_time;
+    Local.time_quantum = Global.time_quantum;
+    Local.mesh_build_policy = Global.mesh_build_policy;
+    Local.partial_build_fraction = Global.partial_build_fraction;
+    Local.verify_partial_build = Global.verify_partial_build;
+    Local.radiation_repair_accounting = Global.radiation_repair_accounting;
+    Local.radiation_defect_accounting = Global.radiation_defect_accounting;
+    std::size_t const MeshSize = View.meshLocalSize();
+    Local.active_mask.assign(MeshSize, 0);
+    Local.cell_time_steps.assign(MeshSize, std::numeric_limits<double>::infinity());
+    if(HaveBins)
+        Local.cell_time_bins.assign(MeshSize, 0);
+#ifndef RICH_MPI
+    for(std::size_t LocalIndex = 0; LocalIndex < MeshSize; ++LocalIndex) {
+        std::size_t const GlobalIndex = View.meshLocalToGlobal(LocalIndex);
+        if(GlobalIndex == ActiveMeshView::invalidIndex())
+            continue;
+        Local.cell_time_steps[LocalIndex] = Global.cellTimeStep(GlobalIndex);
+        if(HaveBins && GlobalIndex < Global.cell_time_bins.size())
+            Local.cell_time_bins[LocalIndex] = Global.cell_time_bins[GlobalIndex];
+        if(LocalIndex < View.localSize() && Global.isActive(GlobalIndex)) {
+            Local.active_mask[LocalIndex] = 1;
+            Local.active_indices.push_back(LocalIndex);
+        }
+    }
+    return Local;
+#else
+    bool const BinsEmpty = !HaveBins || Global.cell_time_bins.empty();
+    std::vector<PackedMinimalRadiationContextCell> AllPacked(CanonicalSize);
+    for(std::size_t GlobalIndex = 0; GlobalIndex < CanonicalSize; ++GlobalIndex) {
+        PackedMinimalRadiationContextCell& Entry = AllPacked[GlobalIndex];
+        Entry.ActiveMask = ActiveEmpty ? 0 : Global.active_mask[GlobalIndex];
+        Entry.CellTimeStep = StepsEmpty ? 0.0 : Global.cell_time_steps[GlobalIndex];
+        Entry.CellTimeBin = BinsEmpty ? 0 : Global.cell_time_bins[GlobalIndex];
+    }
+    std::vector<PackedMinimalRadiationContextCell> LocalPacked(MeshSize);
+    for(std::size_t LocalIndex = 0; LocalIndex < MeshSize; ++LocalIndex) {
+        std::size_t const GlobalIndex = View.meshLocalToGlobal(LocalIndex);
+        if(GlobalIndex == ActiveMeshView::invalidIndex())
+            continue;
+        PackedMinimalRadiationContextCell& Entry = LocalPacked[LocalIndex];
+        Entry.CellTimeStep = Global.cellTimeStep(GlobalIndex);
+        if(HaveBins && GlobalIndex < Global.cell_time_bins.size())
+            Entry.CellTimeBin = Global.cell_time_bins[GlobalIndex];
+        if(LocalIndex < View.localSize()) {
+            unsigned char const IsActive = Global.isActive(GlobalIndex) ? 1 : 0;
+            Entry.ActiveMask = IsActive;
+            if(GlobalIndex < CanonicalSize) {
+                AllPacked[GlobalIndex].ActiveMask = IsActive;
+                if(StepsEmpty)
+                    AllPacked[GlobalIndex].CellTimeStep = Entry.CellTimeStep;
+                if(HaveBins && BinsEmpty)
+                    AllPacked[GlobalIndex].CellTimeBin = Entry.CellTimeBin;
+            }
+            if(IsActive != 0)
+                Local.active_indices.push_back(LocalIndex);
+        }
+    }
+    Tess.SyncPartialBuildDataReadOnly(LocalPacked, AllPacked);
+    for(std::size_t LocalIndex = 0; LocalIndex < MeshSize; ++LocalIndex) {
+        Local.active_mask[LocalIndex] = LocalPacked[LocalIndex].ActiveMask;
+        Local.cell_time_steps[LocalIndex] = LocalPacked[LocalIndex].CellTimeStep;
+        if(HaveBins)
+            Local.cell_time_bins[LocalIndex] = LocalPacked[LocalIndex].CellTimeBin;
+    }
+    return Local;
+#endif
+}
+
+bool MinimalRadiationContextEqual(IndividualStepContext const& Old, IndividualStepContext const& New)
+{
+    if(Old.previous_event_tick != New.previous_event_tick || Old.event_tick != New.event_tick ||
+       !SameBits(Old.time_origin, New.time_origin) ||
+       !SameBits(Old.previous_event_time, New.previous_event_time) ||
+       !SameBits(Old.event_time, New.event_time) || !SameBits(Old.time_quantum, New.time_quantum) ||
+       !SameBits(Old.anchor_time_step, New.anchor_time_step) || Old.mesh_build_policy != New.mesh_build_policy ||
+       !SameBits(Old.partial_build_fraction, New.partial_build_fraction) ||
+       Old.verify_partial_build != New.verify_partial_build ||
+       Old.radiation_repair_accounting != New.radiation_repair_accounting ||
+       Old.radiation_defect_accounting != New.radiation_defect_accounting ||
+       !Old.radiation_accuracy_limits.empty() || !New.radiation_accuracy_limits.empty() ||
+       Old.active_indices != New.active_indices || Old.active_mask != New.active_mask ||
+       Old.cell_time_bins != New.cell_time_bins || Old.cell_time_steps.size() != New.cell_time_steps.size())
+        return false;
+    for(std::size_t Idx = 0; Idx < Old.cell_time_steps.size(); ++Idx)
+        if(!SameBits(Old.cell_time_steps[Idx], New.cell_time_steps[Idx]))
+            return false;
+    return true;
 }
 
 // RICH_RADIATION_REMAP_MINIMAL=2: every field the radiation step reads must match remapContext bit for bit.
@@ -990,11 +1151,22 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
 
     std::size_t const canonical_owned_size = cells.size();
     ActiveMeshView const mesh_view(tess, canonical_owned_size);
-    IndividualStepContext const local_context = S49.RemapMinimal == 1 ?
-        MinimalRadiationContext(mesh_view, tess, context) :
-        mesh_view.remapContext(context, false);
+    bool const PostFast = S49.PostWrapperFast != 0;
+    bool const ActiveOnlyWrites = PostFast && matrix_builder.PostCGWritesActiveRowsOnly() &&
+        matrix_builder.UsesFrozenDirichletPolicy() && matrix_builder.individualUnknownsPerCell() == 1;
+    bool const ElideActiveOnlyPost = ActiveOnlyWrites && S49.PostWrapperFast == 1;
+    bool const VerifyActiveOnlyPost = ActiveOnlyWrites && S49.PostWrapperFast == 2;
+    IndividualStepContext const local_context = (S49.PostWrapperFast == 1 && S49.RemapMinimal != 2) ?
+        MinimalRadiationContextPacked(mesh_view, tess, context) :
+        (S49.RemapMinimal == 1 ? MinimalRadiationContext(mesh_view, tess, context) :
+         mesh_view.remapContext(context, false));
     if(S49.RemapMinimal == 2)
         VerifyMinimalRadiationContext(local_context, MinimalRadiationContext(mesh_view, tess, context), rank);
+    if(S49.PostWrapperFast == 2) {
+        IndividualStepContext const PackedContext = MinimalRadiationContextPacked(mesh_view, tess, context);
+        RequireRadiationVerifyCollective(MinimalRadiationContextEqual(local_context, PackedContext),
+            "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: packed minimal context differs from reference");
+    }
     bool owned_mapping_identity =
         mesh_view.localSize() == canonical_owned_size;
     for(std::size_t local = 0;
@@ -1042,7 +1214,7 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
     // runs such a rank sparse with the full-copy check on.
     bool const DenseTargets = 4 * TargetCount > canonical_owned_size;
     bool const SparseCanonical = !use_identity_owned_move && canonical_owned_size > 0 &&
-        extensives.size() == canonical_owned_size && (!DenseTargets || S49.PartialSetupFast != 0) &&
+        extensives.size() == canonical_owned_size && (!DenseTargets || S49.PartialSetupFast != 0 || PostFast) &&
         matrix_builder.JournalsAllCanonicalWrites();
     bool TargetsSynced = false;
     std::vector<ComputationalCell3D> TargetCellsAtSync;
@@ -1079,12 +1251,39 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
             elapsedSeconds(phase_start);
     phase_start = std::chrono::steady_clock::now();
     if(SparseCanonical) {
-        // The targets were just gathered from their canonical slots, so the sync writes back identical values.
-        tess.SyncPartialBuildData(local_cells, cells);
-        tess.SyncPartialBuildData(local_extensives, extensives);
+        if(PostFast) {
+            if(S49.PostWrapperFast == 2) {
+                bool TargetsMatch = true;
+                for(std::size_t Target = 0; Target < TargetCount; ++Target)
+                    if(!SameCellBitsLocal(local_cells[Target], cells[mesh_view.localToGlobal(Target)])) {
+                        TargetsMatch = false;
+                        break;
+                    }
+                RequireRadiationVerifyCollective(TargetsMatch,
+                    "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: local_cells targets differ from canonical");
+            }
+            tess.SyncPartialBuildDataReadOnly(local_cells, cells);
+        }
+        else {
+            // The targets were just gathered from their canonical slots, so the sync writes back identical values.
+            tess.SyncPartialBuildData(local_cells, cells);
+        }
     }
     else {
+        if(S49.PostWrapperFast == 2)
+            RequireRadiationVerifyCollective(true, "");
         tess.SyncPartialBuildData(local_cells, all_cells);
+    }
+    if(ElideActiveOnlyPost) {
+        local_extensives.resize(mesh_view.meshLocalSize());
+    }
+    else if(SparseCanonical) {
+        if(PostFast)
+            tess.SyncPartialBuildDataReadOnly(local_extensives, extensives);
+        else
+            tess.SyncPartialBuildData(local_extensives, extensives);
+    }
+    else {
         tess.SyncPartialBuildData(local_extensives, all_extensives);
     }
     if(trace_performance)
@@ -1243,7 +1442,7 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
         auto const candidate_start = std::chrono::steady_clock::now();
         // Only an accepted candidate writes canonical extensives, so after the loop the journal holds exactly the
         // final candidate's writes.
-        if(SparseCanonical)
+        if(SparseCanonical && (!ElideActiveOnlyPost || SparseCanonicalCheck))
             matrix_builder.BeginIndividualCanonicalWriteJournal();
         if(forced_rejection_test && !replaying_forced_rejection)
             matrix_builder.ArmTestForcedRejection(static_cast<int>(
@@ -1284,8 +1483,16 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
                 if(SparseCanonical) {
                     SyncThroughCanonical(tess, mesh_view.localToGlobalMapping(), local_cells, cells,
                                          TargetCellsAtSync);
-                    SyncThroughCanonical(tess, mesh_view.localToGlobalMapping(), local_extensives, extensives,
-                                         TargetExtensivesAtSync);
+                    if(ElideActiveOnlyPost) {
+                        local_extensives.resize(mesh_view.meshLocalSize());
+                        if(SparseCanonicalCheck)
+                            TargetExtensivesAtSync.assign(local_extensives.begin(),
+                                local_extensives.begin() + static_cast<std::ptrdiff_t>(TargetCount));
+                    }
+                    else {
+                        SyncThroughCanonical(tess, mesh_view.localToGlobalMapping(), local_extensives, extensives,
+                                             TargetExtensivesAtSync);
+                    }
                     TargetsSynced = true;
                     if(SparseCanonicalCheck) {
                         // What the full-copy path's all_cells/all_extensives hold after this sync.
@@ -1300,10 +1507,14 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
                 else {
                     if(!use_identity_owned_move) {
                         all_cells = cells;
-                        all_extensives = extensives;
+                        if(!ElideActiveOnlyPost)
+                            all_extensives = extensives;
                     }
                     tess.SyncPartialBuildData(local_cells, all_cells);
-                    tess.SyncPartialBuildData(local_extensives, all_extensives);
+                    if(ElideActiveOnlyPost)
+                        local_extensives.resize(mesh_view.meshLocalSize());
+                    else
+                        tess.SyncPartialBuildData(local_extensives, all_extensives);
                 }
             }
             retry_probe_backoff.recordAcceptance(candidate_is_retry_probe);
@@ -1483,7 +1694,8 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
     std::vector<std::size_t> SyncViewSlot;
     std::vector<ComputationalCell3D> SyncViewCells;
     std::vector<Conserved3D> SyncViewExtensives;
-    if(SparseCanonical) {
+    bool const BuildSyncView = SparseCanonical && (!ElideActiveOnlyPost || SparseCanonicalCheck);
+    if(BuildSyncView) {
         SyncViewSlot.assign(canonical_owned_size, NoSyncViewSlot);
         auto const AddSyncViewSlot = [&](std::size_t const Global, ComputationalCell3D const& Cell,
                                          Conserved3D const& Extensive) {
@@ -1514,11 +1726,42 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
                SyncViewSlot[Global] == NoSyncViewSlot)
                 AddSyncViewSlot(Global, cells[Global], extensives[Global]);
         }
+    }
+    if(SparseCanonical)
         matrix_builder.EndIndividualCanonicalWriteJournal();
+    if(VerifyActiveOnlyPost) {
+        bool SkippedScatterSame = true;
+        if(!use_identity_owned_move) {
+            for(std::size_t Target = 0; SkippedScatterSame && Target < TargetCount; ++Target) {
+                if(local_context.isActive(Target))
+                    continue;
+                std::size_t const Global = mesh_view.localToGlobal(Target);
+                if(!SameCellBitsLocal(cells[Global], local_cells[Target]) ||
+                   !SameExtensiveBitsLocal(extensives[Global], local_extensives[Target]))
+                    SkippedScatterSame = false;
+            }
+            for(std::size_t Local = TargetCount; SkippedScatterSame && Local < mesh_view.meshLocalSize(); ++Local) {
+                std::size_t const Global = mesh_view.meshLocalToGlobal(Local);
+                if(Global != ActiveMeshView::invalidIndex() && !mesh_view.containsGlobal(Global)) {
+                    if(!SameCellBitsLocal(cells[Global], local_cells[Local]) ||
+                       !SameExtensiveBitsLocal(extensives[Global], local_extensives[Local]))
+                        SkippedScatterSame = false;
+                }
+            }
+        }
+        RequireRadiationVerifyCollective(SkippedScatterSame,
+            "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: active-only scatter differs from scatterMeshOwned");
     }
     if(use_identity_owned_move) {
         cells_move_guard.commit();
         extensives_move_guard.commit();
+    }
+    else if(ElideActiveOnlyPost) {
+        for(std::size_t const Local : local_context.active_indices) {
+            std::size_t const Global = mesh_view.localToGlobal(Local);
+            cells[Global] = local_cells[Local];
+            extensives[Global] = local_extensives[Local];
+        }
     }
     else {
         mesh_view.scatterMeshOwned(local_cells, cells);
@@ -1578,70 +1821,103 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
         std::vector<ComputationalCell3D>().swap(CheckCells);
         std::vector<Conserved3D>().swap(CheckExtensives);
     }
-    double maximum_radiation_energy_density =
-        std::numeric_limits<double>::min();
-    if(SyncViewCellCount == SyncViewExtensiveCount)
-        for(std::size_t global = 0; global < SyncViewExtensiveCount; ++global) {
-            ComputationalCell3D const& BeforeCell = SyncViewCell(global);
-            Conserved3D const& BeforeExtensive = SyncViewExtensive(global);
-            if(BeforeExtensive.mass > 0 &&
-               std::isfinite(BeforeExtensive.mass) &&
-               BeforeCell.density > 0 &&
-               std::isfinite(BeforeCell.density))
-                maximum_radiation_energy_density = std::max(
-                    maximum_radiation_energy_density,
-                    std::abs(BeforeExtensive.Erad) *
-                        BeforeCell.density /
-                        BeforeExtensive.mass);
-        }
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &maximum_radiation_energy_density, 1,
-                  MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-#endif
     suggested_individual_wake_deadline.assign(
         cells.size(), std::numeric_limits<double>::infinity());
     std::vector<double> const& passive_reference_time_steps =
         matrix_builder.getIndividualPassiveReferenceTimeSteps();
-    if(SyncViewCellCount == extensives.size() &&
-       SyncViewExtensiveCount == extensives.size())
-        for(std::size_t global = 0; global < extensives.size(); ++global) {
-            if(context.isActive(global))
+    auto const ComputeSparseWakeDeadlines = [&](std::vector<double>& DeadlinesOut) {
+        DeadlinesOut.assign(cells.size(), std::numeric_limits<double>::infinity());
+        if(cells.size() != extensives.size())
+            return;
+        for(std::size_t const Global : matrix_builder.GetIndividualPassiveWakeIndices()) {
+            if(Global >= extensives.size() || context.isActive(Global))
                 continue;
-            bool const have_transfer_dt =
-                global < passive_reference_time_steps.size() &&
-                passive_reference_time_steps[global] > 0 &&
-                std::isfinite(passive_reference_time_steps[global]) &&
-                passive_reference_time_steps[global] <
-                    std::numeric_limits<double>::max();
-            double difference = 0;
-            // A sparse slot outside the view compares an extensive with itself, which the fraction reports as
-            // unchanged (every difference is 0 or NaN), so skip the evaluation.
-            bool const SameExtensive = SparseCanonical && SyncViewSlot[global] == NoSyncViewSlot;
-            bool const passive_changed = !SameExtensive && passive_radiation_change_fraction(
-                SyncViewCell(global), SyncViewExtensive(global),
-                extensives[global], maximum_radiation_energy_density,
-                difference);
-            if(!passive_changed && !have_transfer_dt)
-                continue;
-
-            if(!have_transfer_dt) {
-                // Missing accepted-face metadata must not turn the unrelated
-                // scheduler event spacing into a physical transfer rate.
-                // Wake at the earliest representable event instead.
-                suggested_individual_wake_deadline[global] =
-                    context.time_quantum;
-                continue;
-            }
-            if(passive_changed)
-                suggested_individual_wake_deadline[global] =
-                    passive_radiation_wake_interval(
-                        difference, passive_reference_time_steps[global],
-                        context.time_quantum);
-            else
-                suggested_individual_wake_deadline[global] = std::max(
-                    context.time_quantum,
-                    passive_reference_time_steps[global]);
+            if(Global < passive_reference_time_steps.size() &&
+               passive_reference_time_steps[Global] > 0 &&
+               std::isfinite(passive_reference_time_steps[Global]) &&
+               passive_reference_time_steps[Global] < std::numeric_limits<double>::max())
+                DeadlinesOut[Global] = std::max(context.time_quantum, passive_reference_time_steps[Global]);
         }
+    };
+    if(ElideActiveOnlyPost) {
+        ComputeSparseWakeDeadlines(suggested_individual_wake_deadline);
+    }
+    else {
+        double maximum_radiation_energy_density =
+            std::numeric_limits<double>::min();
+        if(SyncViewCellCount == SyncViewExtensiveCount)
+            for(std::size_t global = 0; global < SyncViewExtensiveCount; ++global) {
+                ComputationalCell3D const& BeforeCell = SyncViewCell(global);
+                Conserved3D const& BeforeExtensive = SyncViewExtensive(global);
+                if(BeforeExtensive.mass > 0 &&
+                   std::isfinite(BeforeExtensive.mass) &&
+                   BeforeCell.density > 0 &&
+                   std::isfinite(BeforeCell.density))
+                    maximum_radiation_energy_density = std::max(
+                        maximum_radiation_energy_density,
+                        std::abs(BeforeExtensive.Erad) *
+                            BeforeCell.density /
+                            BeforeExtensive.mass);
+            }
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &maximum_radiation_energy_density, 1,
+                      MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+#endif
+        if(SyncViewCellCount == extensives.size() &&
+           SyncViewExtensiveCount == extensives.size())
+            for(std::size_t global = 0; global < extensives.size(); ++global) {
+                if(context.isActive(global))
+                    continue;
+                bool const have_transfer_dt =
+                    global < passive_reference_time_steps.size() &&
+                    passive_reference_time_steps[global] > 0 &&
+                    std::isfinite(passive_reference_time_steps[global]) &&
+                    passive_reference_time_steps[global] <
+                        std::numeric_limits<double>::max();
+                double difference = 0;
+                // A sparse slot outside the view compares an extensive with itself, which the fraction reports as
+                // unchanged (every difference is 0 or NaN), so skip the evaluation.
+                bool const SameExtensive = SparseCanonical && SyncViewSlot[global] == NoSyncViewSlot;
+                bool const passive_changed = !SameExtensive && passive_radiation_change_fraction(
+                    SyncViewCell(global), SyncViewExtensive(global),
+                    extensives[global], maximum_radiation_energy_density,
+                    difference);
+                if(!passive_changed && !have_transfer_dt)
+                    continue;
+
+                if(!have_transfer_dt) {
+                    // Missing accepted-face metadata must not turn the unrelated
+                    // scheduler event spacing into a physical transfer rate.
+                    // Wake at the earliest representable event instead.
+                    suggested_individual_wake_deadline[global] =
+                        context.time_quantum;
+                    continue;
+                }
+                if(passive_changed)
+                    suggested_individual_wake_deadline[global] =
+                        passive_radiation_wake_interval(
+                            difference, passive_reference_time_steps[global],
+                            context.time_quantum);
+                else
+                    suggested_individual_wake_deadline[global] = std::max(
+                        context.time_quantum,
+                        passive_reference_time_steps[global]);
+            }
+        if(VerifyActiveOnlyPost) {
+            std::vector<double> FastWakeDeadlines;
+            ComputeSparseWakeDeadlines(FastWakeDeadlines);
+            bool WakeOk = FastWakeDeadlines.size() == suggested_individual_wake_deadline.size();
+            for(std::size_t Global = 0; WakeOk && Global < FastWakeDeadlines.size(); ++Global)
+                if(!SameBits(FastWakeDeadlines[Global], suggested_individual_wake_deadline[Global]))
+                    WakeOk = false;
+            RequireRadiationVerifyCollective(WakeOk,
+                "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: sparse wake deadlines differ from reference");
+            RecordRadiationPostWrapperFastCheck();
+        }
+        else if(S49.PostWrapperFast == 2) {
+            RecordRadiationPostWrapperFastCheck();
+        }
+    }
 
     // Entry probes are rare (one per cooldown worth of accepted candidates) but
     // are the only record that the persisted ceiling recovered, so they get a

@@ -73,6 +73,27 @@ struct CompactGravityOwnerResult {
     std::uint32_t reserved = 0;
 };
 
+// 56-byte wire record for RICH_FMM_FORWARD_FAST: packs the 1-bit target flag
+// into bit 63 of the <=61-bit key, shrinks originIndex to 32-bit, and drops
+// originRank (reconstructed from ReceiveCounts[peer] on receive).
+struct CompactGravityOwnerParticle {
+    double position[3] = {0.0, 0.0, 0.0};
+    double mass = 0.0;
+    std::uint64_t cellId = 0;
+    std::uint64_t mortonKeyAndTarget = 0;
+    std::uint32_t originIndex = 0;
+    std::uint32_t reserved = 0;
+};
+
+struct ForwardSortKey {
+    std::uint64_t mortonKey = 0;
+    std::uint32_t localIndex = 0;
+    std::uint32_t reserved = 0;
+};
+
+constexpr std::uint64_t kForwardTargetBit = UINT64_C(1) << 63;
+constexpr std::uint64_t kForwardKeyMask = ~kForwardTargetBit;
+
 static_assert(std::is_trivially_copyable<GravityOwnerParticle>::value,
               "Gravity redistribution particles must be wire-copyable");
 static_assert(std::is_trivially_copyable<GravityOwnerResult>::value,
@@ -81,6 +102,358 @@ static_assert(sizeof(CompactGravityOwnerResult) == 32,
               "Compact gravity redistribution results must be 32 bytes");
 static_assert(std::is_trivially_copyable<CompactGravityOwnerResult>::value,
               "Compact gravity redistribution results must be wire-copyable");
+static_assert(sizeof(CompactGravityOwnerParticle) == 56,
+              "Compact forward gravity particles must be 56 bytes");
+static_assert(std::is_trivially_copyable<CompactGravityOwnerParticle>::value,
+              "Compact forward gravity particles must be wire-copyable");
+
+// Packed 24x8 Hilbert transition table (192 bytes in L1), derived once per
+// process from HilbertCurve3D<Vector3D> so every state and octant matches
+// HilbertCurve3D<Vector3D>::Hilbert3D_xyz2d bit-for-bit.
+struct FastHilbertLut {
+    std::uint8_t Transition[24][8];
+};
+
+const FastHilbertLut& GetFastHilbertLut()
+{
+    static const FastHilbertLut Lut = [] {
+        FastHilbertLut Table{};
+        const HilbertCurve3D<Vector3D> RefCurve;
+        const auto ProbeOctants = [&](int Depth, std::uint32_t Px,
+                                      std::uint32_t Py, std::uint32_t Pz,
+                                      std::uint8_t OutOct[8]) -> std::uint32_t {
+            const double Step = std::ldexp(1.0, -(Depth + 1));
+            std::uint32_t Sig = 0;
+            for(std::uint32_t Cell = 0; Cell < 8; ++Cell) {
+                const std::uint32_t Bx = (Cell >> 2) & 1u;
+                const std::uint32_t By = (Cell >> 1) & 1u;
+                const std::uint32_t Bz = Cell & 1u;
+                const Vector3D Pt(
+                    (static_cast<double>((Px << 1) | Bx) + 0.5) * Step,
+                    (static_cast<double>((Py << 1) | By) + 0.5) * Step,
+                    (static_cast<double>((Pz << 1) | Bz) + 0.5) * Step);
+                const std::uint8_t Oct = static_cast<std::uint8_t>(
+                    RefCurve.Hilbert3D_xyz2d(Pt, Depth + 1) & 7ull);
+                OutOct[Cell] = Oct;
+                Sig |= static_cast<std::uint32_t>(Oct) << (3u * Cell);
+            }
+            return Sig;
+        };
+
+        struct StateSeed {
+            int Depth = 0;
+            std::uint32_t Px = 0;
+            std::uint32_t Py = 0;
+            std::uint32_t Pz = 0;
+            std::uint8_t Oct[8] = {};
+        };
+        std::unordered_map<std::uint32_t, std::uint8_t> StateBySig;
+        std::vector<StateSeed> States;
+        States.reserve(24);
+
+        StateSeed Root;
+        const std::uint32_t RootSig = ProbeOctants(0, 0, 0, 0, Root.Oct);
+        StateBySig[RootSig] = 0;
+        States.push_back(Root);
+
+        for(std::size_t S = 0; S < States.size(); ++S) {
+            const StateSeed Cur = States[S];
+            for(std::uint32_t Cell = 0; Cell < 8; ++Cell) {
+                const std::uint32_t Bx = (Cell >> 2) & 1u;
+                const std::uint32_t By = (Cell >> 1) & 1u;
+                const std::uint32_t Bz = Cell & 1u;
+                const int NextDepth = Cur.Depth + 1;
+                if(NextDepth > 15)
+                    throw UniversalError(
+                        "DistributedFmmGravityCalculator: FastHilbertLut BFS exceeded depth");
+                StateSeed Child;
+                Child.Depth = NextDepth;
+                Child.Px = (Cur.Px << 1) | Bx;
+                Child.Py = (Cur.Py << 1) | By;
+                Child.Pz = (Cur.Pz << 1) | Bz;
+                const std::uint32_t ChildSig = ProbeOctants(
+                    Child.Depth, Child.Px, Child.Py, Child.Pz, Child.Oct);
+                auto It = StateBySig.find(ChildSig);
+                std::uint8_t NextState = 0;
+                if(It == StateBySig.end()) {
+                    if(States.size() >= 24)
+                        throw UniversalError(
+                            "DistributedFmmGravityCalculator: FastHilbertLut exceeded 24 states");
+                    NextState = static_cast<std::uint8_t>(States.size());
+                    StateBySig[ChildSig] = NextState;
+                    States.push_back(Child);
+                } else {
+                    NextState = It->second;
+                }
+                Table.Transition[S][Cell] = static_cast<std::uint8_t>(
+                    (static_cast<unsigned>(NextState) << 3u) |
+                    static_cast<unsigned>(Cur.Oct[Cell]));
+            }
+        }
+        return Table;
+    }();
+    return Lut;
+}
+
+inline std::uint32_t QuantizeHilbertAxis(double Value, double Scale)
+{
+    // Exact bit vector of (Value > 2^-1, ..., Value > 2^-K) for Value in [0, 1]
+    // using Sterbenz-exact power-of-two scaling: ceil(Value * 2^K) - 1 (0 at 0).
+    const double Scaled = Value * Scale;
+    std::uint32_t Bits = static_cast<std::uint32_t>(Scaled);
+    if(Bits != 0u && static_cast<double>(Bits) == Scaled)
+        --Bits;
+    return Bits;
+}
+
+inline std::uint64_t ComputeFastHilbertKey(const Vector3D& UnitPoint,
+                                           int KeyLevel,
+                                           const FastHilbertLut& Lut)
+{
+    if(KeyLevel <= 0)
+        return 0;
+    const double Scale = std::ldexp(1.0, KeyLevel);
+    const std::uint32_t Ix = QuantizeHilbertAxis(UnitPoint.x, Scale);
+    const std::uint32_t Iy = QuantizeHilbertAxis(UnitPoint.y, Scale);
+    const std::uint32_t Iz = QuantizeHilbertAxis(UnitPoint.z, Scale);
+    std::uint64_t Key = 0;
+    std::uint8_t State = 0;
+    for(int Shift = KeyLevel - 1; Shift >= 0; --Shift) {
+        const std::uint32_t Cell =
+            (((Ix >> Shift) & 1u) << 2u) |
+            (((Iy >> Shift) & 1u) << 1u) |
+            ((Iz >> Shift) & 1u);
+        const std::uint8_t Entry = Lut.Transition[State][Cell];
+        Key = (Key << 3u) | static_cast<std::uint64_t>(Entry & 7u);
+        State = static_cast<std::uint8_t>(Entry >> 3u);
+    }
+    return Key;
+}
+
+// 11-bit LSD radix sort on mortonKey followed by exact (cellId, localIndex)
+// tie-breaking on equal-key runs (originRank is constant before sending).
+void SortForwardKeysRadix(std::vector<ForwardSortKey>& Keys,
+                          std::vector<ForwardSortKey>& Scratch,
+                          const std::vector<std::uint64_t>& CellIds)
+{
+    const std::size_t Count = Keys.size();
+    if(Count <= 1)
+        return;
+
+    std::uint64_t OrDiff = 0;
+    const std::uint64_t FirstKey = Keys[0].mortonKey;
+    for(std::size_t i = 1; i < Count; ++i)
+        OrDiff |= (Keys[i].mortonKey ^ FirstKey);
+
+    if(OrDiff != 0) {
+        Scratch.resize(Count);
+        ForwardSortKey* Src = Keys.data();
+        ForwardSortKey* Dst = Scratch.data();
+        bool Swapped = false;
+        constexpr std::size_t Buckets = 2048;
+        std::uint32_t Counts[Buckets];
+        for(unsigned Shift = 0; Shift < 64; Shift += 11) {
+            if(((OrDiff >> Shift) & 0x7FFull) == 0)
+                continue;
+            std::memset(Counts, 0, sizeof(Counts));
+            for(std::size_t i = 0; i < Count; ++i)
+                ++Counts[(Src[i].mortonKey >> Shift) & 0x7FFull];
+            std::uint32_t Offset = 0;
+            for(std::size_t b = 0; b < Buckets; ++b) {
+                const std::uint32_t C = Counts[b];
+                Counts[b] = Offset;
+                Offset += C;
+            }
+            for(std::size_t i = 0; i < Count; ++i) {
+                const std::size_t Bucket = static_cast<std::size_t>(
+                    (Src[i].mortonKey >> Shift) & 0x7FFull);
+                Dst[Counts[Bucket]++] = Src[i];
+            }
+            std::swap(Src, Dst);
+            Swapped = !Swapped;
+        }
+        if(Swapped)
+            Keys.swap(Scratch);
+    }
+
+    // Resolve any equal-mortonKey runs by exact (cellId, originIndex) order.
+    std::size_t RunStart = 0;
+    while(RunStart + 1 < Count) {
+        if(Keys[RunStart].mortonKey != Keys[RunStart + 1].mortonKey) {
+            ++RunStart;
+            continue;
+        }
+        std::size_t RunEnd = RunStart + 2;
+        while(RunEnd < Count && Keys[RunEnd].mortonKey == Keys[RunStart].mortonKey)
+            ++RunEnd;
+        std::sort(Keys.begin() + static_cast<std::ptrdiff_t>(RunStart),
+                  Keys.begin() + static_cast<std::ptrdiff_t>(RunEnd),
+                  [&CellIds](const ForwardSortKey& First,
+                             const ForwardSortKey& Second) {
+                      const std::uint64_t FirstCell = CellIds[First.localIndex];
+                      const std::uint64_t SecondCell = CellIds[Second.localIndex];
+                      if(FirstCell != SecondCell)
+                          return FirstCell < SecondCell;
+                      return First.localIndex < Second.localIndex;
+                  });
+        RunStart = RunEnd;
+    }
+}
+
+inline bool CompactRunBefore(const CompactGravityOwnerParticle& First,
+                             int FirstPeer,
+                             const CompactGravityOwnerParticle& Second,
+                             int SecondPeer)
+{
+    const std::uint64_t FirstKey = First.mortonKeyAndTarget & kForwardKeyMask;
+    const std::uint64_t SecondKey = Second.mortonKeyAndTarget & kForwardKeyMask;
+    if(FirstKey != SecondKey)
+        return FirstKey < SecondKey;
+    if(First.cellId != Second.cellId)
+        return First.cellId < Second.cellId;
+    if(FirstPeer != SecondPeer)
+        return FirstPeer < SecondPeer;
+    return First.originIndex < Second.originIndex;
+}
+
+inline GravityOwnerParticle UnpackCompactForwardParticle(
+    const CompactGravityOwnerParticle& Compact,
+    int OriginRank)
+{
+    GravityOwnerParticle Particle;
+    Particle.position[0] = Compact.position[0];
+    Particle.position[1] = Compact.position[1];
+    Particle.position[2] = Compact.position[2];
+    Particle.mass = Compact.mass;
+    Particle.cellId = Compact.cellId;
+    Particle.originIndex = static_cast<std::uint64_t>(Compact.originIndex);
+    Particle.mortonKey = Compact.mortonKeyAndTarget & kForwardKeyMask;
+    Particle.originRank = OriginRank;
+    Particle.reserved = (Compact.mortonKeyAndTarget & kForwardTargetBit) != 0 ? 1 : 0;
+    return Particle;
+}
+
+// K-way merge of per-sender sorted CompactGravityOwnerParticle runs from
+// MPI_Alltoallv into globally sorted GravityOwnerParticle output.
+void MergeCompactForwardRuns(
+    const std::vector<CompactGravityOwnerParticle>& Received,
+    const std::vector<int>& ReceiveCounts,
+    const std::vector<int>& ReceiveDisplacements,
+    int Size,
+    std::vector<GravityOwnerParticle>& Output)
+{
+    struct Run {
+        std::size_t Cursor = 0;
+        std::size_t End = 0;
+        int Peer = 0;
+    };
+    std::vector<Run> Runs;
+    Runs.reserve(static_cast<std::size_t>(std::min(Size, 64)));
+    for(int Peer = 0; Peer < Size; ++Peer) {
+        const int Bytes = ReceiveCounts[static_cast<std::size_t>(Peer)];
+        if(Bytes <= 0)
+            continue;
+        const std::size_t Start = static_cast<std::size_t>(
+            ReceiveDisplacements[static_cast<std::size_t>(Peer)]) /
+            sizeof(CompactGravityOwnerParticle);
+        const std::size_t Count = static_cast<std::size_t>(Bytes) /
+            sizeof(CompactGravityOwnerParticle);
+        Runs.push_back(Run{Start, Start + Count, Peer});
+    }
+
+    Output.resize(Received.size());
+    if(Runs.empty())
+        return;
+    if(Runs.size() == 1) {
+        const Run& Only = Runs[0];
+        for(std::size_t i = 0; i < Only.End - Only.Cursor; ++i)
+            Output[i] = UnpackCompactForwardParticle(
+                Received[Only.Cursor + i], Only.Peer);
+        return;
+    }
+
+    if(Runs.size() <= 8) {
+        std::size_t OutIdx = 0;
+        std::size_t ActiveRuns = Runs.size();
+        while(ActiveRuns > 0) {
+            std::size_t Best = 0;
+            for(std::size_t r = 1; r < ActiveRuns; ++r) {
+                if(CompactRunBefore(Received[Runs[r].Cursor], Runs[r].Peer,
+                                    Received[Runs[Best].Cursor], Runs[Best].Peer))
+                    Best = r;
+            }
+            Output[OutIdx++] = UnpackCompactForwardParticle(
+                Received[Runs[Best].Cursor], Runs[Best].Peer);
+            ++Runs[Best].Cursor;
+            if(Runs[Best].Cursor == Runs[Best].End) {
+                --ActiveRuns;
+                if(Best != ActiveRuns)
+                    Runs[Best] = Runs[ActiveRuns];
+            }
+        }
+        return;
+    }
+
+    // Binary min-heap of active run indices for K > 8.
+    std::vector<std::size_t> Heap(Runs.size());
+    for(std::size_t i = 0; i < Runs.size(); ++i)
+        Heap[i] = i;
+    const auto SiftDown = [&](std::size_t Pos, std::size_t HeapSize) {
+        while(true) {
+            std::size_t Smallest = Pos;
+            const std::size_t Left = 2 * Pos + 1;
+            const std::size_t Right = Left + 1;
+            if(Left < HeapSize &&
+               CompactRunBefore(Received[Runs[Heap[Left]].Cursor],
+                                Runs[Heap[Left]].Peer,
+                                Received[Runs[Heap[Smallest]].Cursor],
+                                Runs[Heap[Smallest]].Peer))
+                Smallest = Left;
+            if(Right < HeapSize &&
+               CompactRunBefore(Received[Runs[Heap[Right]].Cursor],
+                                Runs[Heap[Right]].Peer,
+                                Received[Runs[Heap[Smallest]].Cursor],
+                                Runs[Heap[Smallest]].Peer))
+                Smallest = Right;
+            if(Smallest == Pos)
+                break;
+            std::swap(Heap[Pos], Heap[Smallest]);
+            Pos = Smallest;
+        }
+    };
+    for(std::size_t i = Heap.size() / 2; i > 0; --i)
+        SiftDown(i - 1, Heap.size());
+
+    std::size_t HeapSize = Heap.size();
+    std::size_t OutIdx = 0;
+    while(HeapSize > 0) {
+        const std::size_t BestRun = Heap[0];
+        Output[OutIdx++] = UnpackCompactForwardParticle(
+            Received[Runs[BestRun].Cursor], Runs[BestRun].Peer);
+        ++Runs[BestRun].Cursor;
+        if(Runs[BestRun].Cursor == Runs[BestRun].End) {
+            --HeapSize;
+            if(HeapSize > 0) {
+                Heap[0] = Heap[HeapSize];
+                SiftDown(0, HeapSize);
+            }
+        } else {
+            SiftDown(0, HeapSize);
+        }
+    }
+}
+
+bool GravityOwnerParticlesBitEqual(const GravityOwnerParticle& First,
+                                   const GravityOwnerParticle& Second)
+{
+    return std::memcmp(First.position, Second.position, sizeof(First.position)) == 0 &&
+           std::memcmp(&First.mass, &Second.mass, sizeof(double)) == 0 &&
+           First.cellId == Second.cellId &&
+           First.originIndex == Second.originIndex &&
+           First.mortonKey == Second.mortonKey &&
+           First.originRank == Second.originRank &&
+           First.reserved == Second.reserved;
+}
 
 // Stage seconds of one forward redistribution (RICH_D2_TIMERS), accumulated with MPI_Wtime.
 struct ForwardStageSeconds
@@ -192,7 +565,8 @@ std::vector<T> exchangeRecordsByRank(
 template<typename T>
 void exchangeFlatRecordsByRank(const T* Flat, const std::vector<std::size_t>& RecordCounts, std::vector<T>& Received,
     std::vector<int>& SendCounts, std::vector<int>& SendDisplacements, std::vector<int>& ReceiveCounts,
-    std::vector<int>& ReceiveDisplacements, const MPI_Comm& Comm, const char* Context, ForwardStageSeconds* Stages)
+    std::vector<int>& ReceiveDisplacements, const MPI_Comm& Comm, const char* Context, ForwardStageSeconds* Stages,
+    bool AllowSingleAllreduce = false)
 {
     double StageMark = Stages != nullptr ? MPI_Wtime() : 0.0;
     int Size = 1;
@@ -218,11 +592,25 @@ void exchangeFlatRecordsByRank(const T* Flat, const std::vector<std::size_t>& Re
     }
     if(Stages != nullptr)
         lapWtime(Stages->Pack, StageMark);
-    int LocalValidInt = LocalValid ? 1 : 0;
-    int GlobalValidInt = 0;
-    MPI_Allreduce(&LocalValidInt, &GlobalValidInt, 1, MPI_INT, MPI_LAND, Comm);
-    if(GlobalValidInt == 0)
-        throw UniversalError(std::string(Context) + ": byte counts exceed MPI int");
+    bool SkipSecondAllreduce = false;
+    if(AllowSingleAllreduce) {
+        const std::size_t SafePerRankLimit =
+            IntLimit / (sizeof(T) * static_cast<std::size_t>(std::max(1, Size)));
+        int LocalFlags[2] = {
+            LocalValid ? 1 : 0,
+            (LocalValid && TotalSendRecords <= SafePerRankLimit) ? 1 : 0};
+        int GlobalFlags[2] = {0, 0};
+        MPI_Allreduce(LocalFlags, GlobalFlags, 2, MPI_INT, MPI_LAND, Comm);
+        if(GlobalFlags[0] == 0)
+            throw UniversalError(std::string(Context) + ": byte counts exceed MPI int");
+        SkipSecondAllreduce = GlobalFlags[1] != 0;
+    } else {
+        int LocalValidInt = LocalValid ? 1 : 0;
+        int GlobalValidInt = 0;
+        MPI_Allreduce(&LocalValidInt, &GlobalValidInt, 1, MPI_INT, MPI_LAND, Comm);
+        if(GlobalValidInt == 0)
+            throw UniversalError(std::string(Context) + ": byte counts exceed MPI int");
+    }
     MPI_Alltoall(SendCounts.data(), 1, MPI_INT, ReceiveCounts.data(), 1, MPI_INT, Comm);
     std::size_t TotalReceiveBytes = 0;
     for(int Peer = 0; Peer < Size; ++Peer)
@@ -237,10 +625,15 @@ void exchangeFlatRecordsByRank(const T* Flat, const std::vector<std::size_t>& Re
             TotalReceiveBytes += static_cast<std::size_t>(Bytes);
         }
     }
-    LocalValidInt = LocalValid ? 1 : 0;
-    MPI_Allreduce(&LocalValidInt, &GlobalValidInt, 1, MPI_INT, MPI_LAND, Comm);
-    if(GlobalValidInt == 0)
+    if(!SkipSecondAllreduce) {
+        int LocalValidInt = LocalValid ? 1 : 0;
+        int GlobalValidInt = 0;
+        MPI_Allreduce(&LocalValidInt, &GlobalValidInt, 1, MPI_INT, MPI_LAND, Comm);
+        if(GlobalValidInt == 0)
+            throw UniversalError(std::string(Context) + ": invalid receive byte counts");
+    } else if(!LocalValid) {
         throw UniversalError(std::string(Context) + ": invalid receive byte counts");
+    }
     Received.resize(TotalReceiveBytes / sizeof(T));
     MPI_Alltoallv(TotalSendRecords == 0 ? nullptr : Flat, SendCounts.data(), SendDisplacements.data(), MPI_BYTE,
         Received.empty() ? nullptr : Received.data(), ReceiveCounts.data(), ReceiveDisplacements.data(), MPI_BYTE,
@@ -749,8 +1142,9 @@ void parseAndAddProcessCoefficients(
 // each rank contributes size-1 local-quantile keys, rank 0 takes equal-count
 // quantiles of the pooled samples (blended with Hilbert-volume quantiles when
 // volumeWeight > 0) and broadcasts them.  Collective on comm.
+template<typename RecordT>
 std::vector<std::uint64_t> sampleGravitySplitters(
-    const std::vector<GravityOwnerParticle>& sortedParticles,
+    const std::vector<RecordT>& sortedParticles,
     int rank,
     int size,
     const MPI_Comm& comm,
@@ -915,6 +1309,10 @@ struct DistributedFmmGravityCalculator::ForwardBuffers
     std::vector<GravityOwnerParticle> Particles;
     std::vector<GravityOwnerParticle> Received;
     std::vector<GravityOwnerParticle> Packed;
+    std::vector<ForwardSortKey> SortKeys;
+    std::vector<ForwardSortKey> SortScratch;
+    std::vector<CompactGravityOwnerParticle> CompactSend;
+    std::vector<CompactGravityOwnerParticle> CompactReceived;
     std::vector<int> Destinations;
     std::vector<std::size_t> RecordCounts;
     std::vector<std::size_t> Offsets;
@@ -1218,7 +1616,8 @@ void DistributedFmmGravityCalculator::readRuntimeSettings()
         fError, fTrace, fResplit, fWindow, fSamples, fEvery, fGeomLog,
         fTargetPrune, fTargetOwned, fD2Timers, fForwardDedup,
         fStructuralAllActiveOnly, fLocalPlanSlack, fParticleTargetMask,
-        fCompactReturn, fFieldCount
+        fCompactReturn, fPartialDirectTraversal, fLetM2LFast,
+        fOrder2DirectM2L, fForwardFast, fSimdP2P, fFieldCount
     };
     unsigned long long values[fFieldCount] = {
         0ull, 0ull,
@@ -1226,7 +1625,8 @@ void DistributedFmmGravityCalculator::readRuntimeSettings()
         static_cast<unsigned long long>(
             distributedOptions_.minSolvesBetweenStructuralChanges),
         0ull, 0ull, 0ull, 1ull, 0ull, 0ull, 0ull,
-        0ull, 0ull, 0ull, 0ull};
+        0ull, 0ull, 0ull, 0ull,
+        0ull, 0ull, 0ull, 0ull, 0ull};
     if(rank_ == 0)
     {
         const auto set = [](const char* text) {
@@ -1311,11 +1711,16 @@ void DistributedFmmGravityCalculator::readRuntimeSettings()
         readSwitch("RICH_FMM_LOCAL_PLAN_SLACK", fLocalPlanSlack, 11ull);
         ReadTernarySwitch("RICH_FMM_PARTICLE_TARGET_MASK", fParticleTargetMask, 12ull);
         ReadTernarySwitch("RICH_FMM_COMPACT_RETURN", fCompactReturn, 13ull);
+        ReadTernarySwitch("RICH_FMM_PARTIAL_DIRECT_TRAVERSAL", fPartialDirectTraversal, 14ull);
+        ReadTernarySwitch("RICH_FMM_LET_M2L_FAST", fLetM2LFast, 15ull);
+        ReadTernarySwitch("RICH_FMM_ORDER2_DIRECT_M2L", fOrder2DirectM2L, 16ull);
+        ReadTernarySwitch("RICH_FMM_FORWARD_FAST", fForwardFast, 17ull);
+        ReadTernarySwitch("RICH_FMM_SIMD_P2P", fSimdP2P, 18ull);
     }
     MPI_Bcast(values, fFieldCount, MPI_UNSIGNED_LONG_LONG, 0, comm_);
     if(values[fError] != 0ull)
     {
-        const char* const messages[14] = {
+        const char* const messages[19] = {
             "",
             "RICH_FMM_GRAVITY_RESPLIT must be 0 or 1",
             "RICH_FMM_STRUCTURAL_INTERVAL must be an unsigned decimal integer",
@@ -1329,8 +1734,13 @@ void DistributedFmmGravityCalculator::readRuntimeSettings()
             "RICH_FMM_STRUCTURAL_ALL_ACTIVE_ONLY must be 0 or 1",
             "RICH_FMM_LOCAL_PLAN_SLACK must be 0 or 1",
             "RICH_FMM_PARTICLE_TARGET_MASK must be 0, 1 or 2",
-            "RICH_FMM_COMPACT_RETURN must be 0, 1 or 2"};
-        const unsigned long long code = std::min(values[fError], 13ull);
+            "RICH_FMM_COMPACT_RETURN must be 0, 1 or 2",
+            "RICH_FMM_PARTIAL_DIRECT_TRAVERSAL must be 0, 1 or 2",
+            "RICH_FMM_LET_M2L_FAST must be 0, 1 or 2",
+            "RICH_FMM_ORDER2_DIRECT_M2L must be 0, 1 or 2",
+            "RICH_FMM_FORWARD_FAST must be 0, 1 or 2",
+            "RICH_FMM_SIMD_P2P must be 0, 1 or 2"};
+        const unsigned long long code = std::min(values[fError], 18ull);
         MPI_Comm doomed = comm_;
         comm_ = MPI_COMM_NULL;
         MPI_Comm_free(&doomed);
@@ -1353,6 +1763,13 @@ void DistributedFmmGravityCalculator::readRuntimeSettings()
     runtime_.LocalPlanSlack = values[fLocalPlanSlack] != 0ull;
     runtime_.ParticleTargetMask = static_cast<int>(values[fParticleTargetMask]);
     runtime_.CompactReturn = static_cast<int>(values[fCompactReturn]);
+    runtime_.PartialDirectTraversal = static_cast<int>(values[fPartialDirectTraversal]);
+    runtime_.LetM2LFast = static_cast<int>(values[fLetM2LFast]);
+    runtime_.Order2DirectM2L = static_cast<int>(values[fOrder2DirectM2L]);
+    runtime_.ForwardFast = static_cast<int>(values[fForwardFast]);
+    runtime_.SimdP2P = static_cast<int>(values[fSimdP2P]);
+    letPlan_.setExecutionModes(FmmLetExecutionModes{
+        runtime_.LetM2LFast, runtime_.Order2DirectM2L, runtime_.SimdP2P});
 }
 
 DistributedFmmGravityCalculator::~DistributedFmmGravityCalculator()
@@ -1726,6 +2143,9 @@ void DistributedFmmGravityCalculator::rebuildTopology(
         stats_.processCommunicatorsReused = true;
     }
 
+    if(runtime_.Order2DirectM2L != 0)
+        operatorCache_.clear();
+
     letPlan_.build(localTree_, positions, rootDescriptors_, processPlan_,
                    options_.thetaCritical, topologyEpoch_, comm_,
                    !rebuildProcessTopology,
@@ -1756,13 +2176,14 @@ void DistributedFmmGravityCalculator::solveRedistributed(
     ForwardStageSeconds StageStorage;
     ForwardStageSeconds* const Stages = runtime_.D2Timers ? &StageStorage : nullptr;
     double StageMark = Stages != nullptr ? MPI_Wtime() : 0.0;
-    // RICH_FMM_FORWARD_DEDUP (broadcast, so the same on every rank): 0 the original pack, 1 each destination computed
-    // once and the records sent in place with buffers kept across solves, 2 the original pack checked against mode 1.
+    // RICH_FMM_FORWARD_DEDUP / RICH_FMM_FORWARD_FAST (broadcast, same on every rank).
     const int ForwardDedup = runtime_.ForwardDedup;
-    if(ForwardDedup != 0 && !ForwardBuffers_)
+    const int ForwardFast = runtime_.ForwardFast;
+    if((ForwardDedup != 0 || ForwardFast != 0) && !ForwardBuffers_)
         ForwardBuffers_.reset(new ForwardBuffers());
+    const bool UseKeepParticles = ForwardDedup == 1 || ForwardFast != 0;
     std::vector<GravityOwnerParticle> LocalParticleStorage;
-    std::vector<GravityOwnerParticle>& localParticles = ForwardDedup == 1 ? ForwardBuffers_->Particles :
+    std::vector<GravityOwnerParticle>& localParticles = UseKeepParticles ? ForwardBuffers_->Particles :
         LocalParticleStorage;
     localParticles.clear();
     const FmmGlobalDyadicLattice lattice =
@@ -1771,72 +2192,10 @@ void DistributedFmmGravityCalculator::solveRedistributed(
     // equal-key runs are negligible for a moving Voronoi mesh, while retaining
     // a common, deterministic spatial order on every rank.
     const int keyLevel = std::min(20, FMM_MAX_TREE_DEPTH);
-    HilbertCurve3D<Vector3D> hilbertCurve;
     const Vector3D domainExtent = domainUpper - domainLower;
-    localParticles.reserve(positions.size());
-    for(std::size_t index = 0; index < positions.size(); ++index)
-    {
-        GravityOwnerParticle particle;
-        particle.position[0] = positions[index].x;
-        particle.position[1] = positions[index].y;
-        particle.position[2] = positions[index].z;
-        particle.mass = masses[index];
-        particle.cellId = cellIds[index];
-        particle.originIndex = static_cast<std::uint64_t>(index);
-        if(distributedOptions_.useHilbertGravityRedistribution)
-        {
-            const Vector3D unitPoint(
-                std::max(0.0, std::min(1.0,
-                    (positions[index].x - domainLower.x) / domainExtent.x)),
-                std::max(0.0, std::min(1.0,
-                    (positions[index].y - domainLower.y) / domainExtent.y)),
-                std::max(0.0, std::min(1.0,
-                    (positions[index].z - domainLower.z) / domainExtent.z)));
-            particle.mortonKey = hilbertCurve.Hilbert3D_xyz2d(
-                unitPoint, keyLevel);
-        }
-        else
-        {
-            particle.mortonKey = lattice.patchIdAtLevel(
-                positions[index], keyLevel);
-        }
-        particle.originRank = rank_;
-        // The target flag travels with the particle to its gravity owner.
-        particle.reserved = targetMask != nullptr &&
-            (*targetMask)[index] != 0 ? 1 : 0;
-        localParticles.push_back(particle);
-    }
-    if(Stages != nullptr)
-        lapWtime(Stages->Keys, StageMark);
-    std::sort(localParticles.begin(), localParticles.end(),
-        [](const GravityOwnerParticle& first,
-           const GravityOwnerParticle& second) {
-            return std::tie(first.mortonKey, first.cellId,
-                            first.originRank, first.originIndex) <
-                   std::tie(second.mortonKey, second.cellId,
-                            second.originRank, second.originIndex);
-        });
-    if(Stages != nullptr)
-        lapWtime(Stages->Sort, StageMark);
+    const bool UseCompactForward =
+        ForwardFast != 0 && currentSolveCompactReturnEligible_ && keyLevel <= 20;
 
-    // Keep gravity ownership stable across warm solves. Re-sampling every
-    // moving-mesh step shifted a few range boundaries, which changed one rank's
-    // retained root and needlessly invalidated the global LET plan. So the
-    // splitters are retained, and re-sampled only when
-    //  (a) the domain changed: the keys are normalized by the domain, so the
-    //      retained splitters no longer bound equal-count intervals (measured
-    //      on the TDE, job 10205819: the first UpdateBox put 444k of 3.17M
-    //      particles on one rank, 36x the mean, and 201 ranks below half the
-    //      mean; a change that moves the global lattice changes every rank
-    //      root, one that keeps it can leave some roots unchanged), or
-    //  (b) the straggler time accumulated since the last sampling has paid for
-    //      the rebuild a re-sampling costs (a ski-rental style heuristic; the
-    //      straggler metric below is not the exact MPI critical path).  Flow
-    //      into a fixed key interval grew one rank from 12.2k to 21.1k
-    //      particles in 60 solves (job 10205819).
-    // resampleGravitySplitters (RICH_FMM_GRAVITY_RESPLIT) disables (a) and
-    // (b).  The reason is OR-reduced, so every rank takes the same collective
-    // sampling branch even if its local state differed.
     const double currentDomain[6] = {
         domainLower.x, domainLower.y, domainLower.z,
         domainUpper.x, domainUpper.y, domainUpper.z};
@@ -1853,111 +2212,342 @@ void DistributedFmmGravityCalculator::solveRedistributed(
         (domainChanged ? FmmSolveStats::gravityResampleDomain : 0) |
         (imbalancePaidFor ? FmmSolveStats::gravityResampleImbalance : 0);
     int resampleReason = 0;
-    MPI_Allreduce(&localResampleReason, &resampleReason, 1, MPI_INT, MPI_BOR,
-                  comm_);
-    const bool splittersSampled = resampleReason != 0;
+    bool splittersSampled = false;
     const double splitterVolumeWeight =
         distributedOptions_.useHilbertGravityRedistribution ?
         distributedOptions_.hilbertGravityVolumeWeight : 0.0;
-    if(splittersSampled)
-    {
-        std::copy(currentDomain, currentDomain + 6, gravitySplitterDomain_);
-        gravityImbalanceDebtSeconds_ = 0.0;
-        gravityBaselinePending_ = true;
-        ++gravityResampleCount_;
-        gravityRedistributionSplitters_ = sampleGravitySplitters(
-            localParticles, rank_, size_, comm_, splitterVolumeWeight,
-            keyLevel);
-        gravitySplitterSolve_ = solveCount_;
-    }
-    const std::vector<std::uint64_t>& splitters =
-        gravityRedistributionSplitters_;
-    if(Stages != nullptr)
-        lapWtime(Stages->Decide, StageMark);
-
-    // Print-only (RICH_FMM_TRACE): owned-particle balance that splitters
-    // freshly sampled from the current keys (same sampler and weight as the
-    // real ones) would give.  Collective; it never changes ownership.
     const bool balanceTrace = runtime_.balanceTrace;
     unsigned long long diagFreshMin = 0;
     unsigned long long diagFreshMax = 0;
-    const Clock::time_point diagStart = Clock::now();
-    if(balanceTrace && size_ > 1)
-    {
-        const std::vector<std::uint64_t> freshSplitters = splittersSampled ?
-            gravityRedistributionSplitters_ :
-            sampleGravitySplitters(localParticles, rank_, size_, comm_,
-                                   splitterVolumeWeight, keyLevel);
-        std::vector<unsigned long long> diagHistogram(
-            static_cast<std::size_t>(size_), 0ull);
-        for(const GravityOwnerParticle& particle : localParticles)
-            ++diagHistogram[static_cast<std::size_t>(
-                std::upper_bound(freshSplitters.begin(), freshSplitters.end(),
-                                 particle.mortonKey) -
-                freshSplitters.begin())];
-        std::vector<unsigned long long> diagTotals(diagHistogram.size(), 0ull);
-        MPI_Reduce(diagHistogram.data(), diagTotals.data(),
-                   static_cast<int>(diagHistogram.size()),
-                   MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, comm_);
-        if(rank_ == 0)
-        {
-            diagFreshMin = *std::min_element(diagTotals.begin(),
-                                             diagTotals.end());
-            diagFreshMax = *std::max_element(diagTotals.begin(),
-                                             diagTotals.end());
-        }
-    }
-    // Keep the redistribution/total timers measuring the same work as before.
-    const double diagSeconds = balanceTrace ? elapsed(diagStart) : 0.0;
-    if(Stages != nullptr)
-        StageMark = MPI_Wtime(); // the print-only balance diagnostic above is not a stage
+    double diagSeconds = 0.0;
 
-    if(ForwardDedup == 1)
-    {
-        // The keys are sorted, so the destinations do not decrease and the sorted records are the send buffer.
+    if(UseCompactForward) {
         ForwardBuffers& Buffers = *ForwardBuffers_;
-        const bool Ordered = computeForwardDestinations(localParticles, splitters, size_, Buffers.Destinations,
-            Buffers.RecordCounts);
-        if(!Ordered)
-            ++ForwardDedupUnorderedSolves_;
-        const GravityOwnerParticle* const Flat = layoutForwardRecords(localParticles, Ordered, Buffers.Destinations,
-            Buffers.RecordCounts, Buffers.Offsets, Buffers.Packed);
-        if(Stages != nullptr)
-            lapWtime(Stages->Pack, StageMark);
-        exchangeFlatRecordsByRank(Flat, Buffers.RecordCounts, Buffers.Received, Buffers.SendCounts,
-            Buffers.SendDisplacements, Buffers.ReceiveCounts, Buffers.ReceiveDisplacements, comm_,
-            "DistributedFmmGravityCalculator gravity-owner exchange", Stages);
-        localParticles.swap(Buffers.Received);
-    }
-    else
-    {
-        std::vector<std::vector<GravityOwnerParticle>> sendParticles(
-            static_cast<std::size_t>(size_));
-        std::vector<std::size_t> destinationCounts(
-            static_cast<std::size_t>(size_), 0);
-        for(const GravityOwnerParticle& particle : localParticles)
-        {
-            const int destination = static_cast<int>(std::upper_bound(
-                splitters.begin(), splitters.end(), particle.mortonKey) -
-                splitters.begin());
-            ++destinationCounts[static_cast<std::size_t>(destination)];
-        }
-        for(int destination = 0; destination < size_; ++destination)
-            sendParticles[static_cast<std::size_t>(destination)].reserve(
-                destinationCounts[static_cast<std::size_t>(destination)]);
-        for(const GravityOwnerParticle& particle : localParticles)
-        {
-            const int destination = static_cast<int>(std::upper_bound(
-                splitters.begin(), splitters.end(), particle.mortonKey) -
-                splitters.begin());
-            sendParticles[static_cast<std::size_t>(destination)].push_back(
-                particle);
+        std::vector<ForwardSortKey>& SortKeys = Buffers.SortKeys;
+        SortKeys.resize(positions.size());
+        if(distributedOptions_.useHilbertGravityRedistribution) {
+            const FastHilbertLut& Lut = GetFastHilbertLut();
+            for(std::size_t index = 0; index < positions.size(); ++index) {
+                const Vector3D unitPoint(
+                    std::max(0.0, std::min(1.0,
+                        (positions[index].x - domainLower.x) / domainExtent.x)),
+                    std::max(0.0, std::min(1.0,
+                        (positions[index].y - domainLower.y) / domainExtent.y)),
+                    std::max(0.0, std::min(1.0,
+                        (positions[index].z - domainLower.z) / domainExtent.z)));
+                SortKeys[index].mortonKey =
+                    ComputeFastHilbertKey(unitPoint, keyLevel, Lut);
+                SortKeys[index].localIndex = static_cast<std::uint32_t>(index);
+                SortKeys[index].reserved = 0;
+            }
+        } else {
+            for(std::size_t index = 0; index < positions.size(); ++index) {
+                const std::uint64_t Key = lattice.patchIdAtLevel(
+                    positions[index], keyLevel);
+                if((Key & kForwardTargetBit) != 0)
+                    throw UniversalError(
+                        "DistributedFmmGravityCalculator: Morton key overflowed target bit");
+                SortKeys[index].mortonKey = Key;
+                SortKeys[index].localIndex = static_cast<std::uint32_t>(index);
+                SortKeys[index].reserved = 0;
+            }
         }
         if(Stages != nullptr)
+            lapWtime(Stages->Keys, StageMark);
+
+        SortForwardKeysRadix(SortKeys, Buffers.SortScratch, cellIds);
+        if(Stages != nullptr)
+            lapWtime(Stages->Sort, StageMark);
+
+        MPI_Allreduce(&localResampleReason, &resampleReason, 1, MPI_INT, MPI_BOR,
+                      comm_);
+        splittersSampled = resampleReason != 0;
+        if(splittersSampled) {
+            std::copy(currentDomain, currentDomain + 6, gravitySplitterDomain_);
+            gravityImbalanceDebtSeconds_ = 0.0;
+            gravityBaselinePending_ = true;
+            ++gravityResampleCount_;
+            gravityRedistributionSplitters_ = sampleGravitySplitters(
+                SortKeys, rank_, size_, comm_, splitterVolumeWeight, keyLevel);
+            gravitySplitterSolve_ = solveCount_;
+        }
+        const std::vector<std::uint64_t>& splitters =
+            gravityRedistributionSplitters_;
+        if(Stages != nullptr)
+            lapWtime(Stages->Decide, StageMark);
+
+        const Clock::time_point diagStart = Clock::now();
+        if(balanceTrace && size_ > 1) {
+            const std::vector<std::uint64_t> freshSplitters = splittersSampled ?
+                gravityRedistributionSplitters_ :
+                sampleGravitySplitters(SortKeys, rank_, size_, comm_,
+                                       splitterVolumeWeight, keyLevel);
+            std::vector<unsigned long long> diagHistogram(
+                static_cast<std::size_t>(size_), 0ull);
+            for(const ForwardSortKey& entry : SortKeys)
+                ++diagHistogram[static_cast<std::size_t>(
+                    std::upper_bound(freshSplitters.begin(), freshSplitters.end(),
+                                     entry.mortonKey) -
+                    freshSplitters.begin())];
+            std::vector<unsigned long long> diagTotals(diagHistogram.size(), 0ull);
+            MPI_Reduce(diagHistogram.data(), diagTotals.data(),
+                       static_cast<int>(diagHistogram.size()),
+                       MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, comm_);
+            if(rank_ == 0) {
+                diagFreshMin = *std::min_element(diagTotals.begin(),
+                                                 diagTotals.end());
+                diagFreshMax = *std::max_element(diagTotals.begin(),
+                                                 diagTotals.end());
+            }
+        }
+        diagSeconds = balanceTrace ? elapsed(diagStart) : 0.0;
+        if(Stages != nullptr)
+            StageMark = MPI_Wtime();
+
+        Buffers.RecordCounts.assign(static_cast<std::size_t>(size_), 0);
+        Buffers.CompactSend.resize(SortKeys.size());
+        std::size_t Cursor = 0;
+        for(std::size_t i = 0; i < SortKeys.size(); ++i) {
+            const std::uint64_t Key = SortKeys[i].mortonKey;
+            while(Cursor < splitters.size() && splitters[Cursor] <= Key)
+                ++Cursor;
+            ++Buffers.RecordCounts[Cursor];
+            const std::uint32_t Idx = SortKeys[i].localIndex;
+            CompactGravityOwnerParticle& Out = Buffers.CompactSend[i];
+            Out.position[0] = positions[Idx].x;
+            Out.position[1] = positions[Idx].y;
+            Out.position[2] = positions[Idx].z;
+            Out.mass = masses[Idx];
+            Out.cellId = cellIds[Idx];
+            const bool IsTarget =
+                targetMask != nullptr && (*targetMask)[Idx] != 0;
+            Out.mortonKeyAndTarget = Key | (IsTarget ? kForwardTargetBit : 0ull);
+            Out.originIndex = Idx;
+            Out.reserved = 0;
+        }
+        if(Stages != nullptr)
             lapWtime(Stages->Pack, StageMark);
-        if(ForwardDedup == 2)
+
+        exchangeFlatRecordsByRank(
+            Buffers.CompactSend.empty() ? nullptr : Buffers.CompactSend.data(),
+            Buffers.RecordCounts, Buffers.CompactReceived, Buffers.SendCounts,
+            Buffers.SendDisplacements, Buffers.ReceiveCounts,
+            Buffers.ReceiveDisplacements, comm_,
+            "DistributedFmmGravityCalculator gravity-owner exchange", Stages,
+            true);
+        if(Stages != nullptr)
+            StageMark = MPI_Wtime();
+
+        MergeCompactForwardRuns(
+            Buffers.CompactReceived, Buffers.ReceiveCounts,
+            Buffers.ReceiveDisplacements, size_, localParticles);
+
+        if(ForwardFast == 2) {
+            // Verify mode: run original 64B Hilbert+sort+Alltoallv+sort path
+            // using the exact same splitters and compare every particle bit-for-bit.
+            std::vector<GravityOwnerParticle> RefLocal;
+            RefLocal.reserve(positions.size());
+            HilbertCurve3D<Vector3D> RefHilbert;
+            for(std::size_t index = 0; index < positions.size(); ++index) {
+                GravityOwnerParticle particle;
+                particle.position[0] = positions[index].x;
+                particle.position[1] = positions[index].y;
+                particle.position[2] = positions[index].z;
+                particle.mass = masses[index];
+                particle.cellId = cellIds[index];
+                particle.originIndex = static_cast<std::uint64_t>(index);
+                if(distributedOptions_.useHilbertGravityRedistribution) {
+                    const Vector3D unitPoint(
+                        std::max(0.0, std::min(1.0,
+                            (positions[index].x - domainLower.x) / domainExtent.x)),
+                        std::max(0.0, std::min(1.0,
+                            (positions[index].y - domainLower.y) / domainExtent.y)),
+                        std::max(0.0, std::min(1.0,
+                            (positions[index].z - domainLower.z) / domainExtent.z)));
+                    particle.mortonKey =
+                        RefHilbert.Hilbert3D_xyz2d(unitPoint, keyLevel);
+                } else {
+                    particle.mortonKey =
+                        lattice.patchIdAtLevel(positions[index], keyLevel);
+                }
+                particle.originRank = rank_;
+                particle.reserved =
+                    targetMask != nullptr && (*targetMask)[index] != 0 ? 1 : 0;
+                RefLocal.push_back(particle);
+            }
+            std::sort(RefLocal.begin(), RefLocal.end(),
+                [](const GravityOwnerParticle& first,
+                   const GravityOwnerParticle& second) {
+                    return std::tie(first.mortonKey, first.cellId,
+                                    first.originRank, first.originIndex) <
+                           std::tie(second.mortonKey, second.cellId,
+                                    second.originRank, second.originIndex);
+                });
+            std::vector<std::vector<GravityOwnerParticle>> RefSend(
+                static_cast<std::size_t>(size_));
+            for(const GravityOwnerParticle& particle : RefLocal) {
+                const int destination = static_cast<int>(std::upper_bound(
+                    splitters.begin(), splitters.end(), particle.mortonKey) -
+                    splitters.begin());
+                RefSend[static_cast<std::size_t>(destination)].push_back(particle);
+            }
+            std::vector<GravityOwnerParticle> RefReceived = exchangeRecordsByRank(
+                RefSend, comm_,
+                "DistributedFmmGravityCalculator gravity-owner verify exchange");
+            std::sort(RefReceived.begin(), RefReceived.end(),
+                [](const GravityOwnerParticle& first,
+                   const GravityOwnerParticle& second) {
+                    return std::tie(first.mortonKey, first.cellId,
+                                    first.originRank, first.originIndex) <
+                           std::tie(second.mortonKey, second.cellId,
+                                    second.originRank, second.originIndex);
+                });
+
+            unsigned long long LocalMismatches = 0;
+            std::size_t FirstMismatchIndex = 0;
+            if(localParticles.size() != RefReceived.size()) {
+                LocalMismatches = 1;
+            } else {
+                for(std::size_t i = 0; i < localParticles.size(); ++i) {
+                    if(!GravityOwnerParticlesBitEqual(localParticles[i],
+                                                      RefReceived[i])) {
+                        if(LocalMismatches == 0)
+                            FirstMismatchIndex = i;
+                        ++LocalMismatches;
+                    }
+                }
+            }
+            unsigned long long GlobalMismatches = 0;
+            MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
+                          MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
+            ++ForwardFastVerifyChecks_;
+            if(GlobalMismatches != 0) {
+                if(LocalMismatches != 0) {
+                    std::fprintf(stderr,
+                        "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_FORWARD_FAST "
+                        "rank=%d solve=%llu checks=%llu fastSize=%zu refSize=%zu "
+                        "localMismatches=%llu globalMismatches=%llu firstIndex=%zu\n",
+                        rank_, static_cast<unsigned long long>(solveCount_),
+                        static_cast<unsigned long long>(ForwardFastVerifyChecks_),
+                        localParticles.size(), RefReceived.size(),
+                        LocalMismatches, GlobalMismatches, FirstMismatchIndex);
+                    std::fflush(stderr);
+                }
+                MPI_Barrier(comm_);
+                MPI_Abort(comm_, 96);
+            }
+            if(rank_ == 0 && (ForwardFastVerifyChecks_ == 1 ||
+                              ForwardFastVerifyChecks_ % 100 == 0)) {
+                std::printf(
+                    "RICH_FMM_VERIFY switch=RICH_FMM_FORWARD_FAST "
+                    "checks=%llu mismatches=0\n",
+                    static_cast<unsigned long long>(ForwardFastVerifyChecks_));
+                std::fflush(stdout);
+            }
+            if(Stages != nullptr)
+                StageMark = MPI_Wtime();
+        }
+    } else {
+        HilbertCurve3D<Vector3D> hilbertCurve;
+        localParticles.reserve(positions.size());
+        for(std::size_t index = 0; index < positions.size(); ++index)
         {
-            // Verify mode: the original pack is sent; the single-pass pack must match it bit for bit.
+            GravityOwnerParticle particle;
+            particle.position[0] = positions[index].x;
+            particle.position[1] = positions[index].y;
+            particle.position[2] = positions[index].z;
+            particle.mass = masses[index];
+            particle.cellId = cellIds[index];
+            particle.originIndex = static_cast<std::uint64_t>(index);
+            if(distributedOptions_.useHilbertGravityRedistribution)
+            {
+                const Vector3D unitPoint(
+                    std::max(0.0, std::min(1.0,
+                        (positions[index].x - domainLower.x) / domainExtent.x)),
+                    std::max(0.0, std::min(1.0,
+                        (positions[index].y - domainLower.y) / domainExtent.y)),
+                    std::max(0.0, std::min(1.0,
+                        (positions[index].z - domainLower.z) / domainExtent.z)));
+                particle.mortonKey = hilbertCurve.Hilbert3D_xyz2d(
+                    unitPoint, keyLevel);
+            }
+            else
+            {
+                particle.mortonKey = lattice.patchIdAtLevel(
+                    positions[index], keyLevel);
+            }
+            particle.originRank = rank_;
+            // The target flag travels with the particle to its gravity owner.
+            particle.reserved = targetMask != nullptr &&
+                (*targetMask)[index] != 0 ? 1 : 0;
+            localParticles.push_back(particle);
+        }
+        if(Stages != nullptr)
+            lapWtime(Stages->Keys, StageMark);
+        std::sort(localParticles.begin(), localParticles.end(),
+            [](const GravityOwnerParticle& first,
+               const GravityOwnerParticle& second) {
+                return std::tie(first.mortonKey, first.cellId,
+                                first.originRank, first.originIndex) <
+                       std::tie(second.mortonKey, second.cellId,
+                                second.originRank, second.originIndex);
+            });
+        if(Stages != nullptr)
+            lapWtime(Stages->Sort, StageMark);
+
+        MPI_Allreduce(&localResampleReason, &resampleReason, 1, MPI_INT, MPI_BOR,
+                      comm_);
+        splittersSampled = resampleReason != 0;
+        if(splittersSampled)
+        {
+            std::copy(currentDomain, currentDomain + 6, gravitySplitterDomain_);
+            gravityImbalanceDebtSeconds_ = 0.0;
+            gravityBaselinePending_ = true;
+            ++gravityResampleCount_;
+            gravityRedistributionSplitters_ = sampleGravitySplitters(
+                localParticles, rank_, size_, comm_, splitterVolumeWeight,
+                keyLevel);
+            gravitySplitterSolve_ = solveCount_;
+        }
+        const std::vector<std::uint64_t>& splitters =
+            gravityRedistributionSplitters_;
+        if(Stages != nullptr)
+            lapWtime(Stages->Decide, StageMark);
+
+        const Clock::time_point diagStart = Clock::now();
+        if(balanceTrace && size_ > 1)
+        {
+            const std::vector<std::uint64_t> freshSplitters = splittersSampled ?
+                gravityRedistributionSplitters_ :
+                sampleGravitySplitters(localParticles, rank_, size_, comm_,
+                                       splitterVolumeWeight, keyLevel);
+            std::vector<unsigned long long> diagHistogram(
+                static_cast<std::size_t>(size_), 0ull);
+            for(const GravityOwnerParticle& particle : localParticles)
+                ++diagHistogram[static_cast<std::size_t>(
+                    std::upper_bound(freshSplitters.begin(), freshSplitters.end(),
+                                     particle.mortonKey) -
+                    freshSplitters.begin())];
+            std::vector<unsigned long long> diagTotals(diagHistogram.size(), 0ull);
+            MPI_Reduce(diagHistogram.data(), diagTotals.data(),
+                       static_cast<int>(diagHistogram.size()),
+                       MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, comm_);
+            if(rank_ == 0)
+            {
+                diagFreshMin = *std::min_element(diagTotals.begin(),
+                                                 diagTotals.end());
+                diagFreshMax = *std::max_element(diagTotals.begin(),
+                                                 diagTotals.end());
+            }
+        }
+        // Keep the redistribution/total timers measuring the same work as before.
+        diagSeconds = balanceTrace ? elapsed(diagStart) : 0.0;
+        if(Stages != nullptr)
+            StageMark = MPI_Wtime(); // the print-only balance diagnostic above is not a stage
+
+        if(ForwardDedup == 1)
+        {
+            // The keys are sorted, so the destinations do not decrease and the sorted records are the send buffer.
             ForwardBuffers& Buffers = *ForwardBuffers_;
             const bool Ordered = computeForwardDestinations(localParticles, splitters, size_, Buffers.Destinations,
                 Buffers.RecordCounts);
@@ -1965,33 +2555,77 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                 ++ForwardDedupUnorderedSolves_;
             const GravityOwnerParticle* const Flat = layoutForwardRecords(localParticles, Ordered, Buffers.Destinations,
                 Buffers.RecordCounts, Buffers.Offsets, Buffers.Packed);
-            const std::string Mismatch = compareForwardPack(localParticles, splitters, sendParticles,
-                Buffers.Destinations, Buffers.RecordCounts, Flat);
-            if(!Mismatch.empty())
-            {
-                std::cerr << "RICH_FMM_FORWARD_DEDUP_MISMATCH rank=" << rank_ << " solve=" << solveCount_
-                          << " records=" << localParticles.size() << " ordered=" << (Ordered ? 1 : 0) << ' '
-                          << Mismatch << std::endl;
-                MPI_Abort(comm_, 1);
-            }
-            ++ForwardDedupVerifiedSolves_;
             if(Stages != nullptr)
-                StageMark = MPI_Wtime(); // the comparison is not a stage
+                lapWtime(Stages->Pack, StageMark);
+            exchangeFlatRecordsByRank(Flat, Buffers.RecordCounts, Buffers.Received, Buffers.SendCounts,
+                Buffers.SendDisplacements, Buffers.ReceiveCounts, Buffers.ReceiveDisplacements, comm_,
+                "DistributedFmmGravityCalculator gravity-owner exchange", Stages);
+            localParticles.swap(Buffers.Received);
         }
-        localParticles = exchangeRecordsByRank(
-            sendParticles, comm_,
-            "DistributedFmmGravityCalculator gravity-owner exchange", Stages);
+        else
+        {
+            std::vector<std::vector<GravityOwnerParticle>> sendParticles(
+                static_cast<std::size_t>(size_));
+            std::vector<std::size_t> destinationCounts(
+                static_cast<std::size_t>(size_), 0);
+            for(const GravityOwnerParticle& particle : localParticles)
+            {
+                const int destination = static_cast<int>(std::upper_bound(
+                    splitters.begin(), splitters.end(), particle.mortonKey) -
+                    splitters.begin());
+                ++destinationCounts[static_cast<std::size_t>(destination)];
+            }
+            for(int destination = 0; destination < size_; ++destination)
+                sendParticles[static_cast<std::size_t>(destination)].reserve(
+                    destinationCounts[static_cast<std::size_t>(destination)]);
+            for(const GravityOwnerParticle& particle : localParticles)
+            {
+                const int destination = static_cast<int>(std::upper_bound(
+                    splitters.begin(), splitters.end(), particle.mortonKey) -
+                    splitters.begin());
+                sendParticles[static_cast<std::size_t>(destination)].push_back(
+                    particle);
+            }
+            if(Stages != nullptr)
+                lapWtime(Stages->Pack, StageMark);
+            if(ForwardDedup == 2)
+            {
+                // Verify mode: the original pack is sent; the single-pass pack must match it bit for bit.
+                ForwardBuffers& Buffers = *ForwardBuffers_;
+                const bool Ordered = computeForwardDestinations(localParticles, splitters, size_, Buffers.Destinations,
+                    Buffers.RecordCounts);
+                if(!Ordered)
+                    ++ForwardDedupUnorderedSolves_;
+                const GravityOwnerParticle* const Flat = layoutForwardRecords(localParticles, Ordered,
+                    Buffers.Destinations, Buffers.RecordCounts, Buffers.Offsets, Buffers.Packed);
+                const std::string Mismatch = compareForwardPack(localParticles, splitters, sendParticles,
+                    Buffers.Destinations, Buffers.RecordCounts, Flat);
+                if(!Mismatch.empty())
+                {
+                    std::cerr << "RICH_FMM_FORWARD_DEDUP_MISMATCH rank=" << rank_ << " solve=" << solveCount_
+                              << " records=" << localParticles.size() << " ordered=" << (Ordered ? 1 : 0) << ' '
+                              << Mismatch << std::endl;
+                    MPI_Abort(comm_, 1);
+                }
+                ++ForwardDedupVerifiedSolves_;
+                if(Stages != nullptr)
+                    StageMark = MPI_Wtime(); // the comparison is not a stage
+            }
+            localParticles = exchangeRecordsByRank(
+                sendParticles, comm_,
+                "DistributedFmmGravityCalculator gravity-owner exchange", Stages);
+        }
+        if(Stages != nullptr)
+            StageMark = MPI_Wtime();
+        std::sort(localParticles.begin(), localParticles.end(),
+            [](const GravityOwnerParticle& first,
+               const GravityOwnerParticle& second) {
+                return std::tie(first.mortonKey, first.cellId,
+                                first.originRank, first.originIndex) <
+                       std::tie(second.mortonKey, second.cellId,
+                                second.originRank, second.originIndex);
+            });
     }
-    if(Stages != nullptr)
-        StageMark = MPI_Wtime();
-    std::sort(localParticles.begin(), localParticles.end(),
-        [](const GravityOwnerParticle& first,
-           const GravityOwnerParticle& second) {
-            return std::tie(first.mortonKey, first.cellId,
-                            first.originRank, first.originIndex) <
-                   std::tie(second.mortonKey, second.cellId,
-                            second.originRank, second.originIndex);
-        });
 
     // Order-independent fingerprint of the owned particle set (origin rank
     // and index), for comparing ownership between calculators.
@@ -2006,12 +2640,12 @@ void DistributedFmmGravityCalculator::solveRedistributed(
         mixed = (mixed ^ (mixed >> 27)) * 0x94d049bb133111ebull;
         ownershipChecksum += mixed ^ (mixed >> 31);
     }
-    // Mode 1 of RICH_FMM_FORWARD_DEDUP fills the kept buffers; otherwise fresh vectors as before.
+    // Mode 1 of RICH_FMM_FORWARD_DEDUP (or RICH_FMM_FORWARD_FAST) fills the kept buffers.
     std::vector<Vector3D> OwnedPositionsStorage;
     std::vector<double> OwnedMassesStorage;
     std::vector<std::uint64_t> OwnedCellIdsStorage;
     std::vector<unsigned char> OwnedTargetsStorage;
-    const bool KeepBuffers = ForwardDedup == 1;
+    const bool KeepBuffers = UseKeepParticles;
     std::vector<Vector3D>& ownedPositions = KeepBuffers ? ForwardBuffers_->OwnedPositions : OwnedPositionsStorage;
     std::vector<double>& ownedMasses = KeepBuffers ? ForwardBuffers_->OwnedMasses : OwnedMassesStorage;
     std::vector<std::uint64_t>& ownedCellIds = KeepBuffers ? ForwardBuffers_->OwnedCellIds : OwnedCellIdsStorage;
@@ -3267,46 +3901,126 @@ void DistributedFmmGravityCalculator::solveOwned(
                           distributedOptions_.maxRemoteBytes, stats_);
     const double letBeginSeconds = elapsed(letBeginStart);
 
+    const bool UsePartialDirect = runtime_.PartialDirectTraversal != 0;
+    const bool VerifyPartialDirect = runtime_.PartialDirectTraversal == 2;
+    const bool UseOrder2DirectM2L = runtime_.Order2DirectM2L != 0;
+    const bool VerifyOrder2DirectM2L = runtime_.Order2DirectM2L == 2;
+    const bool UseSimdP2P = runtime_.SimdP2P != 0;
+    const bool VerifySimdP2P = runtime_.SimdP2P == 2;
+    const bool VerifyLetM2LFast = runtime_.LetM2LFast == 2;
+
+    std::vector<double> VerifyDirectM2LLocals;
+    if(VerifyOrder2DirectM2L)
+        VerifyDirectM2LLocals = localLocals_;
+    std::vector<double>* const VerifyDirectM2LLocalsPtr =
+        VerifyOrder2DirectM2L ? &VerifyDirectM2LLocals : nullptr;
+
+    std::vector<Vector3D> VerifySimdAcc;
+    std::vector<double> VerifySimdPot;
+    if(VerifySimdP2P) {
+        VerifySimdAcc = acceleration;
+        if(positiveKernelPotential != nullptr)
+            VerifySimdPot = *positiveKernelPotential;
+    }
+    std::vector<Vector3D>* const VerifySimdAccPtr =
+        VerifySimdP2P ? &VerifySimdAcc : nullptr;
+    std::vector<double>* const VerifySimdPotPtr =
+        (VerifySimdP2P && positiveKernelPotential != nullptr) ?
+            &VerifySimdPot : nullptr;
+
+    std::vector<double> PreLocalLocals;
+    std::vector<Vector3D> PreLocalAcc;
+    std::vector<double> PreLocalPot;
+    if(VerifyPartialDirect) {
+        PreLocalLocals = localLocals_;
+        PreLocalAcc = acceleration;
+        if(positiveKernelPotential != nullptr)
+            PreLocalPot = *positiveKernelPotential;
+    }
+
     // Populate the shared operator cache with the small, balanced local M2L
     // operator set before rank-dependent LET interactions consume the remaining
     // byte budget.  This ordering is intentional: when the cache is saturated,
     // local misses otherwise become repeated uncached operator generations.
     const Clock::time_point localTraversalStart = Clock::now();
+    bool localPlanWasReused = false;
     if(!localTree_.nodes().empty())
     {
         bool planReused = false;
         const bool localPlanMustRebuild = localTreeTopologyChanged ||
             distributedOptions_.rebuildTopologyEverySolve;
-        if(!localPlanMustRebuild && FmmDualTreeTraversal::localPlanReusable(
-                localTree_, localInteractionPlan_))
-        {
-            planReused = true;
+        const bool ZeroTargetsOnRank =
+            nodeTargets != nullptr && stats_.targetNodeCount == 0;
+        const bool PlanReusable = !localPlanMustRebuild &&
+            FmmDualTreeTraversal::localPlanReusable(localTree_, localInteractionPlan_);
+        localPlanWasReused = PlanReusable;
+
+        if(UsePartialDirect && ZeroTargetsOnRank) {
+            if(localPlanMustRebuild)
+                localInteractionPlan_.clear();
+            letPlan_.progressExecute();
+            stats_.diagLocalP2PPairCount = 0;
+            stats_.diagLocalM2LCount = 0;
+            stats_.diagLocalP2PBlockCount = 0;
+            stats_.localInteractionPlanReused = PlanReusable;
+            stats_.localPlannedM2LCount =
+                static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
+            stats_.localPlannedP2PBlockCount =
+                static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
+        } else if(UsePartialDirect && !currentSolveFullTargets_ && !PlanReusable) {
+            if(localPlanMustRebuild)
+                localInteractionPlan_.clear();
+            const std::uint64_t diagPairsBefore = stats_.p2pPairCount;
+            const std::uint64_t diagM2LBefore = stats_.m2lCount;
+            const std::uint64_t diagBlocksBefore = stats_.p2pBlockCount;
+            FmmDualTreeTraversal::runDirectLocal(
+                localTree_, positions, masses, layout, localMultipoles_,
+                localLocals_, options_.thetaCritical, acceleration,
+                positiveKernelPotential, operatorCache_,
+                options_.maxOperatorCacheBytes, stats_,
+                progressLetExchange, &letPlan_, nodeTargets, ParticleTargets,
+                VerifyAccPtr, VerifyPotPtr, UseOrder2DirectM2L,
+                UseOrder2DirectM2L, UseSimdP2P, VerifyDirectM2LLocalsPtr,
+                VerifySimdAccPtr, VerifySimdPotPtr);
+            stats_.diagLocalP2PPairCount = stats_.p2pPairCount - diagPairsBefore;
+            stats_.diagLocalM2LCount = stats_.m2lCount - diagM2LBefore;
+            stats_.diagLocalP2PBlockCount = stats_.p2pBlockCount - diagBlocksBefore;
+            stats_.localInteractionPlanReused = false;
+            stats_.localPlannedM2LCount =
+                static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
+            stats_.localPlannedP2PBlockCount =
+                static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
+        } else {
+            if(PlanReusable) {
+                planReused = true;
+            } else {
+                FmmDualTreeTraversal::buildLocalPlan(
+                    localTree_, options_.thetaCritical, localInteractionPlan_,
+                    runtime_.LocalPlanSlack,
+                    UsePartialDirect && !runtime_.LocalPlanSlack);
+            }
+            const std::uint64_t diagPairsBefore = stats_.p2pPairCount;
+            const std::uint64_t diagM2LBefore = stats_.m2lCount;
+            const std::uint64_t diagBlocksBefore = stats_.p2pBlockCount;
+            FmmDualTreeTraversal::runLocalPlan(
+                localTree_, localInteractionPlan_, positions, masses, layout,
+                localMultipoles_, localLocals_, acceleration,
+                positiveKernelPotential, operatorCache_,
+                options_.maxOperatorCacheBytes, stats_,
+                progressLetExchange, &letPlan_, nodeTargets,
+                ParticleTargets, VerifyAccPtr, VerifyPotPtr,
+                UseOrder2DirectM2L, UseOrder2DirectM2L, UseSimdP2P,
+                VerifyDirectM2LLocalsPtr, VerifySimdAccPtr, VerifySimdPotPtr);
+            stats_.diagLocalP2PPairCount = stats_.p2pPairCount - diagPairsBefore;
+            stats_.diagLocalM2LCount = stats_.m2lCount - diagM2LBefore;
+            stats_.diagLocalP2PBlockCount =
+                stats_.p2pBlockCount - diagBlocksBefore;
+            stats_.localInteractionPlanReused = planReused;
+            stats_.localPlannedM2LCount =
+                static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
+            stats_.localPlannedP2PBlockCount =
+                static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
         }
-        else
-        {
-            FmmDualTreeTraversal::buildLocalPlan(
-                localTree_, options_.thetaCritical, localInteractionPlan_,
-                runtime_.LocalPlanSlack);
-        }
-        const std::uint64_t diagPairsBefore = stats_.p2pPairCount;
-        const std::uint64_t diagM2LBefore = stats_.m2lCount;
-        const std::uint64_t diagBlocksBefore = stats_.p2pBlockCount;
-        FmmDualTreeTraversal::runLocalPlan(
-            localTree_, localInteractionPlan_, positions, masses, layout,
-            localMultipoles_, localLocals_, acceleration,
-            positiveKernelPotential, operatorCache_,
-            options_.maxOperatorCacheBytes, stats_,
-            progressLetExchange, &letPlan_, nodeTargets,
-            ParticleTargets, VerifyAccPtr, VerifyPotPtr);
-        stats_.diagLocalP2PPairCount = stats_.p2pPairCount - diagPairsBefore;
-        stats_.diagLocalM2LCount = stats_.m2lCount - diagM2LBefore;
-        stats_.diagLocalP2PBlockCount =
-            stats_.p2pBlockCount - diagBlocksBefore;
-        stats_.localInteractionPlanReused = planReused;
-        stats_.localPlannedM2LCount =
-            static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
-        stats_.localPlannedP2PBlockCount =
-            static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
     }
     else
     {
@@ -3316,12 +4030,101 @@ void DistributedFmmGravityCalculator::solveOwned(
     stats_.localInteractionPlanBytes = localInteractionPlan_.bytesOwned();
     stats_.localTraversalSeconds = elapsed(localTraversalStart);
 
+    if(VerifyPartialDirect) {
+        unsigned long long LocalMismatches = 0;
+        std::size_t FirstMismatchIndex = 0;
+        const char* FirstMismatchKind = "";
+        if(!localTree_.nodes().empty()) {
+            FmmLocalInteractionPlan RefPlan;
+            if(localPlanWasReused) {
+                RefPlan = localInteractionPlan_;
+                RefPlan.m2lTargetRanges.clear();
+                RefPlan.p2pTargetRanges.clear();
+            } else {
+                FmmDualTreeTraversal::buildLocalPlan(
+                    localTree_, options_.thetaCritical, RefPlan,
+                    runtime_.LocalPlanSlack, false);
+            }
+            FmmSolveStats RefStats;
+            FmmDualTreeTraversal::runLocalPlan(
+                localTree_, RefPlan, positions, masses, layout,
+                localMultipoles_, PreLocalLocals, PreLocalAcc,
+                positiveKernelPotential == nullptr ? nullptr : &PreLocalPot,
+                operatorCache_, options_.maxOperatorCacheBytes, RefStats,
+                nullptr, nullptr, nodeTargets, ParticleTargets,
+                nullptr, nullptr, UseOrder2DirectM2L, UseOrder2DirectM2L,
+                UseSimdP2P);
+            for(std::size_t k = 0; k < localLocals_.size(); ++k) {
+                if(std::memcmp(&localLocals_[k], &PreLocalLocals[k],
+                               sizeof(double)) != 0) {
+                    if(LocalMismatches == 0) {
+                        FirstMismatchIndex = k;
+                        FirstMismatchKind = "locals";
+                    }
+                    ++LocalMismatches;
+                }
+            }
+            for(std::size_t i = 0; i < acceleration.size(); ++i) {
+                const bool AccEq =
+                    std::memcmp(&acceleration[i].x, &PreLocalAcc[i].x,
+                                sizeof(double)) == 0 &&
+                    std::memcmp(&acceleration[i].y, &PreLocalAcc[i].y,
+                                sizeof(double)) == 0 &&
+                    std::memcmp(&acceleration[i].z, &PreLocalAcc[i].z,
+                                sizeof(double)) == 0;
+                const bool PotEq = positiveKernelPotential == nullptr ||
+                    std::memcmp(&(*positiveKernelPotential)[i], &PreLocalPot[i],
+                                sizeof(double)) == 0;
+                if(!AccEq || !PotEq) {
+                    if(LocalMismatches == 0) {
+                        FirstMismatchIndex = i;
+                        FirstMismatchKind = !AccEq ? "acc" : "pot";
+                    }
+                    ++LocalMismatches;
+                }
+            }
+        }
+        unsigned long long GlobalMismatches = 0;
+        MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
+                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
+        ++PartialDirectTraversalVerifyChecks_;
+        if(GlobalMismatches != 0) {
+            if(LocalMismatches != 0) {
+                std::fprintf(stderr,
+                    "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_PARTIAL_DIRECT_TRAVERSAL "
+                    "rank=%d solve=%llu checks=%llu localMismatches=%llu "
+                    "globalMismatches=%llu firstIndex=%zu kind=%s\n",
+                    rank_, static_cast<unsigned long long>(solveCount_),
+                    static_cast<unsigned long long>(PartialDirectTraversalVerifyChecks_),
+                    LocalMismatches, GlobalMismatches,
+                    FirstMismatchIndex, FirstMismatchKind);
+                std::fflush(stderr);
+            }
+            MPI_Barrier(comm_);
+            MPI_Abort(comm_, 97);
+        }
+        if(rank_ == 0 && (PartialDirectTraversalVerifyChecks_ == 1 ||
+                          PartialDirectTraversalVerifyChecks_ % 100 == 0)) {
+            std::printf(
+                "RICH_FMM_VERIFY switch=RICH_FMM_PARTIAL_DIRECT_TRAVERSAL "
+                "checks=%llu mismatches=0\n",
+                static_cast<unsigned long long>(PartialDirectTraversalVerifyChecks_));
+            std::fflush(stdout);
+        }
+    }
+
+    std::uint64_t LocalLetM2LFastMismatches = 0;
+    std::uint64_t* const VerifyLetM2LFastPtr =
+        VerifyLetM2LFast ? &LocalLetM2LFastMismatches : nullptr;
+
     const Clock::time_point letFinishStart = Clock::now();
     letPlan_.finishExecute(0, localTree_, positions, layout, localLocals_,
                            acceleration, positiveKernelPotential,
                            operatorCache_, distributedOptions_.maxRemoteBytes,
                            options_.maxOperatorCacheBytes, stats_,
-                           VerifyAccPtr, VerifyPotPtr);
+                           VerifyAccPtr, VerifyPotPtr,
+                           VerifyDirectM2LLocalsPtr, VerifySimdAccPtr,
+                           VerifySimdPotPtr, VerifyLetM2LFastPtr);
     // Only wave 0 can be overlapped with local traversal. Remaining waves run
     // back to back; every rank must participate because the payload exchange is
     // a neighborhood collective, even when its own groups are empty.
@@ -3336,13 +4139,252 @@ void DistributedFmmGravityCalculator::solveOwned(
                                positiveKernelPotential, operatorCache_,
                                distributedOptions_.maxRemoteBytes,
                                options_.maxOperatorCacheBytes, stats_,
-                               VerifyAccPtr, VerifyPotPtr);
+                               VerifyAccPtr, VerifyPotPtr,
+                               VerifyDirectM2LLocalsPtr, VerifySimdAccPtr,
+                               VerifySimdPotPtr, VerifyLetM2LFastPtr);
     }
     stats_.letExecuteSeconds = letBeginSeconds + elapsed(letFinishStart);
     stats_.diagLetP2PPairCount = stats_.p2pPairCount -
         stats_.diagLocalP2PPairCount;
     if(stats_.peakRemoteBytes > distributedOptions_.maxRemoteBytes)
         throw UniversalError("DistributedFmmGravityCalculator::solve: LET memory budget exceeded");
+
+    if(VerifyLetM2LFast) {
+        unsigned long long LocalMismatches =
+            static_cast<unsigned long long>(LocalLetM2LFastMismatches);
+        unsigned long long GlobalMismatches = 0;
+        MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
+                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
+        ++LetM2LFastVerifyChecks_;
+        if(GlobalMismatches != 0) {
+            if(LocalMismatches != 0) {
+                std::fprintf(stderr,
+                    "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_LET_M2L_FAST "
+                    "rank=%d solve=%llu checks=%llu localMismatches=%llu "
+                    "globalMismatches=%llu\n",
+                    rank_, static_cast<unsigned long long>(solveCount_),
+                    static_cast<unsigned long long>(LetM2LFastVerifyChecks_),
+                    LocalMismatches, GlobalMismatches);
+                std::fflush(stderr);
+            }
+            MPI_Barrier(comm_);
+            MPI_Abort(comm_, 98);
+        }
+        if(rank_ == 0 && (LetM2LFastVerifyChecks_ == 1 ||
+                          LetM2LFastVerifyChecks_ % 100 == 0)) {
+            std::printf(
+                "RICH_FMM_VERIFY switch=RICH_FMM_LET_M2L_FAST "
+                "checks=%llu mismatches=0\n",
+                static_cast<unsigned long long>(LetM2LFastVerifyChecks_));
+            std::fflush(stdout);
+        }
+    }
+
+    if(VerifyOrder2DirectM2L) {
+        unsigned long long LocalMismatches = 0;
+        double LocalMaxRel = 0.0;
+        std::size_t FirstMismatchIndex = 0;
+        if(layout.order() == 2) {
+            const std::size_t CoeffCount = layout.coefficientCount();
+            double LocalDegreeMax[3] = {0.0, 0.0, 0.0};
+            for(std::size_t off = 0; off + CoeffCount <= localLocals_.size();
+                off += CoeffCount) {
+                for(std::size_t c = 0; c < CoeffCount; ++c) {
+                    const int Deg = c == 0 ? 0 : (c <= 3 ? 1 : 2);
+                    const double A = localLocals_[off + c];
+                    const double B = VerifyDirectM2LLocals[off + c];
+                    if(std::isfinite(A))
+                        LocalDegreeMax[Deg] = std::max(LocalDegreeMax[Deg], std::abs(A));
+                    if(std::isfinite(B))
+                        LocalDegreeMax[Deg] = std::max(LocalDegreeMax[Deg], std::abs(B));
+                }
+            }
+            double GlobalDegreeMax[3] = {0.0, 0.0, 0.0};
+            MPI_Allreduce(LocalDegreeMax, GlobalDegreeMax, 3, MPI_DOUBLE,
+                          MPI_MAX, comm_);
+            for(std::size_t off = 0; off + CoeffCount <= localLocals_.size();
+                off += CoeffCount) {
+                for(std::size_t c = 0; c < CoeffCount; ++c) {
+                    const int Deg = c == 0 ? 0 : (c <= 3 ? 1 : 2);
+                    const double A = localLocals_[off + c];
+                    const double B = VerifyDirectM2LLocals[off + c];
+                    if(!std::isfinite(A) || !std::isfinite(B)) {
+                        if(LocalMismatches == 0)
+                            FirstMismatchIndex = off + c;
+                        ++LocalMismatches;
+                        continue;
+                    }
+                    if(GlobalDegreeMax[Deg] == 0.0) {
+                        if(A != 0.0 || B != 0.0) {
+                            if(LocalMismatches == 0)
+                                FirstMismatchIndex = off + c;
+                            ++LocalMismatches;
+                        }
+                        continue;
+                    }
+                    const double Denom = std::max(
+                        std::max(std::abs(A), std::abs(B)),
+                        1e-3 * GlobalDegreeMax[Deg]);
+                    const double SafeDenom = Denom > 0.0 ? Denom : 1.0;
+                    const double SafeDiff = Denom > 0.0 ? std::abs(A - B) : 0.0;
+                    const double Rel = SafeDiff / SafeDenom;
+                    LocalMaxRel = std::max(LocalMaxRel, Rel);
+                    if(Denom == 0.0 ? (A != 0.0 || B != 0.0) : !(Rel < 1e-12)) {
+                        if(LocalMismatches == 0)
+                            FirstMismatchIndex = off + c;
+                        ++LocalMismatches;
+                    }
+                }
+            }
+        } else {
+            for(std::size_t k = 0; k < localLocals_.size(); ++k) {
+                if(std::memcmp(&localLocals_[k], &VerifyDirectM2LLocals[k],
+                               sizeof(double)) != 0) {
+                    if(LocalMismatches == 0)
+                        FirstMismatchIndex = k;
+                    ++LocalMismatches;
+                }
+            }
+        }
+        unsigned long long GlobalMismatches = 0;
+        double GlobalMaxRel = 0.0;
+        MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
+                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
+        MPI_Allreduce(&LocalMaxRel, &GlobalMaxRel, 1, MPI_DOUBLE, MPI_MAX, comm_);
+        ++Order2DirectM2LVerifyChecks_;
+        if(GlobalMismatches != 0) {
+            if(LocalMismatches != 0) {
+                std::fprintf(stderr,
+                    "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_ORDER2_DIRECT_M2L "
+                    "rank=%d solve=%llu checks=%llu localMismatches=%llu "
+                    "globalMismatches=%llu firstIndex=%zu maxRelDiff=%.3e\n",
+                    rank_, static_cast<unsigned long long>(solveCount_),
+                    static_cast<unsigned long long>(Order2DirectM2LVerifyChecks_),
+                    LocalMismatches, GlobalMismatches,
+                    FirstMismatchIndex, LocalMaxRel);
+                std::fflush(stderr);
+            }
+            MPI_Barrier(comm_);
+            MPI_Abort(comm_, 99);
+        }
+        if(rank_ == 0 && (Order2DirectM2LVerifyChecks_ == 1 ||
+                          Order2DirectM2LVerifyChecks_ % 100 == 0)) {
+            std::printf(
+                "RICH_FMM_VERIFY switch=RICH_FMM_ORDER2_DIRECT_M2L "
+                "checks=%llu mismatches=0 maxRelDiff=%.3e\n",
+                static_cast<unsigned long long>(Order2DirectM2LVerifyChecks_),
+                GlobalMaxRel);
+            std::fflush(stdout);
+        }
+    }
+
+    if(VerifySimdP2P) {
+        double LocalMaxScale[2] = {0.0, 0.0};
+        for(std::size_t i = 0; i < acceleration.size(); ++i) {
+            if(finiteVector(acceleration[i])) {
+                LocalMaxScale[0] = std::max(LocalMaxScale[0],
+                    std::max(std::abs(acceleration[i].x),
+                             std::max(std::abs(acceleration[i].y),
+                                      std::abs(acceleration[i].z))));
+            }
+            if(finiteVector(VerifySimdAcc[i])) {
+                LocalMaxScale[0] = std::max(LocalMaxScale[0],
+                    std::max(std::abs(VerifySimdAcc[i].x),
+                             std::max(std::abs(VerifySimdAcc[i].y),
+                                      std::abs(VerifySimdAcc[i].z))));
+            }
+            if(positiveKernelPotential != nullptr) {
+                if(std::isfinite((*positiveKernelPotential)[i]))
+                    LocalMaxScale[1] = std::max(LocalMaxScale[1],
+                        std::abs((*positiveKernelPotential)[i]));
+                if(std::isfinite(VerifySimdPot[i]))
+                    LocalMaxScale[1] = std::max(LocalMaxScale[1],
+                        std::abs(VerifySimdPot[i]));
+            }
+        }
+        double GlobalMaxScale[2] = {0.0, 0.0};
+        MPI_Allreduce(LocalMaxScale, GlobalMaxScale, 2, MPI_DOUBLE, MPI_MAX, comm_);
+
+        unsigned long long LocalMismatches = 0;
+        double LocalMaxRel = 0.0;
+        std::size_t FirstMismatchIndex = 0;
+        const char* FirstMismatchKind = "";
+        const auto CheckRel = [&](double A, double B, double ScaleMax) {
+            if(!std::isfinite(A) || !std::isfinite(B))
+                return false;
+            if(ScaleMax == 0.0)
+                return A == 0.0 && B == 0.0;
+            const double Denom = std::max(
+                std::max(std::abs(A), std::abs(B)), 1e-3 * ScaleMax);
+            const double SafeDenom = Denom > 0.0 ? Denom : 1.0;
+            const double SafeDiff = Denom > 0.0 ? std::abs(A - B) : 0.0;
+            const double Rel = SafeDiff / SafeDenom;
+            LocalMaxRel = std::max(LocalMaxRel, Rel);
+            return Denom == 0.0 ? (A == 0.0 && B == 0.0) : (Rel < 1e-12);
+        };
+        for(std::size_t i = 0; i < acceleration.size(); ++i) {
+            if(ParticleTargets != nullptr && (*ParticleTargets)[i] == 0) {
+                const bool ZeroAcc =
+                    IsPositiveZero(acceleration[i].x) &&
+                    IsPositiveZero(acceleration[i].y) &&
+                    IsPositiveZero(acceleration[i].z);
+                const bool ZeroPot = positiveKernelPotential == nullptr ||
+                    IsPositiveZero((*positiveKernelPotential)[i]);
+                if(!ZeroAcc || !ZeroPot) {
+                    if(LocalMismatches == 0) {
+                        FirstMismatchIndex = i;
+                        FirstMismatchKind = !ZeroAcc ? "nontarget_acc" : "nontarget_pot";
+                    }
+                    ++LocalMismatches;
+                }
+                continue;
+            }
+            const bool AccOk =
+                CheckRel(acceleration[i].x, VerifySimdAcc[i].x, GlobalMaxScale[0]) &&
+                CheckRel(acceleration[i].y, VerifySimdAcc[i].y, GlobalMaxScale[0]) &&
+                CheckRel(acceleration[i].z, VerifySimdAcc[i].z, GlobalMaxScale[0]);
+            const bool PotOk = positiveKernelPotential == nullptr ||
+                CheckRel((*positiveKernelPotential)[i], VerifySimdPot[i],
+                         GlobalMaxScale[1]);
+            if(!AccOk || !PotOk) {
+                if(LocalMismatches == 0) {
+                    FirstMismatchIndex = i;
+                    FirstMismatchKind = !AccOk ? "target_acc" : "target_pot";
+                }
+                ++LocalMismatches;
+            }
+        }
+        unsigned long long GlobalMismatches = 0;
+        double GlobalMaxRel = 0.0;
+        MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
+                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
+        MPI_Allreduce(&LocalMaxRel, &GlobalMaxRel, 1, MPI_DOUBLE, MPI_MAX, comm_);
+        ++SimdP2PVerifyChecks_;
+        if(GlobalMismatches != 0) {
+            if(LocalMismatches != 0) {
+                std::fprintf(stderr,
+                    "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_SIMD_P2P "
+                    "rank=%d solve=%llu checks=%llu localMismatches=%llu "
+                    "globalMismatches=%llu firstIndex=%zu kind=%s maxRelDiff=%.3e\n",
+                    rank_, static_cast<unsigned long long>(solveCount_),
+                    static_cast<unsigned long long>(SimdP2PVerifyChecks_),
+                    LocalMismatches, GlobalMismatches,
+                    FirstMismatchIndex, FirstMismatchKind, LocalMaxRel);
+                std::fflush(stderr);
+            }
+            MPI_Barrier(comm_);
+            MPI_Abort(comm_, 100);
+        }
+        if(rank_ == 0 && (SimdP2PVerifyChecks_ == 1 ||
+                          SimdP2PVerifyChecks_ % 100 == 0)) {
+            std::printf(
+                "RICH_FMM_VERIFY switch=RICH_FMM_SIMD_P2P "
+                "checks=%llu mismatches=0 maxRelDiff=%.3e\n",
+                static_cast<unsigned long long>(SimdP2PVerifyChecks_),
+                GlobalMaxRel);
+            std::fflush(stdout);
+        }
+    }
 
     stats_.interactionSeconds = elapsed(interactionStart);
 

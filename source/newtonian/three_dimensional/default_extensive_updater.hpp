@@ -47,6 +47,14 @@ bool HydroD2TimersEnabled(void);
 */
 int IndividualAllActiveIdentityMode(void);
 
+/*! \brief RICH_INDIVIDUAL_EXTENSIVE_FAST (unset, 0, 1 or 2; default 0): in DefaultExtensiveUpdater::UpdateIndividual,
+  0 runs the original path; 1 extends duplicated-peer exchange to partial events, skips the radiation-scale
+  map/exchange/scaling block when no cell is radiation-limited on any rank, replaces per-event owned_index_by_id
+  hashing with direct canonical-indexed arrays, replaces nested outflow vectors with a flat forward-order list, and
+  iterates compact touched indices; 2 runs both and verifies bit-for-bit equality.  Read once and agreed across ranks.
+*/
+int IndividualExtensiveFastMode(void);
+
 //! \brief A canonical cell written by an individual extensive update, with the conserved values it held before the write.
 struct IndividualCanonicalWrite
 {
@@ -140,6 +148,19 @@ public:
         return true;
     }
 private:
+	void UpdateIndividualImpl(const vector<Conserved3D>& fluxes,
+		const Tessellation3D& tess,
+		const IndividualStepContext& context,
+		const vector<ComputationalCell3D>& cells,
+		vector<Conserved3D>& extensives,
+		double time,
+		const vector<Vector3D>& edge_velocities,
+		const vector<Vector3D>& point_velocities,
+		const std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> >& interp_values,
+		const vector<ComputationalCell3D>* canonical_cells,
+		vector<Conserved3D>* canonical_extensives,
+		bool FastPath) const;
+
     mutable int AllActiveIdentity_ = 0;
 	mutable std::vector<double> oldEk_, oldEtherm_, oldE_;
 	mutable std::vector<CanonicalWrite> LastCanonicalWrites_;

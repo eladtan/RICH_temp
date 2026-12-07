@@ -9,6 +9,7 @@
 #include "point_motion_3d.hpp"
 #include "../common/equation_of_state.hpp"
 #include "../two_dimensional/computational_cell_2d.hpp"
+#include <cstdint>
 
 //! \brief Correction to point velocities that keeps cells round
 //! \details Based on equation 63 in the Arepo paper
@@ -65,13 +66,15 @@ private:
     // The s48 body of ApplyFix(Individual); with Active, the passes are restricted as SetIndividualActiveTargets says.
     void ApplyFixPasses(Tessellation3D const& tess, vector<ComputationalCell3D> const& cells,
         vector<ComputationalCell3D> const* all_cells, double time, double dt, vector<Vector3D>& velocities,
-        vector<Vector3D>* all_velocities, std::vector<size_t> const* Active) const;
+        vector<Vector3D>* all_velocities, std::vector<size_t> const* Active, bool UseCsCache = false) const;
 
 	void ApplyFixImpl(Tessellation3D const& tess,
 		vector<ComputationalCell3D> const& cells,
 		vector<ComputationalCell3D> const* all_cells, double time, double dt,
 		vector<Vector3D>& velocities,
 		vector<Vector3D>* all_velocities) const;
+
+	double LookupSoundSpeed(size_t CellIndex, vector<ComputationalCell3D> const& cells) const;
 
 	void calc_dw(Vector3D &velocty, size_t i, const Tessellation3D& tess, const vector<ComputationalCell3D>& cells,
 		const vector<Vector3D> & velocities, vector<char> const& nomove) const;
@@ -101,6 +104,10 @@ private:
     mutable size_t AgreedLocalStickerCount_ = 0;
     mutable std::vector<size_t> const* ActiveTargets_ = nullptr;
     mutable TargetPassCounts LastTargetPassCounts_;
+    mutable vector<double> CachedCs_;
+    mutable vector<std::uint32_t> CachedCsStamp_;
+    mutable std::uint32_t CachedCsGeneration_ = 0;
+    mutable bool UseCsCache_ = false;
 };
 
 /*! \brief RICH_INDIVIDUAL_HYDRO_TARGET_PASSES (B10; unset, 0, 1 or 2; default 0): 0 the s48 passes over every target;
@@ -108,5 +115,11 @@ private:
   agreed across ranks: collective on first use.
 */
 int IndividualHydroTargetPassesMode(void);
+
+/*! \brief RICH_ROUND_CELLS_CS_CACHE (unset, 0, 1 or 2; default 0): lazy per-call memoization of eos_.dp2c across
+  RoundCells3D::calc_dw neighbor lookups.  0 uncached; 1 cached; 2 both, compared bit for bit.  Read once and agreed
+  across ranks: collective on first use.
+*/
+int RoundCellsCsCacheMode(void);
 
 #endif // ROUND_CELLS3D_HPP

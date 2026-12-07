@@ -1176,6 +1176,277 @@ namespace CG
             CausalRounds);
     }
 
+    namespace {
+
+    template<bool UseScale, bool ComputeRhs>
+    void MeasureHistoricalMGFastPhaseA(std::size_t const Size, double const* __restrict__ const SolPtr,
+        double const* __restrict__ const PrevPtr, double const* __restrict__ const RawResPtr,
+        double const* __restrict__ const RhsPtr, double const* __restrict__ const DiagPtr,
+        double const* __restrict__ const ScalePtr, int& Valid, double& MaximumSolution,
+        double& WeightedResidualSquared, double& WeightedRhsSquared)
+    {
+        for(std::size_t Row = 0; Row < Size; ++Row) {
+            double const X = SolPtr[Row];
+            double const OldX = PrevPtr[Row];
+            double const Residual = UseScale ? ScalePtr[Row] * RawResPtr[Row] : RawResPtr[Row];
+            double const RowDiagonal = DiagPtr[Row];
+            if(ComputeRhs) {
+                double const Rhs = RhsPtr[Row];
+                if(!std::isfinite(X) || !std::isfinite(OldX) || !std::isfinite(Residual) ||
+                   !std::isfinite(Rhs) || !std::isfinite(RowDiagonal) || RowDiagonal <= 0) {
+                    Valid = 0;
+                    continue;
+                }
+                MaximumSolution = std::max(MaximumSolution, std::abs(X));
+                WeightedResidualSquared += Residual * Residual / RowDiagonal;
+                WeightedRhsSquared += Rhs * Rhs / RowDiagonal;
+                if(!std::isfinite(WeightedResidualSquared) || !std::isfinite(WeightedRhsSquared))
+                    Valid = 0;
+            }
+            else {
+                if(!std::isfinite(X) || !std::isfinite(OldX) || !std::isfinite(Residual) ||
+                   !std::isfinite(RowDiagonal) || RowDiagonal <= 0) {
+                    Valid = 0;
+                    continue;
+                }
+                MaximumSolution = std::max(MaximumSolution, std::abs(X));
+                WeightedResidualSquared += Residual * Residual / RowDiagonal;
+                if(!std::isfinite(WeightedResidualSquared))
+                    Valid = 0;
+            }
+        }
+    }
+
+    template<bool UseScale>
+    void MeasureHistoricalMGFastPhaseB(std::size_t const Size, double const* __restrict__ const SolPtr,
+        double const* __restrict__ const PrevPtr, double const* __restrict__ const RawResPtr,
+        double const* __restrict__ const DiagPtr, double const* __restrict__ const ScalePtr,
+        double const MaximumSolution, double const Max0Factor, double const Tiny,
+        double& Max0Value, double& Max1Value, std::size_t& LocalMax0, std::size_t& LocalMax1,
+        std::size_t& LocalNegative)
+    {
+        for(std::size_t Row = 0; Row < Size; ++Row) {
+            double const X = SolPtr[Row];
+            double const AbsX = std::abs(X);
+            double const Residual = UseScale ? ScalePtr[Row] * RawResPtr[Row] : RawResPtr[Row];
+            double const Max0Denominator = AbsX + Tiny + MaximumSolution * Max0Factor;
+            double const Max1Denominator = std::abs(DiagPtr[Row] * (AbsX + Tiny + MaximumSolution * Max0Factor * 0.5));
+            double Max0 = std::abs(X - PrevPtr[Row]) / Max0Denominator;
+            double Max1 = std::abs(Residual) / Max1Denominator;
+            if(!std::isfinite(Max0))
+                Max0 = BoundedHistoricalRatio(
+                    std::abs(static_cast<long double>(X) - static_cast<long double>(PrevPtr[Row])),
+                    static_cast<long double>(Max0Denominator));
+            if(!std::isfinite(Max1))
+                Max1 = BoundedHistoricalRatio(
+                    std::abs(static_cast<long double>(Residual)),
+                    std::abs(static_cast<long double>(DiagPtr[Row])) *
+                        (static_cast<long double>(AbsX) + static_cast<long double>(Tiny) +
+                         static_cast<long double>(MaximumSolution) * static_cast<long double>(Max0Factor) * 0.5L));
+            if(Max0 > Max0Value || LocalMax0 == max_size_t) {
+                Max0Value = Max0;
+                LocalMax0 = Row;
+            }
+            if(Max1 > Max1Value || LocalMax1 == max_size_t) {
+                Max1Value = Max1;
+                LocalMax1 = Row;
+            }
+            if(LocalNegative == max_size_t && X < -MaximumSolution * 1e-10)
+                LocalNegative = Row;
+        }
+    }
+
+    } // namespace
+
+    HistoricalMGMetrics MeasureHistoricalMGFast(std::vector<double> const& PhysicalSolution,
+        std::vector<double> const& PreviousPhysicalSolution, std::vector<double> const& RawResidual,
+        std::vector<double> const& PhysicalRhs, std::vector<double> const& Diagonal,
+        std::size_t const RuntimeGroupCount, double* const ReductionSeconds, bool const ConcurrentReductions,
+        unsigned long long* const CollectiveCalls, unsigned long long* const CausalRounds,
+        HistoricalMGFastOptions& Options)
+    {
+#ifndef RICH_MPI
+        (void)ConcurrentReductions;
+        (void)CollectiveCalls;
+        (void)CausalRounds;
+#endif
+        Options.PhaseBSkipped = false;
+        HistoricalMGMetrics Result;
+        std::size_t const Size = PhysicalSolution.size();
+        int Rank = 0;
+#ifdef RICH_MPI
+        RequireCGMpiSuccess(MPI_Comm_rank(MPI_COMM_WORLD, &Rank), "MPI_Comm_rank(historical MG fast metrics)");
+#endif
+        bool const UseScale = Options.ResidualScale != nullptr;
+        int Valid = RuntimeGroupCount > 0 && PreviousPhysicalSolution.size() == Size && RawResidual.size() == Size &&
+            PhysicalRhs.size() == Size && Diagonal.size() == Size &&
+            (!UseScale || Options.ResidualScale->size() == Size) ? 1 : 0;
+        bool const ComputeRhs = !Options.PrecomputedRhsValid;
+        double MaximumSolution = 0;
+        if(Valid != 0) {
+            double const* __restrict__ const SolPtr = PhysicalSolution.data();
+            double const* __restrict__ const PrevPtr = PreviousPhysicalSolution.data();
+            double const* __restrict__ const RawResPtr = RawResidual.data();
+            double const* __restrict__ const RhsPtr = PhysicalRhs.data();
+            double const* __restrict__ const DiagPtr = Diagonal.data();
+            double const* __restrict__ const ScalePtr = UseScale ? Options.ResidualScale->data() : nullptr;
+            if(UseScale) {
+                if(ComputeRhs)
+                    MeasureHistoricalMGFastPhaseA<true, true>(Size, SolPtr, PrevPtr, RawResPtr, RhsPtr, DiagPtr,
+                        ScalePtr, Valid, MaximumSolution, Result.weighted_residual_squared,
+                        Result.weighted_rhs_squared);
+                else
+                    MeasureHistoricalMGFastPhaseA<true, false>(Size, SolPtr, PrevPtr, RawResPtr, RhsPtr, DiagPtr,
+                        ScalePtr, Valid, MaximumSolution, Result.weighted_residual_squared,
+                        Result.weighted_rhs_squared);
+            }
+            else {
+                if(ComputeRhs)
+                    MeasureHistoricalMGFastPhaseA<false, true>(Size, SolPtr, PrevPtr, RawResPtr, RhsPtr, DiagPtr,
+                        ScalePtr, Valid, MaximumSolution, Result.weighted_residual_squared,
+                        Result.weighted_rhs_squared);
+                else
+                    MeasureHistoricalMGFastPhaseA<false, false>(Size, SolPtr, PrevPtr, RawResPtr, RhsPtr, DiagPtr,
+                        ScalePtr, Valid, MaximumSolution, Result.weighted_residual_squared,
+                        Result.weighted_rhs_squared);
+            }
+        }
+        if(!ComputeRhs)
+            Result.weighted_rhs_squared = Options.PrecomputedWeightedRhsSquared;
+
+        auto const ReductionStart = std::chrono::steady_clock::now();
+#ifdef RICH_MPI
+        double Sums[3] = {Result.weighted_residual_squared, 0, 0};
+        int SumCount = 1;
+        int RhsSlot = -1;
+        int CompanionSlot = -1;
+        if(ComputeRhs) {
+            RhsSlot = SumCount;
+            Sums[SumCount++] = Result.weighted_rhs_squared;
+        }
+        if(Options.CompanionSum != nullptr) {
+            CompanionSlot = SumCount;
+            Sums[SumCount++] = *Options.CompanionSum;
+        }
+        if(ConcurrentReductions) {
+            double Maxima[2] = {MaximumSolution, Valid != 0 ? 0.0 : 1.0};
+            MPI_Request Requests[2];
+            RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, Maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD,
+                &Requests[0]), "MPI_Iallreduce(historical MG fast phase A maxima)");
+            RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, Sums, SumCount, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD,
+                &Requests[1]), "MPI_Iallreduce(historical MG fast phase A sums)");
+            RequireCGMpiSuccess(MPI_Waitall(2, Requests, MPI_STATUSES_IGNORE),
+                "MPI_Waitall(historical MG fast phase A)");
+            RecordReductionBatch(CollectiveCalls, CausalRounds, 2, 1);
+            MaximumSolution = Maxima[0];
+            Valid = Maxima[1] == 0.0 ? 1 : 0;
+        }
+        else {
+            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &Valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD),
+                "MPI_Allreduce(historical MG fast validity)");
+            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &MaximumSolution, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
+                "MPI_Allreduce(historical MG fast maximum solution)");
+            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, Sums, SumCount, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD),
+                "MPI_Allreduce(historical MG fast sums)");
+            RecordReductionBatch(CollectiveCalls, CausalRounds, 3, 3);
+        }
+        Result.weighted_residual_squared = Sums[0];
+        if(RhsSlot >= 0)
+            Result.weighted_rhs_squared = Sums[RhsSlot];
+        if(CompanionSlot >= 0)
+            *Options.CompanionSum = Sums[CompanionSlot];
+#endif
+        if(ReductionSeconds != nullptr)
+            *ReductionSeconds += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - ReductionStart).count();
+
+        Result.finite = Valid != 0 && std::isfinite(Result.weighted_residual_squared) &&
+            std::isfinite(Result.weighted_rhs_squared) && Result.weighted_rhs_squared > 0;
+        if(Result.finite) {
+            Result.historical_error = Result.weighted_residual_squared / Result.weighted_rhs_squared;
+            Result.finite = std::isfinite(Result.historical_error);
+        }
+        bool const CanSkipPhaseB = Options.AllowSkipPhaseB && Result.finite &&
+            std::isfinite(Options.SquaredTolerance) && Options.SquaredTolerance > 0 &&
+            Result.historical_error >= Options.SquaredTolerance &&
+            (Options.ZeroBasedIteration < historical_mg_minimum_breakdown_iteration ||
+             Result.historical_error >= historical_mg_loose_error);
+        if(CanSkipPhaseB) {
+            Options.PhaseBSkipped = true;
+            return Result;
+        }
+
+        double const Max0Factor = historical_mg_max0_factor * (RuntimeGroupCount > 1 ? 3.0 : 1.0);
+        double const Tiny = std::numeric_limits<double>::min() * 100;
+        struct DoubleRank
+        {
+            double Value;
+            int Rank;
+        } Maxima[2] = {{Size > 0 ? 0.0 : -1.0, Rank}, {Size > 0 ? 0.0 : -1.0, Rank}};
+        std::size_t LocalMax0 = max_size_t;
+        std::size_t LocalMax1 = max_size_t;
+        std::size_t LocalNegative = max_size_t;
+        if(Valid != 0) {
+            double const* __restrict__ const SolPtr = PhysicalSolution.data();
+            double const* __restrict__ const PrevPtr = PreviousPhysicalSolution.data();
+            double const* __restrict__ const RawResPtr = RawResidual.data();
+            double const* __restrict__ const DiagPtr = Diagonal.data();
+            double const* __restrict__ const ScalePtr = UseScale ? Options.ResidualScale->data() : nullptr;
+            if(UseScale)
+                MeasureHistoricalMGFastPhaseB<true>(Size, SolPtr, PrevPtr, RawResPtr, DiagPtr, ScalePtr,
+                    MaximumSolution, Max0Factor, Tiny, Maxima[0].Value, Maxima[1].Value, LocalMax0, LocalMax1,
+                    LocalNegative);
+            else
+                MeasureHistoricalMGFastPhaseB<false>(Size, SolPtr, PrevPtr, RawResPtr, DiagPtr, ScalePtr,
+                    MaximumSolution, Max0Factor, Tiny, Maxima[0].Value, Maxima[1].Value, LocalMax0, LocalMax1,
+                    LocalNegative);
+        }
+        int NegativeRank = LocalNegative == max_size_t ? std::numeric_limits<int>::max() : Rank;
+
+        auto const MaximaReductionStart = std::chrono::steady_clock::now();
+#ifdef RICH_MPI
+        if(ConcurrentReductions) {
+            MPI_Request Requests[2];
+            RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, Maxima, 2, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD,
+                &Requests[0]), "MPI_Iallreduce(historical MG fast maxima)");
+            RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, &NegativeRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD,
+                &Requests[1]), "MPI_Iallreduce(historical MG fast negative rank)");
+            RequireCGMpiSuccess(MPI_Waitall(2, Requests, MPI_STATUSES_IGNORE),
+                "MPI_Waitall(historical MG fast final reductions)");
+            RecordReductionBatch(CollectiveCalls, CausalRounds, 2, 1);
+        }
+        else {
+            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &Valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD),
+                "MPI_Allreduce(historical MG fast final validity)");
+            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, Maxima, 2, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD),
+                "MPI_Allreduce(historical MG fast maxima)");
+            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &NegativeRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD),
+                "MPI_Allreduce(historical MG fast negative rank)");
+            RecordReductionBatch(CollectiveCalls, CausalRounds, 3, 3);
+        }
+#endif
+        if(ReductionSeconds != nullptr)
+            *ReductionSeconds += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - MaximaReductionStart).count();
+
+        Result.max0 = std::max(0.0, Maxima[0].Value);
+        Result.max1 = std::max(0.0, Maxima[1].Value);
+        Result.max0_rank = Maxima[0].Rank;
+        Result.max1_rank = Maxima[1].Rank;
+        Result.negative = NegativeRank == std::numeric_limits<int>::max() ? 0 : 1;
+        Result.negative_rank = Result.negative ? NegativeRank : -1;
+        if(Rank == Result.max0_rank)
+            Result.max0_unknown = LocalMax0;
+        if(Rank == Result.max1_rank)
+            Result.max1_unknown = LocalMax1;
+        if(Result.negative && Rank == NegativeRank)
+            Result.negative_unknown = LocalNegative;
+        if(Result.finite)
+            Result.finite = std::isfinite(Result.historical_error) && std::isfinite(Result.max0) &&
+                std::isfinite(Result.max1);
+        return Result;
+    }
+
     HistoricalMGDecision ClassifyHistoricalMG(
         HistoricalMGMetrics const& metrics,
         std::size_t const zero_based_iteration,

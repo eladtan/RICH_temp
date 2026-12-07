@@ -413,6 +413,9 @@ void FmmLetPlan::build(const FmmTree& localTree,
     m2lSources_.clear();
     m2lOperatorGeometries_.clear();
     m2lOperatorGeometryUseCounts_.clear();
+    sparseGeometryUseCounts_.clear();
+    sparseTouchedGeometries_.clear();
+    sparseResolvedOperators_.clear();
     p2pInteractions_.clear();
     p2pSources_.clear();
     m2pInteractions_.clear();
@@ -1632,6 +1635,12 @@ std::size_t FmmLetPlan::bytesOwned() const
     result = saturatingAdd(result, saturatingMultiply(
         m2lOperatorGeometryUseCounts_.capacity(), sizeof(std::uint64_t)));
     result = saturatingAdd(result, saturatingMultiply(
+        sparseGeometryUseCounts_.capacity(), sizeof(std::uint64_t)));
+    result = saturatingAdd(result, saturatingMultiply(
+        sparseTouchedGeometries_.capacity(), sizeof(std::uint32_t)));
+    result = saturatingAdd(result, saturatingMultiply(
+        sparseResolvedOperators_.capacity(), sizeof(const std::vector<double>*)));
+    result = saturatingAdd(result, saturatingMultiply(
         p2pInteractions_.capacity(), sizeof(FmmLetP2PInteraction)));
     result = saturatingAdd(result, saturatingMultiply(
         p2pSources_.capacity(), sizeof(RemoteSource)));
@@ -2252,7 +2261,11 @@ void FmmLetPlan::finishExecute(
     std::size_t maxOperatorCacheBytes,
     FmmSolveStats& stats,
     std::vector<Vector3D>* verifyAcceleration,
-    std::vector<double>* verifyPotential)
+    std::vector<double>* verifyPotential,
+    std::vector<double>* verifyDirectM2LLocals,
+    std::vector<Vector3D>* verifySimdP2PAcc,
+    std::vector<double>* verifySimdP2PPot,
+    std::uint64_t* verifyLetM2LFastMismatches)
 {
     if(!executePending_ || maxRemoteBytes != pendingMaxRemoteBytes_)
         throw UniversalError(
@@ -2369,8 +2382,18 @@ void FmmLetPlan::finishExecute(
                 "FmmLetPlan::execute: decoded multipole count overflow");
         decodedMultipoleCoefficients.reserve(coefficientSlots);
     }
-    resolvedM2LSources.reserve(m2lSources_.size());
-    resolvedM2LSourceActive.reserve(m2lSources_.size());
+    const bool UseDirectOrder2M2L =
+        execModes_.Order2DirectM2L != 0 && layout.order() == 2;
+    const bool UseFastLetM2L = execModes_.LetM2LFast != 0;
+    const bool AllowCacheReset = execModes_.Order2DirectM2L != 0;
+    const bool SkipResolvedM2LCopy =
+        (UseFastLetM2L && execModes_.LetM2LFast != 2) ||
+        (UseDirectOrder2M2L && verifyDirectM2LLocals == nullptr &&
+         execModes_.LetM2LFast != 2);
+    if(!SkipResolvedM2LCopy) {
+        resolvedM2LSources.reserve(m2lSources_.size());
+        resolvedM2LSourceActive.reserve(m2lSources_.size());
+    }
 
     std::size_t decodedBytes = 0;
     decodedBytes = saturatingAdd(decodedBytes, saturatingMultiply(
@@ -2723,128 +2746,353 @@ void FmmLetPlan::finishExecute(
                 "FmmLetPlan::execute: duplicate particle source payload");
         remoteParticlePayloads[sourceIndex] = &payload;
     }
-    for(std::size_t i = 0; i < m2lSources_.size(); ++i)
+    const auto RunOriginalCachedM2L = [&](
+        std::vector<double>& TargetLocals,
+        std::vector<std::uint32_t>& Indices,
+        bool UpdateStats)
     {
-        FmmNode source = m2lSources_[i].node;
-        resolvedM2LSources.push_back(source);
-        resolvedM2LSourceActive.push_back(
-            remoteMultipoleCoefficients[i] != nullptr ? 1u : 0u);
-    }
-
-    std::vector<std::uint64_t> activeGeometryUseCounts(
-        m2lOperatorGeometries_.size(), 0);
-    std::size_t activeM2LCount = 0;
-    for(std::uint32_t interactionIndex : activeM2LInteractionIndices_)
-    {
-        const FmmLetM2LInteraction& interaction =
-            m2lInteractions_[interactionIndex];
-        const std::uint32_t sourceIndex = interaction.sourceIndex;
-        const std::uint32_t geometryIndex = interaction.geometryIndex;
-        if(static_cast<std::size_t>(sourceIndex) >=
-               resolvedM2LSourceActive.size() ||
-           static_cast<std::size_t>(geometryIndex) >=
-               activeGeometryUseCounts.size() ||
-           interaction.targetNode >= localTree.nodes().size())
-            throw UniversalError(
-                "FmmLetPlan::execute: invalid retained M2L interaction");
-        if(resolvedM2LSourceActive[sourceIndex] == 0 ||
-           remoteMultipoleCoefficients[sourceIndex] == nullptr)
-        {
-            ++stats.letInactiveM2LCount;
-            continue;
-        }
-        if(activeGeometryUseCounts[geometryIndex] ==
-           std::numeric_limits<std::uint64_t>::max())
-            throw UniversalError(
-                "FmmLetPlan::execute: active geometry count overflow");
-        ++activeGeometryUseCounts[geometryIndex];
-        ++activeM2LCount;
-    }
-
-    operatorCache.configure(maxOperatorCacheBytes, layout.m2lTerms().size(),
-                            activeM2LCount);
-    operatorCache.beginPhase();
-    std::vector<const std::vector<double>*> resolvedOperators;
-    const bool operatorsResolved = operatorCache.resolvePreparedBatch(
-        m2lOperatorGeometries_, activeGeometryUseCounts, layout,
-        derivativeScratch, uncachedOperator, resolvedOperators);
-    if(!operatorsResolved)
-    {
-        // Target-major retained order accelerates the ordinary fully-resolved
-        // path. Preserve grouped scratch-operator reuse when a deliberately
-        // small cache forces the legacy fallback.
-        std::sort(activeM2LInteractionIndices_.begin(),
-                  activeM2LInteractionIndices_.end(),
-            [this](std::uint32_t first, std::uint32_t second)
-            {
-                return m2lInteractions_[first].geometryIndex <
-                       m2lInteractions_[second].geometryIndex;
-            });
-    }
-
-    const std::vector<double>* groupedOperator = nullptr;
-    std::uint64_t groupedKeyX = 0;
-    std::uint64_t groupedKeyY = 0;
-    std::uint64_t groupedKeyZ = 0;
-    std::uint64_t groupedKeyKind = 0;
-    bool haveGroupedOperator = false;
-    for(std::uint32_t interactionIndex : activeM2LInteractionIndices_)
-    {
-        const FmmLetM2LInteraction& interaction =
-            m2lInteractions_[interactionIndex];
-        const std::uint32_t sourceIndex = interaction.sourceIndex;
-        if(static_cast<std::size_t>(sourceIndex) >= resolvedM2LSources.size())
-            throw UniversalError(
-                "FmmLetPlan::execute: invalid resolved LET M2L source index");
-        if(resolvedM2LSourceActive[sourceIndex] == 0 ||
-           remoteMultipoleCoefficients[sourceIndex] == nullptr)
-            continue;
-        const std::uint32_t geometryIndex = interaction.geometryIndex;
-        if(static_cast<std::size_t>(geometryIndex) >=
-           m2lOperatorGeometries_.size())
-            throw UniversalError(
-                "FmmLetPlan::execute: invalid prepared LET M2L geometry index");
-        const FmmM2LOperatorCache::PreparedGeometry& geometry =
-            m2lOperatorGeometries_[geometryIndex];
-        const FmmNode& source = resolvedM2LSources[sourceIndex];
-        const FmmNode& target = localTree.nodes()[interaction.targetNode];
-        const std::vector<double>* coefficients = nullptr;
-        const double inverseScale = geometry.inverseScale;
-        if(operatorsResolved)
-        {
-            coefficients = resolvedOperators[geometryIndex];
-        }
-        else
-        {
-            const bool sameOperator = haveGroupedOperator &&
-                geometry.keyX == groupedKeyX &&
-                geometry.keyY == groupedKeyY &&
-                geometry.keyZ == groupedKeyZ &&
-                geometry.keyKind == groupedKeyKind;
-            if(!sameOperator)
-            {
-                const FmmM2LOperatorCache::Lookup translationOperator =
-                    operatorCache.getPrepared(geometry, layout,
-                                              derivativeScratch,
-                                              uncachedOperator);
-                groupedOperator = translationOperator.coefficients;
-                groupedKeyX = geometry.keyX;
-                groupedKeyY = geometry.keyY;
-                groupedKeyZ = geometry.keyZ;
-                groupedKeyKind = geometry.keyKind;
-                haveGroupedOperator = true;
+        if(resolvedM2LSources.size() != m2lSources_.size()) {
+            resolvedM2LSources.clear();
+            resolvedM2LSourceActive.clear();
+            resolvedM2LSources.reserve(m2lSources_.size());
+            resolvedM2LSourceActive.reserve(m2lSources_.size());
+            for(std::size_t i = 0; i < m2lSources_.size(); ++i) {
+                FmmNode source = m2lSources_[i].node;
+                resolvedM2LSources.push_back(source);
+                resolvedM2LSourceActive.push_back(
+                    remoteMultipoleCoefficients[i] != nullptr ? 1u : 0u);
             }
-            coefficients = groupedOperator;
         }
-        if(coefficients == nullptr)
-            throw UniversalError(
-                "FmmLetPlan::execute: missing grouped M2L operator");
 
-        FmmKernels::translateM2LRaw(
-            source, target, layout, remoteMultipoleCoefficients[sourceIndex],
-            localLocals, *coefficients, inverseScale);
-        ++stats.m2lCount;
-        ++stats.letM2LCount;
+        std::vector<std::uint64_t> activeGeometryUseCounts(
+            m2lOperatorGeometries_.size(), 0);
+        std::size_t activeM2LCount = 0;
+        for(std::uint32_t interactionIndex : Indices) {
+            const FmmLetM2LInteraction& interaction =
+                m2lInteractions_[interactionIndex];
+            const std::uint32_t sourceIndex = interaction.sourceIndex;
+            const std::uint32_t geometryIndex = interaction.geometryIndex;
+            if(static_cast<std::size_t>(sourceIndex) >=
+                   resolvedM2LSourceActive.size() ||
+               static_cast<std::size_t>(geometryIndex) >=
+                   activeGeometryUseCounts.size() ||
+               interaction.targetNode >= localTree.nodes().size())
+                throw UniversalError(
+                    "FmmLetPlan::execute: invalid retained M2L interaction");
+            if(resolvedM2LSourceActive[sourceIndex] == 0 ||
+               remoteMultipoleCoefficients[sourceIndex] == nullptr) {
+                if(UpdateStats)
+                    ++stats.letInactiveM2LCount;
+                continue;
+            }
+            if(activeGeometryUseCounts[geometryIndex] ==
+               std::numeric_limits<std::uint64_t>::max())
+                throw UniversalError(
+                    "FmmLetPlan::execute: active geometry count overflow");
+            ++activeGeometryUseCounts[geometryIndex];
+            ++activeM2LCount;
+        }
+
+        operatorCache.configure(maxOperatorCacheBytes, layout.m2lTerms().size(),
+                                activeM2LCount, AllowCacheReset);
+        operatorCache.beginPhase();
+        std::vector<const std::vector<double>*> resolvedOperators;
+        const bool operatorsResolved = operatorCache.resolvePreparedBatch(
+            m2lOperatorGeometries_, activeGeometryUseCounts, layout,
+            derivativeScratch, uncachedOperator, resolvedOperators);
+        if(!operatorsResolved) {
+            // Target-major retained order accelerates the ordinary fully-resolved
+            // path. Preserve grouped scratch-operator reuse when a deliberately
+            // small cache forces the legacy fallback.
+            std::sort(Indices.begin(), Indices.end(),
+                [this](std::uint32_t first, std::uint32_t second) {
+                    return m2lInteractions_[first].geometryIndex <
+                           m2lInteractions_[second].geometryIndex;
+                });
+        }
+
+        const std::vector<double>* groupedOperator = nullptr;
+        std::uint64_t groupedKeyX = 0;
+        std::uint64_t groupedKeyY = 0;
+        std::uint64_t groupedKeyZ = 0;
+        std::uint64_t groupedKeyKind = 0;
+        bool haveGroupedOperator = false;
+        for(std::uint32_t interactionIndex : Indices) {
+            const FmmLetM2LInteraction& interaction =
+                m2lInteractions_[interactionIndex];
+            const std::uint32_t sourceIndex = interaction.sourceIndex;
+            if(static_cast<std::size_t>(sourceIndex) >= resolvedM2LSources.size())
+                throw UniversalError(
+                    "FmmLetPlan::execute: invalid resolved LET M2L source index");
+            if(resolvedM2LSourceActive[sourceIndex] == 0 ||
+               remoteMultipoleCoefficients[sourceIndex] == nullptr)
+                continue;
+            const std::uint32_t geometryIndex = interaction.geometryIndex;
+            if(static_cast<std::size_t>(geometryIndex) >=
+               m2lOperatorGeometries_.size())
+                throw UniversalError(
+                    "FmmLetPlan::execute: invalid prepared LET M2L geometry index");
+            const FmmM2LOperatorCache::PreparedGeometry& geometry =
+                m2lOperatorGeometries_[geometryIndex];
+            const FmmNode& source = resolvedM2LSources[sourceIndex];
+            const FmmNode& target = localTree.nodes()[interaction.targetNode];
+            const std::vector<double>* coefficients = nullptr;
+            const double inverseScale = geometry.inverseScale;
+            if(operatorsResolved) {
+                coefficients = resolvedOperators[geometryIndex];
+            } else {
+                const bool sameOperator = haveGroupedOperator &&
+                    geometry.keyX == groupedKeyX &&
+                    geometry.keyY == groupedKeyY &&
+                    geometry.keyZ == groupedKeyZ &&
+                    geometry.keyKind == groupedKeyKind;
+                if(!sameOperator) {
+                    const FmmM2LOperatorCache::Lookup translationOperator =
+                        operatorCache.getPrepared(geometry, layout,
+                                                  derivativeScratch,
+                                                  uncachedOperator);
+                    groupedOperator = translationOperator.coefficients;
+                    groupedKeyX = geometry.keyX;
+                    groupedKeyY = geometry.keyY;
+                    groupedKeyZ = geometry.keyZ;
+                    groupedKeyKind = geometry.keyKind;
+                    haveGroupedOperator = true;
+                }
+                coefficients = groupedOperator;
+            }
+            if(coefficients == nullptr)
+                throw UniversalError(
+                    "FmmLetPlan::execute: missing grouped M2L operator");
+
+            FmmKernels::translateM2LRaw(
+                source, target, layout, remoteMultipoleCoefficients[sourceIndex],
+                TargetLocals, *coefficients, inverseScale);
+            if(UpdateStats) {
+                ++stats.m2lCount;
+                ++stats.letM2LCount;
+            }
+        }
+    };
+
+    const auto RunSparseCachedM2L = [&](
+        std::vector<double>& TargetLocals,
+        std::vector<std::uint32_t>& Indices,
+        bool UpdateStats)
+    {
+        if(sparseGeometryUseCounts_.size() != m2lOperatorGeometries_.size())
+            sparseGeometryUseCounts_.assign(m2lOperatorGeometries_.size(), 0);
+        if(sparseResolvedOperators_.size() != m2lOperatorGeometries_.size())
+            sparseResolvedOperators_.assign(m2lOperatorGeometries_.size(), nullptr);
+        sparseTouchedGeometries_.clear();
+        struct SparseCleanupGuard {
+            std::vector<std::uint64_t>& Counts;
+            std::vector<const std::vector<double>*>& Resolved;
+            std::vector<std::uint32_t>& Touched;
+            ~SparseCleanupGuard()
+            {
+                for(std::uint32_t GeometryIdx : Touched) {
+                    Counts[GeometryIdx] = 0;
+                    Resolved[GeometryIdx] = nullptr;
+                }
+                Touched.clear();
+            }
+        } CleanupGuard{sparseGeometryUseCounts_, sparseResolvedOperators_,
+                       sparseTouchedGeometries_};
+
+        std::size_t activeM2LCount = 0;
+        const std::size_t SourceCount = m2lSources_.size();
+        const std::size_t GeometryCount = m2lOperatorGeometries_.size();
+        const std::size_t NodeCount = localTree.nodes().size();
+        for(std::uint32_t interactionIndex : Indices) {
+            const FmmLetM2LInteraction& interaction =
+                m2lInteractions_[interactionIndex];
+            const std::uint32_t sourceIndex = interaction.sourceIndex;
+            const std::uint32_t geometryIndex = interaction.geometryIndex;
+            if(static_cast<std::size_t>(sourceIndex) >= SourceCount ||
+               static_cast<std::size_t>(geometryIndex) >= GeometryCount ||
+               interaction.targetNode >= NodeCount)
+                throw UniversalError(
+                    "FmmLetPlan::execute: invalid retained M2L interaction");
+            if(remoteMultipoleCoefficients[sourceIndex] == nullptr) {
+                if(UpdateStats)
+                    ++stats.letInactiveM2LCount;
+                continue;
+            }
+            if(sparseGeometryUseCounts_[geometryIndex] ==
+               std::numeric_limits<std::uint64_t>::max())
+                throw UniversalError(
+                    "FmmLetPlan::execute: active geometry count overflow");
+            if(sparseGeometryUseCounts_[geometryIndex] == 0)
+                sparseTouchedGeometries_.push_back(geometryIndex);
+            ++sparseGeometryUseCounts_[geometryIndex];
+            ++activeM2LCount;
+        }
+
+        operatorCache.configure(maxOperatorCacheBytes, layout.m2lTerms().size(),
+                                activeM2LCount, AllowCacheReset);
+        operatorCache.beginPhase();
+        if(activeM2LCount == 0)
+            return;
+
+        if(sparseTouchedGeometries_.size() * 16 < GeometryCount) {
+            std::sort(sparseTouchedGeometries_.begin(),
+                      sparseTouchedGeometries_.end());
+        } else {
+            sparseTouchedGeometries_.clear();
+            for(std::size_t g = 0; g < GeometryCount; ++g) {
+                if(sparseGeometryUseCounts_[g] != 0)
+                    sparseTouchedGeometries_.push_back(static_cast<std::uint32_t>(g));
+            }
+        }
+
+        const bool operatorsResolved = operatorCache.resolvePreparedSparse(
+            m2lOperatorGeometries_, sparseTouchedGeometries_,
+            sparseGeometryUseCounts_, layout, derivativeScratch,
+            uncachedOperator, sparseResolvedOperators_);
+        if(!operatorsResolved) {
+            std::sort(Indices.begin(), Indices.end(),
+                [this](std::uint32_t first, std::uint32_t second) {
+                    return m2lInteractions_[first].geometryIndex <
+                           m2lInteractions_[second].geometryIndex;
+                });
+        }
+
+        const std::vector<double>* groupedOperator = nullptr;
+        std::uint64_t groupedKeyX = 0;
+        std::uint64_t groupedKeyY = 0;
+        std::uint64_t groupedKeyZ = 0;
+        std::uint64_t groupedKeyKind = 0;
+        bool haveGroupedOperator = false;
+        for(std::uint32_t interactionIndex : Indices) {
+            const FmmLetM2LInteraction& interaction =
+                m2lInteractions_[interactionIndex];
+            const std::uint32_t sourceIndex = interaction.sourceIndex;
+            if(static_cast<std::size_t>(sourceIndex) >= SourceCount)
+                throw UniversalError(
+                    "FmmLetPlan::execute: invalid resolved LET M2L source index");
+            const double* SourceCoeffs = remoteMultipoleCoefficients[sourceIndex];
+            if(SourceCoeffs == nullptr)
+                continue;
+            const std::uint32_t geometryIndex = interaction.geometryIndex;
+            if(static_cast<std::size_t>(geometryIndex) >= GeometryCount)
+                throw UniversalError(
+                    "FmmLetPlan::execute: invalid prepared LET M2L geometry index");
+            const FmmM2LOperatorCache::PreparedGeometry& geometry =
+                m2lOperatorGeometries_[geometryIndex];
+            const FmmNode& source = m2lSources_[sourceIndex].node;
+            const FmmNode& target = localTree.nodes()[interaction.targetNode];
+            const std::vector<double>* coefficients = nullptr;
+            const double inverseScale = geometry.inverseScale;
+            if(operatorsResolved) {
+                coefficients = sparseResolvedOperators_[geometryIndex];
+            } else {
+                const bool sameOperator = haveGroupedOperator &&
+                    geometry.keyX == groupedKeyX &&
+                    geometry.keyY == groupedKeyY &&
+                    geometry.keyZ == groupedKeyZ &&
+                    geometry.keyKind == groupedKeyKind;
+                if(!sameOperator) {
+                    const FmmM2LOperatorCache::Lookup translationOperator =
+                        operatorCache.getPrepared(geometry, layout,
+                                                  derivativeScratch,
+                                                  uncachedOperator);
+                    groupedOperator = translationOperator.coefficients;
+                    groupedKeyX = geometry.keyX;
+                    groupedKeyY = geometry.keyY;
+                    groupedKeyZ = geometry.keyZ;
+                    groupedKeyKind = geometry.keyKind;
+                    haveGroupedOperator = true;
+                }
+                coefficients = groupedOperator;
+            }
+            if(coefficients == nullptr)
+                throw UniversalError(
+                    "FmmLetPlan::execute: missing grouped M2L operator");
+
+            FmmKernels::translateM2LRaw(
+                source, target, layout, SourceCoeffs,
+                TargetLocals, *coefficients, inverseScale);
+            if(UpdateStats) {
+                ++stats.m2lCount;
+                ++stats.letM2LCount;
+            }
+        }
+    };
+
+    if(UseDirectOrder2M2L) {
+        operatorCache.beginPhase();
+        const std::size_t SourceCount = m2lSources_.size();
+        const std::size_t NodeCount = localTree.nodes().size();
+        for(std::uint32_t interactionIndex : activeM2LInteractionIndices_) {
+            const FmmLetM2LInteraction& interaction =
+                m2lInteractions_[interactionIndex];
+            const std::uint32_t sourceIndex = interaction.sourceIndex;
+            if(static_cast<std::size_t>(sourceIndex) >= SourceCount ||
+               interaction.targetNode >= NodeCount)
+                throw UniversalError(
+                    "FmmLetPlan::execute: invalid retained M2L interaction");
+            const double* SourceCoeffs = remoteMultipoleCoefficients[sourceIndex];
+            if(SourceCoeffs == nullptr) {
+                ++stats.letInactiveM2LCount;
+                continue;
+            }
+            const FmmNode& source = m2lSources_[sourceIndex].node;
+            const FmmNode& target = localTree.nodes()[interaction.targetNode];
+            const Vector3D displacement = target.center - source.center;
+            FmmKernels::translateM2LOrder2Direct(
+                displacement, SourceCoeffs,
+                localLocals.data() + target.localOffset);
+            if(verifyDirectM2LLocals != nullptr) {
+                FmmKernels::computeM2LOperator(
+                    displacement, layout, derivativeScratch, uncachedOperator);
+                FmmKernels::translateM2LRaw(
+                    source, target, layout, SourceCoeffs,
+                    *verifyDirectM2LLocals, uncachedOperator, 1.0);
+            }
+            ++stats.m2lCount;
+            ++stats.letM2LCount;
+        }
+        if(execModes_.LetM2LFast == 2 && verifyLetM2LFastMismatches != nullptr) {
+            std::vector<double> FastLocals(localLocals.size(), 0.0);
+            std::vector<double> RefLocals(localLocals.size(), 0.0);
+            std::vector<std::uint32_t> FastIndices = activeM2LInteractionIndices_;
+            std::vector<std::uint32_t> RefIndices = activeM2LInteractionIndices_;
+            RunSparseCachedM2L(FastLocals, FastIndices, false);
+            RunOriginalCachedM2L(RefLocals, RefIndices, false);
+            for(std::size_t k = 0; k < FastLocals.size(); ++k) {
+                if(std::memcmp(&FastLocals[k], &RefLocals[k], sizeof(double)) != 0)
+                    ++(*verifyLetM2LFastMismatches);
+            }
+        }
+    } else if(UseFastLetM2L) {
+        std::vector<double> RefLocals;
+        std::vector<std::uint32_t> RefIndices;
+        const bool VerifyFast =
+            execModes_.LetM2LFast == 2 && verifyLetM2LFastMismatches != nullptr;
+        if(VerifyFast) {
+            RefLocals = localLocals;
+            RefIndices = activeM2LInteractionIndices_;
+        }
+        std::vector<std::uint32_t> VerifyDirectIndices;
+        if(verifyDirectM2LLocals != nullptr)
+            VerifyDirectIndices = activeM2LInteractionIndices_;
+        RunSparseCachedM2L(localLocals, activeM2LInteractionIndices_, true);
+        if(VerifyFast) {
+            RunOriginalCachedM2L(RefLocals, RefIndices, false);
+            for(std::size_t k = 0; k < localLocals.size(); ++k) {
+                if(std::memcmp(&localLocals[k], &RefLocals[k], sizeof(double)) != 0)
+                    ++(*verifyLetM2LFastMismatches);
+            }
+        }
+        if(verifyDirectM2LLocals != nullptr)
+            RunOriginalCachedM2L(*verifyDirectM2LLocals, VerifyDirectIndices, false);
+    } else {
+        std::vector<std::uint32_t> VerifyDirectIndices;
+        if(verifyDirectM2LLocals != nullptr)
+            VerifyDirectIndices = activeM2LInteractionIndices_;
+        RunOriginalCachedM2L(localLocals, activeM2LInteractionIndices_, true);
+        if(verifyDirectM2LLocals != nullptr)
+            RunOriginalCachedM2L(*verifyDirectM2LLocals, VerifyDirectIndices, false);
     }
     stats.letOperatorCacheEntries = operatorCache.entries();
     stats.letOperatorCacheMaxEntries = operatorCache.maxEntries();
@@ -2870,16 +3118,15 @@ void FmmLetPlan::finishExecute(
             const FmmLetM2PInteraction& interaction =
                 m2pInteractions_[interactionIndex];
             const std::uint32_t sourceIndex = interaction.sourceIndex;
-            if(static_cast<std::size_t>(sourceIndex) >= resolvedM2LSources.size())
+            if(static_cast<std::size_t>(sourceIndex) >= m2lSources_.size())
                 throw UniversalError(
                     "FmmLetPlan::execute: invalid resolved LET M2P source index");
-            if(resolvedM2LSourceActive[sourceIndex] == 0 ||
-               remoteMultipoleCoefficients[sourceIndex] == nullptr) {
+            if(remoteMultipoleCoefficients[sourceIndex] == nullptr) {
                 if(UpdateStats)
                     ++stats.letInactiveM2PCount;
                 continue;
             }
-            const FmmNode& source = resolvedM2LSources[sourceIndex];
+            const FmmNode& source = m2lSources_[sourceIndex].node;
             const FmmNode& targetNode = localTree.nodes()[interaction.targetNode];
             if(!targetNode.isLeaf())
                 throw UniversalError("FmmLetPlan::execute: M2P target is not a leaf");
@@ -2920,6 +3167,8 @@ void FmmLetPlan::finishExecute(
     stats.letM2PSeconds += elapsed(m2pStart);
     if(verifyAcceleration != nullptr)
         RunM2P(nullptr, *verifyAcceleration, verifyPotential, false);
+    if(verifySimdP2PAcc != nullptr)
+        RunM2P(particleTargetMask_, *verifySimdP2PAcc, verifySimdP2PPot, false);
 
     std::vector<RemoteMultipolePayload>().swap(remoteMultipoles);
 
@@ -2927,7 +3176,20 @@ void FmmLetPlan::finishExecute(
     const auto RunP2P = [&](const std::vector<unsigned char>* BodyMask,
                             std::vector<Vector3D>& OutAcceleration,
                             std::vector<double>* OutPotential,
-                            bool UpdateStats) {
+                            bool UpdateStats,
+                            bool UseSimd) {
+        constexpr std::size_t StackCap = 128;
+        std::size_t ActiveStack[StackCap];
+        std::vector<std::size_t> ActiveHeap;
+        double SrcXStack[StackCap];
+        double SrcYStack[StackCap];
+        double SrcZStack[StackCap];
+        double SrcMStack[StackCap];
+        std::vector<double> SrcXHeap;
+        std::vector<double> SrcYHeap;
+        std::vector<double> SrcZHeap;
+        std::vector<double> SrcMHeap;
+
         for(std::uint32_t interactionIndex : activeP2PInteractionIndices_) {
             const FmmLetP2PInteraction& interaction =
                 p2pInteractions_[interactionIndex];
@@ -2949,7 +3211,120 @@ void FmmLetPlan::finishExecute(
                 continue;
             }
             std::uint64_t EvaluatedPairs = 0;
-            if(particlePayload->quantizedParticles != nullptr) {
+            if(UseSimd) {
+                const std::size_t TargetSpan =
+                    targetNode.particleEnd - targetNode.particleBegin;
+                std::size_t* ActivePtr = ActiveStack;
+                if(TargetSpan > StackCap) {
+                    ActiveHeap.resize(TargetSpan);
+                    ActivePtr = ActiveHeap.data();
+                }
+                std::size_t ActiveCount = 0;
+                for(std::size_t ti = targetNode.particleBegin;
+                    ti < targetNode.particleEnd; ++ti) {
+                    const std::size_t target = localTree.particleOrder()[ti];
+                    if(BodyMask != nullptr && (*BodyMask)[target] == 0)
+                        continue;
+                    ActivePtr[ActiveCount++] = target;
+                }
+                if(ActiveCount > 0) {
+                    const std::size_t SourceCount = particlePayload->particleCount;
+                    double* SrcX = SrcXStack;
+                    double* SrcY = SrcYStack;
+                    double* SrcZ = SrcZStack;
+                    double* SrcM = SrcMStack;
+                    if(SourceCount > StackCap) {
+                        SrcXHeap.resize(SourceCount);
+                        SrcYHeap.resize(SourceCount);
+                        SrcZHeap.resize(SourceCount);
+                        SrcMHeap.resize(SourceCount);
+                        SrcX = SrcXHeap.data();
+                        SrcY = SrcYHeap.data();
+                        SrcZ = SrcZHeap.data();
+                        SrcM = SrcMHeap.data();
+                    }
+                    bool RunScalarFallback = false;
+                    Vector3D OriginOffset(0.0, 0.0, 0.0);
+                    if(particlePayload->quantizedParticles != nullptr) {
+                        const double positionScale =
+                            particlePayload->sourceHalfSize / 32767.0;
+                        const double massScale = particlePayload->massScale / 32767.0;
+                        OriginOffset = particlePayload->sourceCenter;
+                        for(std::size_t s = 0; s < SourceCount; ++s) {
+                            const FmmQuantizedPatchWireParticle& src =
+                                particlePayload->quantizedParticles[s];
+                            SrcX[s] = static_cast<double>(src.offset[0]) * positionScale;
+                            SrcY[s] = static_cast<double>(src.offset[1]) * positionScale;
+                            SrcZ[s] = static_cast<double>(src.offset[2]) * positionScale;
+                            SrcM[s] = static_cast<double>(src.mass) * massScale;
+                        }
+                    } else if(particlePayload->compactParticles != nullptr) {
+                        OriginOffset = particlePayload->sourceCenter;
+                        for(std::size_t s = 0; s < SourceCount; ++s) {
+                            const FmmCompactPatchWireParticle& src =
+                                particlePayload->compactParticles[s];
+                            SrcX[s] = static_cast<double>(src.offset[0]);
+                            SrcY[s] = static_cast<double>(src.offset[1]);
+                            SrcZ[s] = static_cast<double>(src.offset[2]);
+                            SrcM[s] = static_cast<double>(src.mass);
+                        }
+                    } else {
+                        for(std::size_t s = 0; s < SourceCount; ++s) {
+                            const FmmWireParticle& src = particlePayload->particles[s];
+                            if(src.ownerRank == rank_) {
+                                RunScalarFallback = true;
+                                break;
+                            }
+                            SrcX[s] = src.position[0];
+                            SrcY[s] = src.position[1];
+                            SrcZ[s] = src.position[2];
+                            SrcM[s] = src.mass;
+                        }
+                    }
+                    if(!RunScalarFallback) {
+                        std::size_t CoincTarget = 0;
+                        std::size_t CoincSource = 0;
+                        if(!FmmKernels::accumulateP2PSimdSoA(
+                               positions, ActivePtr, ActiveCount, OriginOffset,
+                               SrcX, SrcY, SrcZ, SrcM, nullptr, SourceCount,
+                               false, OutAcceleration, OutPotential,
+                               EvaluatedPairs, CoincTarget, CoincSource)) {
+                            abortLetInvariant(comm_,
+                                "FmmLetPlan::execute: coincident distinct MPI bodies");
+                        }
+                    } else {
+                        for(std::size_t ai = 0; ai < ActiveCount; ++ai) {
+                            const std::size_t target = ActivePtr[ai];
+                            for(std::size_t sourceIndex = 0;
+                                sourceIndex < SourceCount; ++sourceIndex) {
+                                const FmmWireParticle& source =
+                                    particlePayload->particles[sourceIndex];
+                                if(source.ownerRank == rank_ &&
+                                   source.ownerLocalIndex ==
+                                       static_cast<std::uint64_t>(target))
+                                    continue;
+                                if(source.ownerRank == rank_)
+                                    throw UniversalError(
+                                        "FmmLetPlan::execute: remote payload carries local body token");
+                                const Vector3D delta =
+                                    positions[target] - source.positionVector();
+                                const double r2 = delta.x * delta.x +
+                                    delta.y * delta.y + delta.z * delta.z;
+                                if(r2 == 0.0) {
+                                    abortLetInvariant(comm_,
+                                        "FmmLetPlan::execute: coincident distinct MPI bodies");
+                                }
+                                const double invR = 1.0 / std::sqrt(r2);
+                                const double invR3 = invR * invR * invR;
+                                OutAcceleration[target] -= source.mass * delta * invR3;
+                                if(OutPotential != nullptr)
+                                    (*OutPotential)[target] += source.mass * invR;
+                                ++EvaluatedPairs;
+                            }
+                        }
+                    }
+                }
+            } else if(particlePayload->quantizedParticles != nullptr) {
                 const double positionScale =
                     particlePayload->sourceHalfSize / 32767.0;
                 const double massScale = particlePayload->massScale / 32767.0;
@@ -3059,10 +3434,13 @@ void FmmLetPlan::finishExecute(
             }
         }
     };
-    RunP2P(particleTargetMask_, acceleration, positiveKernelPotential, true);
+    const bool UseSimdP2P = execModes_.SimdP2P != 0;
+    RunP2P(particleTargetMask_, acceleration, positiveKernelPotential, true, UseSimdP2P);
     stats.letP2PSeconds += elapsed(p2pStart);
     if(verifyAcceleration != nullptr)
-        RunP2P(nullptr, *verifyAcceleration, verifyPotential, false);
+        RunP2P(nullptr, *verifyAcceleration, verifyPotential, false, UseSimdP2P);
+    if(verifySimdP2PAcc != nullptr)
+        RunP2P(particleTargetMask_, *verifySimdP2PAcc, verifySimdP2PPot, false, false);
 }
 
 void FmmLetPlan::execute(const FmmTree& localTree,

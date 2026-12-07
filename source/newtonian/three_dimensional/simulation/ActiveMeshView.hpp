@@ -2,7 +2,9 @@
 #define ACTIVE_MESH_VIEW_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -229,6 +231,157 @@ public:
         return local;
     }
 
+    /**
+     * Bit-identical to remapContext(global, copy_gravity_sources), packing the
+     * seven per-cell context arrays into one trivially copyable POD struct so
+     * MPI performs one SyncPartialBuildDataReadOnly exchange instead of seven.
+     */
+    IndividualStepContext RemapContextPacked(IndividualStepContext const& global,
+        bool copy_gravity_sources = true) const
+    {
+#ifndef RICH_MPI
+        return remapContext(global, copy_gravity_sources);
+#else
+        std::size_t const CanonicalSize = globalSize();
+        int const BinsVote = global.cell_time_steps.empty() ? 1 :
+            (global.cell_time_bins.size() == global.cell_time_steps.size() ? 1 : 0);
+        bool const ActiveEmpty = global.active_mask.empty();
+        bool const StepsEmpty = global.cell_time_steps.empty();
+        bool const TicksEmpty = global.primitive_ticks.empty();
+        bool const PointVelEmpty = global.point_velocities.empty();
+        bool const AccEmpty = global.cached_accelerations.empty();
+        bool const KickEmpty = global.gravity_half_kick_pending.empty();
+        bool const BinsInputOk = BinsVote == 0 || global.cell_time_bins.empty() ||
+            global.cell_time_bins.size() >= CanonicalSize;
+        int const LocalCanPack =
+            (ActiveEmpty || global.active_mask.size() >= CanonicalSize) &&
+            (StepsEmpty || global.cell_time_steps.size() >= CanonicalSize) &&
+            BinsInputOk &&
+            (TicksEmpty || global.primitive_ticks.size() >= CanonicalSize) &&
+            (PointVelEmpty || global.point_velocities.size() >= CanonicalSize) &&
+            (AccEmpty || global.cached_accelerations.size() >= CanonicalSize) &&
+            (KickEmpty || global.gravity_half_kick_pending.size() >= CanonicalSize) ? 1 : 0;
+        int Votes[2] = {BinsVote, LocalCanPack};
+        MPI_Allreduce(MPI_IN_PLACE, Votes, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(Votes[1] == 0)
+            return remapContext(global, copy_gravity_sources);
+        bool const HaveTimeBins = Votes[0] != 0;
+        bool const BinsEmpty = !HaveTimeBins || global.cell_time_bins.empty();
+
+        IndividualStepContext local;
+        local.previous_event_tick = global.previous_event_tick;
+        local.event_tick = global.event_tick;
+        local.time_origin = global.time_origin;
+        local.previous_event_time = global.previous_event_time;
+        local.event_time = global.event_time;
+        local.time_quantum = global.time_quantum;
+        local.mesh_build_policy = global.mesh_build_policy;
+        local.partial_build_fraction = global.partial_build_fraction;
+        local.verify_partial_build = global.verify_partial_build;
+        if(copy_gravity_sources) {
+            local.gravity_source_points = global.gravity_source_points;
+            local.gravity_source_masses = global.gravity_source_masses;
+            local.gravity_source_ids = global.gravity_source_ids;
+        }
+        local.radiation_repair_accounting = global.radiation_repair_accounting;
+        local.radiation_defect_accounting = global.radiation_defect_accounting;
+
+        std::vector<PackedContextCell> CanonicalPacked(CanonicalSize);
+        for(std::size_t GlobalIndex = 0; GlobalIndex < CanonicalSize; ++GlobalIndex) {
+            PackedContextCell& Cell = CanonicalPacked[GlobalIndex];
+            bool const IsTarget = global_to_local_[GlobalIndex] != invalidIndex();
+            Cell.ActiveMask = IsTarget ?
+                static_cast<unsigned char>(global.isActive(GlobalIndex) ? 1 : 0) :
+                static_cast<unsigned char>(ActiveEmpty ? 0 : global.active_mask[GlobalIndex]);
+            Cell.CellTimeStep = StepsEmpty ?
+                (IsTarget ? global.cellTimeStep(GlobalIndex) : 0.0) :
+                global.cell_time_steps[GlobalIndex];
+            Cell.CellTimeBin = BinsEmpty ? 0 : global.cell_time_bins[GlobalIndex];
+            Cell.PrimitiveTick = TicksEmpty ? 0 : global.primitive_ticks[GlobalIndex];
+            if(!PointVelEmpty) {
+                Vector3D const& Velocity = global.point_velocities[GlobalIndex];
+                Cell.PointVelocityX = Velocity.x;
+                Cell.PointVelocityY = Velocity.y;
+                Cell.PointVelocityZ = Velocity.z;
+            }
+            if(!AccEmpty) {
+                Vector3D const& Acceleration = global.cached_accelerations[GlobalIndex];
+                Cell.CachedAccelerationX = Acceleration.x;
+                Cell.CachedAccelerationY = Acceleration.y;
+                Cell.CachedAccelerationZ = Acceleration.z;
+            }
+            Cell.GravityHalfKickPending = KickEmpty ? 0 :
+                global.gravity_half_kick_pending[GlobalIndex];
+        }
+
+        std::size_t const MeshSize = meshLocalSize();
+        std::vector<PackedContextCell> LocalPacked(MeshSize);
+        local.active_indices.reserve(localSize());
+        for(std::size_t LocalIndex = 0; LocalIndex < localSize(); ++LocalIndex) {
+            std::size_t const GlobalIndex = local_to_global_[LocalIndex];
+            LocalPacked[LocalIndex] = CanonicalPacked[GlobalIndex];
+            if(LocalPacked[LocalIndex].ActiveMask != 0)
+                local.active_indices.push_back(LocalIndex);
+        }
+        tess_->SyncPartialBuildDataReadOnly(LocalPacked, CanonicalPacked);
+
+        local.active_mask.resize(MeshSize);
+        local.cell_time_steps.resize(MeshSize);
+        if(HaveTimeBins)
+            local.cell_time_bins.resize(MeshSize);
+        local.primitive_ticks.resize(MeshSize);
+        local.point_velocities.resize(MeshSize);
+        local.cached_accelerations.resize(MeshSize);
+        local.gravity_half_kick_pending.resize(MeshSize);
+        for(std::size_t LocalIndex = 0; LocalIndex < MeshSize; ++LocalIndex) {
+            PackedContextCell const& Cell = LocalPacked[LocalIndex];
+            local.active_mask[LocalIndex] = Cell.ActiveMask;
+            local.cell_time_steps[LocalIndex] = Cell.CellTimeStep;
+            if(HaveTimeBins)
+                local.cell_time_bins[LocalIndex] = Cell.CellTimeBin;
+            local.primitive_ticks[LocalIndex] = Cell.PrimitiveTick;
+            local.point_velocities[LocalIndex].Set(
+                Cell.PointVelocityX, Cell.PointVelocityY, Cell.PointVelocityZ);
+            local.cached_accelerations[LocalIndex].Set(
+                Cell.CachedAccelerationX, Cell.CachedAccelerationY,
+                Cell.CachedAccelerationZ);
+            local.gravity_half_kick_pending[LocalIndex] = Cell.GravityHalfKickPending;
+        }
+        return local;
+#endif
+    }
+
+    /**
+     * Owned-only active remap for suggestIndividualTimeSteps: fills only the
+     * scalar event metadata, local active_indices and owned active_mask with
+     * zero MPI collectives or ghost syncs.
+     */
+    IndividualStepContext RemapOwnedActiveOnly(IndividualStepContext const& global) const
+    {
+        IndividualStepContext local;
+        local.previous_event_tick = global.previous_event_tick;
+        local.event_tick = global.event_tick;
+        local.time_origin = global.time_origin;
+        local.previous_event_time = global.previous_event_time;
+        local.event_time = global.event_time;
+        local.time_quantum = global.time_quantum;
+        local.mesh_build_policy = global.mesh_build_policy;
+        local.partial_build_fraction = global.partial_build_fraction;
+        local.verify_partial_build = global.verify_partial_build;
+        local.radiation_repair_accounting = global.radiation_repair_accounting;
+        local.radiation_defect_accounting = global.radiation_defect_accounting;
+        std::size_t const OwnedCount = localSize();
+        local.active_mask.assign(OwnedCount, 0);
+        for(std::size_t LocalIndex = 0; LocalIndex < OwnedCount; ++LocalIndex) {
+            std::size_t const GlobalIndex = local_to_global_[LocalIndex];
+            if(global.isActive(GlobalIndex)) {
+                local.active_mask[LocalIndex] = 1;
+                local.active_indices.push_back(LocalIndex);
+            }
+        }
+        return local;
+    }
+
     template<typename T>
     std::vector<T> gatherOwned(std::vector<T> const& global) const
     {
@@ -284,6 +437,24 @@ public:
     }
 
 private:
+    struct PackedContextCell
+    {
+        double CellTimeStep = std::numeric_limits<double>::infinity();
+        std::uint64_t PrimitiveTick = 0;
+        double PointVelocityX = 0;
+        double PointVelocityY = 0;
+        double PointVelocityZ = 0;
+        double CachedAccelerationX = 0;
+        double CachedAccelerationY = 0;
+        double CachedAccelerationZ = 0;
+        unsigned char ActiveMask = 0;
+        std::uint8_t CellTimeBin = 0;
+        unsigned char GravityHalfKickPending = 0;
+        unsigned char Padding[5] = {0, 0, 0, 0, 0};
+    };
+    static_assert(std::is_trivially_copyable<PackedContextCell>::value,
+        "PackedContextCell must be trivially copyable for MPI serialization");
+
     Tessellation3D const* tess_;
     std::vector<std::size_t> local_to_global_;
     std::vector<std::size_t> global_to_local_;

@@ -1,4 +1,5 @@
 #include "Diffusion.hpp"
+#include "STAgreyOpacity.hpp"
 #include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include "misc/memory_debug.hpp"
 #include "misc/memory_profile.hpp"
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <utility>
 #include <vector>
 #include <stdexcept>
 
@@ -125,8 +127,9 @@ double Diffusion::GetSingleFleckFactor(ComputationalCell3D const& cell, double c
     return compton_on_ ? FleckFactorCompton(dt * time_scale_, beta, sigma_planck, sigma_s, Er, Cv) : FleckFactor(dt * time_scale_, beta, sigma_planck);
 }
 
-bool Diffusion::prestep(Tessellation3D const& tess,
-                        std::vector<ComputationalCell3D> const& cells) const {
+bool Diffusion::PrestepCore(Tessellation3D const& tess,
+                            std::vector<ComputationalCell3D> const& cells,
+                            bool const AllocateStepTemps) const {
     MEMORY_PROFILE_SCOPE("diffusion prestep");
     auto const N = tess.GetPointNo();
     
@@ -143,19 +146,23 @@ bool Diffusion::prestep(Tessellation3D const& tess,
     cell_flux_limiter.resize(N, 0.0);
     conditional_shrink(cell_flux_limiter);
 
-    new_Er.resize(N, 0.0);
-    conditional_shrink(new_Er);
-    new_Er_full.resize(N, 0.0);
-    conditional_shrink(new_Er_full);
+    if(AllocateStepTemps) {
+        new_Er.resize(N, 0.0);
+        conditional_shrink(new_Er);
+        new_Er_full.resize(N, 0.0);
+        conditional_shrink(new_Er_full);
+    }
 	    old_Er.resize(N, 0.0);
 	    conditional_shrink(old_Er);
 	    old_T.resize(N, 0.0);
 	    conditional_shrink(old_T);
 
-    cells_temp.resize(N);
-    conditional_shrink(cells_temp);
-    extensives_temp.resize(N);
-    conditional_shrink(extensives_temp);
+    if(AllocateStepTemps) {
+        cells_temp.resize(N);
+        conditional_shrink(cells_temp);
+        extensives_temp.resize(N);
+        conditional_shrink(extensives_temp);
+    }
 
 	    for(std::size_t i=0; i < N; ++i){
 	        old_Er[i] = cells[i].Erad * cells[i].density;
@@ -174,12 +181,18 @@ bool Diffusion::prestep(Tessellation3D const& tess,
 	    return true;
 	}
 
+bool Diffusion::prestep(Tessellation3D const& tess,
+                        std::vector<ComputationalCell3D> const& cells) const {
+    return PrestepCore(tess, cells, true);
+}
+
 bool Diffusion::prestepIndividual(
 	Tessellation3D const& tess,
 	std::vector<ComputationalCell3D> const& cells,
 	IndividualStepContext const&) const
 {
-	bool const result = prestep(tess, cells);
+	bool const AllocateTemps = RadiationS49RuntimeSwitches().PostWrapperFast == 0;
+	bool const result = PrestepCore(tess, cells, AllocateTemps);
 	individual_event_old_Er = old_Er;
 	individual_event_old_T = old_T;
 	individual_event_old_Eint.resize(cells.size());
@@ -195,7 +208,8 @@ void Diffusion::prepareIndividualCandidate(
 	// A rejected candidate is rolled back to the latest accepted state before
 	// this hook runs.  Refresh candidate-local radiation/material baselines here;
 	// keep individual_event_old_* fixed for event-level timestep feedback.
-	if(!prestep(tess, cells))
+	bool const AllocateTemps = RadiationS49RuntimeSwitches().PostWrapperFast == 0;
+	if(!PrestepCore(tess, cells, AllocateTemps))
 		throw std::runtime_error("grey individual candidate preparation failed");
 }
 
@@ -214,7 +228,8 @@ void Diffusion::ReleaseDormantGlobalSolverStorage() const
 }
 
 bool Diffusion::poststep() const {    
-    const size_t N = cells_temp.size();
+    const size_t N = cells_temp.empty() && RadiationS49RuntimeSwitches().PostWrapperFast != 0 ?
+        old_Er.size() : cells_temp.size();
     const size_t Nnz = cg_workspace_.A_values.size();
     cells_temp.clear();
     extensives_temp.clear();
@@ -856,8 +871,135 @@ bool Diffusion::MomentumPositivityEnabled()
     return enabled;
 }
 
-void Diffusion::BuildMatrix(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces, std::vector<ComputationalCell3D> const& cells,
-    double const dt, std::vector<double>& b, std::vector<double>& x0, double const current_time) const
+void Diffusion::BuildMatrix(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
+    std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b, std::vector<double>& x0,
+    double const current_time) const
+{
+    int const MatrixFast = typeid(*this) == typeid(Diffusion) ? RadiationS49RuntimeSwitches().MatrixFast : 0;
+    if(MatrixFast == 0) {
+        BuildMatrixReference(tess, A, A_indeces, cells, dt, b, x0, current_time, false);
+        return;
+    }
+    if(MatrixFast == 1) {
+        BuildMatrixFast(tess, A, A_indeces, cells, dt, b, x0, current_time);
+        return;
+    }
+    std::vector<IndividualFaceCoefficient> const SavedFaceCoefficients = individual_face_coefficients_;
+    mat RefA;
+    size_t_mat RefCols;
+    std::vector<double> RefB;
+    std::vector<double> RefX0;
+    BuildMatrixReference(tess, RefA, RefCols, cells, dt, RefB, RefX0, current_time, true);
+    std::vector<double> const RefD = D;
+    std::vector<double> const RefFleck = fleck_factor;
+    std::vector<double> const RefSigmaPlanck = sigma_planck;
+    std::vector<double> const RefSigmaS = sigma_s;
+    std::vector<double> const RefR2 = R2;
+    std::vector<double> const RefLimiter = cell_flux_limiter;
+    bool const RefMomReject = momentum_positivity_reject_;
+    std::string const RefMomReason = momentum_positivity_reason_;
+    std::size_t const RefMomRejectCell = momentum_positivity_reject_cell_;
+    std::vector<std::vector<double>> const RefMomWeight = momentum_face_weight_;
+    std::vector<double> const RefMomVRatio = momentum_v_ratio_;
+    std::vector<char> const RefMomRowBnd = momentum_row_boundary_;
+    std::vector<std::vector<double>> const RefMomTerm = momentum_face_term_;
+    std::vector<std::vector<double>> const RefMomExcess = momentum_face_excess_;
+    std::vector<IndividualFaceCoefficient> const RefFaces = individual_face_coefficients_;
+
+    individual_face_coefficients_ = SavedFaceCoefficients;
+    BuildMatrixFast(tess, A, A_indeces, cells, dt, b, x0, current_time);
+
+    auto const SameDouble = [](double const Lhs, double const Rhs) -> bool {
+        return std::memcmp(&Lhs, &Rhs, sizeof(double)) == 0;
+    };
+    auto const SameDoubleVec = [&](std::vector<double> const& Lhs, std::vector<double> const& Rhs) -> bool {
+        if(Lhs.size() != Rhs.size())
+            return false;
+        for(size_t Idx = 0; Idx < Lhs.size(); ++Idx)
+            if(!SameDouble(Lhs[Idx], Rhs[Idx]))
+                return false;
+        return true;
+    };
+    auto const SameNestedDoubleVec = [&](std::vector<std::vector<double>> const& Lhs,
+                                         std::vector<std::vector<double>> const& Rhs) -> bool {
+        if(Lhs.size() != Rhs.size())
+            return false;
+        for(size_t Idx = 0; Idx < Lhs.size(); ++Idx)
+            if(!SameDoubleVec(Lhs[Idx], Rhs[Idx]))
+                return false;
+        return true;
+    };
+
+    bool LocalOk = true;
+    std::string MismatchMsg;
+    auto const Fail = [&](std::string const& Detail) {
+        if(LocalOk) {
+            LocalOk = false;
+            MismatchMsg = "RICH_RADIATION_MATRIX_FAST verify mismatch in Diffusion::BuildMatrix: " + Detail;
+        }
+    };
+    if(!SameDoubleVec(b, RefB))
+        Fail("rhs vector mismatch");
+    if(!SameDoubleVec(x0, RefX0))
+        Fail("initial x0 vector mismatch");
+    if(A.size() != RefA.size() || A_indeces.size() != RefCols.size() || A.size() != A_indeces.size())
+        Fail("matrix row count mismatch");
+    for(size_t Row = 0; LocalOk && Row < A.size(); ++Row) {
+        if(individual_context_ != nullptr && !individualCellActive(Row)) {
+            if(!A[Row].empty() || !A_indeces[Row].empty())
+                Fail("inactive row expected empty at row " + std::to_string(Row));
+            continue;
+        }
+        if(individual_context_ != nullptr) {
+            size_t NonPad = 0;
+            for(size_t ColIdx = 0; ColIdx < RefCols[Row].size(); ++ColIdx) {
+                if(RefCols[Row][ColIdx] == max_size_t)
+                    continue;
+                if(NonPad >= A[Row].size() || NonPad >= A_indeces[Row].size() ||
+                   A_indeces[Row][NonPad] != RefCols[Row][ColIdx] ||
+                   !SameDouble(A[Row][NonPad], RefA[Row][ColIdx])) {
+                    Fail("active row entry mismatch at row " + std::to_string(Row));
+                    break;
+                }
+                ++NonPad;
+            }
+            if(LocalOk && (NonPad != A[Row].size() || NonPad != A_indeces[Row].size()))
+                Fail("active row length mismatch at row " + std::to_string(Row));
+        }
+        else {
+            if(A_indeces[Row] != RefCols[Row] || !SameDoubleVec(A[Row], RefA[Row]))
+                Fail("global row mismatch at row " + std::to_string(Row));
+        }
+    }
+    if(LocalOk && (!SameDoubleVec(D, RefD) || !SameDoubleVec(fleck_factor, RefFleck) ||
+       !SameDoubleVec(sigma_planck, RefSigmaPlanck) || !SameDoubleVec(sigma_s, RefSigmaS) ||
+       !SameDoubleVec(R2, RefR2) || !SameDoubleVec(cell_flux_limiter, RefLimiter)))
+        Fail("grey coefficient vector mismatch");
+    if(LocalOk && (momentum_positivity_reject_ != RefMomReject || momentum_positivity_reason_ != RefMomReason ||
+       momentum_positivity_reject_cell_ != RefMomRejectCell || !SameDoubleVec(momentum_v_ratio_, RefMomVRatio) ||
+       momentum_row_boundary_ != RefMomRowBnd || !SameNestedDoubleVec(momentum_face_weight_, RefMomWeight) ||
+       !SameNestedDoubleVec(momentum_face_term_, RefMomTerm) ||
+       !SameNestedDoubleVec(momentum_face_excess_, RefMomExcess)))
+        Fail("momentum positivity state mismatch");
+    if(LocalOk) {
+        if(individual_face_coefficients_.size() != RefFaces.size())
+            Fail("individual_face_coefficients count mismatch");
+        for(size_t Idx = 0; LocalOk && Idx < RefFaces.size(); ++Idx) {
+            IndividualFaceCoefficient const& FastFace = individual_face_coefficients_[Idx];
+            IndividualFaceCoefficient const& RefFace = RefFaces[Idx];
+            if(FastFace.left != RefFace.left || FastFace.right != RefFace.right || FastFace.group != RefFace.group ||
+               !SameDouble(FastFace.coefficient, RefFace.coefficient) ||
+               !SameDouble(FastFace.time_step, RefFace.time_step))
+                Fail("individual_face_coefficients entry mismatch at " + std::to_string(Idx));
+        }
+    }
+    RequireRadiationVerifyCollective(LocalOk, MismatchMsg);
+    RecordRadiationMatrixFastCheck();
+}
+
+void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
+    std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b, std::vector<double>& x0,
+    double const current_time, bool const SuppressMomentumLog) const
 {
     double const max_v = 0.1 * CG::speed_of_light * length_scale_ / time_scale_;
     int rank = 0;
@@ -1530,7 +1672,7 @@ void Diffusion::BuildMatrix(Tessellation3D const& tess, mat& A, size_t_mat& A_in
         std::copy(momentum_maxima, momentum_maxima + 2, maxima);
         std::copy(momentum_minima, momentum_minima + 1, minima);
 #endif
-        if(rank == 0)
+        if(rank == 0 && !SuppressMomentumLog)
             std::cout << std::setprecision(4) << "RICH_RADIATION_MOMENTUM_POSITIVITY stage=matrix time=" << current_time
                       << " rows_changed=" << counts[0] << " faces_lumped=" << counts[1]
                       << " unexplained_positive_rows=" << counts[2] << " positive_diffusion_rows=" << counts[6]
@@ -1546,6 +1688,881 @@ void Diffusion::BuildMatrix(Tessellation3D const& tess, mat& A, size_t_mat& A_in
 	if(A[i][0] < 0)
 	  std::clog<<"Negative A in matrix build, density "<<cells_cgs[i].density<<" T "<<cells_cgs[i].temperature<<" fleck "<<fleck_factor[i]<<
 	  " sig_P "<<sigma_planck[i]<<" dt "<<individualCellTimeStep(i, dt) * time_scale_<<" Erad "<<cells_cgs[i].Erad * cells_cgs[i].density<<std::endl;
+    }
+}
+
+void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
+    std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b, std::vector<double>& x0,
+    double const current_time) const
+{
+    int rank = 0;
+#ifdef RICH_MPI
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    bool const NeedGhostCellExchange = individual_context_ == nullptr;
+#else
+    bool const NeedGhostCellExchange = false;
+#endif
+    size_t const Nlocal = tess.GetPointNo();
+    bool const BoundaryNeedsCgsVector =
+        typeid(boundary_calc_) != typeid(DiffusionOpenBoundary) &&
+        typeid(boundary_calc_) != typeid(DiffusionClosedBox) &&
+        typeid(boundary_calc_) != typeid(DiffusionSideBoundary);
+    bool const UseOnTheFlyCgs = !NeedGhostCellExchange && !BoundaryNeedsCgsVector;
+    double const DensityScale = mass_scale_ / (length_scale_ * length_scale_ * length_scale_);
+    double const EradScale = length_scale_ * length_scale_ / (time_scale_ * time_scale_);
+    double const EradDtScale = length_scale_ * length_scale_ / (time_scale_ * time_scale_ * time_scale_);
+    double const EradDtDtScale = length_scale_ * length_scale_ /
+        (time_scale_ * time_scale_ * time_scale_ * time_scale_);
+    double const VelocityScale = length_scale_ / time_scale_;
+
+    std::vector<ComputationalCell3D> OwnedCellsCgs;
+    if(!UseOnTheFlyCgs) {
+        OwnedCellsCgs = cells;
+        for(size_t i = 0; i < OwnedCellsCgs.size(); ++i) {
+            OwnedCellsCgs[i].density *= DensityScale;
+            OwnedCellsCgs[i].Erad *= EradScale;
+            OwnedCellsCgs[i].Erad_dt *= EradDtScale;
+            OwnedCellsCgs[i].Erad_dt_dt *= EradDtDtScale;
+            OwnedCellsCgs[i].velocity *= VelocityScale;
+        }
+#ifdef RICH_MPI
+        if(individual_context_ == nullptr)
+            MPI_exchange_data(tess, OwnedCellsCgs, true);
+#endif
+    }
+    std::vector<ComputationalCell3D> const& SourceCells = UseOnTheFlyCgs ? cells : OwnedCellsCgs;
+    size_t const SourceCellCount = SourceCells.size();
+
+    auto const CellDensityCgs = [&](size_t const Idx) -> double {
+        return UseOnTheFlyCgs ? SourceCells[Idx].density * DensityScale : SourceCells[Idx].density;
+    };
+    auto const CellEradCgs = [&](size_t const Idx) -> double {
+        return UseOnTheFlyCgs ? SourceCells[Idx].Erad * EradScale : SourceCells[Idx].Erad;
+    };
+    auto const CellEradDtCgs = [&](size_t const Idx) -> double {
+        return UseOnTheFlyCgs ? SourceCells[Idx].Erad_dt * EradDtScale : SourceCells[Idx].Erad_dt;
+    };
+    auto const CellEradDtDtCgs = [&](size_t const Idx) -> double {
+        return UseOnTheFlyCgs ? SourceCells[Idx].Erad_dt_dt * EradDtDtScale : SourceCells[Idx].Erad_dt_dt;
+    };
+    auto const CellVelocityCgs = [&](size_t const Idx) -> Vector3D {
+        if(!UseOnTheFlyCgs)
+            return SourceCells[Idx].velocity;
+        Vector3D Velocity = SourceCells[Idx].velocity;
+        Velocity *= VelocityScale;
+        return Velocity;
+    };
+    ComputationalCell3D ScratchCell;
+    auto const FillCellCgs = [&](size_t const Idx, ComputationalCell3D& Out) -> ComputationalCell3D const& {
+        if(!UseOnTheFlyCgs)
+            return SourceCells[Idx];
+        Out = SourceCells[Idx];
+        Out.density *= DensityScale;
+        Out.Erad *= EradScale;
+        Out.Erad_dt *= EradDtScale;
+        Out.Erad_dt_dt *= EradDtDtScale;
+        Out.velocity *= VelocityScale;
+        return Out;
+    };
+
+    STAgreyOpacity const* const StaOpacity = dynamic_cast<STAgreyOpacity const*>(&D_coefficient_calcualtor);
+    std::vector<double> CachedLogDensity(StaOpacity != nullptr ? SourceCellCount : 0, 0.0);
+    std::vector<unsigned char> HasLogDensity(StaOpacity != nullptr ? SourceCellCount : 0, 0);
+    auto const GetLogDensity = [&](size_t const Idx, double const DensityCgs) -> double {
+        if(HasLogDensity[Idx] == 0) {
+            CachedLogDensity[Idx] = std::log(DensityCgs);
+            HasLogDensity[Idx] = 1;
+        }
+        return CachedLogDensity[Idx];
+    };
+
+    b.resize(Nlocal, 0);
+    x0.resize(individual_context_ == nullptr ? Nlocal : SourceCellCount, 0);
+    D.resize(Nlocal);
+    fleck_factor.resize(Nlocal);
+    sigma_planck.resize(Nlocal);
+    sigma_s.resize(Nlocal);
+    std::vector<size_t> neighbors;
+    face_vec faces;
+    std::vector<size_t> zero_indeces;
+    size_t const Nzero = zero_cells_.size();
+    for(size_t i = 0; i < Nzero; ++i)
+        zero_indeces.push_back(binary_index_find(ComputationalCell3D::stickerNames, zero_cells_[i]));
+    double const zero_value = 1e-10;
+    std::vector<double> new_Er(Nlocal, 0), Er_for_limit(Nlocal, 0);
+    int const PartialSetupFast = individual_context_ != nullptr && typeid(*this) == typeid(Diffusion) ?
+        RadiationS49RuntimeSwitches().PartialSetupFast : 0;
+    std::vector<unsigned char> FastInactiveRow(PartialSetupFast != 0 ? Nlocal : 0, 0);
+    auto const AbortPartialSetupMismatch = [&](char const* const Field, size_t const Index, double const Old,
+                                               double const New)
+    {
+        std::cerr << std::setprecision(17) << "RICH_RADIATION_PARTIAL_SETUP_FAST verify mismatch: rank=" << rank
+                  << " check=" << Field << " cell_id=" << cells[Index].ID << " old=" << Old << " new=" << New
+                  << std::endl;
+#ifdef RICH_MPI
+        MPI_Abort(MPI_COMM_WORLD, 1);
+#endif
+        std::abort();
+    };
+    for(size_t i = 0; i < Nlocal; ++i) {
+        double const dt_cell = individualCellTimeStep(i, dt);
+        double const volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
+        double const cell_width = std::max(tess.GetWidth(i) * length_scale_, 1e-200);
+        bool set_to_zero = false;
+        for(size_t j = 0; j < Nzero; ++j)
+            if(SourceCells[i].stickers[zero_indeces[j]])
+                set_to_zero = true;
+        double const DensityCgs = CellDensityCgs(i);
+        double const Er = CellEradCgs(i) * DensityCgs * (set_to_zero ? zero_value : 1);
+        new_Er[i] = Er;
+        double const T = SourceCells[i].temperature;
+        if(PartialSetupFast != 0 && !individualCellActive(i) && Er > 0 && std::isfinite(Er) &&
+           std::isfinite(volume * Er) && volume > 0 &&
+           std::isfinite(CG::radiation_constant * T * T * T * T) &&
+           std::isfinite(CellEradDtCgs(i) * DensityCgs) &&
+           std::isfinite(0.5 * CellEradDtDtCgs(i) * DensityCgs))
+            FastInactiveRow[i] = 1;
+        if(PartialSetupFast == 1 && FastInactiveRow[i] != 0) {
+            D[i] = 0;
+            sigma_planck[i] = 0;
+            sigma_s[i] = 0;
+            fleck_factor[i] = 0;
+            b[i] = volume * Er;
+            x0[i] = Er;
+            Er_for_limit[i] = Er;
+            continue;
+        }
+        if(StaOpacity != nullptr) {
+            double const LogT = std::log(T);
+            double const LogDensity = GetLogDensity(i, DensityCgs);
+            D[i] = StaOpacity->CalcDiffusionCoefficientFast(DensityCgs, LogDensity, LogT);
+            if(D[i] < 0)
+                throw UniversalError("Negative D");
+            sigma_planck[i] = StaOpacity->CalcPlanckOpacityFast(DensityCgs, LogDensity, LogT);
+            if(sigma_planck[i] < 0)
+                throw UniversalError("Negative sigma_planck");
+            if(dt_cell > 0)
+                sigma_planck[i] = std::min(sigma_planck[i],
+                    max_planck_opacity_factor_ / (CG::speed_of_light * dt_cell * time_scale_));
+            sigma_s[i] = StaOpacity->CalcScatteringOpacityFast(DensityCgs, LogDensity, LogT);
+        }
+        else {
+            ComputationalCell3D const& CellCgs = FillCellCgs(i, ScratchCell);
+            D[i] = D_coefficient_calcualtor.CalcDiffusionCoefficient(CellCgs);
+            if(D[i] < 0)
+                throw UniversalError("Negative D");
+            sigma_planck[i] = D_coefficient_calcualtor.CalcPlanckOpacity(CellCgs);
+            if(sigma_planck[i] < 0)
+                throw UniversalError("Negative sigma_planck");
+            if(dt_cell > 0)
+                sigma_planck[i] = std::min(sigma_planck[i],
+                    max_planck_opacity_factor_ / (CG::speed_of_light * dt_cell * time_scale_));
+            sigma_s[i] = D_coefficient_calcualtor.CalcScatteringOpacity(CellCgs);
+        }
+
+        if(cooling_time_limiter_on_) {
+            faces = tess.GetCellFaces(i);
+            tess.GetNeighbors(i, neighbors);
+            Vector3D const VelI = CellVelocityCgs(i);
+            double div_v = 0;
+            for(size_t j = 0; j < neighbors.size(); ++j) {
+                size_t const neigh = neighbors[j];
+                Vector3D const r_ij = normalize(tess.GetMeshPoint(i) - tess.GetMeshPoint(neigh));
+                Vector3D vel_j = VelI;
+                if(neigh < Nlocal || !tess.IsPointOutsideBox(neigh))
+                    vel_j = CellVelocityCgs(neigh);
+                div_v -= 0.5 * ScalarProd(VelI + vel_j, r_ij) * tess.GetArea(faces[j]) * length_scale_ * length_scale_;
+            }
+            div_v /= std::max(volume, 1e-200);
+
+            double const speed = fastabs(VelI);
+            double const compression_speed = std::max(-div_v, 0.0) * cell_width;
+            if(speed > 1.0 && compression_speed > 0.25 * speed &&
+               compression_speed * speed > cells[i].internal_energy * 0.25) {
+                double const hydro_time = 1.0 / std::max(-div_v, 1e-200);
+                double const T_local = std::max(T, 1.0);
+                double const radiation_eq = CG::radiation_constant * std::pow(T_local, 4);
+                double const planck_exchange = CG::speed_of_light * sigma_planck[i] * (radiation_eq - Er);
+                double compton_exchange = 0.0;
+                if(compton_on_) {
+                    double const Tr = std::pow(std::max(Er / CG::radiation_constant, 1e-200), 0.25);
+                    compton_exchange = 16.0 * sigma_s[i] * CG::boltzmann_constant * Er *
+                                       (T_local - Tr) / (CG::electron_mass * CG::speed_of_light);
+                }
+
+                double const net_cooling_power = planck_exchange + compton_exchange;
+                if(net_cooling_power > 0) {
+                    double const thermal_energy = std::max(SourceCells[i].internal_energy * DensityCgs, 1e-200);
+                    double const cool_time = thermal_energy / net_cooling_power;
+                    double const target_cool_time = 2.0 * hydro_time;
+                    if(cool_time < target_cool_time) {
+                        double const target_cooling_power = thermal_energy / target_cool_time;
+                        double const opacity_scale = std::max(
+                            target_cooling_power / std::max(net_cooling_power, 1e-200), 1e-8);
+                        sigma_planck[i] *= opacity_scale;
+                        if(compton_on_)
+                            sigma_s[i] *= opacity_scale;
+                    }
+                }
+            }
+        }
+
+        double Cv = eos_.dT2cv(cells[i].density, T, cells[i].tracers, ComputationalCell3D::tracerNames);
+        double const energy_ratio = Cv * cells[i].temperature / (cells[i].internal_energy * cells[i].density);
+        Cv *= mass_scale_ / (time_scale_ * time_scale_ * length_scale_);
+        double const beta = std::max(1.0, 0.5 * energy_ratio) * 4 * CG::radiation_constant * T * T * T / Cv;
+        fleck_factor[i] = compton_on_ ? FleckFactorCompton(dt_cell * time_scale_, beta, sigma_planck[i], sigma_s[i],
+            Er, Cv) : FleckFactor(dt_cell * time_scale_, beta, sigma_planck[i]);
+        if(fleck_factor[i] < 0)
+            throw UniversalError("Negative fleck_factor");
+        b[i] = volume * Er;
+        double const Um = CG::radiation_constant * T * T * T * T;
+        if(fleck_factor[i] < 0.8 && Um > Er) {
+            double const prefactor = fleck_factor[i] * dt_cell * CG::speed_of_light * sigma_planck[i];
+            x0[i] = (Er + prefactor * Um) / (1 + prefactor);
+        }
+        else {
+            x0[i] = std::min(2 * Er, std::max(0.5 * Er,
+                Er + CellEradDtCgs(i) * DensityCgs * dt_cell * time_scale_ +
+                0.5 * CellEradDtDtCgs(i) * DensityCgs * dt_cell * dt_cell * time_scale_ * time_scale_));
+        }
+        b[i] += volume * fleck_factor[i] * dt_cell * CG::speed_of_light * sigma_planck[i] * T * T * T * T *
+            CG::radiation_constant * time_scale_;
+        Er_for_limit[i] = std::min(Er, std::max(1e-5 * Er, Er + dt_cell * time_scale_ * fleck_factor[i] *
+            sigma_planck[i] * CG::speed_of_light * (CG::radiation_constant * T * T * T * T - Er)));
+        if(PartialSetupFast == 2 && FastInactiveRow[i] != 0) {
+            double const FastB = volume * Er;
+            if(std::memcmp(&FastB, &b[i], sizeof(double)) != 0)
+                AbortPartialSetupMismatch("inactive_rhs", i, b[i], FastB);
+            if(std::memcmp(&Er, &x0[i], sizeof(double)) != 0)
+                AbortPartialSetupMismatch("inactive_initial", i, x0[i], Er);
+        }
+    }
+    if(individual_context_ != nullptr) {
+        for(size_t i = Nlocal; i < SourceCellCount; ++i) {
+            bool set_to_zero = false;
+            for(size_t j = 0; j < Nzero; ++j)
+                if(SourceCells[i].stickers[zero_indeces[j]])
+                    set_to_zero = true;
+            x0[i] = CellEradCgs(i) * CellDensityCgs(i) * (set_to_zero ? zero_value : 1);
+        }
+    }
+#ifdef RICH_MPI
+    if(individual_context_ == nullptr) {
+        MPI_exchange_data(tess, D, true);
+    }
+    else {
+        D.resize(SourceCellCount);
+        for(size_t i = Nlocal; PartialSetupFast != 1 && i < SourceCellCount; ++i) {
+            if(tess.IsPointOutsideBox(i))
+                continue;
+            if(StaOpacity != nullptr) {
+                double const DensityCgs = CellDensityCgs(i);
+                D[i] = StaOpacity->CalcDiffusionCoefficientFast(DensityCgs, GetLogDensity(i, DensityCgs),
+                    std::log(SourceCells[i].temperature));
+            }
+            else {
+                D[i] = D_coefficient_calcualtor.CalcDiffusionCoefficient(FillCellCgs(i, ScratchCell));
+            }
+            if(D[i] < 0)
+                throw UniversalError("Negative D");
+        }
+    }
+#endif
+    bool const SparseIndividualRows = individual_context_ != nullptr;
+    size_t max_neigh = 0;
+    A.resize(Nlocal);
+    A_indeces.resize(Nlocal);
+    for(size_t row = 0; row < Nlocal; ++row) {
+        A[row].clear();
+        A_indeces[row].clear();
+    }
+    if(SparseIndividualRows) {
+        for(size_t i = 0; i < Nlocal; ++i) {
+            if(individualCellActive(i)) {
+                size_t const RowCap = tess.GetCellFaces(i).size() + 1;
+                A[i].reserve(RowCap);
+                A_indeces[i].reserve(RowCap);
+            }
+        }
+    }
+    else {
+        for(size_t i = 0; i < Nlocal; ++i)
+            max_neigh = std::max(max_neigh, tess.GetCellFaces(i).size());
+        ++max_neigh;
+        for(size_t i = 0; i < Nlocal; ++i) {
+            A[i].reserve(max_neigh);
+            A_indeces[i].reserve(max_neigh);
+        }
+    }
+    R2.clear();
+    R2.resize(Nlocal, 0);
+    conditional_shrink(R2);
+    cell_flux_limiter.clear();
+    cell_flux_limiter.resize(Nlocal, 0);
+    conditional_shrink(cell_flux_limiter);
+
+    for(size_t i = 0; i < Nlocal; ++i) {
+        double const dt_cell = individualCellTimeStep(i, dt);
+        double const volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
+        double const T = SourceCells[i].temperature;
+        if(SparseIndividualRows && !individualCellActive(i)) {
+            if(PartialSetupFast == 2 && FastInactiveRow[i] != 0) {
+                double Diag = volume * (1 + fleck_factor[i] * dt_cell * CG::speed_of_light * sigma_planck[i] *
+                    time_scale_);
+                if(compton_on_ && cells[i].tracers[1] > 0.5) {
+                    double const Tr = std::pow(new_Er[i] / CG::radiation_constant, 0.25);
+                    double const pre_factor = fleck_factor[i] * dt_cell * time_scale_ * 4 * sigma_s[i] *
+                        CG::boltzmann_constant / (CG::electron_mass * CG::speed_of_light);
+                    double const compton_term = pre_factor * (Tr - T);
+                    double const theta = (fleck_factor[i] < 0.5 || std::abs(compton_term) > 1e-3) ? 1 : 0.1;
+                    Diag += pre_factor * (Tr - (1 - theta) * T) * volume;
+                }
+                if(std::memcmp(&volume, &Diag, sizeof(double)) != 0)
+                    AbortPartialSetupMismatch("inactive_diagonal", i, Diag, volume);
+            }
+            continue;
+        }
+        A_indeces[i].push_back(i);
+        A[i].push_back(volume * (1 + fleck_factor[i] * dt_cell * CG::speed_of_light * sigma_planck[i] * time_scale_));
+        if(compton_on_ && cells[i].tracers[1] > 0.5) {
+            double const Tr = std::pow(new_Er[i] / CG::radiation_constant, 0.25);
+            double const pre_factor = fleck_factor[i] * dt_cell * time_scale_ * 4 * sigma_s[i] *
+                CG::boltzmann_constant / (CG::electron_mass * CG::speed_of_light);
+            double const compton_term = pre_factor * (Tr - T);
+            double const theta = (fleck_factor[i] < 0.5 || std::abs(compton_term) > 1e-3) ? 1 : 0.1;
+            A[i][0] += pre_factor * (Tr - (1 - theta) * T) * volume;
+            b[i] += pre_factor * volume * theta * T * new_Er[i];
+        }
+        if(A[i][0] < 0)
+            std::clog << "Negative A in matrix build, density " << CellDensityCgs(i) << " T " << T
+                      << " fleck " << fleck_factor[i] << " sig_P " << sigma_planck[i] << " sig_s " << sigma_s[i]
+                      << " dt " << dt_cell * time_scale_ << " Erad " << CellEradCgs(i) * CellDensityCgs(i)
+                      << " compton term " << fleck_factor[i] * dt_cell * time_scale_ * 4 * sigma_s[i] *
+                         CG::boltzmann_constant / (CG::electron_mass * CG::speed_of_light) << std::endl;
+    }
+
+    if(PartialSetupFast == 2) {
+        if(!SparseIndividualRows) {
+            for(size_t i = 0; i < Nlocal; ++i) {
+                double const Volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
+                if(FastInactiveRow[i] != 0 && std::memcmp(&Volume, &A[i][0], sizeof(double)) != 0)
+                    AbortPartialSetupMismatch("inactive_diagonal", i, A[i][0], Volume);
+            }
+        }
+        RecordRadiationPartialSetupRowCheck();
+    }
+
+    std::vector<unsigned char> NeedMaxR;
+    bool PruneMaxR = false;
+    if(individual_context_ != nullptr) {
+        NeedMaxR.assign(Nlocal, 0);
+        Tessellation3D::AllPointsMap const& LocalToAll = tess.GetIndicesInAllPoints();
+        bool HaveTargetMap = LocalToAll.size() >= Nlocal;
+        std::vector<std::pair<size_t, size_t>> TargetByCanonical;
+        if(HaveTargetMap) {
+            TargetByCanonical.reserve(Nlocal);
+            for(size_t i = 0; i < Nlocal; ++i) {
+                auto const It = LocalToAll.find(i);
+                if(It == LocalToAll.end()) {
+                    HaveTargetMap = false;
+                    break;
+                }
+                TargetByCanonical.emplace_back(It->second, i);
+            }
+            if(HaveTargetMap)
+                std::sort(TargetByCanonical.begin(), TargetByCanonical.end());
+        }
+        auto const MarkCanonicalTarget = [&](size_t const Canonical) {
+            auto const Upper = std::upper_bound(TargetByCanonical.begin(), TargetByCanonical.end(),
+                std::make_pair(Canonical, std::numeric_limits<size_t>::max()));
+            if(Upper != TargetByCanonical.begin()) {
+                auto const Prev = std::prev(Upper);
+                if(Prev->first == Canonical)
+                    NeedMaxR[Prev->second] = 1;
+            }
+        };
+        bool PruningComplete = true;
+        for(size_t i = 0; i < Nlocal; ++i) {
+            if(!individualCellActive(i))
+                continue;
+            NeedMaxR[i] = 1;
+            tess.GetNeighbors(i, neighbors);
+            for(size_t const Neigh : neighbors) {
+                if(tess.IsPointOutsideBox(Neigh))
+                    continue;
+                if(Neigh < Nlocal) {
+                    NeedMaxR[Neigh] = 1;
+                }
+                else if(HaveTargetMap) {
+                    auto const It = LocalToAll.find(Neigh);
+                    if(It != LocalToAll.end())
+                        MarkCanonicalTarget(It->second);
+                }
+                else {
+                    PruningComplete = false;
+                }
+            }
+        }
+#ifdef RICH_MPI
+        if(HaveTargetMap) {
+            size_t const AllPointsNo = tess.GetAllPointsNo();
+            for(std::vector<size_t> const& PeerPoints : tess.GetDuplicatedAllPointIndices()) {
+                for(size_t const AllPointIdx : PeerPoints) {
+                    if(AllPointIdx >= AllPointsNo)
+                        continue;
+                    size_t const Canonical = tess.GetInputIndexForAllPoint(AllPointIdx);
+                    if(Canonical != std::numeric_limits<size_t>::max())
+                        MarkCanonicalTarget(Canonical);
+                }
+            }
+        }
+        else {
+            PruningComplete = false;
+        }
+#endif
+        PruneMaxR = PruningComplete;
+    }
+
+    std::vector<double> max_R(Nlocal, 0.0);
+    for(size_t i = 0; i < Nlocal; ++i) {
+        if(PruneMaxR && NeedMaxR[i] == 0)
+            continue;
+        double max_R_local = 0;
+        tess.GetNeighbors(i, neighbors);
+        size_t const Nneigh = neighbors.size();
+        double const Er = CellEradCgs(i) * CellDensityCgs(i);
+        Vector3D const CM = tess.GetCellCM(i);
+        for(size_t j = 0; j < Nneigh; ++j) {
+            size_t const neighbor_j = neighbors[j];
+            if(neighbor_j < Nlocal || !tess.IsPointOutsideBox(neighbor_j)) {
+                bool set_to_zero = false;
+                for(size_t k = 0; k < Nzero; ++k)
+                    if(SourceCells[neighbor_j].stickers[zero_indeces[k]])
+                        set_to_zero = true;
+                double const Er_j = CellEradCgs(neighbor_j) * CellDensityCgs(neighbor_j) *
+                    (set_to_zero ? zero_value : 1);
+                Vector3D const cm_ij = CM - tess.GetCellCM(neighbor_j);
+                Vector3D const grad_E = cm_ij * (1.0 / (length_scale_ * ScalarProd(cm_ij, cm_ij)));
+                max_R_local = std::max(max_R_local, std::abs(fastabs(grad_E) * (Er - Er_j)));
+            }
+        }
+        max_R[i] = max_R_local;
+    }
+#ifdef RICH_MPI
+    if(individual_context_ == nullptr)
+        MPI_exchange_data(tess, max_R, true);
+    else
+        tess.SyncPartialBuildDataWithoutCanonical(max_R);
+#endif
+
+    Vector3D dummy_v;
+    std::vector<Vector3D> gradE(Nlocal);
+    std::vector<double> max_neighbor_R(Nlocal, 0);
+    bool const momentum_positivity = MomentumPositivityEnabled() && hydro_on_;
+    momentum_positivity_reject_ = false;
+    momentum_positivity_reason_.clear();
+    momentum_positivity_reject_cell_ = std::numeric_limits<std::size_t>::max();
+    momentum_face_weight_.assign(momentum_positivity ? Nlocal : 0, std::vector<double>());
+    momentum_v_ratio_.assign(momentum_positivity ? Nlocal : 0, 0.0);
+    momentum_row_boundary_.assign(momentum_positivity ? Nlocal : 0, 0);
+    momentum_face_term_.assign(momentum_positivity ? Nlocal : 0, std::vector<double>());
+    momentum_face_excess_.assign(momentum_positivity ? Nlocal : 0, std::vector<double>());
+    momentum_minimum_verification_rhs_ = std::numeric_limits<double>::infinity();
+    double momentum_counts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double momentum_maxima[2] = {0, 0};
+    double momentum_minima[1] = {std::numeric_limits<double>::infinity()};
+    std::vector<size_t> FaceSlot;
+    std::vector<unsigned char> SlotSeen;
+    try {
+    for(size_t i = 0; i < Nlocal; ++i) {
+        if(!individualCellActive(i))
+            continue;
+        faces = tess.GetCellFaces(i);
+        tess.GetNeighbors(i, neighbors);
+        size_t const Nneigh = neighbors.size();
+        Vector3D const CM = tess.GetCellCM(i);
+        Vector3D const point = tess.GetMeshPoint(i);
+        gradE[i] = Vector3D(0, 0, 0);
+        double const DensityI = CellDensityCgs(i);
+        double const Er = CellEradCgs(i) * DensityI;
+        bool self_zero = false;
+        for(size_t k = 0; k < Nzero; ++k)
+            if(SourceCells[i].stickers[zero_indeces[k]])
+                self_zero = true;
+        for(size_t j = 0; j < Nneigh; ++j) {
+            size_t const neighbor_j = neighbors[j];
+            double const dt_face = individualFaceTimeStep(i, neighbor_j, dt);
+            Vector3D r_ij = point - tess.GetMeshPoint(neighbor_j);
+            double const r_ij_size = abs(r_ij);
+            r_ij *= 1.0 / r_ij_size;
+            double Er_j = 0;
+            if(!tess.IsPointOutsideBox(neighbor_j)) {
+                bool set_to_zero = false;
+                for(size_t k = 0; k < Nzero; ++k)
+                    if(SourceCells[neighbor_j].stickers[zero_indeces[k]])
+                        set_to_zero = true;
+                double const DensityJ = CellDensityCgs(neighbor_j);
+                Er_j = CellEradCgs(neighbor_j) * DensityJ * (set_to_zero ? zero_value : 1);
+                bool const neighbor_active = individualCellActive(neighbor_j);
+                bool const assemble_face = individual_context_ == nullptr ? i < neighbor_j :
+                    (!neighbor_active || i < neighbor_j);
+                if(assemble_face) {
+                    if(individual_context_ != nullptr && neighbor_j >= max_R.size())
+                        throw std::runtime_error("partial radiation mesh is missing an active face neighbor");
+                    Vector3D const cm_ij = CM - tess.GetCellCM(neighbor_j);
+                    Vector3D const grad_E = cm_ij * (1.0 / (length_scale_ * ScalarProd(cm_ij, cm_ij)));
+
+                    double const T1 = SourceCells[i].temperature;
+                    double const T2 = SourceCells[neighbor_j].temperature;
+                    double const maxT = std::pow(0.5 * (pow<4>(T1) + pow<4>(T2)), 0.25);
+                    double D1 = 0;
+                    double D2 = 0;
+                    if(StaOpacity != nullptr) {
+                        double const LogMaxT = std::log(maxT);
+                        D1 = StaOpacity->CalcDiffusionCoefficientFast(DensityI, GetLogDensity(i, DensityI), LogMaxT);
+                        D2 = StaOpacity->CalcDiffusionCoefficientFast(DensityJ, GetLogDensity(neighbor_j, DensityJ),
+                            LogMaxT);
+                    }
+                    else if(UseOnTheFlyCgs) {
+                        FillCellCgs(i, ScratchCell);
+                        ScratchCell.temperature = maxT;
+                        D1 = D_coefficient_calcualtor.CalcDiffusionCoefficient(ScratchCell);
+                        FillCellCgs(neighbor_j, ScratchCell);
+                        ScratchCell.temperature = maxT;
+                        D2 = D_coefficient_calcualtor.CalcDiffusionCoefficient(ScratchCell);
+                    }
+                    else {
+                        OwnedCellsCgs[i].temperature = maxT;
+                        D1 = D_coefficient_calcualtor.CalcDiffusionCoefficient(OwnedCellsCgs[i]);
+                        OwnedCellsCgs[i].temperature = T1;
+                        OwnedCellsCgs[neighbor_j].temperature = maxT;
+                        D2 = D_coefficient_calcualtor.CalcDiffusionCoefficient(OwnedCellsCgs[neighbor_j]);
+                        OwnedCellsCgs[neighbor_j].temperature = T2;
+                    }
+                    double mid_D = 2 * D1 * D2 / (D1 + D2);
+
+                    double const grad_magnitude = std::max(std::numeric_limits<double>::min() * 1e40,
+                        std::abs(fastabs(grad_E) * (Er - Er_j)));
+                    double grad_factor = 1;
+                    max_neighbor_R[i] = std::max(max_neighbor_R[i], max_R[neighbor_j]);
+                    if(grad_magnitude < 0.15 * (max_R[i] + max_R[neighbor_j]))
+                        grad_factor = 0.15 * (max_R[i] + max_R[neighbor_j]) / grad_magnitude;
+                    double const flux_limiter = flux_limiter_ ?
+                        CalcSingleFluxLimiter(grad_E * ((Er - Er_j) * grad_factor), mid_D, 0.5 * (Er + Er_j)) : 1;
+                    mid_D *= flux_limiter;
+                    double const flux = ((self_zero || set_to_zero) ?
+                        tess.GetArea(faces[j]) * dt_face * CG::speed_of_light * 0.5 :
+                        ScalarProd(grad_E, r_ij) * tess.GetArea(faces[j]) * dt_face * mid_D) *
+                        length_scale_ * length_scale_ * time_scale_;
+                    recordIndividualFaceCoefficient(i, neighbor_j, 0, flux);
+                    A[i][0] += flux;
+                    A[i].push_back(-flux);
+                    A_indeces[i].push_back(neighbor_j);
+                    if(neighbor_j < Nlocal && (individual_context_ == nullptr || neighbor_active)) {
+                        A[neighbor_j].push_back(-flux);
+                        A_indeces[neighbor_j].push_back(i);
+                        A[neighbor_j][0] += flux;
+                    }
+                }
+            }
+            else {
+                if(individual_context_ != nullptr || i < neighbor_j)
+                    boundary_calc_.SetBoundaryValues(tess, i, neighbor_j, dt_face * time_scale_, SourceCells,
+                        tess.GetArea(faces[j]) * length_scale_ * length_scale_, A[i][0], b[i], faces[j]);
+                boundary_calc_.GetOutSideValues(tess, SourceCells, i, neighbor_j, new_Er, Er_j, dummy_v);
+            }
+            gradE[i] += r_ij * (tess.GetArea(faces[j]) * 0.5 * (Er + Er_j) * length_scale_ * length_scale_);
+        }
+    }
+    for(size_t i = 0; i < Nlocal; ++i) {
+        if(!individualCellActive(i))
+            continue;
+        double const dt_cell = individualCellTimeStep(i, dt);
+        double const volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
+        gradE[i] *= -1.0 / volume;
+        faces = tess.GetCellFaces(i);
+        tess.GetNeighbors(i, neighbors);
+        size_t const Nneigh = neighbors.size();
+        Vector3D const point = tess.GetMeshPoint(i);
+        double const Dcell = D[i];
+        double const Er = CellEradCgs(i) * CellDensityCgs(i);
+
+        double const grad_magnitude = std::max(std::numeric_limits<double>::min() * 1e40, std::abs(fastabs(gradE[i])));
+        if(grad_magnitude < 0.5 * max_neighbor_R[i])
+            gradE[i] *= 0.5 * max_neighbor_R[i] / grad_magnitude;
+        Vector3D grad_for_limiter = gradE[i];
+        if(flux_limiter_) {
+            double const cell_width = std::max(tess.GetWidth(i) * length_scale_, 1e-200);
+            double const min_grad = std::abs(Er_for_limit[i]) / (1000.0 * cell_width);
+            double const grad_abs = std::abs(fastabs(grad_for_limiter));
+            if(grad_abs < min_grad) {
+                if(grad_abs > 0)
+                    grad_for_limiter *= min_grad / grad_abs;
+                else
+                    grad_for_limiter = Vector3D(min_grad, 0, 0);
+            }
+        }
+        double const flux_limiter = flux_limiter_ ? CalcSingleFluxLimiter(grad_for_limiter, Dcell, Er_for_limit[i]) : 1;
+        cell_flux_limiter[i] = flux_limiter;
+        Vector3D const VelCgs = CellVelocityCgs(i);
+        double const v_ratio = std::min(1.0, 0.05 * CG::speed_of_light / (fastabs(VelCgs) + 1e-2));
+        std::vector<double> face_momentum_term(momentum_positivity ? Nneigh : 0, 0.0);
+        bool row_has_boundary = false;
+        bool diffusion_positive = false;
+        bool SimpleUniqueSlots = momentum_positivity;
+        size_t InteriorFaceCount = 0;
+        if(momentum_positivity) {
+            FaceSlot.assign(Nneigh, 0);
+            SlotSeen.assign(A_indeces[i].size(), 0);
+            for(size_t slot = 1; slot < A[i].size(); ++slot)
+                if(A[i][slot] > 0)
+                    diffusion_positive = true;
+        }
+        for(size_t j = 0; j < Nneigh; ++j) {
+            size_t const neighbor_j = neighbors[j];
+            double const dt_face = individualFaceTimeStep(i, neighbor_j, dt);
+            if(tess.IsPointOutsideBox(neighbor_j)) {
+                row_has_boundary = true;
+                boundary_calc_.SetMomentumTermBoundary(tess, i, neighbor_j, dt_face * time_scale_,
+                    FillCellCgs(i, ScratchCell), tess.GetArea(faces[j]) * length_scale_ * length_scale_, A[i][0], b[i],
+                    faces[j], fleck_factor[i], flux_limiter, Dcell, sigma_planck[i]);
+            }
+            else {
+                Vector3D r_ij = point - tess.GetMeshPoint(neighbor_j);
+                double const r_ij_size = abs(r_ij);
+                r_ij *= 1.0 / r_ij_size;
+                double const mid_D = Dcell;
+                double const momentum_relativity_term = -0.5 * dt_face * flux_limiter * tess.GetArea(faces[j]) *
+                    (v_ratio * fleck_factor[i] * 2 * 3 * sigma_planck[i] * mid_D / CG::speed_of_light - 1) *
+                    length_scale_ * length_scale_ * time_scale_ * ScalarProd(VelCgs, r_ij) / 3;
+                A[i][0] += momentum_relativity_term;
+                if(momentum_positivity)
+                    face_momentum_term[j] = momentum_relativity_term;
+                auto it = std::find(A_indeces[i].begin(), A_indeces[i].end(), neighbor_j);
+                if(it == A_indeces[i].end())
+                    throw UniversalError("Key not equal in diffusion");
+                size_t const neigh_counter = static_cast<size_t>(it - A_indeces[i].begin());
+                if(A_indeces[i][neigh_counter] != neighbor_j)
+                    throw UniversalError("Key not equal value in diffusion");
+                A[i][neigh_counter] += momentum_relativity_term;
+                if(momentum_positivity) {
+                    FaceSlot[j] = neigh_counter;
+                    ++InteriorFaceCount;
+                    if(neigh_counter == 0 || neigh_counter >= SlotSeen.size() || SlotSeen[neigh_counter] != 0)
+                        SimpleUniqueSlots = false;
+                    else
+                        SlotSeen[neigh_counter] = 1;
+                }
+            }
+        }
+        R2[i] = flux_limiter_ ? flux_limiter / 3 +
+            boost::math::pow<2>(flux_limiter * abs(gradE[i]) * Dcell / (CG::speed_of_light * Er)) : 1.0 / 3.0;
+        A[i][0] -= volume * fleck_factor[i] * dt_cell * 0.5 * (3 - R2[i]) * sigma_planck[i] *
+            std::min(0.01 * CG::speed_of_light * CG::speed_of_light, ScalarProd(VelCgs, VelCgs)) * time_scale_ /
+            CG::speed_of_light;
+        if(momentum_positivity) {
+            std::vector<double>& weights = momentum_face_weight_[i];
+            weights.assign(Nneigh, 0.0);
+            momentum_v_ratio_[i] = v_ratio;
+            momentum_row_boundary_[i] = row_has_boundary ? 1 : 0;
+            momentum_face_term_[i] = face_momentum_term;
+            momentum_face_excess_[i].assign(Nneigh, 0.0);
+            double const alpha = 6 * fleck_factor[i] * v_ratio * sigma_planck[i] * Dcell / CG::speed_of_light;
+            bool row_changed = false;
+            bool row_rejected = diffusion_positive;
+            bool const FastMomentumRow = SimpleUniqueSlots && InteriorFaceCount + 1 == A_indeces[i].size() &&
+                A_indeces[i].size() == A[i].size();
+            if(FastMomentumRow) {
+                for(size_t j = 0; j < Nneigh; ++j) {
+                    size_t const Slot = FaceSlot[j];
+                    if(Slot == 0)
+                        continue;
+                    double const assembled = A[i][Slot];
+                    if(!(assembled > 0))
+                        continue;
+                    double const assembled_abs = std::abs(assembled);
+                    double const Term = face_momentum_term[j];
+                    double const positive_velocity = Term > 0 ? Term : 0.0;
+                    double const velocity_abs = std::abs(Term);
+                    double const tolerance = 1e-12 * (assembled_abs + velocity_abs);
+                    if(assembled > positive_velocity + tolerance || !(positive_velocity > 0)) {
+                        row_rejected = true;
+                        continue;
+                    }
+                    A[i][Slot] = 0;
+                    A[i][0] += assembled;
+                    momentum_face_excess_[i][j] = assembled;
+                    row_changed = true;
+                    double const w = assembled / positive_velocity;
+                    if(Term > 0) {
+                        weights[j] = w;
+                        momentum_counts[1] += 1;
+                        if(alpha > 1)
+                            momentum_counts[4] += 1;
+                    }
+                    momentum_maxima[0] = std::max(momentum_maxima[0], w);
+                    if(A[i][0] > 0)
+                        momentum_maxima[1] = std::max(momentum_maxima[1], assembled / A[i][0]);
+                }
+                for(size_t j = 0; j < Nneigh && !row_rejected; ++j) {
+                    size_t const Slot = FaceSlot[j];
+                    if(Slot != 0 && A[i][Slot] > 0)
+                        row_rejected = true;
+                }
+            }
+            else {
+                for(size_t j = 0; j < Nneigh; ++j) {
+                    size_t const column = neighbors[j];
+                    if(tess.IsPointOutsideBox(column))
+                        continue;
+                    bool first_face_of_column = true;
+                    for(size_t k = 0; k < j; ++k)
+                        if(neighbors[k] == column && !tess.IsPointOutsideBox(neighbors[k]))
+                            first_face_of_column = false;
+                    if(!first_face_of_column)
+                        continue;
+                    double assembled = 0;
+                    double assembled_abs = 0;
+                    size_t first_slot = 0;
+                    for(size_t slot = 1; slot < A_indeces[i].size() && slot < A[i].size(); ++slot)
+                        if(A_indeces[i][slot] == column) {
+                            assembled += A[i][slot];
+                            assembled_abs += std::abs(A[i][slot]);
+                            if(first_slot == 0)
+                                first_slot = slot;
+                        }
+                    double positive_velocity = 0;
+                    double velocity_abs = 0;
+                    for(size_t k = 0; k < Nneigh; ++k)
+                        if(neighbors[k] == column) {
+                            velocity_abs += std::abs(face_momentum_term[k]);
+                            if(face_momentum_term[k] > 0)
+                                positive_velocity += face_momentum_term[k];
+                        }
+                    if(!(assembled > 0) || first_slot == 0)
+                        continue;
+                    double const tolerance = 1e-12 * (assembled_abs + velocity_abs);
+                    if(assembled > positive_velocity + tolerance || !(positive_velocity > 0)) {
+                        row_rejected = true;
+                        continue;
+                    }
+                    for(size_t slot = 1; slot < A_indeces[i].size() && slot < A[i].size(); ++slot)
+                        if(A_indeces[i][slot] == column)
+                            A[i][slot] = 0;
+                    A[i][0] += assembled;
+                    momentum_face_excess_[i][j] = assembled;
+                    row_changed = true;
+                    double const w = assembled / positive_velocity;
+                    for(size_t k = 0; k < Nneigh; ++k)
+                        if(neighbors[k] == column && face_momentum_term[k] > 0) {
+                            weights[k] = w;
+                            momentum_counts[1] += 1;
+                            if(alpha > 1)
+                                momentum_counts[4] += 1;
+                        }
+                    momentum_maxima[0] = std::max(momentum_maxima[0], w);
+                    if(A[i][0] > 0)
+                        momentum_maxima[1] = std::max(momentum_maxima[1], assembled / A[i][0]);
+                }
+                for(size_t j = 0; j < Nneigh && !row_rejected; ++j) {
+                    size_t const column = neighbors[j];
+                    if(tess.IsPointOutsideBox(column))
+                        continue;
+                    double final_value = 0;
+                    for(size_t slot = 1; slot < A_indeces[i].size() && slot < A[i].size(); ++slot)
+                        if(A_indeces[i][slot] == column)
+                            final_value += A[i][slot];
+                    if(final_value > 0)
+                        row_rejected = true;
+                }
+            }
+            if(row_rejected)
+                momentum_counts[2] += 1;
+            if(diffusion_positive)
+                momentum_counts[6] += 1;
+            double row_sum = A[i][0];
+            for(size_t slot = 1; slot < A[i].size(); ++slot)
+                row_sum += A[i][slot];
+            bool const row_violation = !(A[i][0] > 0) || !(row_sum > 0) || !std::isfinite(row_sum);
+            bool const certificate_violated = row_violation && !row_has_boundary;
+            if(certificate_violated)
+                momentum_counts[3] += 1;
+            else if(row_violation)
+                momentum_counts[7] += 1;
+            else
+                momentum_minima[0] = std::min(momentum_minima[0], row_sum / A[i][0]);
+            if(row_changed)
+                momentum_counts[0] += 1;
+            if(row_has_boundary)
+                momentum_counts[5] += 1;
+            if((row_rejected || certificate_violated) && !momentum_positivity_reject_) {
+                momentum_positivity_reject_ = true;
+                momentum_positivity_reason_ = diffusion_positive ?
+                    "momentum positivity: positive diffusion coupling" : row_rejected ?
+                    "momentum positivity: positive coupling not explained by the velocity term" :
+                    "momentum positivity: non-positive diagonal or row sum";
+                momentum_positivity_reject_cell_ = cells[i].ID;
+            }
+        }
+    }
+    }
+    catch(UniversalError const& error) {
+        if(!momentum_positivity)
+            throw;
+        momentum_positivity_reject_ = true;
+        momentum_positivity_reason_ = std::string("momentum positivity: matrix assembly failed: ") +
+            error.getErrorMessage();
+        momentum_positivity_reject_cell_ = std::numeric_limits<std::size_t>::max();
+    }
+    catch(std::exception const& error) {
+        if(!momentum_positivity)
+            throw;
+        momentum_positivity_reject_ = true;
+        momentum_positivity_reason_ = std::string("momentum positivity: matrix assembly failed: ") + error.what();
+        momentum_positivity_reject_cell_ = std::numeric_limits<std::size_t>::max();
+    }
+    catch(...) {
+        if(!momentum_positivity)
+            throw;
+        momentum_positivity_reject_ = true;
+        momentum_positivity_reason_ = "momentum positivity: matrix assembly failed";
+        momentum_positivity_reject_cell_ = std::numeric_limits<std::size_t>::max();
+    }
+    if(momentum_positivity) {
+        double counts[8];
+        double maxima[2];
+        double minima[1];
+#ifdef RICH_MPI
+        MPI_Request Requests[3];
+        MPI_Iallreduce(momentum_counts, counts, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD, &Requests[0]);
+        MPI_Iallreduce(momentum_maxima, maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD, &Requests[1]);
+        MPI_Iallreduce(momentum_minima, minima, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD, &Requests[2]);
+        MPI_Waitall(3, Requests, MPI_STATUSES_IGNORE);
+#else
+        std::copy(momentum_counts, momentum_counts + 8, counts);
+        std::copy(momentum_maxima, momentum_maxima + 2, maxima);
+        std::copy(momentum_minima, momentum_minima + 1, minima);
+#endif
+        if(rank == 0)
+            std::cout << std::setprecision(4) << "RICH_RADIATION_MOMENTUM_POSITIVITY stage=matrix time="
+                      << current_time << " rows_changed=" << counts[0] << " faces_lumped=" << counts[1]
+                      << " unexplained_positive_rows=" << counts[2] << " positive_diffusion_rows=" << counts[6]
+                      << " certificate_violations=" << counts[3] << " boundary_row_violations=" << counts[7]
+                      << " lumped_faces_alpha_gt_1=" << counts[4] << " rows_with_boundary_faces=" << counts[5]
+                      << " max_w=" << maxima[0] << " max_excess_over_diagonal=" << maxima[1]
+                      << " min_row_margin=" << minima[0] << std::endl;
+    }
+    for(size_t i = 0; i < Nlocal; ++i) {
+        if(!SparseIndividualRows) {
+            A[i].resize(max_neigh, 0);
+            A_indeces[i].resize(max_neigh, max_size_t);
+        }
+        if(!A[i].empty() && A[i][0] < 0)
+            std::clog << "Negative A in matrix build, density " << CellDensityCgs(i) << " T "
+                      << SourceCells[i].temperature << " fleck " << fleck_factor[i] << " sig_P " << sigma_planck[i]
+                      << " dt " << individualCellTimeStep(i, dt) * time_scale_ << " Erad "
+                      << CellEradCgs(i) * CellDensityCgs(i) << std::endl;
     }
 }
 
@@ -2132,7 +3149,10 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
     int rank = 0;
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Allreduce(MPI_IN_PLACE, &good_end, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    bool const FusePostCGCollectives = momentum_positivity_post &&
+        (RadiationS49RuntimeSwitches().MatrixFast != 0 || RadiationS49RuntimeSwitches().PostWrapperFast != 0);
+    if(!FusePostCGCollectives)
+        MPI_Allreduce(MPI_IN_PLACE, &good_end, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 #endif
     if(momentum_positivity_post)
     {
@@ -2141,9 +3161,22 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
         double minima[2] = {momentum_minimum_scale, momentum_minimum_verification_rhs_};
         double maxima[2] = {momentum_maximum_closure, momentum_maximum_reservoir_closure};
 #ifdef RICH_MPI
-        MPI_Allreduce(momentum_exchange_sums, sums, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, minima, 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(FusePostCGCollectives) {
+            int const LocalGoodEnd = good_end;
+            double const LocalMinima[2] = {minima[0], minima[1]};
+            double const LocalMaxima[2] = {maxima[0], maxima[1]};
+            MPI_Request Requests[4];
+            MPI_Iallreduce(&LocalGoodEnd, &good_end, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD, &Requests[0]);
+            MPI_Iallreduce(momentum_exchange_sums, sums, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD, &Requests[1]);
+            MPI_Iallreduce(LocalMinima, minima, 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD, &Requests[2]);
+            MPI_Iallreduce(LocalMaxima, maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD, &Requests[3]);
+            MPI_Waitall(4, Requests, MPI_STATUSES_IGNORE);
+        }
+        else {
+            MPI_Allreduce(momentum_exchange_sums, sums, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, minima, 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        }
 #else
         std::copy(momentum_exchange_sums, momentum_exchange_sums + 18, sums);
 #endif

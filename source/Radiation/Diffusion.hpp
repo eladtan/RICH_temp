@@ -389,6 +389,18 @@ public:
     // of the gray matrix on interior faces with hydro on.  Agreed across ranks
     // at first (collective) use.  See docs/fixes/radiation-momentum-positivity-design-2026-09-30.md.
     static bool MomentumPositivityEnabled();
+
+private:
+    bool PrestepCore(Tessellation3D const& tess, std::vector<ComputationalCell3D> const& cells,
+        bool const AllocateStepTemps) const;
+
+    void BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
+        std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b,
+        std::vector<double>& x0, double const current_time, bool const SuppressMomentumLog = false) const;
+
+    void BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
+        std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b,
+        std::vector<double>& x0, double const current_time) const;
 };
 
 //! D=D0*rho^alpha*T^beta, sigma_planck=sigma_planck0*rho^alpha_planck*T^beta_planck

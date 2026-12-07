@@ -35,6 +35,54 @@ public:
     using IndividualPostPhysicsCallback =
         std::function<void(IndividualStepContext const&)>;
 
+    // RICH_INDIVIDUAL_WAKE_FAST (1, 2): per-Simulation self-verifying sound-speed cache and persistent flat
+    // passive-target BVH (leaf capacity 32).  Empty and unused at 0.
+    struct IndividualWakeFastCache
+    {
+        struct BvhNode
+        {
+            double MinPos[3] = {0.0, 0.0, 0.0};
+            double MaxPos[3] = {0.0, 0.0, 0.0};
+            double MinVel[3] = {0.0, 0.0, 0.0};
+            double MaxVel[3] = {0.0, 0.0, 0.0};
+            double MaxSoundSpeed = 0.0;
+            double MaxRemainingSleep = 0.0;
+            std::uint32_t LeftOrStart = 0;
+            std::uint32_t RightOrCount = 0;
+            std::uint8_t IsLeaf = 0;
+            std::uint8_t HasPassive = 0;
+        };
+        EquationOfState const* CachedEos = nullptr;
+        std::size_t CachedTracerCount = 0;
+        std::vector<std::size_t> SoundSpeedIds;
+        std::vector<double> SoundSpeedDensity;
+        std::vector<double> SoundSpeedPressure;
+        std::vector<double> SoundSpeedTracers;
+        std::vector<double> SoundSpeedValues;
+
+        std::vector<std::size_t> BvhCellIds;
+        std::vector<std::uint32_t> BvhPermutation;
+        std::vector<BvhNode> BvhNodes;
+        std::uint64_t BvhEventsSinceRebuild = 0;
+        std::uint64_t BvhOwnershipEpoch = std::numeric_limits<std::uint64_t>::max();
+
+        void Clear(void)
+        {
+            CachedEos = nullptr;
+            CachedTracerCount = 0;
+            SoundSpeedIds.clear();
+            SoundSpeedDensity.clear();
+            SoundSpeedPressure.clear();
+            SoundSpeedTracers.clear();
+            SoundSpeedValues.clear();
+            BvhCellIds.clear();
+            BvhPermutation.clear();
+            BvhNodes.clear();
+            BvhEventsSinceRebuild = 0;
+            BvhOwnershipEpoch = std::numeric_limits<std::uint64_t>::max();
+        }
+    };
+
     Simulation(Tessellation3D &tess, const std::vector<ComputationalCell3D> &cells, EquationOfState &eos, bool new_start = true);
 
     inline ProgressTracker &getTracker(void){return this->tracker;};
@@ -290,6 +338,7 @@ private:
     // dwell bookkeeping, and the potential-gain bound.  Every value is
     // derived from collectively reduced quantities so all ranks decide alike.
     double individualEntryReference(void) const;
+    double adaptiveGlobalAnchorSuggestion(void) const;
     double individualAnchorReference(void) const;
 
     struct AdaptiveModeState
@@ -340,6 +389,15 @@ private:
         double StaleBlockWall = 0;
         double StaleBlockSim = 0;
         std::size_t StaleBlockSteps = 0;
+        // RICH_ADAPTIVE_DWELL_FAST=1: recorded global-dwell CFL/source
+        // suggestions (identical on every rank) for the median anchor
+        // reference, and rolling two-block throughput tracker for early exit.
+        std::vector<double> GlobalDwellCflSteps;
+        int EarlyGlobalBlocks = 0;
+        double EarlyGlobalBlockTau[2] = {0, 0};
+        double EarlyGlobalBlockWall = 0;
+        double EarlyGlobalBlockSim = 0;
+        std::size_t EarlyGlobalBlockSteps = 0;
     };
     AdaptiveModeState adaptiveMode;
     bool adaptiveDecisionsDeferred = false;
@@ -612,6 +670,7 @@ private:
     // no rebuild is skipped after that.
     bool individualActiveHilbertBoundTrusted = true;
 #endif // RICH_MPI
+    IndividualWakeFastCache IndividualWakeCache;
 };
 
 #ifdef RICH_MPI

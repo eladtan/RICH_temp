@@ -13,6 +13,7 @@
 #include "3D/tessellation/Voronoi3D.hpp"
 #include "newtonian/three_dimensional/simulation/ActiveMeshView.hpp"
 #include "newtonian/three_dimensional/default_extensive_updater.hpp"
+#include "newtonian/three_dimensional/ConditionActionFlux1.hpp"
 #include "newtonian/three_dimensional/RoundCells3D.hpp"
 #include "spherical_symmetry/SphericalShellProjector3D.hpp"
 #include <algorithm>
@@ -577,6 +578,140 @@ namespace
                 << LocalMismatches << Example.str() << std::endl;
         throw std::runtime_error("RICH_INDIVIDUAL_ALL_ACTIVE_IDENTITY=2: the identity transaction differs from the s48 "
             "transaction (" + std::to_string(Counts[1]) + " mismatches)");
+    }
+
+    // RICH_INDIVIDUAL_HYDRO_SYNC_FAST (unset, 0, 1 or 2; default 0), strict, read once and agreed across ranks.
+    //   0  original sync and suggestion paths;
+    //   1  packed 1-exchange context remap, drop duplicate local_cells/point_vel syncs, active-incident face
+    //      velocities, owned-only active gather and indexed guard-floor cache in suggestIndividualTimeSteps, and
+    //      fused guard reporting collectives;
+    //   2  verify fast vs original bit-for-bit, keep original results, collectively abort on mismatch.
+    int IndividualHydroSyncFastMode(void)
+    {
+        static int const Mode = []()
+        {
+            char const* const Name = "RICH_INDIVIDUAL_HYDRO_SYNC_FAST";
+            char const* const Value = std::getenv(Name);
+            std::string const Text = Value == nullptr ? "" : Value;
+            int Local = -1;
+            if(Text.empty())
+                Local = 0;
+            else if(Text.size() == 1 && Text[0] >= '0' && Text[0] <= '2')
+                Local = Text[0] - '0';
+            int Extrema[2] = {Local, -Local};
+#ifdef RICH_MPI
+            MPI_Allreduce(MPI_IN_PLACE, Extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+            if(Extrema[0] != -Extrema[1])
+                throw std::invalid_argument(std::string(Name) +
+                    " differs across MPI ranks or is invalid on some rank");
+            if(Extrema[0] < 0)
+                throw std::invalid_argument(std::string(Name) + " must be 0, 1 or 2");
+            return Extrema[0];
+        }();
+        return Mode;
+    }
+
+    bool SameVectorBits(Vector3D const& First, Vector3D const& Second)
+    {
+        return SameDoubleBits(First.x, Second.x) &&
+            SameDoubleBits(First.y, Second.y) &&
+            SameDoubleBits(First.z, Second.z);
+    }
+
+    bool SameCellBits(ComputationalCell3D const& First, ComputationalCell3D const& Second)
+    {
+        bool Same = First.ID == Second.ID &&
+            SameDoubleBits(First.density, Second.density) &&
+            SameDoubleBits(First.pressure, Second.pressure) &&
+            SameDoubleBits(First.internal_energy, Second.internal_energy) &&
+            SameDoubleBits(First.temperature, Second.temperature) &&
+            SameVectorBits(First.velocity, Second.velocity) &&
+            SameDoubleBits(First.dt, Second.dt) &&
+            SameDoubleBits(First.Erad, Second.Erad) &&
+            SameDoubleBits(First.Erad_dt, Second.Erad_dt) &&
+            SameDoubleBits(First.Erad_dt_dt, Second.Erad_dt_dt) &&
+            SameDoubleBits(First.cs, Second.cs) &&
+            First.Eg.size() == Second.Eg.size();
+        for(size_t Group = 0; Same && Group < First.Eg.size(); ++Group)
+            Same = SameDoubleBits(First.Eg[Group], Second.Eg[Group]);
+        for(size_t Tracer = 0; Same && Tracer < First.tracers.size(); ++Tracer)
+            Same = SameDoubleBits(First.tracers[Tracer], Second.tracers[Tracer]);
+        for(size_t Sticker = 0; Same && Sticker < First.stickers.size(); ++Sticker)
+            Same = First.stickers[Sticker] == Second.stickers[Sticker];
+        return Same;
+    }
+
+    void CompareRemappedContext(IndividualStepContext const& Fast,
+        IndividualStepContext const& Ref, char const* Stage,
+        unsigned long long& Mismatches, std::ostringstream& Example)
+    {
+        auto const Note = [&](char const* Field, size_t Index)
+        {
+            if(Mismatches++ == 0)
+                Example << " stage=" << Stage << " field=" << Field << " index=" << Index;
+        };
+        if(Fast.active_indices != Ref.active_indices)
+            Note("active_indices", Fast.active_indices.size());
+        if(Fast.active_mask != Ref.active_mask)
+            Note("active_mask", Fast.active_mask.size());
+        if(Fast.cell_time_steps.size() != Ref.cell_time_steps.size())
+            Note("cell_time_steps_size", Fast.cell_time_steps.size());
+        else
+            for(size_t i = 0; i < Fast.cell_time_steps.size(); ++i)
+                if(!SameDoubleBits(Fast.cell_time_steps[i], Ref.cell_time_steps[i]))
+                    Note("cell_time_steps", i);
+        if(Fast.cell_time_bins != Ref.cell_time_bins)
+            Note("cell_time_bins", Fast.cell_time_bins.size());
+        if(Fast.primitive_ticks != Ref.primitive_ticks)
+            Note("primitive_ticks", Fast.primitive_ticks.size());
+        if(Fast.point_velocities.size() != Ref.point_velocities.size())
+            Note("point_velocities_size", Fast.point_velocities.size());
+        else
+            for(size_t i = 0; i < Fast.point_velocities.size(); ++i)
+                if(!SameVectorBits(Fast.point_velocities[i], Ref.point_velocities[i]))
+                    Note("point_velocities", i);
+        if(Fast.cached_accelerations.size() != Ref.cached_accelerations.size())
+            Note("cached_accelerations_size", Fast.cached_accelerations.size());
+        else
+            for(size_t i = 0; i < Fast.cached_accelerations.size(); ++i)
+                if(!SameVectorBits(Fast.cached_accelerations[i], Ref.cached_accelerations[i]))
+                    Note("cached_accelerations", i);
+        if(Fast.gravity_half_kick_pending != Ref.gravity_half_kick_pending)
+            Note("gravity_half_kick_pending", Fast.gravity_half_kick_pending.size());
+    }
+
+    void ReportHydroSyncVerify(unsigned long long LocalMismatches,
+        std::string const& LocalExample, char const* Stage, std::uint64_t EventTick)
+    {
+        unsigned long long GlobalMismatches = LocalMismatches;
+        int Rank = 0;
+        int RankCount = 1;
+#ifdef RICH_MPI
+        MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
+        MPI_Comm_size(MPI_COMM_WORLD, &RankCount);
+        MPI_Allreduce(MPI_IN_PLACE, &GlobalMismatches, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+            MPI_COMM_WORLD);
+#endif
+        static unsigned long long VerifyChecks = 0;
+        ++VerifyChecks;
+        if(Rank == 0 && (VerifyChecks == 1 || VerifyChecks % 100 == 0 || GlobalMismatches != 0))
+            std::cout << "RICH_HYDRO_VERIFY switch=RICH_INDIVIDUAL_HYDRO_SYNC_FAST checks="
+                << VerifyChecks << " mismatches=" << GlobalMismatches << std::endl;
+        if(GlobalMismatches == 0)
+            return;
+        int FirstRank = LocalMismatches != 0 ? Rank : RankCount;
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+        if(Rank == FirstRank)
+            std::cerr << "RICH_HYDRO_VERIFY_MISMATCH switch=RICH_INDIVIDUAL_HYDRO_SYNC_FAST"
+                << " stage=" << Stage << " event_tick=" << EventTick
+                << " rank=" << Rank << " local=" << LocalMismatches
+                << LocalExample << std::endl;
+        throw std::runtime_error(
+            "RICH_INDIVIDUAL_HYDRO_SYNC_FAST=2: fast hydro sync path differs from reference (" +
+            std::to_string(GlobalMismatches) + " mismatches in " + std::string(Stage) + ")");
     }
 
 	// Agrees a run-wide value across ranks on first use: every rank must pass
@@ -3121,6 +3256,62 @@ namespace
 		}
 	}
 
+	void CalcActiveIncidentFaceVelocities(Tessellation3D const& tess,
+		vector<Vector3D> const& point_vel,
+		vector<unsigned char> const& active_mask,
+		vector<Vector3D>& res)
+	{
+		size_t const N = tess.GetTotalFacesNumber();
+		size_t const MaskSize = active_mask.size();
+		res.resize(N);
+		for(size_t i = 0; i < N; ++i)
+		{
+			if(tess.BoundaryFace(i))
+			{
+				res[i] = Vector3D();
+				continue;
+			}
+			auto const& Neighbors = tess.GetFaceNeighbors(i);
+			bool const Active =
+				(Neighbors.first < MaskSize && active_mask[Neighbors.first] != 0) ||
+				(Neighbors.second < MaskSize && active_mask[Neighbors.second] != 0);
+			if(!Active)
+			{
+				res[i] = Vector3D();
+				continue;
+			}
+			res[i] = tess.CalcFaceVelocity(i, point_vel[Neighbors.first],
+				point_vel[Neighbors.second]);
+		}
+	}
+
+	void CalcOwnedActiveFaceVelocities(Tessellation3D const& tess,
+		vector<Vector3D> const& point_vel,
+		vector<size_t> const& active_indices,
+		vector<unsigned char> const& active_mask,
+		vector<Vector3D>& res)
+	{
+		size_t const N = tess.GetTotalFacesNumber();
+		size_t const OwnedCount = tess.GetPointNo();
+		size_t const MaskSize = active_mask.size();
+		res.assign(N, Vector3D());
+		for(size_t const Local : active_indices)
+		{
+			face_vec const& Faces = tess.GetCellFaces(Local);
+			for(size_t const Face : Faces)
+			{
+				if(tess.BoundaryFace(Face))
+					continue;
+				auto const& Neighbors = tess.GetFaceNeighbors(Face);
+				if(Neighbors.second == Local && Neighbors.first < OwnedCount &&
+				   Neighbors.first < MaskSize && active_mask[Neighbors.first] != 0)
+					continue;
+				res[Face] = tess.CalcFaceVelocity(Face, point_vel[Neighbors.first],
+					point_vel[Neighbors.second]);
+			}
+		}
+	}
+
 	void MovePoints(Tessellation3D& tess, std::vector<Vector3D> const& point_vel, double const dt)
 	{
 		size_t const N = tess.GetPointNo();
@@ -5174,6 +5365,10 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		!any_rank(!first_half_from_cache_flag ||
 			source_.IndividualFirstHalfNeedsGeometry(context));
 	finish_phase(0);
+	int const SyncFastMode = IndividualHydroSyncFastMode();
+	unsigned long long LocalSyncVerifyMismatches = 0;
+	std::ostringstream LocalSyncVerifyExample;
+	LocalSyncVerifyExample << std::setprecision(17);
 	vector<ComputationalCell3D> local_cells;
 	vector<Conserved3D> local_extensives;
 	const double event_dt = context.event_time - context.previous_event_time;
@@ -5309,11 +5504,27 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				individual_centroids_[global] = tess_.GetCellCM(local);
 		}
 	context.gravity_source_points = individual_centroids_;
-	IndividualStepContext first_context = first_view.remapContext(context);
+	IndividualStepContext first_context = SyncFastMode == 1 ?
+		first_view.RemapContextPacked(context) : first_view.remapContext(context);
+	if(SyncFastMode == 2)
+	{
+		IndividualStepContext const PackedFirstContext =
+			first_view.RemapContextPacked(context);
+		CompareRemappedContext(PackedFirstContext, first_context, "first_half_context",
+			LocalSyncVerifyMismatches, LocalSyncVerifyExample);
+	}
 	first_view.gatherOwnedInto(cells_, local_cells);
 	first_view.gatherOwnedInto(extensive_, local_extensives);
-	tess_.SyncPartialBuildData(local_cells, cells_);
-	tess_.SyncPartialBuildData(local_extensives, extensive_);
+	if(SyncFastMode == 1)
+	{
+		tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
+		tess_.SyncPartialBuildDataReadOnly(local_extensives, extensive_);
+	}
+	else
+	{
+		tess_.SyncPartialBuildData(local_cells, cells_);
+		tess_.SyncPartialBuildData(local_extensives, extensive_);
+	}
 	finish_phase(2);
 	fluxes.assign(tess_.GetTotalFacesNumber(), Conserved3D());
 	point_vel.clear();
@@ -5331,10 +5542,29 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	// state or velocity with a start-of-interval stamp and geometry; the
 	// mismatch removed mass that no face ever swept.  Here the first-half
 	// source terms see the velocities currently moving the generators.
-	first_view.gatherOwnedInto(context.point_velocities, point_vel);
-	// The targets were just gathered from the canonical velocities, so a full
-	// sync would only write them back unchanged into a discarded copy.
-	tess_.SyncPartialBuildDataReadOnly(point_vel, context.point_velocities);
+	if(SyncFastMode == 1)
+		point_vel = first_context.point_velocities;
+	else
+	{
+		first_view.gatherOwnedInto(context.point_velocities, point_vel);
+		// The targets were just gathered from the canonical velocities, so a full
+		// sync would only write them back unchanged into a discarded copy.
+		tess_.SyncPartialBuildDataReadOnly(point_vel, context.point_velocities);
+		if(SyncFastMode == 2)
+		{
+			if(first_context.point_velocities.size() != point_vel.size())
+			{
+				if(LocalSyncVerifyMismatches++ == 0)
+					LocalSyncVerifyExample << " stage=first_half_point_vel field=size fast="
+						<< first_context.point_velocities.size() << " ref=" << point_vel.size();
+			}
+			else
+				for(size_t i = 0; i < point_vel.size(); ++i)
+					if(!SameVectorBits(first_context.point_velocities[i], point_vel[i]) &&
+					   LocalSyncVerifyMismatches++ == 0)
+						LocalSyncVerifyExample << " stage=first_half_point_vel index=" << i;
+		}
+	}
 	double const first_source_start = StepDiagnosticWallTime();
 	source_.ApplyIndividual(tess_, local_cells, fluxes, point_vel,
 		context.previous_event_time, first_context, IndividualSourcePhase::FirstHalf,
@@ -5380,11 +5610,30 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		}
 	context.gravity_source_points = individual_centroids_;
 	finish_phase(5);
-	IndividualStepContext local_context = event_view.remapContext(context);
+	IndividualStepContext local_context = SyncFastMode == 1 ?
+		event_view.RemapContextPacked(context) : event_view.remapContext(context);
+	if(SyncFastMode == 2)
+	{
+		IndividualStepContext const PackedEventContext =
+			event_view.RemapContextPacked(context);
+		CompareRemappedContext(PackedEventContext, local_context, "event_context",
+			LocalSyncVerifyMismatches, LocalSyncVerifyExample);
+	}
 	event_view.gatherOwnedInto(cells_, local_cells);
 	event_view.gatherOwnedInto(extensive_, local_extensives);
-	tess_.SyncPartialBuildData(local_cells, cells_);
-	tess_.SyncPartialBuildData(local_extensives, extensive_);
+	if(SyncFastMode == 1)
+	{
+		tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
+		tess_.SyncPartialBuildDataReadOnly(local_extensives, extensive_);
+	}
+	else
+	{
+		tess_.SyncPartialBuildData(local_cells, cells_);
+		tess_.SyncPartialBuildData(local_extensives, extensive_);
+	}
+	vector<ComputationalCell3D> FirstSyncedEventCells;
+	if(SyncFastMode == 2)
+		FirstSyncedEventCells = local_cells;
 	if(adjacency_cache_enabled)
 	{
 		// Record the face neighbours of every owned cell in this event mesh
@@ -5446,10 +5695,29 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			}
 		}
 	}
-	event_view.gatherOwnedInto(context.point_velocities, point_vel);
-	// A full sync through a copy would write the gathered targets back
-	// unchanged and copy the result over context.point_velocities.
-	tess_.SyncPartialBuildDataReadOnly(point_vel, context.point_velocities);
+	if(SyncFastMode == 1)
+		point_vel = local_context.point_velocities;
+	else
+	{
+		event_view.gatherOwnedInto(context.point_velocities, point_vel);
+		// A full sync through a copy would write the gathered targets back
+		// unchanged and copy the result over context.point_velocities.
+		tess_.SyncPartialBuildDataReadOnly(point_vel, context.point_velocities);
+		if(SyncFastMode == 2)
+		{
+			if(local_context.point_velocities.size() != point_vel.size())
+			{
+				if(LocalSyncVerifyMismatches++ == 0)
+					LocalSyncVerifyExample << " stage=event_point_vel field=size fast="
+						<< local_context.point_velocities.size() << " ref=" << point_vel.size();
+			}
+			else
+				for(size_t i = 0; i < point_vel.size(); ++i)
+					if(!SameVectorBits(local_context.point_velocities[i], point_vel[i]) &&
+					   LocalSyncVerifyMismatches++ == 0)
+						LocalSyncVerifyExample << " stage=event_point_vel index=" << i;
+		}
+	}
 	finish_phase(6);
 
 	fluxes.assign(tess_.GetTotalFacesNumber(), Conserved3D());
@@ -5457,8 +5725,57 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	// Slopes and cell centres must come from the same primitive on every rank.
 	// Both are the frozen interval-start primitives here; recovery follows
 	// the flux update below.
-	tess_.SyncPartialBuildData(local_cells, cells_);
-	CalcFaceVelocities(tess_, point_vel, face_vel);
+	if(SyncFastMode != 1)
+	{
+		tess_.SyncPartialBuildData(local_cells, cells_);
+		if(SyncFastMode == 2)
+		{
+			if(FirstSyncedEventCells.size() != local_cells.size())
+			{
+				if(LocalSyncVerifyMismatches++ == 0)
+					LocalSyncVerifyExample << " stage=event_cells_dup field=size first="
+						<< FirstSyncedEventCells.size() << " second=" << local_cells.size();
+			}
+			else
+				for(size_t i = 0; i < local_cells.size(); ++i)
+					if(!SameCellBits(FirstSyncedEventCells[i], local_cells[i]) &&
+					   LocalSyncVerifyMismatches++ == 0)
+						LocalSyncVerifyExample << " stage=event_cells_dup index=" << i;
+			vector<ComputationalCell3D>().swap(FirstSyncedEventCells);
+		}
+	}
+	bool const UseActiveIncidentFaceVel =
+		dynamic_cast<ConditionActionFlux1 const*>(&GetFullStateFluxCalculator()) != nullptr;
+	if(SyncFastMode == 1 && UseActiveIncidentFaceVel &&
+	   local_context.active_indices.size() < event_view.localSize())
+		CalcActiveIncidentFaceVelocities(tess_, point_vel, local_context.active_mask, face_vel);
+	else
+	{
+		CalcFaceVelocities(tess_, point_vel, face_vel);
+		if(SyncFastMode == 2 && UseActiveIncidentFaceVel)
+		{
+			vector<Vector3D> FastFaceVel;
+			CalcActiveIncidentFaceVelocities(tess_, point_vel, local_context.active_mask, FastFaceVel);
+			size_t const MaskSize = local_context.active_mask.size();
+			if(FastFaceVel.size() != face_vel.size())
+			{
+				if(LocalSyncVerifyMismatches++ == 0)
+					LocalSyncVerifyExample << " stage=pre_flux_face_vel field=size fast="
+						<< FastFaceVel.size() << " ref=" << face_vel.size();
+			}
+			else
+				for(size_t f = 0; f < face_vel.size(); ++f)
+				{
+					auto const& Neighbors = tess_.GetFaceNeighbors(f);
+					bool const Active = tess_.BoundaryFace(f) ||
+						(Neighbors.first < MaskSize && local_context.active_mask[Neighbors.first] != 0) ||
+						(Neighbors.second < MaskSize && local_context.active_mask[Neighbors.second] != 0);
+					if(Active && !SameVectorBits(FastFaceVel[f], face_vel[f]) &&
+					   LocalSyncVerifyMismatches++ == 0)
+						LocalSyncVerifyExample << " stage=pre_flux_face_vel face=" << f;
+				}
+		}
+	}
 	if(auto* cfl = dynamic_cast<CourantFriedrichsLewy*>(&tsc_))
 		cfl->SetPointVelocities(&point_vel);
 	else if(auto* cfl1d = dynamic_cast<CFL1D*>(&tsc_))
@@ -5724,7 +6041,31 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		event_view.gatherOwnedInto(context.point_velocities, point_vel);
 		tess_.SyncPartialBuildDataReadOnly(point_vel, context.point_velocities);
 		// Timestep limits are evaluated from these face velocities.
-		CalcFaceVelocities(tess_, point_vel, face_vel);
+		if(SyncFastMode == 1 && local_context.active_indices.size() < event_view.localSize())
+			CalcOwnedActiveFaceVelocities(tess_, point_vel, local_context.active_indices,
+				local_context.active_mask, face_vel);
+		else
+		{
+			CalcFaceVelocities(tess_, point_vel, face_vel);
+			if(SyncFastMode == 2)
+			{
+				vector<Vector3D> FastPostFaceVel;
+				CalcOwnedActiveFaceVelocities(tess_, point_vel, local_context.active_indices,
+					local_context.active_mask, FastPostFaceVel);
+				if(FastPostFaceVel.size() != face_vel.size())
+				{
+					if(LocalSyncVerifyMismatches++ == 0)
+						LocalSyncVerifyExample << " stage=post_pm_face_vel field=size fast="
+							<< FastPostFaceVel.size() << " ref=" << face_vel.size();
+				}
+				else
+					for(size_t const Local : local_context.active_indices)
+						for(size_t const Face : tess_.GetCellFaces(Local))
+							if(!SameVectorBits(FastPostFaceVel[Face], face_vel[Face]) &&
+							   LocalSyncVerifyMismatches++ == 0)
+								LocalSyncVerifyExample << " stage=post_pm_face_vel face=" << Face;
+			}
+		}
 		// Cell trace, geometry half: generator, centroid, the velocity that
 		// moved it through the closed interval and the one installed now, and
 		// every face neighbour's generator and installed velocity.  The limits
@@ -5867,6 +6208,9 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		}
 	}
 	finish_phase(12);
+	if(SyncFastMode == 2)
+		ReportHydroSyncVerify(LocalSyncVerifyMismatches, LocalSyncVerifyExample.str(),
+			"timeAdvanceIndividual", context.event_tick);
 	if(phase_trace)
 	{
 		phase_record[individual_hydro_total_index] = std::accumulate(
@@ -5967,7 +6311,7 @@ namespace
 	// Rank-0 aggregate per event; one representative cell at detailed level.
 	void ReportIndividualConservedGuard(char const* kind,
 		unsigned long long local_count, double local_extreme, size_t local_id,
-		std::uint64_t event_tick)
+		std::uint64_t event_tick, unsigned long long* out_count = nullptr)
 	{
 		unsigned long long count = local_count;
 		int rank = 0;
@@ -5976,6 +6320,8 @@ namespace
 		MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
 			MPI_COMM_WORLD);
 #endif
+		if(out_count != nullptr)
+			*out_count = count;
 		if(count == 0 || rank != 0)
 			return;
 		std::cout << "INDIVIDUAL_CONSERVED_GUARD event_tick=" << event_tick
@@ -5990,7 +6336,8 @@ namespace
 	// accumulated when it activates, against twice the wake fraction.  Censored
 	// samples lost their accumulators before activating.  Collective.
 	void ReportIndividualChangeWakeActivation(IndividualChangeWakeAccounting::Tally const& local,
-		unsigned long long outstanding, double limit, std::uint64_t event_tick)
+		unsigned long long outstanding, double limit, std::uint64_t event_tick,
+		unsigned long long* out_counts = nullptr, double* out_largest = nullptr)
 	{
 		unsigned long long counts[7] = {local.issued, local.sampled, local.sampled_above,
 			local.censored, local.censored_above, local.sampled_after_issue_above, outstanding};
@@ -6002,6 +6349,10 @@ namespace
 		MPI_Allreduce(MPI_IN_PLACE, counts, 7, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 		MPI_Allreduce(MPI_IN_PLACE, largest, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 #endif
+		if(out_counts != nullptr)
+			std::copy(counts, counts + 7, out_counts);
+		if(out_largest != nullptr)
+			std::copy(largest, largest + 4, out_largest);
 		if((counts[0] == 0 && counts[1] == 0 && counts[3] == 0) || rank != 0)
 			return;
 		// issued/sampled/censored are per event; outstanding is the current count, so over a run
@@ -6079,7 +6430,8 @@ namespace
 	// deepest one (MINLOC of limit/floor, broadcast from its rank).
 	void ReportIndividualGuardFloor(IndividualGuardFloorTally const& tally,
 		double floor, bool applied, unsigned long long covered,
-		unsigned long long owned, std::uint64_t event_tick)
+		unsigned long long owned, std::uint64_t event_tick,
+		unsigned long long* out_counts = nullptr, double* out_ratio = nullptr)
 	{
 		unsigned long long counts[5] = {tally.below[0], tally.below[1], tally.below[2],
 			covered, owned};
@@ -6104,6 +6456,10 @@ namespace
 #else
 		double const ratio = tally.ratio;
 #endif
+		if(out_counts != nullptr)
+			std::copy(counts, counts + 5, out_counts);
+		if(out_ratio != nullptr)
+			*out_ratio = ratio;
 		// Printed only for events with a guard limit below the floor (it runs
 		// on every event now that the floor is applied by default).
 		if(rank != 0 || counts[0] + counts[1] + counts[2] == 0)
@@ -6128,21 +6484,202 @@ namespace
 				<< " example_pressure=" << record[8];
 		std::cout << line.str() << std::endl;
 	}
+
+	struct FusedGuardReportValues
+	{
+		unsigned long long Counts[16] = {};
+		double WakeLargest[4] = {};
+		double FloorDeepestRatio = std::numeric_limits<double>::infinity();
+	};
+
+	// Fused counterpart of the six ReportIndividual* reductions in
+	// suggestIndividualTimeSteps (RICH_INDIVIDUAL_HYDRO_SYNC_FAST): one 16-ull
+	// MPI_Allreduce(SUM), plus wake MAX and floor MINLOC/Bcast only when their
+	// global counts are nonzero.  Emits the exact same rank-0 output lines.
+	void ReportIndividualGuardsFused(
+		unsigned long long DriftLimited, double DriftTightest, size_t DriftId,
+		unsigned long long Overruns, double WorstOverrun, size_t OverrunId,
+		IndividualChangeWakeAccounting::Tally const& WakeLocal,
+		unsigned long long WakeOutstanding, double WakeLimit,
+		unsigned long long MassLimited, double MassTightest, size_t MassId,
+		unsigned long long ThermalLimited, double ThermalTightest, size_t ThermalId,
+		bool FloorReport, IndividualGuardFloorTally const& FloorTally,
+		double GuardFloor, bool FloorApplied,
+		unsigned long long FloorCovered, unsigned long long OwnedCount,
+		std::uint64_t EventTick, bool PrintOutput,
+		FusedGuardReportValues* OutValues = nullptr)
+	{
+		unsigned long long Counts[16] = {
+			DriftLimited, Overruns,
+			WakeLocal.issued, WakeLocal.sampled, WakeLocal.sampled_above,
+			WakeLocal.censored, WakeLocal.censored_above,
+			WakeLocal.sampled_after_issue_above, WakeOutstanding,
+			MassLimited, ThermalLimited,
+			FloorReport ? FloorTally.below[0] : 0ULL,
+			FloorReport ? FloorTally.below[1] : 0ULL,
+			FloorReport ? FloorTally.below[2] : 0ULL,
+			FloorReport ? FloorCovered : 0ULL,
+			FloorReport ? OwnedCount : 0ULL
+		};
+		int Rank = 0;
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
+		MPI_Allreduce(MPI_IN_PLACE, Counts, 16, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+			MPI_COMM_WORLD);
+#endif
+		auto const PrintConservedGuard = [&](char const* Kind, unsigned long long GlobalCount,
+			unsigned long long LocalCount, double LocalExtreme, size_t LocalId)
+		{
+			if(!PrintOutput || GlobalCount == 0 || Rank != 0)
+				return;
+			std::cout << "INDIVIDUAL_CONSERVED_GUARD event_tick=" << EventTick
+				<< ' ' << Kind << '=' << GlobalCount;
+			if(RuntimeLogDetailed() && LocalCount > 0)
+				std::cout << std::setprecision(6) << " rank0_example_cell=" << LocalId
+					<< " ratio=" << LocalExtreme;
+			std::cout << std::endl;
+		};
+		PrintConservedGuard("mesh_drift_limited", Counts[0], DriftLimited, DriftTightest, DriftId);
+		PrintConservedGuard("step_overruns", Counts[1], Overruns, WorstOverrun, OverrunId);
+
+		double WakeLargest[4] = {WakeLocal.sampled_largest, WakeLocal.censored_largest,
+			WakeLocal.issued_largest, WakeLocal.sampled_after_issue_largest};
+		bool const WakeActive = Counts[2] != 0 || Counts[3] != 0 || Counts[5] != 0;
+		if(WakeActive)
+		{
+#ifdef RICH_MPI
+			MPI_Allreduce(MPI_IN_PLACE, WakeLargest, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+#endif
+			if(PrintOutput && Rank == 0)
+			{
+				std::cout << "INDIVIDUAL_CHANGE_WAKE_ACTIVATION event_tick=" << EventTick
+					<< " issued=" << Counts[2] << " samples=" << Counts[3]
+					<< " above_limit=" << Counts[4] << " censored=" << Counts[5]
+					<< " censored_above_limit=" << Counts[6]
+					<< " after_issue_above_limit=" << Counts[7]
+					<< " outstanding=" << Counts[8]
+					<< std::setprecision(6) << " largest_ratio=" << WakeLargest[0]
+					<< " censored_largest_ratio=" << WakeLargest[1]
+					<< " issued_largest_ratio=" << WakeLargest[2]
+					<< " after_issue_largest_ratio=" << WakeLargest[3]
+					<< " limit=" << WakeLimit;
+				if(RuntimeLogDetailed() && WakeLocal.sampled > 0)
+					std::cout << " rank0_example_cell=" << WakeLocal.sampled_largest_id
+						<< " rank0_ratio=" << WakeLocal.sampled_largest;
+				std::cout << std::endl;
+			}
+		}
+
+		PrintConservedGuard("mass_limited", Counts[9], MassLimited, MassTightest, MassId);
+		PrintConservedGuard("thermal_limited", Counts[10], ThermalLimited, ThermalTightest,
+			ThermalId);
+
+		double FloorRatio = FloorTally.ratio;
+		if(FloorReport && Counts[11] + Counts[12] + Counts[13] > 0)
+		{
+			unsigned long long Id = FloorTally.id;
+			double Record[9];
+			std::copy(FloorTally.record, FloorTally.record + 9, Record);
+#ifdef RICH_MPI
+			struct
+			{
+				double value;
+				int rank;
+			} Deepest = {FloorTally.ratio, Rank};
+			MPI_Allreduce(MPI_IN_PLACE, &Deepest, 1, MPI_DOUBLE_INT, MPI_MINLOC,
+				MPI_COMM_WORLD);
+			MPI_Bcast(Record, 9, MPI_DOUBLE, Deepest.rank, MPI_COMM_WORLD);
+			MPI_Bcast(&Id, 1, MPI_UNSIGNED_LONG_LONG, Deepest.rank, MPI_COMM_WORLD);
+			FloorRatio = Deepest.value;
+#endif
+			if(PrintOutput && Rank == 0)
+			{
+				static char const* const Names[3] = {"drift", "mass", "thermal"};
+				int const Kind = static_cast<int>(Record[0]);
+				std::ostringstream Line;
+				Line << std::setprecision(6) << "INDIVIDUAL_GUARD_FLOOR event_tick=" << EventTick
+					<< " floor=" << GuardFloor << " applied=" << (FloorApplied ? 1 : 0)
+					<< " covered=" << Counts[14] << " owned=" << Counts[15]
+					<< " below_drift=" << Counts[11] << " below_mass=" << Counts[12]
+					<< " below_thermal=" << Counts[13];
+				if(Kind >= 0 && Kind < 3)
+					Line << " deepest_ratio=" << FloorRatio
+						<< " example_id=" << Id
+						<< " example_reason=" << Names[Kind]
+						<< " example_guard_limit=" << Record[1]
+						<< " example_hydro_limit=" << Record[2]
+						<< " example_position=" << Record[3] << ',' << Record[4] << ','
+						<< Record[5]
+						<< " example_density=" << Record[6]
+						<< " example_speed=" << Record[7]
+						<< " example_pressure=" << Record[8];
+				std::cout << Line.str() << std::endl;
+			}
+		}
+
+		if(OutValues != nullptr)
+		{
+			std::copy(Counts, Counts + 16, OutValues->Counts);
+			std::copy(WakeLargest, WakeLargest + 4, OutValues->WakeLargest);
+			OutValues->FloorDeepestRatio = FloorRatio;
+		}
+	}
 }
 
 void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 	vector<double>& time_step_limits) const
 {
+	int const SyncFastMode = IndividualHydroSyncFastMode();
+	unsigned long long LocalVerifyMismatches = 0;
+	std::ostringstream LocalVerifyExample;
+	LocalVerifyExample << std::setprecision(17);
 	ActiveMeshView const view(tess_, context.active_mask.size());
-	IndividualStepContext const local_context = view.remapContext(context, false);
-	vector<ComputationalCell3D> local_cells = view.gatherOwned(cells_);
-	// The targets were just gathered from cells_, so a full sync would only
-	// write them back unchanged into a discarded owned-size copy.
-	tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
+	IndividualStepContext local_context;
 	vector<double> local_limits(tess_.GetPointNo(),
 		std::numeric_limits<double>::infinity());
-	tsc_.SuggestIndividualTimeSteps(tess_, local_cells, eos_, face_vel_scratch_,
-		context.event_time, local_context, local_limits);
+	if(SyncFastMode == 1)
+	{
+		local_context = view.RemapOwnedActiveOnly(context);
+		vector<ComputationalCell3D> local_cells(view.localSize());
+		for(size_t const local : local_context.active_indices)
+			local_cells[local] = cells_.at(view.localToGlobal(local));
+		tsc_.SuggestIndividualTimeSteps(tess_, local_cells, eos_, face_vel_scratch_,
+			context.event_time, local_context, local_limits);
+	}
+	else
+	{
+		local_context = view.remapContext(context, false);
+		vector<ComputationalCell3D> local_cells = view.gatherOwned(cells_);
+		// The targets were just gathered from cells_, so a full sync would only
+		// write them back unchanged into a discarded owned-size copy.
+		tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
+		tsc_.SuggestIndividualTimeSteps(tess_, local_cells, eos_, face_vel_scratch_,
+			context.event_time, local_context, local_limits);
+		if(SyncFastMode == 2)
+		{
+			IndividualStepContext const FastContext = view.RemapOwnedActiveOnly(context);
+			vector<ComputationalCell3D> FastCells(view.localSize());
+			for(size_t const Local : FastContext.active_indices)
+				FastCells[Local] = cells_.at(view.localToGlobal(Local));
+			vector<double> FastLimits(tess_.GetPointNo(),
+				std::numeric_limits<double>::infinity());
+			tsc_.SuggestIndividualTimeSteps(tess_, FastCells, eos_, face_vel_scratch_,
+				context.event_time, FastContext, FastLimits);
+			if(FastContext.active_indices != local_context.active_indices)
+			{
+				if(LocalVerifyMismatches++ == 0)
+					LocalVerifyExample << " field=active_indices fast="
+						<< FastContext.active_indices.size() << " ref="
+						<< local_context.active_indices.size();
+			}
+			else
+				for(size_t const Local : local_context.active_indices)
+					if(!SameDoubleBits(FastLimits[Local], local_limits[Local]) &&
+					   LocalVerifyMismatches++ == 0)
+						LocalVerifyExample << " field=local_limit local=" << Local
+							<< " fast=" << FastLimits[Local] << " ref=" << local_limits[Local];
+		}
+	}
 	if(individual_limit_reason_.size() != extensive_.size())
 		individual_limit_reason_.assign(extensive_.size(), 0);
 	for(size_t const local : local_context.active_indices)
@@ -6162,39 +6699,114 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 	unsigned long long floor_covered = 0;
 	if(floor_mode.report)
 	{
-		for(size_t const local : local_context.active_indices)
+		auto const RunIndexedGuardFloor = [&](double& OutFloor, unsigned long long& OutCovered)
 		{
-			double const hydro_limit = local_limits.at(local);
-			if(std::isfinite(hydro_limit) && hydro_limit > 0)
-				individual_hydro_limit_by_id_[cells_.at(view.localToGlobal(local)).ID] =
-					hydro_limit;
-		}
-		// Drop cells that no longer exist (AMR removal, migration).
-		if(individual_hydro_limit_by_id_.size() > 2 * cells_.size() + 64)
+			bool IdsAligned = IndividualHydroLimitIndexedValid_ &&
+				IndividualHydroLimitIds_.size() == cells_.size() &&
+				IndividualHydroLimitValues_.size() == cells_.size();
+			for(size_t Index = 0; IdsAligned && Index < cells_.size(); ++Index)
+				IdsAligned = IndividualHydroLimitIds_[Index] == cells_[Index].ID;
+			if(!IdsAligned)
+			{
+				FlushIndividualHydroLimitCache();
+				if(individual_hydro_limit_by_id_.size() > 2 * cells_.size() + 64)
+				{
+					std::unordered_map<size_t, double> kept;
+					kept.reserve(cells_.size());
+					for(ComputationalCell3D const& cell : cells_)
+					{
+						auto const found = individual_hydro_limit_by_id_.find(cell.ID);
+						if(found != individual_hydro_limit_by_id_.end())
+							kept.insert(*found);
+					}
+					individual_hydro_limit_by_id_.swap(kept);
+				}
+				IndividualHydroLimitIds_.resize(cells_.size());
+				IndividualHydroLimitValues_.assign(cells_.size(),
+					std::numeric_limits<double>::infinity());
+				for(size_t Index = 0; Index < cells_.size(); ++Index)
+				{
+					size_t const CellId = cells_[Index].ID;
+					IndividualHydroLimitIds_[Index] = CellId;
+					auto const Found = individual_hydro_limit_by_id_.find(CellId);
+					if(Found != individual_hydro_limit_by_id_.end())
+						IndividualHydroLimitValues_[Index] = Found->second;
+				}
+				IndividualHydroLimitIndexedValid_ = true;
+			}
+			for(size_t const local : local_context.active_indices)
+			{
+				double const hydro_limit = local_limits.at(local);
+				if(std::isfinite(hydro_limit) && hydro_limit > 0)
+					IndividualHydroLimitValues_[view.localToGlobal(local)] = hydro_limit;
+			}
+			OutFloor = std::numeric_limits<double>::infinity();
+			OutCovered = 0;
+			for(double const Value : IndividualHydroLimitValues_)
+			{
+				if(std::isfinite(Value))
+				{
+					OutFloor = std::min(OutFloor, Value);
+					++OutCovered;
+				}
+			}
+#ifdef RICH_MPI
+			MPI_Allreduce(MPI_IN_PLACE, &OutFloor, 1, MPI_DOUBLE, MPI_MIN,
+				MPI_COMM_WORLD);
+#endif
+		};
+		if(SyncFastMode == 1)
+			RunIndexedGuardFloor(guard_floor, floor_covered);
+		else
 		{
-			std::unordered_map<size_t, double> kept;
-			kept.reserve(cells_.size());
+			double FastGuardFloor = std::numeric_limits<double>::infinity();
+			unsigned long long FastFloorCovered = 0;
+			if(SyncFastMode == 2)
+				RunIndexedGuardFloor(FastGuardFloor, FastFloorCovered);
+			for(size_t const local : local_context.active_indices)
+			{
+				double const hydro_limit = local_limits.at(local);
+				if(std::isfinite(hydro_limit) && hydro_limit > 0)
+					individual_hydro_limit_by_id_[cells_.at(view.localToGlobal(local)).ID] =
+						hydro_limit;
+			}
+			// Drop cells that no longer exist (AMR removal, migration).
+			if(individual_hydro_limit_by_id_.size() > 2 * cells_.size() + 64)
+			{
+				std::unordered_map<size_t, double> kept;
+				kept.reserve(cells_.size());
+				for(ComputationalCell3D const& cell : cells_)
+				{
+					auto const found = individual_hydro_limit_by_id_.find(cell.ID);
+					if(found != individual_hydro_limit_by_id_.end())
+						kept.insert(*found);
+				}
+				individual_hydro_limit_by_id_.swap(kept);
+			}
 			for(ComputationalCell3D const& cell : cells_)
 			{
 				auto const found = individual_hydro_limit_by_id_.find(cell.ID);
 				if(found != individual_hydro_limit_by_id_.end())
-					kept.insert(*found);
+				{
+					guard_floor = std::min(guard_floor, found->second);
+					++floor_covered;
+				}
 			}
-			individual_hydro_limit_by_id_.swap(kept);
-		}
-		for(ComputationalCell3D const& cell : cells_)
-		{
-			auto const found = individual_hydro_limit_by_id_.find(cell.ID);
-			if(found != individual_hydro_limit_by_id_.end())
-			{
-				guard_floor = std::min(guard_floor, found->second);
-				++floor_covered;
-			}
-		}
 #ifdef RICH_MPI
-		MPI_Allreduce(MPI_IN_PLACE, &guard_floor, 1, MPI_DOUBLE, MPI_MIN,
-			MPI_COMM_WORLD);
+			MPI_Allreduce(MPI_IN_PLACE, &guard_floor, 1, MPI_DOUBLE, MPI_MIN,
+				MPI_COMM_WORLD);
 #endif
+			if(SyncFastMode == 2)
+			{
+				if(!SameDoubleBits(FastGuardFloor, guard_floor) &&
+				   LocalVerifyMismatches++ == 0)
+					LocalVerifyExample << " field=guard_floor fast=" << FastGuardFloor
+						<< " ref=" << guard_floor;
+				if(FastFloorCovered != floor_covered && LocalVerifyMismatches++ == 0)
+					LocalVerifyExample << " field=floor_covered fast=" << FastFloorCovered
+						<< " ref=" << floor_covered;
+			}
+		}
 	}
 	// Kept for drivers that need the global-step reference between events
 	// (GetIndividualGlobalStepReference); the same value on every rank.
@@ -6309,8 +6921,10 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 			}
 		}
 	}
-	ReportIndividualConservedGuard("mesh_drift_limited", drift_limited,
-		drift_tightest, drift_id, context.event_tick);
+	unsigned long long RefGuardCounts[16] = {};
+	if(SyncFastMode != 1)
+		ReportIndividualConservedGuard("mesh_drift_limited", drift_limited,
+			drift_tightest, drift_id, context.event_tick, &RefGuardCounts[0]);
 	// Step audit: an interval must never outlast the limit in force when it
 	// opened.  A limit that is computed but not honoured buys nothing, and the
 	// crashes so far ran intervals several times longer than the state at
@@ -6341,8 +6955,9 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 			overrun_id = cells_[global].ID;
 		}
 	}
-	ReportIndividualConservedGuard("step_overruns", overruns, worst_overrun,
-		overrun_id, context.event_tick);
+	if(SyncFastMode != 1)
+		ReportIndividualConservedGuard("step_overruns", overruns, worst_overrun,
+			overrun_id, context.event_tick, &RefGuardCounts[1]);
 	// Mass-loss limit: no interval may remove more than a fraction of a cell's
 	// mass.  The CFL bounds wave speeds, not the fraction of content a face
 	// flux may carry; every negative-mass abort so far lost ~100% of a cell
@@ -6472,18 +7087,75 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 			change.mass_abs_change = 0;
 			change.energy_abs_change = 0;
 		}
-	ReportIndividualChangeWakeActivation(individual_change_wake_accounting_.GetTally(),
-		IndividualChangeWakeAccounting::Outstanding(individual_conserved_change_),
-		wake_ratio_limit, context.event_tick);
-	individual_change_wake_accounting_.ClearTally();
-	ReportIndividualConservedGuard("mass_limited", limited, tightest_ratio,
-		tightest_id, context.event_tick);
-	ReportIndividualConservedGuard("thermal_limited", thermal_limited,
-		thermal_tightest, thermal_id, context.event_tick);
-	if(floor_mode.report)
-		ReportIndividualGuardFloor(floor_tally, guard_floor, apply_floor,
+	unsigned long long const WakeOutstanding =
+		IndividualChangeWakeAccounting::Outstanding(individual_conserved_change_);
+	if(SyncFastMode == 1)
+	{
+		ReportIndividualGuardsFused(
+			drift_limited, drift_tightest, drift_id,
+			overruns, worst_overrun, overrun_id,
+			individual_change_wake_accounting_.GetTally(),
+			WakeOutstanding, wake_ratio_limit,
+			limited, tightest_ratio, tightest_id,
+			thermal_limited, thermal_tightest, thermal_id,
+			floor_mode.report, floor_tally, guard_floor, apply_floor,
 			floor_covered, static_cast<unsigned long long>(cells_.size()),
-			context.event_tick);
+			context.event_tick, true);
+		individual_change_wake_accounting_.ClearTally();
+	}
+	else
+	{
+		double RefWakeLargest[4] = {};
+		double RefFloorRatio = std::numeric_limits<double>::infinity();
+		IndividualChangeWakeAccounting::Tally const SavedWakeTally =
+			individual_change_wake_accounting_.GetTally();
+		ReportIndividualChangeWakeActivation(SavedWakeTally,
+			WakeOutstanding, wake_ratio_limit, context.event_tick,
+			&RefGuardCounts[2], RefWakeLargest);
+		individual_change_wake_accounting_.ClearTally();
+		ReportIndividualConservedGuard("mass_limited", limited, tightest_ratio,
+			tightest_id, context.event_tick, &RefGuardCounts[9]);
+		ReportIndividualConservedGuard("thermal_limited", thermal_limited,
+			thermal_tightest, thermal_id, context.event_tick, &RefGuardCounts[10]);
+		if(floor_mode.report)
+			ReportIndividualGuardFloor(floor_tally, guard_floor, apply_floor,
+				floor_covered, static_cast<unsigned long long>(cells_.size()),
+				context.event_tick, &RefGuardCounts[11], &RefFloorRatio);
+		if(SyncFastMode == 2)
+		{
+			FusedGuardReportValues FusedOut;
+			ReportIndividualGuardsFused(
+				drift_limited, drift_tightest, drift_id,
+				overruns, worst_overrun, overrun_id,
+				SavedWakeTally, WakeOutstanding, wake_ratio_limit,
+				limited, tightest_ratio, tightest_id,
+				thermal_limited, thermal_tightest, thermal_id,
+				floor_mode.report, floor_tally, guard_floor, apply_floor,
+				floor_covered, static_cast<unsigned long long>(cells_.size()),
+				context.event_tick, false, &FusedOut);
+			for(size_t Index = 0; Index < 16; ++Index)
+				if(FusedOut.Counts[Index] != RefGuardCounts[Index] &&
+				   LocalVerifyMismatches++ == 0)
+					LocalVerifyExample << " field=report_count index=" << Index
+						<< " fast=" << FusedOut.Counts[Index]
+						<< " ref=" << RefGuardCounts[Index];
+			if(RefGuardCounts[2] != 0 || RefGuardCounts[3] != 0 || RefGuardCounts[5] != 0)
+				for(size_t Index = 0; Index < 4; ++Index)
+					if(!SameDoubleBits(FusedOut.WakeLargest[Index], RefWakeLargest[Index]) &&
+					   LocalVerifyMismatches++ == 0)
+						LocalVerifyExample << " field=wake_largest index=" << Index
+							<< " fast=" << FusedOut.WakeLargest[Index]
+							<< " ref=" << RefWakeLargest[Index];
+			if(floor_mode.report &&
+			   RefGuardCounts[11] + RefGuardCounts[12] + RefGuardCounts[13] > 0 &&
+			   !SameDoubleBits(FusedOut.FloorDeepestRatio, RefFloorRatio) &&
+			   LocalVerifyMismatches++ == 0)
+				LocalVerifyExample << " field=floor_ratio fast=" << FusedOut.FloorDeepestRatio
+					<< " ref=" << RefFloorRatio;
+			ReportHydroSyncVerify(LocalVerifyMismatches, LocalVerifyExample.str(),
+				"suggestIndividualTimeSteps", context.event_tick);
+		}
+	}
 	for(size_t const global : context.active_indices)
 		if(global < individual_limit_at_activation_.size())
 			individual_limit_at_activation_[global] =
@@ -6583,9 +7255,12 @@ bool HDSim3D::SynchronizedTimeStepLimits(
 	double const drift_fraction = IndividualMeshDriftFraction();
 	IndividualGuardFloorMode const floor_mode = IndividualGuardFloor();
 	if(floor_mode.report)
+	{
+		FlushIndividualHydroLimitCache();
 		for(size_t local = 0; local < N; ++local)
 			if(std::isfinite(limits[local]) && limits[local] > 0)
 				individual_hydro_limit_by_id_[cells_[local].ID] = limits[local];
+	}
 	// Computed and counted whenever the floor is reported, applied only under
 	// "apply", so both arms of an A/B run the same collectives.
 	double guard_floor = 0;

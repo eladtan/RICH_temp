@@ -1953,6 +1953,9 @@ struct RadiationVerifyCounters
     unsigned long long RemapChecks = 0;
     unsigned long long PartialSetupIndexChecks = 0;
     unsigned long long PartialSetupRowChecks = 0;
+    unsigned long long MatrixFastChecks = 0;
+    unsigned long long PostWrapperFastChecks = 0;
+    unsigned long long SolverFastChecks = 0;
 };
 
 RadiationVerifyCounters& RadiationVerifyTotals()
@@ -2048,12 +2051,13 @@ long long ParseRadiationS49Count(char const* const Name)
 RadiationS49Switches ReadRadiationS49Switches()
 {
     RadiationS49Switches Result;
-    int constexpr NamedCount = 7;
+    int constexpr NamedCount = 10;
     char const* const Names[NamedCount] = {"RICH_D2_TIMERS", "RICH_MG_DISTRIBUTED_ACTIVE_TWO_STAGE",
         "RICH_RADIATION_ALL_ACTIVE_SKIP_PASSIVE", "RICH_RADIATION_REMAP_MINIMAL", "RICH_MG_CAPTURE_SYSTEMS",
-        "RICH_RADIATION_PARTIAL_SETUP_FAST", "RICH_MG_DISTRIBUTED_SYMMETRIC_SCALING"};
+        "RICH_RADIATION_PARTIAL_SETUP_FAST", "RICH_MG_DISTRIBUTED_SYMMETRIC_SCALING", "RICH_RADIATION_MATRIX_FAST",
+        "RICH_RADIATION_POST_WRAPPER_FAST", "RICH_MG_SOLVER_FAST"};
     char const* const Allowed[NamedCount] = {"0 or 1", "0, 1 or 2", "0, 1 or 2", "0, 1 or 2", "a non-negative integer",
-        "0, 1 or 2", "0 or 1"};
+        "0, 1 or 2", "0 or 1", "0, 1 or 2", "0, 1 or 2", "0, 1 or 2"};
     char const* const DirectoryText = std::getenv("RICH_MG_CAPTURE_DIR");
     std::string const Directory = DirectoryText == nullptr ? std::string() : std::string(DirectoryText);
     // FNV-1a of the directory, split into two non-negative halves so the max/min agreement below covers it.
@@ -2063,7 +2067,8 @@ RadiationS49Switches ReadRadiationS49Switches()
     int constexpr FieldCount = NamedCount + 2;
     long long Local[FieldCount] = {ParseRadiationS49Digit(Names[0], 1), ParseRadiationS49Digit(Names[1], 2),
         ParseRadiationS49Digit(Names[2], 2), ParseRadiationS49Digit(Names[3], 2), ParseRadiationS49Count(Names[4]),
-        ParseRadiationS49Digit(Names[5], 2), ParseRadiationS49Digit(Names[6], 1), static_cast<long long>(Hash >> 33),
+        ParseRadiationS49Digit(Names[5], 2), ParseRadiationS49Digit(Names[6], 1), ParseRadiationS49Digit(Names[7], 2),
+        ParseRadiationS49Digit(Names[8], 2), ParseRadiationS49Digit(Names[9], 2), static_cast<long long>(Hash >> 33),
         static_cast<long long>(Hash & 0x1ffffffffULL)};
     // Maximum of each value and of its negation gives the maximum and minimum in one reduction.
     long long Extrema[2 * FieldCount];
@@ -2089,6 +2094,9 @@ RadiationS49Switches ReadRadiationS49Switches()
     Result.CaptureSystems = Extrema[8];
     Result.PartialSetupFast = static_cast<int>(Extrema[10]);
     Result.SymmetricScaling = static_cast<int>(Extrema[12]);
+    Result.MatrixFast = static_cast<int>(Extrema[14]);
+    Result.PostWrapperFast = static_cast<int>(Extrema[16]);
+    Result.SolverFast = static_cast<int>(Extrema[18]);
     Result.CaptureDirectory = Directory;
     if(Result.CaptureSystems > 0 && Directory.empty())
         AbortRadiationS49("RICH_MG_CAPTURE_SYSTEMS > 0 requires RICH_MG_CAPTURE_DIR");
@@ -3277,16 +3285,16 @@ std::vector<int> meshPointOwners(
     return owners;
 }
 
-bool initializeDistributedExchange(
+template<typename BaseLookup>
+bool initializeDistributedExchangeWithLookup(
     std::vector<RemoteUnknownKey> const& remote_unknowns,
-    std::map<std::size_t, std::size_t> const& owned_active_cell_bases,
+    BaseLookup&& find_owned_base,
     std::size_t const unknowns_per_cell,
     std::size_t local_size,
     DistributedActiveExchange& exchange,
-    std::size_t const request_chunk_limit =
-        static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2,
-    IndividualActiveRequestExchangeStats* const request_stats = nullptr,
-    int const request_tag = 21059)
+    std::size_t const request_chunk_limit,
+    IndividualActiveRequestExchangeStats* const request_stats,
+    int const request_tag)
 {
     int rank_count = 1;
     requireDistributedMpiSuccess(
@@ -3333,15 +3341,15 @@ bool initializeDistributedExchange(
     valid = incoming.size() == static_cast<std::size_t>(rank_count);
     for(int peer = 0; peer < rank_count && peer < static_cast<int>(incoming.size()); ++peer)
         for(IndividualActiveUnknownRequest const& request : incoming[peer]) {
-            auto const found = owned_active_cell_bases.find(request.cell_id);
-            if(found == owned_active_cell_bases.end() ||
+            std::size_t owned_base = 0;
+            if(!find_owned_base(request.cell_id, owned_base) ||
                request.group >= unknowns_per_cell ||
-               found->second > local_size ||
-               request.group > local_size - found->second) {
+               owned_base > local_size ||
+               request.group > local_size - owned_base) {
                 valid = false;
                 continue;
             }
-            std::size_t const local = found->second + request.group;
+            std::size_t const local = owned_base + request.group;
             if(local >= local_size) {
                 valid = false;
                 continue;
@@ -3428,6 +3436,53 @@ bool initializeDistributedExchange(
         "MPI_Allreduce(distributed active global size)");
     exchange.global_size = static_cast<std::size_t>(global_count);
     return static_cast<unsigned long long>(exchange.global_size) == global_count;
+}
+
+bool initializeDistributedExchange(
+    std::vector<RemoteUnknownKey> const& remote_unknowns,
+    std::map<std::size_t, std::size_t> const& owned_active_cell_bases,
+    std::size_t const unknowns_per_cell,
+    std::size_t local_size,
+    DistributedActiveExchange& exchange,
+    std::size_t const request_chunk_limit =
+        static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2,
+    IndividualActiveRequestExchangeStats* const request_stats = nullptr,
+    int const request_tag = 21059)
+{
+    auto const FindInMap = [&](std::size_t const CellId, std::size_t& BaseOut) -> bool {
+        auto const Found = owned_active_cell_bases.find(CellId);
+        if(Found == owned_active_cell_bases.end())
+            return false;
+        BaseOut = Found->second;
+        return true;
+    };
+    return initializeDistributedExchangeWithLookup(remote_unknowns, FindInMap, unknowns_per_cell, local_size, exchange,
+        request_chunk_limit, request_stats, request_tag);
+}
+
+bool initializeDistributedExchange(
+    std::vector<RemoteUnknownKey> const& remote_unknowns,
+    std::vector<std::pair<std::size_t, std::size_t> > const& OwnedActiveCellBases,
+    std::size_t const unknowns_per_cell,
+    std::size_t local_size,
+    DistributedActiveExchange& exchange,
+    std::size_t const request_chunk_limit =
+        static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2,
+    IndividualActiveRequestExchangeStats* const request_stats = nullptr,
+    int const request_tag = 21059)
+{
+    auto const FindInSorted = [&](std::size_t const CellId, std::size_t& BaseOut) -> bool {
+        auto const It = std::lower_bound(OwnedActiveCellBases.begin(), OwnedActiveCellBases.end(), CellId,
+            [](std::pair<std::size_t, std::size_t> const& Entry, std::size_t const Id) {
+                return Entry.first < Id;
+            });
+        if(It == OwnedActiveCellBases.end() || It->first != CellId)
+            return false;
+        BaseOut = It->second;
+        return true;
+    };
+    return initializeDistributedExchangeWithLookup(remote_unknowns, FindInSorted, unknowns_per_cell, local_size,
+        exchange, request_chunk_limit, request_stats, request_tag);
 }
 
 bool startRemoteActiveValues(
@@ -3619,6 +3674,102 @@ bool multiplyDistributedRows(
             matrix, matrix.columns_wide, rows, input, remote_values, output);
 }
 
+bool VerifyDistributedActiveCSRForFastSpMV(
+    DistributedActiveCSR const& Matrix,
+    std::size_t const InputSize,
+    std::size_t const RemoteSize)
+{
+    if(Matrix.row_offsets.size() != InputSize + 1 ||
+       Matrix.ColumnCount() != Matrix.values.size() ||
+       Matrix.local_rows.size() + Matrix.remote_rows.size() != InputSize)
+        return false;
+    std::size_t const ValueCount = Matrix.values.size();
+    std::size_t const TotalCols = InputSize + RemoteSize;
+    std::vector<unsigned char> Seen(InputSize, 0);
+    auto const CheckRows = [&](std::vector<std::size_t> const& Rows, std::size_t const MaxCol)
+    {
+        for(std::size_t const Row : Rows) {
+            if(Row >= InputSize || Seen[Row] != 0)
+                return false;
+            Seen[Row] = 1;
+            std::size_t const Begin = Matrix.row_offsets[Row];
+            std::size_t const End = Matrix.row_offsets[Row + 1];
+            if(Begin > End || End > ValueCount)
+                return false;
+            if(Matrix.uses_narrow_columns) {
+                for(std::size_t Entry = Begin; Entry < End; ++Entry)
+                    if(static_cast<std::size_t>(Matrix.columns32[Entry]) >= MaxCol)
+                        return false;
+            }
+            else {
+                for(std::size_t Entry = Begin; Entry < End; ++Entry)
+                    if(static_cast<std::size_t>(Matrix.columns_wide[Entry]) >= MaxCol)
+                        return false;
+            }
+        }
+        return true;
+    };
+    return CheckRows(Matrix.local_rows, InputSize) && CheckRows(Matrix.remote_rows, TotalCols);
+}
+
+template<bool LocalOnly, class ColumnIndex>
+bool MultiplyDistributedRowsFastWithColumns(
+    DistributedActiveCSR const& Matrix,
+    std::vector<ColumnIndex> const& Columns,
+    std::vector<std::size_t> const& Rows,
+    std::vector<double> const& Input,
+    std::vector<double> const& RemoteValues,
+    std::vector<double>& Output)
+{
+    bool Valid = true;
+    std::size_t const InputSize = Input.size();
+    std::size_t const* __restrict__ const RowOffsets = Matrix.row_offsets.data();
+    ColumnIndex const* __restrict__ const Cols = Columns.data();
+    double const* __restrict__ const Vals = Matrix.values.data();
+    double const* __restrict__ const In = Input.data();
+    double const* __restrict__ const Remote = RemoteValues.data();
+    double* __restrict__ const Out = Output.data();
+    for(std::size_t const Row : Rows) {
+        std::size_t const Begin = RowOffsets[Row];
+        std::size_t const End = RowOffsets[Row + 1];
+        double Sum = 0.0;
+        if(LocalOnly) {
+            for(std::size_t Entry = Begin; Entry < End; ++Entry)
+                Sum += Vals[Entry] * In[static_cast<std::size_t>(Cols[Entry])];
+        }
+        else {
+            for(std::size_t Entry = Begin; Entry < End; ++Entry) {
+                std::size_t const Col = static_cast<std::size_t>(Cols[Entry]);
+                double Value = 0.0;
+                if(Col < InputSize)
+                    Value = In[Col];
+                else
+                    Value = Remote[Col - InputSize];
+                Sum += Vals[Entry] * Value;
+            }
+        }
+        Out[Row] = Sum;
+        if(!std::isfinite(Sum))
+            Valid = false;
+    }
+    return Valid;
+}
+
+template<bool LocalOnly>
+bool MultiplyDistributedRowsFast(
+    DistributedActiveCSR const& Matrix,
+    std::vector<std::size_t> const& Rows,
+    std::vector<double> const& Input,
+    std::vector<double> const& RemoteValues,
+    std::vector<double>& Output)
+{
+    if(Matrix.uses_narrow_columns)
+        return MultiplyDistributedRowsFastWithColumns<LocalOnly>(
+            Matrix, Matrix.columns32, Rows, Input, RemoteValues, Output);
+    return MultiplyDistributedRowsFastWithColumns<LocalOnly>(
+        Matrix, Matrix.columns_wide, Rows, Input, RemoteValues, Output);
+}
+
 bool multiplyDistributed(
     DistributedActiveCSR const& matrix,
     DistributedActiveExchange& exchange,
@@ -3626,17 +3777,25 @@ bool multiplyDistributed(
     std::vector<double>& output,
     ActiveBiCGSTABTiming& timing,
     bool const accurately = false,
-    bool const reduce_validity = true)
+    bool const reduce_validity = true,
+    int const SolverFast = 0,
+    bool const FastRowsVerified = false)
 {
-    output.assign(input.size(), 0);
+    bool const UseFastSpMV = SolverFast != 0 && !accurately && FastRowsVerified;
+    if(UseFastSpMV)
+        output.resize(input.size());
+    else
+        output.assign(input.size(), 0);
     bool valid = startRemoteActiveValues(exchange, input, timing);
+    bool LocalOk = true;
 
     auto const multiply_local_rows = [&]()
     {
         auto const local_start = std::chrono::steady_clock::now();
-        valid = multiplyDistributedRows(
-            matrix, matrix.local_rows, input, exchange.remote_values, output,
-            accurately) && valid;
+        LocalOk = UseFastSpMV ?
+            MultiplyDistributedRowsFast<true>(matrix, matrix.local_rows, input, exchange.remote_values, output) :
+            multiplyDistributedRows(matrix, matrix.local_rows, input, exchange.remote_values, output, accurately);
+        valid = LocalOk && valid;
         double const local_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - local_start).count();
         timing.local_matvec_seconds += local_seconds;
@@ -3651,13 +3810,44 @@ bool multiplyDistributed(
         multiply_local_rows();
 
     auto const remote_start = std::chrono::steady_clock::now();
-    valid = multiplyDistributedRows(
-        matrix, matrix.remote_rows, input, exchange.remote_values, output,
-        accurately) && valid;
+    bool const RemoteOk = UseFastSpMV ?
+        MultiplyDistributedRowsFast<false>(matrix, matrix.remote_rows, input, exchange.remote_values, output) :
+        multiplyDistributedRows(matrix, matrix.remote_rows, input, exchange.remote_values, output, accurately);
+    valid = RemoteOk && valid;
     double const remote_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - remote_start).count();
     timing.remote_matvec_seconds += remote_seconds;
     timing.matvec_seconds += remote_seconds;
+
+    if(SolverFast == 2 && !accurately) {
+        bool VerifyOk = true;
+        std::ostringstream VerifyMessage;
+        if(UseFastSpMV) {
+            std::vector<double> RefOutput(input.size(), 0.0);
+            bool const RefLocal = multiplyDistributedRows(
+                matrix, matrix.local_rows, input, exchange.remote_values, RefOutput, false);
+            bool const RefRemote = multiplyDistributedRows(
+                matrix, matrix.remote_rows, input, exchange.remote_values, RefOutput, false);
+            bool const FastRowsOk = LocalOk && RemoteOk;
+            bool const RefRowsOk = RefLocal && RefRemote;
+            if(FastRowsOk != RefRowsOk) {
+                VerifyOk = false;
+                VerifyMessage << "RICH_MG_SOLVER_FAST verify mismatch: check=spmv_valid fast="
+                              << (FastRowsOk ? 1 : 0) << " ref=" << (RefRowsOk ? 1 : 0);
+            }
+            for(std::size_t Index = 0; VerifyOk && Index < output.size(); ++Index) {
+                bool const BothNaN = std::isnan(output[Index]) && std::isnan(RefOutput[Index]);
+                if(!BothNaN && !SameDoubleBits(output[Index], RefOutput[Index])) {
+                    VerifyOk = false;
+                    VerifyMessage << std::setprecision(17)
+                                  << "RICH_MG_SOLVER_FAST verify mismatch: check=spmv row=" << Index
+                                  << " fast=" << output[Index] << " ref=" << RefOutput[Index];
+                    break;
+                }
+            }
+        }
+        RequireRadiationVerifyCollective(VerifyOk, VerifyMessage.str());
+    }
 
     // Two-stage path: the caller carries this rank's validity in its next dot reduction instead.
     if(!reduce_validity) {
@@ -4354,7 +4544,8 @@ bool solveDistributedActiveBiCGSTAB(
     bool const TwoStage = false,
     bool const Quiet = false,
     DistributedSolveRecord* const Record = nullptr,
-    bool const SymmetricScaling = false)
+    bool const SymmetricScaling = false,
+    int const SolverFast = 0)
 {
     auto const total_start = std::chrono::steady_clock::now();
     ActiveBiCGSTABTiming timing;
@@ -4692,6 +4883,35 @@ bool solveDistributedActiveBiCGSTAB(
     if(!globally_valid)
         return finish(false, "breakdown", "invalid_diagonal", 0,
                       last_error, last_metrics);
+    bool const FastRowsVerified = SolverFast != 0 &&
+        VerifyDistributedActiveCSRForFastSpMV(matrix, size, exchange.remote_size);
+    bool PrecomputedRhsValid = false;
+    double PrecomputedWeightedRhsSquared = 0;
+    if(SolverFast != 0) {
+        int LocalRhsValid = verification_rhs.size() == size && diagonal.size() == size ? 1 : 0;
+        double LocalRhsSum = 0;
+        for(std::size_t Row = 0; LocalRhsValid != 0 && Row < size; ++Row) {
+            double const RhsVal = verification_rhs[Row];
+            if(!std::isfinite(RhsVal)) {
+                LocalRhsValid = 0;
+                break;
+            }
+            LocalRhsSum += RhsVal * RhsVal / diagonal[Row];
+            if(!std::isfinite(LocalRhsSum)) {
+                LocalRhsValid = 0;
+                break;
+            }
+        }
+        auto const RhsReductionStart = std::chrono::steady_clock::now();
+        double RhsValues[2] = {LocalRhsSum, LocalRhsValid != 0 ? 0.0 : 1.0};
+        requireDistributedMpiSuccess(
+            MPI_Allreduce(MPI_IN_PLACE, RhsValues, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD),
+            "MPI_Allreduce(precomputed weighted rhs)");
+        timing.reduction_seconds += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - RhsReductionStart).count();
+        PrecomputedRhsValid = RhsValues[1] == 0.0 && std::isfinite(RhsValues[0]) && RhsValues[0] > 0;
+        PrecomputedWeightedRhsSquared = RhsValues[0];
+    }
     std::vector<double> SqrtDiagonal;
     std::vector<double> InvSqrtDiagonal;
     if(UseSymmetricScaling) {
@@ -4801,10 +5021,110 @@ bool solveDistributedActiveBiCGSTAB(
                                     std::vector<double> const& first_update,
                                     double const first_scale,
                                     std::vector<double> const& second_update,
-                                    double const second_scale)
+                                    double const second_scale,
+                                    std::size_t const ZeroBasedIteration = 0,
+                                    bool const AllowSkipPhaseB = false,
+                                    double* const CompanionSum = nullptr)
     {
         return TimedAcceptance([&]()
         {
+            if(SolverFast != 0) {
+                double const* __restrict__ const BasePtr = base_solution.data();
+                double const* __restrict__ const SolPtr = solution.data();
+                double* __restrict__ const PhysPtr = physical_solution.data();
+                double* __restrict__ const PrevPtr = previous_physical_solution.data();
+                std::size_t const FirstSize = first_update.size();
+                std::size_t const SecondSize = second_update.size();
+                double const* __restrict__ const FirstPtr = first_update.data();
+                double const* __restrict__ const SecondPtr = second_update.data();
+                if(FirstSize == size && SecondSize == size) {
+                    for(std::size_t Index = 0; Index < size; ++Index) {
+                        double const X = BasePtr[Index] + SolPtr[Index];
+                        PhysPtr[Index] = X;
+                        PrevPtr[Index] = (X - first_scale * FirstPtr[Index]) - second_scale * SecondPtr[Index];
+                    }
+                }
+                else if(FirstSize == size && SecondSize == 0) {
+                    for(std::size_t Index = 0; Index < size; ++Index) {
+                        double const X = BasePtr[Index] + SolPtr[Index];
+                        PhysPtr[Index] = X;
+                        PrevPtr[Index] = X - first_scale * FirstPtr[Index];
+                    }
+                }
+                else if(FirstSize == 0 && SecondSize == 0) {
+                    for(std::size_t Index = 0; Index < size; ++Index) {
+                        double const X = BasePtr[Index] + SolPtr[Index];
+                        PhysPtr[Index] = X;
+                        PrevPtr[Index] = X;
+                    }
+                }
+                else {
+                    for(std::size_t Index = 0; Index < size; ++Index) {
+                        double const X = BasePtr[Index] + SolPtr[Index];
+                        PhysPtr[Index] = X;
+                        PrevPtr[Index] = X;
+                    }
+                    std::size_t const FirstCount = std::min(size, FirstSize);
+                    for(std::size_t Index = 0; Index < FirstCount; ++Index)
+                        PrevPtr[Index] -= first_scale * FirstPtr[Index];
+                    std::size_t const SecondCount = std::min(size, SecondSize);
+                    for(std::size_t Index = 0; Index < SecondCount; ++Index)
+                        PrevPtr[Index] -= second_scale * SecondPtr[Index];
+                }
+                CG::HistoricalMGFastOptions Options;
+                Options.PrecomputedRhsValid = PrecomputedRhsValid;
+                Options.PrecomputedWeightedRhsSquared = PrecomputedWeightedRhsSquared;
+                Options.ResidualScale = UseSymmetricScaling ? &SqrtDiagonal : nullptr;
+                Options.AllowSkipPhaseB = AllowSkipPhaseB;
+                Options.ZeroBasedIteration = ZeroBasedIteration;
+                Options.SquaredTolerance = tolerance;
+                Options.CompanionSum = CompanionSum;
+                ActiveBiCGSTABMetrics const FastMetrics = CG::MeasureHistoricalMGFast(
+                    physical_solution, previous_physical_solution, values, verification_rhs, diagonal,
+                    unknowns_per_cell, &timing.reduction_seconds, TwoStage,
+                    &timing.measure_collective_calls, &timing.measure_causal_rounds, Options);
+                if(SolverFast == 2) {
+                    ActiveBiCGSTABMetrics RefMetrics;
+                    if(UseSymmetricScaling) {
+                        for(std::size_t Index = 0; Index < size; ++Index)
+                            scaled_values[Index] = SqrtDiagonal[Index] * values[Index];
+                        RefMetrics = measure_metrics(scaled_values);
+                    }
+                    else
+                        RefMetrics = measure_metrics(values);
+                    CG::HistoricalMGDecision const FastDecision =
+                        CG::ClassifyHistoricalMGCorrectionCandidate(FastMetrics, ZeroBasedIteration, tolerance);
+                    CG::HistoricalMGDecision const RefDecision =
+                        CG::ClassifyHistoricalMGCorrectionCandidate(RefMetrics, ZeroBasedIteration, tolerance);
+                    bool Match = FastMetrics.finite == RefMetrics.finite &&
+                        FastDecision.accept == RefDecision.accept && FastDecision.reject == RefDecision.reject &&
+                        FastDecision.branch == RefDecision.branch;
+                    if(Match && FastMetrics.finite)
+                        Match = SameDoubleBits(FastMetrics.historical_error, RefMetrics.historical_error);
+                    if(Match && !Options.PhaseBSkipped)
+                        Match = SameDoubleBits(FastMetrics.max0, RefMetrics.max0) &&
+                            SameDoubleBits(FastMetrics.max1, RefMetrics.max1) &&
+                            FastMetrics.negative == RefMetrics.negative &&
+                            FastMetrics.max0_rank == RefMetrics.max0_rank &&
+                            FastMetrics.max1_rank == RefMetrics.max1_rank &&
+                            FastMetrics.negative_rank == RefMetrics.negative_rank;
+                    std::ostringstream VerifyMessage;
+                    if(!Match)
+                        VerifyMessage << std::setprecision(17) << "RICH_MG_SOLVER_FAST verify mismatch: rank=" << rank
+                                      << " check=measure_update iter=" << ZeroBasedIteration
+                                      << " skipped_b=" << (Options.PhaseBSkipped ? 1 : 0)
+                                      << " fast_err=" << FastMetrics.historical_error
+                                      << " ref_err=" << RefMetrics.historical_error
+                                      << " fast_fin=" << (FastMetrics.finite ? 1 : 0)
+                                      << " ref_fin=" << (RefMetrics.finite ? 1 : 0)
+                                      << " fast_max0=" << FastMetrics.max0 << " ref_max0=" << RefMetrics.max0
+                                      << " fast_max1=" << FastMetrics.max1 << " ref_max1=" << RefMetrics.max1
+                                      << " fast_neg=" << FastMetrics.negative << " ref_neg=" << RefMetrics.negative;
+                    RequireRadiationVerifyCollective(Match, VerifyMessage.str());
+                    RecordRadiationSolverFastCheck();
+                }
+                return FastMetrics;
+            }
             refresh_physical_solution();
             previous_physical_solution = physical_solution;
             for(std::size_t i = 0; i < previous_physical_solution.size(); ++i) {
@@ -5028,10 +5348,13 @@ bool solveDistributedActiveBiCGSTAB(
     double rho_previous = 1;
     double alpha = 1;
     double omega = 1;
+    bool HavePiggybackedRho = false;
+    double PiggybackedRho = 0;
     std::size_t DecisionIteration = 0;
     auto const restart_from_true_residual = [&]()
     {
         RecordDecision(DecisionIteration, 1);
+        HavePiggybackedRho = false;
         if(UseSymmetricScaling) {
             for(std::size_t Index = 0; Index < size; ++Index)
                 residual[Index] = InvSqrtDiagonal[Index] * sampled_true_residual[Index];
@@ -5106,7 +5429,23 @@ bool solveDistributedActiveBiCGSTAB(
            !positivity_continuation.Active)
             break;
         DecisionIteration = iteration + 1;
-        double const rho = distributedDot(shadow, residual, timing);
+        double rho = 0;
+        if(HavePiggybackedRho) {
+            rho = PiggybackedRho;
+            HavePiggybackedRho = false;
+            if(SolverFast == 2) {
+                double const RefRho = distributedDot(shadow, residual, timing);
+                bool const RhoOk = (std::isnan(rho) && std::isnan(RefRho)) || SameDoubleBits(rho, RefRho);
+                std::ostringstream VerifyMessage;
+                if(!RhoOk)
+                    VerifyMessage << std::setprecision(17) << "RICH_MG_SOLVER_FAST verify mismatch: rank=" << rank
+                                  << " check=piggyback_rho iter=" << iteration
+                                  << " fast=" << rho << " ref=" << RefRho;
+                RequireRadiationVerifyCollective(RhoOk, VerifyMessage.str());
+            }
+        }
+        else
+            rho = distributedDot(shadow, residual, timing);
         if(!std::isfinite(rho)) {
             ActiveBreakdownResolution const resolution = finish_breakdown(
                 CG::HistoricalMGBreakdown::NonFinite, iteration);
@@ -5141,7 +5480,7 @@ bool solveDistributedActiveBiCGSTAB(
         if(TwoStage) {
             // The matvec's validity travels in the denominator's sum and is tested first, as before.
             bool const local_matvec_valid = multiplyDistributed(matrix, exchange, preconditioned,
-                matrix_direction, timing, false, false);
+                matrix_direction, timing, false, false, SolverFast, FastRowsVerified);
             if(UseSymmetricScaling && local_matvec_valid)
                 for(std::size_t Index = 0; Index < size; ++Index)
                     matrix_direction[Index] *= InvSqrtDiagonal[Index];
@@ -5154,7 +5493,7 @@ bool solveDistributedActiveBiCGSTAB(
         }
         else {
             if(!multiplyDistributed(matrix, exchange, preconditioned,
-                                    matrix_direction, timing))
+                                    matrix_direction, timing, false, true, SolverFast, FastRowsVerified))
                 return finish(false, "breakdown", "direction_matvec",
                               iteration + 1, last_error, last_metrics);
             if(UseSymmetricScaling)
@@ -5178,7 +5517,7 @@ bool solveDistributedActiveBiCGSTAB(
             solution[i] += alpha * preconditioned[i];
         }
         last_metrics = measure_update(
-            intermediate, preconditioned, alpha, no_update, 0);
+            intermediate, preconditioned, alpha, no_update, 0, iteration, SolverFast != 0, nullptr);
         last_error = last_metrics.historical_error;
         if(!last_metrics.finite)
             return finish(false, "rejected",
@@ -5243,7 +5582,7 @@ bool solveDistributedActiveBiCGSTAB(
         if(TwoStage) {
             // The matvec's validity travels in the first omega sum and is tested first, as before.
             bool const local_matvec_valid = multiplyDistributed(matrix, exchange, preconditioned_intermediate,
-                matrix_intermediate, timing, false, false);
+                matrix_intermediate, timing, false, false, SolverFast, FastRowsVerified);
             if(UseSymmetricScaling && local_matvec_valid)
                 for(std::size_t Index = 0; Index < size; ++Index)
                     matrix_intermediate[Index] *= InvSqrtDiagonal[Index];
@@ -5259,7 +5598,7 @@ bool solveDistributedActiveBiCGSTAB(
         else {
             if(!multiplyDistributed(matrix, exchange,
                                     preconditioned_intermediate,
-                                    matrix_intermediate, timing))
+                                    matrix_intermediate, timing, false, true, SolverFast, FastRowsVerified))
                 return finish(false, "breakdown", "intermediate_matvec",
                               iteration + 1, last_error, last_metrics);
             if(UseSymmetricScaling)
@@ -5309,9 +5648,22 @@ bool solveDistributedActiveBiCGSTAB(
         }
         bool const report_progress = exchange.rank_profile_enabled && !Quiet &&
             (iteration == 0 || (iteration + 1) % 100 == 0);
+        bool const IsFinalIteration = iteration + 1 >=
+            maximum_iterations + CG::historical_mg_positivity_continuation_iteration_budget ||
+            (iteration + 1 >= maximum_iterations && !positivity_continuation.Active);
+        double NextRho = 0;
+        bool const PiggybackNextRho = SolverFast != 0 && !IsFinalIteration;
+        if(PiggybackNextRho)
+            NextRho = dot(shadow, residual);
         last_metrics = measure_update(
             residual, preconditioned, alpha,
-            preconditioned_intermediate, omega);
+            preconditioned_intermediate, omega, iteration,
+            SolverFast != 0 && !report_progress && !IsFinalIteration,
+            PiggybackNextRho ? &NextRho : nullptr);
+        if(PiggybackNextRho) {
+            HavePiggybackedRho = true;
+            PiggybackedRho = NextRho;
+        }
         last_error = last_metrics.historical_error;
         if(!last_metrics.finite)
             return finish(false, "rejected",
@@ -5428,7 +5780,8 @@ bool solveDistributedActiveTwoStageShadow(
     std::size_t const unknowns_per_cell, CG::PreconditionerKind const preconditioner_kind,
     std::vector<std::size_t> const& block_cell_ids, CG::MatrixBuilder const& matrix_builder,
     CG::HistoricalMGResidualCorrectionDiagnostics& correction_diagnostics, char const* const Kind,
-    DistributedSolveRecord& OldRecord, double& ShadowSeconds, bool const SymmetricScaling = false)
+    DistributedSolveRecord& OldRecord, double& ShadowSeconds, bool const SymmetricScaling = false,
+    int const SolverFast = 0)
 {
     static unsigned long long ShadowSolveCount = 0;
     unsigned long long const SolveIndex = ShadowSolveCount++;
@@ -5453,7 +5806,7 @@ bool solveDistributedActiveTwoStageShadow(
             verification_scale, base_solution, final_correction_volume, fixed_cell_maximum_absolute_Eg,
             fixed_maximum_positive_cell_energy, fixed_positive_energy, solution, exchange, unknowns_per_cell,
             preconditioner_kind, block_cell_ids, matrix_builder, correction_diagnostics, false, false, &OldRecord,
-            SymmetricScaling);
+            SymmetricScaling, SolverFast);
         OldSeconds = D2Now() - Start;
         OldRecord.WallSeconds = OldSeconds;
         OldRecord.MpiSeconds = mpi_wait_profiler::Seconds() - MpiStart;
@@ -5465,7 +5818,7 @@ bool solveDistributedActiveTwoStageShadow(
             base_solution, final_correction_volume, fixed_cell_maximum_absolute_Eg,
             fixed_maximum_positive_cell_energy, fixed_positive_energy, NewSolution, NewExchange, unknowns_per_cell,
             preconditioner_kind, block_cell_ids, matrix_builder, NewDiagnostics, true, true, &NewRecord,
-            SymmetricScaling);
+            SymmetricScaling, SolverFast);
         NewSeconds = D2Now() - Start;
     };
     if(NewFirst) {
@@ -5933,6 +6286,38 @@ void RecordRadiationPartialSetupRowCheck()
 {
     ReportRadiationVerifyProgress("RICH_RADIATION_PARTIAL_SETUP_FAST:inactive_rows",
                                   ++RadiationVerifyTotals().PartialSetupRowChecks);
+}
+
+void RecordRadiationMatrixFastCheck()
+{
+    ReportRadiationVerifyProgress("RICH_RADIATION_MATRIX_FAST", ++RadiationVerifyTotals().MatrixFastChecks);
+}
+
+void RecordRadiationPostWrapperFastCheck()
+{
+    ReportRadiationVerifyProgress("RICH_RADIATION_POST_WRAPPER_FAST",
+                                  ++RadiationVerifyTotals().PostWrapperFastChecks);
+}
+
+void RecordRadiationSolverFastCheck()
+{
+    ReportRadiationVerifyProgress("RICH_MG_SOLVER_FAST", ++RadiationVerifyTotals().SolverFastChecks);
+}
+
+void RequireRadiationVerifyCollective(bool const LocalOk, std::string const& Message)
+{
+    int Ok = LocalOk ? 1 : 0;
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &Ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    if(Ok != 0)
+        return;
+    if(!LocalOk)
+        std::cerr << Message << std::endl;
+#ifdef RICH_MPI
+    MPI_Abort(MPI_COMM_WORLD, 1);
+#endif
+    std::abort();
 }
 
 void EndRadiationD2Event(std::uint64_t const EventTick, double const EventSeconds, double const EventMpiSeconds,
@@ -6665,6 +7050,12 @@ void RadiationDriver::commitSpectralRepairAccounting(
     }
 }
 
+bool RadiationDriver::UsesFrozenDirichletPolicy() const
+{
+    IndividualPassiveRadiationRuntimeOption const& Option = individualPassiveRadiationRuntimeOption();
+    return Option.valid && Option.policy == IndividualPassiveRadiationPolicy::FrozenDirichletMeasuredDefect;
+}
+
 bool RadiationDriver::prestepIndividual(
     Tessellation3D const& tess,
     std::vector<ComputationalCell3D> const& cells,
@@ -6941,42 +7332,120 @@ bool RadiationDriver::stepIndividual(
         unsigned long long nonempty_zero_active_ranks =
             owned_count > 0 && context.active_indices.empty() ? 1 : 0;
         unsigned long long global_rejection_mask = local_rejection_mask;
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &global_rejection_mask, 1,
-                          MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD),
-            "MPI_Allreduce(individual all-active rejection mask)");
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &global_owned_cells, 1,
-                          MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-            "MPI_Allreduce(individual owned cells)");
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &global_active_cells, 1,
-                          MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-            "MPI_Allreduce(individual active cells)");
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &empty_owned_ranks, 1,
-                          MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-            "MPI_Allreduce(individual empty owned ranks)");
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &nonempty_zero_active_ranks, 1,
-                          MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-            "MPI_Allreduce(individual zero active ranks)");
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &global_minimum_dt, 1, MPI_DOUBLE,
-                          MPI_MIN, MPI_COMM_WORLD),
-            "MPI_Allreduce(individual minimum dt)");
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &global_maximum_dt, 1, MPI_DOUBLE,
-                          MPI_MAX, MPI_COMM_WORLD),
-            "MPI_Allreduce(individual maximum dt)");
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &minimum_event_interval, 1,
-                          MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD),
-            "MPI_Allreduce(individual minimum event interval)");
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &maximum_event_interval, 1,
-                          MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
-            "MPI_Allreduce(individual maximum event interval)");
+        if(S49.PostWrapperFast != 0) {
+            unsigned long long const LocalCounts[4] = {
+                global_owned_cells, global_active_cells, empty_owned_ranks, nonempty_zero_active_ranks};
+            unsigned long long GlobalCounts[4] = {0, 0, 0, 0};
+            double const LocalMins[2] = {local_minimum_dt, minimum_event_interval};
+            double GlobalMins[2] = {0, 0};
+            double const LocalMaxs[2] = {local_maximum_dt, maximum_event_interval};
+            double GlobalMaxs[2] = {0, 0};
+            unsigned long long const LocalMask = local_rejection_mask;
+            MPI_Request EntryRequests[4];
+            requireDistributedMpiSuccess(
+                MPI_Iallreduce(&LocalMask, &global_rejection_mask, 1, MPI_UNSIGNED_LONG_LONG, MPI_BOR,
+                    MPI_COMM_WORLD, &EntryRequests[0]),
+                "MPI_Iallreduce(individual entry rejection mask)");
+            requireDistributedMpiSuccess(
+                MPI_Iallreduce(LocalCounts, GlobalCounts, 4, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+                    MPI_COMM_WORLD, &EntryRequests[1]),
+                "MPI_Iallreduce(individual entry cell counts)");
+            requireDistributedMpiSuccess(
+                MPI_Iallreduce(LocalMins, GlobalMins, 2, MPI_DOUBLE, MPI_MIN,
+                    MPI_COMM_WORLD, &EntryRequests[2]),
+                "MPI_Iallreduce(individual entry minima)");
+            requireDistributedMpiSuccess(
+                MPI_Iallreduce(LocalMaxs, GlobalMaxs, 2, MPI_DOUBLE, MPI_MAX,
+                    MPI_COMM_WORLD, &EntryRequests[3]),
+                "MPI_Iallreduce(individual entry maxima)");
+            requireDistributedMpiSuccess(
+                MPI_Waitall(4, EntryRequests, MPI_STATUSES_IGNORE),
+                "MPI_Waitall(individual entry reductions)");
+            global_owned_cells = GlobalCounts[0];
+            global_active_cells = GlobalCounts[1];
+            empty_owned_ranks = GlobalCounts[2];
+            nonempty_zero_active_ranks = GlobalCounts[3];
+            global_minimum_dt = GlobalMins[0];
+            minimum_event_interval = GlobalMins[1];
+            global_maximum_dt = GlobalMaxs[0];
+            maximum_event_interval = GlobalMaxs[1];
+            if(S49.PostWrapperFast == 2) {
+                unsigned long long RefMask = LocalMask;
+                unsigned long long RefOwned = LocalCounts[0];
+                unsigned long long RefActive = LocalCounts[1];
+                unsigned long long RefEmpty = LocalCounts[2];
+                unsigned long long RefZero = LocalCounts[3];
+                double RefMinDt = LocalMins[0];
+                double RefMaxDt = LocalMaxs[0];
+                double RefMinEv = LocalMins[1];
+                double RefMaxEv = LocalMaxs[1];
+                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMask, 1, MPI_UNSIGNED_LONG_LONG,
+                    MPI_BOR, MPI_COMM_WORLD), "MPI_Allreduce(verify entry mask)");
+                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefOwned, 1, MPI_UNSIGNED_LONG_LONG,
+                    MPI_SUM, MPI_COMM_WORLD), "MPI_Allreduce(verify entry owned)");
+                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefActive, 1, MPI_UNSIGNED_LONG_LONG,
+                    MPI_SUM, MPI_COMM_WORLD), "MPI_Allreduce(verify entry active)");
+                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefEmpty, 1, MPI_UNSIGNED_LONG_LONG,
+                    MPI_SUM, MPI_COMM_WORLD), "MPI_Allreduce(verify entry empty)");
+                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefZero, 1, MPI_UNSIGNED_LONG_LONG,
+                    MPI_SUM, MPI_COMM_WORLD), "MPI_Allreduce(verify entry zero)");
+                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMinDt, 1, MPI_DOUBLE,
+                    MPI_MIN, MPI_COMM_WORLD), "MPI_Allreduce(verify entry min dt)");
+                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMaxDt, 1, MPI_DOUBLE,
+                    MPI_MAX, MPI_COMM_WORLD), "MPI_Allreduce(verify entry max dt)");
+                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMinEv, 1, MPI_DOUBLE,
+                    MPI_MIN, MPI_COMM_WORLD), "MPI_Allreduce(verify entry min ev)");
+                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMaxEv, 1, MPI_DOUBLE,
+                    MPI_MAX, MPI_COMM_WORLD), "MPI_Allreduce(verify entry max ev)");
+                bool const EntryOk = global_rejection_mask == RefMask && global_owned_cells == RefOwned &&
+                    global_active_cells == RefActive && empty_owned_ranks == RefEmpty &&
+                    nonempty_zero_active_ranks == RefZero &&
+                    std::memcmp(&global_minimum_dt, &RefMinDt, sizeof(double)) == 0 &&
+                    std::memcmp(&global_maximum_dt, &RefMaxDt, sizeof(double)) == 0 &&
+                    std::memcmp(&minimum_event_interval, &RefMinEv, sizeof(double)) == 0 &&
+                    std::memcmp(&maximum_event_interval, &RefMaxEv, sizeof(double)) == 0;
+                RequireRadiationVerifyCollective(EntryOk,
+                    "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: fused entry reductions differ");
+            }
+        }
+        else {
+            requireDistributedMpiSuccess(
+                MPI_Allreduce(MPI_IN_PLACE, &global_rejection_mask, 1,
+                              MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD),
+                "MPI_Allreduce(individual all-active rejection mask)");
+            requireDistributedMpiSuccess(
+                MPI_Allreduce(MPI_IN_PLACE, &global_owned_cells, 1,
+                              MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
+                "MPI_Allreduce(individual owned cells)");
+            requireDistributedMpiSuccess(
+                MPI_Allreduce(MPI_IN_PLACE, &global_active_cells, 1,
+                              MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
+                "MPI_Allreduce(individual active cells)");
+            requireDistributedMpiSuccess(
+                MPI_Allreduce(MPI_IN_PLACE, &empty_owned_ranks, 1,
+                              MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
+                "MPI_Allreduce(individual empty owned ranks)");
+            requireDistributedMpiSuccess(
+                MPI_Allreduce(MPI_IN_PLACE, &nonempty_zero_active_ranks, 1,
+                              MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
+                "MPI_Allreduce(individual zero active ranks)");
+            requireDistributedMpiSuccess(
+                MPI_Allreduce(MPI_IN_PLACE, &global_minimum_dt, 1, MPI_DOUBLE,
+                              MPI_MIN, MPI_COMM_WORLD),
+                "MPI_Allreduce(individual minimum dt)");
+            requireDistributedMpiSuccess(
+                MPI_Allreduce(MPI_IN_PLACE, &global_maximum_dt, 1, MPI_DOUBLE,
+                              MPI_MAX, MPI_COMM_WORLD),
+                "MPI_Allreduce(individual maximum dt)");
+            requireDistributedMpiSuccess(
+                MPI_Allreduce(MPI_IN_PLACE, &minimum_event_interval, 1,
+                              MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD),
+                "MPI_Allreduce(individual minimum event interval)");
+            requireDistributedMpiSuccess(
+                MPI_Allreduce(MPI_IN_PLACE, &maximum_event_interval, 1,
+                              MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
+                "MPI_Allreduce(individual maximum event interval)");
+        }
         local_fast_path = global_rejection_mask == 0;
         static bool reported_zero_active_ownership = false;
         if(!reported_zero_active_ownership &&
@@ -7939,6 +8408,8 @@ bool RadiationDriver::stepIndividual(
     else
         local_to_global.reserve(active_row_capacity);
     std::map<std::size_t, std::size_t> owned_solver_cell_bases;
+    std::vector<std::pair<std::size_t, std::size_t> > FastOwnedSolverCellBases;
+    bool const UseFastSetupMapping = S49.MatrixFast != 0 && !runtime_options.usesShadowPassiveRows();
     std::vector<unsigned char> solver_unknown_cell(cells.size(), 0);
     std::vector<int> solver_cell_owner = point_owner;
     solver_cell_owner.resize(cells.size(), -1);
@@ -7946,75 +8417,227 @@ bool RadiationDriver::stepIndividual(
         cells.size(), std::numeric_limits<double>::quiet_NaN());
     double const solver_length_scale_cubed =
         GetLengthScale() * GetLengthScale() * GetLengthScale();
-    // Preserve the legacy active-column semantics, including remote active
-    // ghost copies.  Shadow metadata below only adds to this stable-ID map.
-    for(std::size_t cell = 0;
-        cell < cells.size() &&
-        cell < context.active_mask.size(); ++cell) {
-        if(!context.isActive(cell))
-            continue;
-        if(cell >= solver_cell_owner.size() ||
-           solver_cell_owner[cell] < 0 ||
-           solver_cell_owner[cell] >= rank_count) {
-            valid = false;
-            continue;
-        }
-        auto const inserted = solver_owner_by_id.emplace(
-            cells[cell].ID, solver_cell_owner[cell]);
-        if(!inserted.second &&
-           inserted.first->second != solver_cell_owner[cell])
-            valid = false;
-    }
-    auto append_owned_solver_block =
-        [&](std::size_t const cell, double const volume_cgs)
-    {
-        if(cell >= cells.size() || cell >= solver_cell_owner.size() ||
-           solver_cell_owner[cell] != rank ||
-           !std::isfinite(volume_cgs) || !(volume_cgs > 0)) {
-            valid = false;
-            return;
-        }
-        std::size_t const cell_base = local_to_global.size();
-        if(!owned_solver_cell_bases.emplace(
-               cells[cell].ID, cell_base).second) {
-            valid = false;
-            return;
-        }
-        solver_owner_by_id[cells[cell].ID] = rank;
-        solver_cell_volume_cgs[cell] = volume_cgs;
-        for(std::size_t group = 0;
-            group < unknowns_per_cell; ++group) {
-            std::size_t global = 0;
-            if(!checkedDistributedSizeMultiply(
-                   cell, unknowns_per_cell, global) ||
-               !checkedDistributedSizeAdd(global, group, global) ||
-               global >= global_to_local.size() ||
-               global_to_local[global] != CG::max_size_t) {
+    if(UseFastSetupMapping) {
+        std::vector<std::pair<std::size_t, int> > FastSolverOwners;
+        FastSolverOwners.reserve(context.active_indices.size() * 2 + 16);
+        FastOwnedSolverCellBases.reserve(context.active_indices.size());
+        bool const InitialValid = valid;
+        for(std::size_t cell = 0; cell < cells.size() && cell < context.active_mask.size(); ++cell) {
+            if(!context.isActive(cell))
+                continue;
+            if(cell >= solver_cell_owner.size() || solver_cell_owner[cell] < 0 ||
+               solver_cell_owner[cell] >= rank_count) {
                 valid = false;
                 continue;
             }
-            global_to_local[global] = local_to_global.size();
-            local_to_global.push_back(global);
+            FastSolverOwners.emplace_back(cells[cell].ID, solver_cell_owner[cell]);
         }
-    };
-    for(std::size_t cell : context.active_indices) {
-        if(cell >= tess.GetPointNo() || cell >= cells.size() ||
-           !context.isActive(cell)) {
-            valid = false;
-            continue;
+        for(std::size_t const cell : context.active_indices) {
+            if(cell >= tess.GetPointNo() || cell >= cells.size() || !context.isActive(cell)) {
+                valid = false;
+                continue;
+            }
+            double const volume_cgs = tess.GetVolume(cell) * solver_length_scale_cubed;
+            if(cell >= solver_cell_owner.size() || solver_cell_owner[cell] != rank ||
+               !std::isfinite(volume_cgs) || !(volume_cgs > 0)) {
+                valid = false;
+                continue;
+            }
+            std::size_t const cell_base = local_to_global.size();
+            FastOwnedSolverCellBases.emplace_back(cells[cell].ID, cell_base);
+            solver_cell_volume_cgs[cell] = volume_cgs;
+            for(std::size_t group = 0; group < unknowns_per_cell; ++group) {
+                std::size_t global = 0;
+                if(!checkedDistributedSizeMultiply(cell, unknowns_per_cell, global) ||
+                   !checkedDistributedSizeAdd(global, group, global) ||
+                   global >= global_to_local.size() ||
+                   global_to_local[global] != CG::max_size_t) {
+                    valid = false;
+                    continue;
+                }
+                global_to_local[global] = local_to_global.size();
+                local_to_global.push_back(global);
+            }
         }
-        append_owned_solver_block(
-            cell, tess.GetVolume(cell) * solver_length_scale_cubed);
+        std::sort(FastOwnedSolverCellBases.begin(), FastOwnedSolverCellBases.end());
+        for(std::size_t idx = 1; idx < FastOwnedSolverCellBases.size(); ++idx)
+            if(FastOwnedSolverCellBases[idx].first == FastOwnedSolverCellBases[idx - 1].first)
+                valid = false;
+        std::sort(FastSolverOwners.begin(), FastSolverOwners.end());
+        std::size_t UniqueOwners = 0;
+        for(std::size_t idx = 0; idx < FastSolverOwners.size(); ++idx) {
+            if(UniqueOwners > 0 && FastSolverOwners[idx].first == FastSolverOwners[UniqueOwners - 1].first) {
+                if(FastSolverOwners[idx].second != FastSolverOwners[UniqueOwners - 1].second)
+                    valid = false;
+                continue;
+            }
+            FastSolverOwners[UniqueOwners++] = FastSolverOwners[idx];
+        }
+        FastSolverOwners.resize(UniqueOwners);
+        if(!FastSolverOwners.empty()) {
+            for(std::size_t cell = 0; cell < cells.size(); ++cell) {
+                if(valid && cell < context.active_mask.size() && context.isActive(cell)) {
+                    solver_unknown_cell[cell] = 1;
+                    continue;
+                }
+                auto const It = std::lower_bound(FastSolverOwners.begin(), FastSolverOwners.end(), cells[cell].ID,
+                    [](std::pair<std::size_t, int> const& Entry, std::size_t const Id) {
+                        return Entry.first < Id;
+                    });
+                if(It == FastSolverOwners.end() || It->first != cells[cell].ID)
+                    continue;
+                solver_unknown_cell[cell] = 1;
+                solver_cell_owner[cell] = It->second;
+            }
+        }
+        if(S49.MatrixFast == 2) {
+            bool RefValid = InitialValid;
+            std::map<std::size_t, int> RefSolverOwnerById;
+            std::map<std::size_t, std::size_t> RefOwnedBases;
+            std::vector<unsigned char> RefSolverUnknownCell(cells.size(), 0);
+            std::vector<int> RefSolverCellOwner = point_owner;
+            RefSolverCellOwner.resize(cells.size(), -1);
+            std::vector<std::size_t> RefGlobalToLocal(full_initial.size(), CG::max_size_t);
+            std::vector<std::size_t> RefLocalToGlobal;
+            RefLocalToGlobal.reserve(local_to_global.size());
+            for(std::size_t cell = 0; cell < cells.size() && cell < context.active_mask.size(); ++cell) {
+                if(!context.isActive(cell))
+                    continue;
+                if(cell >= RefSolverCellOwner.size() || RefSolverCellOwner[cell] < 0 ||
+                   RefSolverCellOwner[cell] >= rank_count) {
+                    RefValid = false;
+                    continue;
+                }
+                auto const inserted = RefSolverOwnerById.emplace(cells[cell].ID, RefSolverCellOwner[cell]);
+                if(!inserted.second && inserted.first->second != RefSolverCellOwner[cell])
+                    RefValid = false;
+            }
+            for(std::size_t const cell : context.active_indices) {
+                if(cell >= tess.GetPointNo() || cell >= cells.size() || !context.isActive(cell)) {
+                    RefValid = false;
+                    continue;
+                }
+                double const volume_cgs = tess.GetVolume(cell) * solver_length_scale_cubed;
+                if(cell >= RefSolverCellOwner.size() || RefSolverCellOwner[cell] != rank ||
+                   !std::isfinite(volume_cgs) || !(volume_cgs > 0)) {
+                    RefValid = false;
+                    continue;
+                }
+                std::size_t const cell_base = RefLocalToGlobal.size();
+                if(!RefOwnedBases.emplace(cells[cell].ID, cell_base).second) {
+                    RefValid = false;
+                    continue;
+                }
+                RefSolverOwnerById[cells[cell].ID] = rank;
+                for(std::size_t group = 0; group < unknowns_per_cell; ++group) {
+                    std::size_t global = 0;
+                    if(!checkedDistributedSizeMultiply(cell, unknowns_per_cell, global) ||
+                       !checkedDistributedSizeAdd(global, group, global) ||
+                       global >= RefGlobalToLocal.size() ||
+                       RefGlobalToLocal[global] != CG::max_size_t) {
+                        RefValid = false;
+                        continue;
+                    }
+                    RefGlobalToLocal[global] = RefLocalToGlobal.size();
+                    RefLocalToGlobal.push_back(global);
+                }
+            }
+            for(std::size_t cell = 0; cell < cells.size(); ++cell) {
+                auto const owner = RefSolverOwnerById.find(cells[cell].ID);
+                if(owner == RefSolverOwnerById.end())
+                    continue;
+                RefSolverUnknownCell[cell] = 1;
+                RefSolverCellOwner[cell] = owner->second;
+            }
+            bool MappingOk = valid == RefValid && solver_unknown_cell == RefSolverUnknownCell &&
+                solver_cell_owner == RefSolverCellOwner && local_to_global == RefLocalToGlobal &&
+                FastOwnedSolverCellBases.size() == RefOwnedBases.size();
+            if(MappingOk && valid) {
+                std::size_t Idx = 0;
+                for(auto const& Entry : RefOwnedBases) {
+                    if(FastOwnedSolverCellBases[Idx].first != Entry.first ||
+                       FastOwnedSolverCellBases[Idx].second != Entry.second) {
+                        MappingOk = false;
+                        break;
+                    }
+                    ++Idx;
+                }
+            }
+            RequireRadiationVerifyCollective(MappingOk,
+                "RICH_RADIATION_MATRIX_FAST verify mismatch: fast setup_mapping differs from std::map");
+        }
     }
-    for(auto const& entry : owned_shadow_cells)
-        append_owned_solver_block(
-            entry.second.cell_index, entry.second.volume_cgs);
-    for(std::size_t cell = 0; cell < cells.size(); ++cell) {
-        auto const owner = solver_owner_by_id.find(cells[cell].ID);
-        if(owner == solver_owner_by_id.end())
-            continue;
-        solver_unknown_cell[cell] = 1;
-        solver_cell_owner[cell] = owner->second;
+    else {
+        // Preserve the legacy active-column semantics, including remote active
+        // ghost copies.  Shadow metadata below only adds to this stable-ID map.
+        for(std::size_t cell = 0;
+            cell < cells.size() &&
+            cell < context.active_mask.size(); ++cell) {
+            if(!context.isActive(cell))
+                continue;
+            if(cell >= solver_cell_owner.size() ||
+               solver_cell_owner[cell] < 0 ||
+               solver_cell_owner[cell] >= rank_count) {
+                valid = false;
+                continue;
+            }
+            auto const inserted = solver_owner_by_id.emplace(
+                cells[cell].ID, solver_cell_owner[cell]);
+            if(!inserted.second &&
+               inserted.first->second != solver_cell_owner[cell])
+                valid = false;
+        }
+        auto append_owned_solver_block =
+            [&](std::size_t const cell, double const volume_cgs)
+        {
+            if(cell >= cells.size() || cell >= solver_cell_owner.size() ||
+               solver_cell_owner[cell] != rank ||
+               !std::isfinite(volume_cgs) || !(volume_cgs > 0)) {
+                valid = false;
+                return;
+            }
+            std::size_t const cell_base = local_to_global.size();
+            if(!owned_solver_cell_bases.emplace(
+                   cells[cell].ID, cell_base).second) {
+                valid = false;
+                return;
+            }
+            solver_owner_by_id[cells[cell].ID] = rank;
+            solver_cell_volume_cgs[cell] = volume_cgs;
+            for(std::size_t group = 0;
+                group < unknowns_per_cell; ++group) {
+                std::size_t global = 0;
+                if(!checkedDistributedSizeMultiply(
+                       cell, unknowns_per_cell, global) ||
+                   !checkedDistributedSizeAdd(global, group, global) ||
+                   global >= global_to_local.size() ||
+                   global_to_local[global] != CG::max_size_t) {
+                    valid = false;
+                    continue;
+                }
+                global_to_local[global] = local_to_global.size();
+                local_to_global.push_back(global);
+            }
+        };
+        for(std::size_t cell : context.active_indices) {
+            if(cell >= tess.GetPointNo() || cell >= cells.size() ||
+               !context.isActive(cell)) {
+                valid = false;
+                continue;
+            }
+            append_owned_solver_block(
+                cell, tess.GetVolume(cell) * solver_length_scale_cubed);
+        }
+        for(auto const& entry : owned_shadow_cells)
+            append_owned_solver_block(
+                entry.second.cell_index, entry.second.volume_cgs);
+        for(std::size_t cell = 0; cell < cells.size(); ++cell) {
+            auto const owner = solver_owner_by_id.find(cells[cell].ID);
+            if(owner == solver_owner_by_id.end())
+                continue;
+            solver_unknown_cell[cell] = 1;
+            solver_cell_owner[cell] = owner->second;
+        }
     }
     if(!valid)
         setStepFailure(
@@ -8119,6 +8742,9 @@ bool RadiationDriver::stepIndividual(
         phase_start = std::chrono::steady_clock::now();
     }
 
+    bool const UseFastSingleGroupRemoteCache = S49.MatrixFast != 0 && !fixed_group_remote_slots &&
+        unknowns_per_cell == 1;
+    bool RemoteSlotCacheOk = true;
     for(std::size_t local_row = 0;
         local_row < local_to_global.size(); ++local_row) {
         std::size_t const global_row = local_to_global[local_row];
@@ -8196,17 +8822,44 @@ bool RadiationDriver::stepIndividual(
             }
             else if(owner >= 0 && owner < rank_count) {
                 if(!fixed_group_remote_slots) {
-                    RemoteUnknownKey key;
-                    key.owner = owner;
-                    key.cell_id = cells[column_cell].ID;
-                    key.group = column_group;
-                    auto const inserted = remote_slot_by_key.emplace(
-                        key, remote_unknowns.size());
-                    if(inserted.second)
-                        remote_unknowns.push_back(key);
+                    std::size_t RemoteSlot = CG::max_size_t;
+                    if(UseFastSingleGroupRemoteCache) {
+                        RemoteSlot = remote_cell_base_by_point[column_cell];
+                        if(RemoteSlot == CG::max_size_t) {
+                            RemoteUnknownKey key;
+                            key.owner = owner;
+                            key.cell_id = cells[column_cell].ID;
+                            key.group = column_group;
+                            auto const inserted = remote_slot_by_key.emplace(key, remote_unknowns.size());
+                            RemoteSlot = inserted.first->second;
+                            if(inserted.second)
+                                remote_unknowns.push_back(key);
+                            remote_cell_base_by_point[column_cell] = RemoteSlot;
+                        }
+                        else if(S49.MatrixFast == 2) {
+                            RemoteUnknownKey key;
+                            key.owner = owner;
+                            key.cell_id = cells[column_cell].ID;
+                            key.group = column_group;
+                            auto const Found = remote_slot_by_key.find(key);
+                            if(Found == remote_slot_by_key.end() || Found->second != RemoteSlot)
+                                RemoteSlotCacheOk = false;
+                        }
+                    }
+                    else {
+                        RemoteUnknownKey key;
+                        key.owner = owner;
+                        key.cell_id = cells[column_cell].ID;
+                        key.group = column_group;
+                        auto const inserted = remote_slot_by_key.emplace(
+                            key, remote_unknowns.size());
+                        if(inserted.second)
+                            remote_unknowns.push_back(key);
+                        RemoteSlot = inserted.first->second;
+                    }
                     std::size_t remote_column = 0;
                     if(!checkedDistributedSizeAdd(
-                           local_to_global.size(), inserted.first->second,
+                           local_to_global.size(), RemoteSlot,
                            remote_column)) {
                         valid = false;
                         continue;
@@ -8280,6 +8933,9 @@ bool RadiationDriver::stepIndividual(
         CG::vec().swap(full_matrix[global_row]);
         CG::vec_size_t().swap(full_columns[global_row]);
     }
+    if(UseFastSingleGroupRemoteCache && S49.MatrixFast == 2)
+        RequireRadiationVerifyCollective(RemoteSlotCacheOk,
+            "RICH_RADIATION_MATRIX_FAST verify mismatch: remote slot cache mismatch");
     if(!valid)
         setStepFailure("individual radiation matrix references an unmapped active unknown");
     else if(!validateIndividualVerificationRhs(local_to_global, unknowns_per_cell, verification_rhs, cells))
@@ -8320,16 +8976,18 @@ bool RadiationDriver::stepIndividual(
     exchange.rank_profile_enabled = runtime_options.profile;
     std::vector<RemoteUnknownKey> const final_remote_unknowns =
         remote_unknowns;
-    if(!initializeDistributedExchange(remote_unknowns,
-                                      owned_solver_cell_bases,
-                                      unknowns_per_cell,
-                                      local_to_global.size(),
-                                      exchange)) {
+    bool const ExchangeInitialized = UseFastSetupMapping ?
+        initializeDistributedExchange(remote_unknowns, FastOwnedSolverCellBases, unknowns_per_cell,
+            local_to_global.size(), exchange) :
+        initializeDistributedExchange(remote_unknowns, owned_solver_cell_bases, unknowns_per_cell,
+            local_to_global.size(), exchange);
+    if(!ExchangeInitialized) {
         setStepFailure(
             "individual radiation remote active/shadow-row requests are inconsistent");
         return reject();
     }
     owned_solver_cell_bases.clear();
+    std::vector<std::pair<std::size_t, std::size_t> >().swap(FastOwnedSolverCellBases);
     std::vector<RemoteUnknownKey>().swap(remote_unknowns);
     valid = unknowns_per_cell > 0 &&
         local_to_global.size() % unknowns_per_cell == 0;
@@ -8424,7 +9082,7 @@ bool RadiationDriver::stepIndividual(
             final_correction_volume, fixed_cell_maximum_absolute_Eg, fixed_positive_scale.maximum_cell_energy,
             fixed_positive_scale.total_energy, solution, exchange, unknowns_per_cell, GetPreconditionerKind(),
             block_cell_ids, *this, correction_diagnostics, SystemKind, SolveRecord, TwoStageShadowSeconds,
-            S49.SymmetricScaling != 0);
+            S49.SymmetricScaling != 0, S49.SolverFast);
     else
         solver_converged = solveDistributedActiveBiCGSTAB(
             tolerance, total_iters, matrix, rhs, verification_rhs,
@@ -8436,7 +9094,7 @@ bool RadiationDriver::stepIndividual(
             GetPreconditionerKind(), block_cell_ids,
             *this, correction_diagnostics, S49.TwoStage == 1, false,
             S49.Timers != 0 ? &SolveRecord : nullptr,
-            S49.SymmetricScaling != 0);
+            S49.SymmetricScaling != 0, S49.SolverFast);
     if(S49.Timers != 0) {
         RadiationD2Totals& D2Totals = RadiationD2EventTotals();
         double SolveWall = D2Now() - D2SolverStart;
@@ -8701,51 +9359,122 @@ bool RadiationDriver::stepIndividual(
     D2PostLap(&RadiationD2Totals::PostSolveSeconds);
 
     std::map<std::size_t, std::size_t> owned_index_by_id;
-    for(std::size_t cell = 0; cell < cells.size(); ++cell) {
-        if(cell >= point_owner.size() || point_owner[cell] != rank)
-            continue;
-        if(cell < tess.GetPointNo()) {
-            if(tess.IsPointOutsideBox(cell))
-                continue;
-        }
-        else {
-            auto const shadow = owned_shadow_cells.find(cells[cell].ID);
-            if(shadow == owned_shadow_cells.end() ||
-               shadow->second.cell_index != cell)
-                continue;
-        }
-        auto inserted = owned_index_by_id.emplace(cells[cell].ID, cell);
-        if(!inserted.second && inserted.first->second >= tess.GetPointNo() &&
-           cell < tess.GetPointNo())
-            inserted.first->second = cell;
-    }
-
-    // An active face may target an inactive owned cell omitted from this
-    // rank's partial mesh.  Keep those passive updates in the same candidate
-    // transaction, keyed by the canonical stable ID, without refreshing their
-    // primitive state.
-    // The stable-ID index of all canonical owned cells is built once per event
-    // (BeginIndividualCanonicalScope) instead of a std::map per candidate.
+    bool const UseFastOwnedCanonicalMap = S49.PostWrapperFast != 0 &&
+        !runtime_options.usesShadowPassiveRows() &&
+        owned_to_canonical != nullptr && owned_to_canonical->size() == tess.GetPointNo() &&
+        canonical_cells != nullptr && canonical_extensives != nullptr &&
+        canonical_cells->size() == canonical_extensives->size();
+    std::vector<std::size_t> OwnedByCanonical;
     bool HaveCanonicalIndex = false;
     std::vector<std::pair<std::size_t, std::size_t> > canonical_work_indices;
     if((canonical_cells == nullptr) != (canonical_extensives == nullptr))
         valid = false;
-    if(canonical_cells != nullptr && canonical_extensives != nullptr) {
-        if(canonical_cells->size() != canonical_extensives->size())
+    if(UseFastOwnedCanonicalMap) {
+        bool const InitialValid = valid;
+        if(!PrepareCanonicalIndex(*canonical_cells))
             valid = false;
-        else {
-            if(!PrepareCanonicalIndex(*canonical_cells))
-                valid = false;
-            HaveCanonicalIndex = true;
-            for(auto const& entry : owned_index_by_id) {
-                std::size_t Canonical = 0;
-                if(!FindCanonicalIndex(entry.first, Canonical)) {
+        HaveCanonicalIndex = true;
+        OwnedByCanonical.assign(canonical_cells->size(), CG::max_size_t);
+        canonical_work_indices.reserve(tess.GetPointNo());
+        for(std::size_t cell = 0; cell < tess.GetPointNo(); ++cell) {
+            if(cell >= point_owner.size() || point_owner[cell] != rank || tess.IsPointOutsideBox(cell))
+                continue;
+            std::size_t Canonical = (*owned_to_canonical)[cell];
+            if(Canonical >= canonical_cells->size() || (*canonical_cells)[Canonical].ID != cells[cell].ID) {
+                if(!FindCanonicalIndex(cells[cell].ID, Canonical)) {
                     valid = false;
                     continue;
                 }
-                canonical_work_indices.emplace_back(entry.second, Canonical);
+            }
+            if(OwnedByCanonical[Canonical] == CG::max_size_t) {
+                OwnedByCanonical[Canonical] = cell;
+                canonical_work_indices.emplace_back(cell, Canonical);
             }
         }
+        if(S49.PostWrapperFast == 2) {
+            bool RefValid = InitialValid;
+            if(!PrepareCanonicalIndex(*canonical_cells))
+                RefValid = false;
+            std::map<std::size_t, std::size_t> RefOwnedIndexById;
+            for(std::size_t cell = 0; cell < cells.size(); ++cell) {
+                if(cell >= point_owner.size() || point_owner[cell] != rank)
+                    continue;
+                if(cell < tess.GetPointNo()) {
+                    if(tess.IsPointOutsideBox(cell))
+                        continue;
+                }
+                else {
+                    continue;
+                }
+                auto inserted = RefOwnedIndexById.emplace(cells[cell].ID, cell);
+                if(!inserted.second && inserted.first->second >= tess.GetPointNo() && cell < tess.GetPointNo())
+                    inserted.first->second = cell;
+            }
+            std::vector<std::pair<std::size_t, std::size_t> > RefCanonicalWorkIndices;
+            for(auto const& entry : RefOwnedIndexById) {
+                std::size_t Canonical = 0;
+                if(!FindCanonicalIndex(entry.first, Canonical)) {
+                    RefValid = false;
+                    continue;
+                }
+                RefCanonicalWorkIndices.emplace_back(entry.second, Canonical);
+            }
+            bool MapOk = valid == RefValid && canonical_work_indices.size() == RefCanonicalWorkIndices.size();
+            for(auto const& entry : RefCanonicalWorkIndices) {
+                if(!MapOk)
+                    break;
+                if(entry.second >= OwnedByCanonical.size() || OwnedByCanonical[entry.second] != entry.first)
+                    MapOk = false;
+            }
+            RequireRadiationVerifyCollective(MapOk,
+                "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: fast owned_to_canonical map differs from std::map");
+        }
+    }
+    else {
+        for(std::size_t cell = 0; cell < cells.size(); ++cell) {
+            if(cell >= point_owner.size() || point_owner[cell] != rank)
+                continue;
+            if(cell < tess.GetPointNo()) {
+                if(tess.IsPointOutsideBox(cell))
+                    continue;
+            }
+            else {
+                auto const shadow = owned_shadow_cells.find(cells[cell].ID);
+                if(shadow == owned_shadow_cells.end() ||
+                   shadow->second.cell_index != cell)
+                    continue;
+            }
+            auto inserted = owned_index_by_id.emplace(cells[cell].ID, cell);
+            if(!inserted.second && inserted.first->second >= tess.GetPointNo() &&
+               cell < tess.GetPointNo())
+                inserted.first->second = cell;
+        }
+
+        // An active face may target an inactive owned cell omitted from this
+        // rank's partial mesh.  Keep those passive updates in the same candidate
+        // transaction, keyed by the canonical stable ID, without refreshing their
+        // primitive state.
+        // The stable-ID index of all canonical owned cells is built once per event
+        // (BeginIndividualCanonicalScope) instead of a std::map per candidate.
+        if(canonical_cells != nullptr && canonical_extensives != nullptr) {
+            if(canonical_cells->size() != canonical_extensives->size())
+                valid = false;
+            else {
+                if(!PrepareCanonicalIndex(*canonical_cells))
+                    valid = false;
+                HaveCanonicalIndex = true;
+                for(auto const& entry : owned_index_by_id) {
+                    std::size_t Canonical = 0;
+                    if(!FindCanonicalIndex(entry.first, Canonical)) {
+                        valid = false;
+                        continue;
+                    }
+                    canonical_work_indices.emplace_back(entry.second, Canonical);
+                }
+            }
+        }
+        if(S49.PostWrapperFast == 2)
+            RequireRadiationVerifyCollective(true, "");
     }
     auto const FindCanonical = [&](std::size_t const Id, std::size_t& Canonical)
     {
@@ -8757,10 +9486,39 @@ bool RadiationDriver::stepIndividual(
     if(!collectiveAllTrue(valid))
         return reject();
 
+    auto const FindOwnedWorkIndex = [&](std::size_t const CellId) -> std::size_t
+    {
+        if(UseFastOwnedCanonicalMap) {
+            std::size_t Canonical = 0;
+            if(!FindCanonical(CellId, Canonical) || Canonical >= OwnedByCanonical.size())
+                return CG::max_size_t;
+            return OwnedByCanonical[Canonical];
+        }
+        auto const Found = owned_index_by_id.find(CellId);
+        return Found == owned_index_by_id.end() ? CG::max_size_t : Found->second;
+    };
+
     // Local and remote active faces can both reach a canonical owned passive
     // cell omitted from the partial mesh.  Load it into the same transaction.
-    auto const find_or_load_passive_cell = [&](std::size_t const cell_id)
+    auto const FindOrLoadPassiveCell = [&](std::size_t const cell_id) -> std::size_t
     {
+        if(UseFastOwnedCanonicalMap) {
+            std::size_t Canonical = 0;
+            if(!FindCanonical(cell_id, Canonical) || Canonical >= OwnedByCanonical.size())
+                return CG::max_size_t;
+            std::size_t& WorkSlot = OwnedByCanonical[Canonical];
+            if(WorkSlot == CG::max_size_t && canonical_extensives != nullptr &&
+               cells.size() == extensives.size() &&
+               extensives.size() == transaction_start_extensives.size()) {
+                std::size_t const work_index = cells.size();
+                cells.push_back((*canonical_cells)[Canonical]);
+                extensives.push_back((*canonical_extensives)[Canonical]);
+                transaction_start_extensives.push_back((*canonical_extensives)[Canonical]);
+                WorkSlot = work_index;
+                canonical_work_indices.emplace_back(work_index, Canonical);
+            }
+            return WorkSlot;
+        }
         auto found = owned_index_by_id.find(cell_id);
         std::size_t Canonical = 0;
         if(found == owned_index_by_id.end() &&
@@ -8779,7 +9537,7 @@ bool RadiationDriver::stepIndividual(
                     work_index, Canonical);
             }
         }
-        return found;
+        return found == owned_index_by_id.end() ? CG::max_size_t : found->second;
     };
 
     struct PendingPassiveTransfer
@@ -8847,13 +9605,13 @@ bool RadiationDriver::stepIndividual(
         }
         int const owner = point_owner[passive];
         if(owner == rank) {
-            auto const found = find_or_load_passive_cell(cells[passive].ID);
-            if(found == owned_index_by_id.end()) {
+            std::size_t const PassiveIndex = FindOrLoadPassiveCell(cells[passive].ID);
+            if(PassiveIndex == CG::max_size_t) {
                 valid = false;
                 continue;
             }
             PendingPassiveTransfer transfer;
-            transfer.passive = found->second;
+            transfer.passive = PassiveIndex;
             transfer.active_cell_id = cells[active].ID;
             transfer.group = face.group;
             transfer.active_owner = rank;
@@ -8921,8 +9679,8 @@ bool RadiationDriver::stepIndividual(
     valid = incoming.size() == static_cast<std::size_t>(rank_count);
     for(std::size_t peer = 0; peer < incoming.size(); ++peer)
         for(IndividualRadiationDelta const& packet : incoming[peer]) {
-            auto const found = find_or_load_passive_cell(packet.cell_id);
-            if(found == owned_index_by_id.end() ||
+            std::size_t const PassiveIndex = FindOrLoadPassiveCell(packet.cell_id);
+            if(PassiveIndex == CG::max_size_t ||
                packet.group >= unknowns_per_cell ||
                !std::isfinite(packet.gain) ||
                !(packet.reference_time_step > 0) ||
@@ -8931,7 +9689,7 @@ bool RadiationDriver::stepIndividual(
                 continue;
             }
             PendingPassiveTransfer transfer;
-            transfer.passive = found->second;
+            transfer.passive = PassiveIndex;
             transfer.active_cell_id = packet.counterpart_cell_id;
             transfer.group = packet.group;
             transfer.active_owner = static_cast<int>(peer);
@@ -9197,8 +9955,10 @@ bool RadiationDriver::stepIndividual(
         // cell since the snapshot (the matrix build reads the cells, passive transfers are only measured here and
         // a loaded passive cell carries its snapshot value), so the restore rewrites equal values in any event.
         bool const RestoreIsCopy = PostCGWritesActiveRowsOnly() && !runtime_options.usesShadowPassiveRows();
-        bool const ElideRestore = ElideSkipPassive || (S49.PartialSetupFast == 1 && RestoreIsCopy);
-        bool const VerifyRestore = VerifySkipPassive || (S49.PartialSetupFast == 2 && RestoreIsCopy);
+        bool const ElideRestore = ElideSkipPassive ||
+            ((S49.PartialSetupFast == 1 || S49.PostWrapperFast == 1) && RestoreIsCopy);
+        bool const VerifyRestore = VerifySkipPassive ||
+            ((S49.PartialSetupFast == 2 || S49.PostWrapperFast == 2) && RestoreIsCopy);
         for(std::size_t cell = 0;
             !ElideRestore && cell < cells.size() &&
             cell < transaction_start_extensives.size(); ++cell) {
@@ -9210,7 +9970,8 @@ bool RadiationDriver::stepIndividual(
                (!SameExtensiveBits(extensives[cell], transaction_start_extensives[cell]) ||
                 (cell < saved_cells.size() && !SameCellBits(cells[cell], saved_cells[cell]))))
                 AbortSkipPassiveMismatch(VerifySkipPassive ? "passive_restore_changes_cell" :
-                                         "partial_setup_fast_restore_changes_cell", cell, 1);
+                    S49.PostWrapperFast == 2 ? "post_wrapper_fast_restore_changes_cell" :
+                    "partial_setup_fast_restore_changes_cell", cell, 1);
             extensives[cell] = transaction_start_extensives[cell];
             if(cell < saved_cells.size())
                 cells[cell] = saved_cells[cell];
@@ -9312,7 +10073,9 @@ bool RadiationDriver::stepIndividual(
                     ? std::nextafter(std::min(1.0, ratio), 0.0) : 0;
             }
         }
-    if(!collectiveAllTrue(valid))
+    bool const ElideFrozenEmptyPassive = S49.PostWrapperFast == 1 && runtime_options.usesFrozenDirichlet();
+    bool const VerifyFrozenEmptyPassive = S49.PostWrapperFast == 2 && runtime_options.usesFrozenDirichlet();
+    if(!ElideFrozenEmptyPassive && !collectiveAllTrue(valid))
         return reject();
 
     D2PostLap(&RadiationD2Totals::PostPassiveSeconds);
@@ -9326,14 +10089,13 @@ bool RadiationDriver::stepIndividual(
         if(correction == 0)
             return;
         if(transfer.active_owner == rank) {
-            auto const found =
-                owned_index_by_id.find(transfer.active_cell_id);
-            if(found == owned_index_by_id.end()) {
+            std::size_t const ActiveIndex = FindOwnedWorkIndex(transfer.active_cell_id);
+            if(ActiveIndex == CG::max_size_t) {
                 valid = false;
                 return;
             }
             local_corrections.emplace_back(
-                found->second, transfer.group, correction);
+                ActiveIndex, transfer.group, correction);
         }
         else {
             IndividualRadiationDelta packet;
@@ -9387,11 +10149,11 @@ bool RadiationDriver::stepIndividual(
     if(!valid)
         setStepFailure(
             "individual radiation could not map a local passive-flux correction");
-    if(!collectiveAllTrue(valid))
+    if(!ElideFrozenEmptyPassive && !collectiveAllTrue(valid))
         return reject();
 
     std::vector<std::vector<IndividualRadiationDelta> > correction_incoming;
-    if(ElideSkipPassive)
+    if(ElideSkipPassive || ElideFrozenEmptyPassive)
         correction_incoming.resize(static_cast<std::size_t>(rank_count));
     else
         correction_incoming = MPI_Exchange_all_to_all(correction_outgoing, MPI_COMM_WORLD);
@@ -9402,24 +10164,35 @@ bool RadiationDriver::stepIndividual(
             if(Peer < correction_outgoing.size() && !correction_outgoing[Peer].empty())
                 AbortSkipPassiveMismatch("correction_outgoing", Peer, correction_outgoing[Peer].size());
         }
+    if(VerifyFrozenEmptyPassive) {
+        bool EmptyCorrectionOk = valid;
+        for(std::size_t Peer = 0; Peer < correction_incoming.size(); ++Peer) {
+            if(!correction_incoming[Peer].empty())
+                EmptyCorrectionOk = false;
+            if(Peer < correction_outgoing.size() && !correction_outgoing[Peer].empty())
+                EmptyCorrectionOk = false;
+        }
+        RequireRadiationVerifyCollective(EmptyCorrectionOk,
+            "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: non-empty correction exchange under frozen Dirichlet");
+    }
     valid = correction_incoming.size() ==
         static_cast<std::size_t>(rank_count);
     for(auto const& peer_packets : correction_incoming)
         for(IndividualRadiationDelta const& packet : peer_packets) {
-            auto const found = owned_index_by_id.find(packet.cell_id);
-            if(found == owned_index_by_id.end() ||
+            std::size_t const OwnedIndex = FindOwnedWorkIndex(packet.cell_id);
+            if(OwnedIndex == CG::max_size_t ||
                packet.group >= unknowns_per_cell ||
                !std::isfinite(packet.gain)) {
                 valid = false;
                 continue;
             }
             local_corrections.emplace_back(
-                found->second, packet.group, packet.gain);
+                OwnedIndex, packet.group, packet.gain);
         }
     if(!valid)
         setStepFailure(
             "individual radiation received an invalid passive-flux correction");
-    if(!collectiveAllTrue(valid))
+    if(!ElideFrozenEmptyPassive && !collectiveAllTrue(valid))
         return reject();
 
     std::map<std::size_t, ActivePassiveCorrectionLedger>
@@ -9603,8 +10376,8 @@ bool RadiationDriver::stepIndividual(
     // RICH_RADIATION_PARTIAL_SETUP_FAST=1: with one unknown per cell and a driver whose post-solve physics ignores
     // it, this maximum over every owned cell feeds only the failure messages below, so its owned scan and its
     // reduction are skipped (identical on every rank: the switch, the unknown count and the driver type agree).
-    bool const SkipDiagnosticMaximum = S49.PartialSetupFast == 1 && unknowns_per_cell == 1 &&
-        !UsesPostSolveRadiationMaximum();
+    bool const SkipDiagnosticMaximum = (S49.PartialSetupFast == 1 || S49.PostWrapperFast == 1) &&
+        unknowns_per_cell == 1 && !UsesPostSolveRadiationMaximum();
     if(SkipDiagnosticMaximum) {
         global_maximum_cell_radiation_extent = std::numeric_limits<double>::quiet_NaN();
         // The mapping check of the scan below, which covers the candidate's cells only.
@@ -9909,41 +10682,46 @@ bool RadiationDriver::stepIndividual(
     double global_passive_roundoff_max_relative =
         local_passive_roundoff_max_relative;
     int passive_representative_rank = rank;
+    if(VerifyFrozenEmptyPassive)
+        RequireRadiationVerifyCollective(local_passive_roundoff_values == 0,
+            "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: passive roundoff non-zero under frozen Dirichlet");
 #ifdef RICH_MPI
-    requireDistributedMpiSuccess(
-        MPI_Allreduce(MPI_IN_PLACE, &global_passive_roundoff_values, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-        "MPI_Allreduce(passive roundoff values)");
-    struct {
-        double value;
-        int rank;
-    } passive_local_pick{local_passive_roundoff_max_relative, rank},
-      passive_global_pick{0, 0};
-    requireDistributedMpiSuccess(
-        MPI_Allreduce(&passive_local_pick, &passive_global_pick, 1,
-                      MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD),
-        "MPI_Allreduce(passive roundoff representative)");
-    global_passive_roundoff_max_relative = passive_global_pick.value;
-    passive_representative_rank = passive_global_pick.rank;
-    unsigned long long passive_identity[2] = {
-        static_cast<unsigned long long>(local_passive_roundoff_cell),
-        static_cast<unsigned long long>(local_passive_roundoff_group)};
-    double passive_details[2] = {local_passive_roundoff_extent,
-                                 local_passive_roundoff_scale};
-    requireDistributedMpiSuccess(
-        MPI_Bcast(passive_identity, 2, MPI_UNSIGNED_LONG_LONG,
-                  passive_representative_rank, MPI_COMM_WORLD),
-        "MPI_Bcast(passive roundoff identity)");
-    requireDistributedMpiSuccess(
-        MPI_Bcast(passive_details, 2, MPI_DOUBLE,
-                  passive_representative_rank, MPI_COMM_WORLD),
-        "MPI_Bcast(passive roundoff details)");
-    local_passive_roundoff_cell =
-        static_cast<std::size_t>(passive_identity[0]);
-    local_passive_roundoff_group =
-        static_cast<std::size_t>(passive_identity[1]);
-    local_passive_roundoff_extent = passive_details[0];
-    local_passive_roundoff_scale = passive_details[1];
+    if(!ElideFrozenEmptyPassive) {
+        requireDistributedMpiSuccess(
+            MPI_Allreduce(MPI_IN_PLACE, &global_passive_roundoff_values, 1,
+                          MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
+            "MPI_Allreduce(passive roundoff values)");
+        struct {
+            double value;
+            int rank;
+        } passive_local_pick{local_passive_roundoff_max_relative, rank},
+          passive_global_pick{0, 0};
+        requireDistributedMpiSuccess(
+            MPI_Allreduce(&passive_local_pick, &passive_global_pick, 1,
+                          MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD),
+            "MPI_Allreduce(passive roundoff representative)");
+        global_passive_roundoff_max_relative = passive_global_pick.value;
+        passive_representative_rank = passive_global_pick.rank;
+        unsigned long long passive_identity[2] = {
+            static_cast<unsigned long long>(local_passive_roundoff_cell),
+            static_cast<unsigned long long>(local_passive_roundoff_group)};
+        double passive_details[2] = {local_passive_roundoff_extent,
+                                     local_passive_roundoff_scale};
+        requireDistributedMpiSuccess(
+            MPI_Bcast(passive_identity, 2, MPI_UNSIGNED_LONG_LONG,
+                      passive_representative_rank, MPI_COMM_WORLD),
+            "MPI_Bcast(passive roundoff identity)");
+        requireDistributedMpiSuccess(
+            MPI_Bcast(passive_details, 2, MPI_DOUBLE,
+                      passive_representative_rank, MPI_COMM_WORLD),
+            "MPI_Bcast(passive roundoff details)");
+        local_passive_roundoff_cell =
+            static_cast<std::size_t>(passive_identity[0]);
+        local_passive_roundoff_group =
+            static_cast<std::size_t>(passive_identity[1]);
+        local_passive_roundoff_extent = passive_details[0];
+        local_passive_roundoff_scale = passive_details[1];
+    }
 #endif
     if(global_passive_roundoff_values > 0 && rank == 0)
         std::clog << std::setprecision(17)
@@ -9966,31 +10744,74 @@ bool RadiationDriver::stepIndividual(
                   << local_passive_roundoff_extent
                   << " representative_face_scale="
                   << local_passive_roundoff_scale << std::endl;
+    bool const ActiveOnlyCanonicalWrite = S49.PostWrapperFast != 0 && PostCGWritesActiveRowsOnly() &&
+        runtime_options.usesFrozenDirichlet() && !runtime_options.usesShadowPassiveRows();
     if(canonical_extensives != nullptr) {
-        if(CanonicalWriteJournalEnabled)
-            for(auto const& mapping : canonical_work_indices) {
-                CanonicalWriteIndices.push_back(mapping.second);
-                CanonicalWriteBefore.push_back((*canonical_extensives)[mapping.second]);
+        if(ActiveOnlyCanonicalWrite && S49.PostWrapperFast == 1) {
+            if(CanonicalWriteJournalEnabled)
+                for(auto const& mapping : canonical_work_indices)
+                    if(mapping.first < context.active_mask.size() && context.isActive(mapping.first)) {
+                        CanonicalWriteIndices.push_back(mapping.second);
+                        CanonicalWriteBefore.push_back((*canonical_extensives)[mapping.second]);
+                    }
+            for(auto const& mapping : canonical_work_indices)
+                if(mapping.first < context.active_mask.size() && context.isActive(mapping.first))
+                    (*canonical_extensives)[mapping.second] = extensives[mapping.first];
+        }
+        else {
+            if(ActiveOnlyCanonicalWrite && S49.PostWrapperFast == 2) {
+                bool InactiveUnchanged = true;
+                for(auto const& mapping : canonical_work_indices)
+                    if(!(mapping.first < context.active_mask.size() && context.isActive(mapping.first)) &&
+                       !SameExtensiveBits((*canonical_extensives)[mapping.second], extensives[mapping.first])) {
+                        InactiveUnchanged = false;
+                        break;
+                    }
+                RequireRadiationVerifyCollective(InactiveUnchanged,
+                    "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: inactive canonical extensive changed");
             }
-        for(auto const& mapping : canonical_work_indices)
-            (*canonical_extensives)[mapping.second] =
-                extensives[mapping.first];
+            if(CanonicalWriteJournalEnabled)
+                for(auto const& mapping : canonical_work_indices) {
+                    CanonicalWriteIndices.push_back(mapping.second);
+                    CanonicalWriteBefore.push_back((*canonical_extensives)[mapping.second]);
+                }
+            for(auto const& mapping : canonical_work_indices)
+                (*canonical_extensives)[mapping.second] =
+                    extensives[mapping.first];
+        }
     }
-    if(canonical_extensives != nullptr) {
-        for(Conserved3D const& extensive : *canonical_extensives)
-            spectral_repair_event.owned_radiation_energy += extensive.Erad;
+    else if(ActiveOnlyCanonicalWrite && S49.PostWrapperFast == 2) {
+        RequireRadiationVerifyCollective(true, "");
+    }
+    bool const SkipGreySpectralRepair = S49.PostWrapperFast == 1 && unknowns_per_cell == 1 &&
+        !UsesPostSolveRadiationMaximum();
+    bool const VerifyGreySpectralRepair = S49.PostWrapperFast == 2 && unknowns_per_cell == 1 &&
+        !UsesPostSolveRadiationMaximum();
+    if(SkipGreySpectralRepair) {
+        appendPendingSpectralRepairEvent(spectral_repair_event);
+        commitResidualCorrectionAccounting(correction_diagnostics);
     }
     else {
-        std::size_t const owned_count =
-            std::min(tess.GetPointNo(), extensives.size());
-        for(std::size_t cell = 0; cell < owned_count; ++cell)
-            spectral_repair_event.owned_radiation_energy +=
-                extensives[cell].Erad;
+        if(canonical_extensives != nullptr) {
+            for(Conserved3D const& extensive : *canonical_extensives)
+                spectral_repair_event.owned_radiation_energy += extensive.Erad;
+        }
+        else {
+            std::size_t const owned_count =
+                std::min(tess.GetPointNo(), extensives.size());
+            for(std::size_t cell = 0; cell < owned_count; ++cell)
+                spectral_repair_event.owned_radiation_energy +=
+                    extensives[cell].Erad;
+        }
+        appendPendingSpectralRepairEvent(spectral_repair_event);
+        if(VerifyGreySpectralRepair)
+            RequireRadiationVerifyCollective(spectral_repair_event.repaired_cells == 0 &&
+                spectral_repair_event.repaired_groups == 0 && spectral_repair_event.injected_energy == 0.0,
+                "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: non-zero grey spectral repair event");
+        commitResidualCorrectionAccounting(correction_diagnostics);
+        commitSpectralRepairAccounting(
+            spectral_repair_event, "distributed_active");
     }
-    appendPendingSpectralRepairEvent(spectral_repair_event);
-    commitResidualCorrectionAccounting(correction_diagnostics);
-    commitSpectralRepairAccounting(
-        spectral_repair_event, "distributed_active");
     if(pending_dirichlet_defect)
         commitIndividualRadiationDefect(pending_defect_event);
     for(auto const& wake : pending_dirichlet_wakes) {
@@ -10003,7 +10824,11 @@ bool RadiationDriver::stepIndividual(
             continue;
         double& reference =
             individual_passive_reference_time_steps_[Canonical];
-        reference = std::min(reference, wake.second);
+        if(wake.second < reference) {
+            if(reference == std::numeric_limits<double>::max())
+                IndividualPassiveWakeIndices.push_back(Canonical);
+            reference = wake.second;
+        }
     }
     for(PendingPassiveTransfer const& transfer : passive_transfers) {
         if(transfer.applied_gain == 0 || transfer.passive >= cells.size())
@@ -10015,8 +10840,14 @@ bool RadiationDriver::stepIndividual(
             continue;
         double& reference =
             individual_passive_reference_time_steps_[Canonical];
-        reference = std::min(reference, transfer.reference_time_step);
+        if(transfer.reference_time_step < reference) {
+            if(reference == std::numeric_limits<double>::max())
+                IndividualPassiveWakeIndices.push_back(Canonical);
+            reference = transfer.reference_time_step;
+        }
     }
+    if(S49.PostWrapperFast == 2)
+        RecordRadiationPostWrapperFastCheck();
     if(runtime_options.profile) {
         double const postprocess_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - phase_start).count();
@@ -11018,7 +11849,11 @@ bool RadiationDriver::stepIndividual(
         if(wake.first < individual_passive_reference_time_steps_.size()) {
             double& reference =
                 individual_passive_reference_time_steps_[wake.first];
-            reference = std::min(reference, wake.second);
+            if(wake.second < reference) {
+                if(reference == std::numeric_limits<double>::max())
+                    IndividualPassiveWakeIndices.push_back(wake.first);
+                reference = wake.second;
+            }
         }
     for(SerialPassiveTransfer const& transfer : passive_transfers)
         if(transfer.applied_gain != 0 &&
@@ -11026,8 +11861,11 @@ bool RadiationDriver::stepIndividual(
            individual_passive_reference_time_steps_.size()) {
             double& reference =
                 individual_passive_reference_time_steps_[transfer.passive];
-            reference = std::min(
-                reference, transfer.reference_time_step);
+            if(transfer.reference_time_step < reference) {
+                if(reference == std::numeric_limits<double>::max())
+                    IndividualPassiveWakeIndices.push_back(transfer.passive);
+                reference = transfer.reference_time_step;
+            }
         }
     return true;
 #endif

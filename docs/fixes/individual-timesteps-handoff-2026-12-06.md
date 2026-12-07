@@ -2695,3 +2695,60 @@ All 6 switches default to `0` (bit-identical to `4f239cada` on frozen LATE `Z55`
 4. **Remaining FMM (`fmm_total_max = 1,228 s`: `let_execute 493 s`, `local_traversal 394 s`, `fwd 239 s`, `let_plan 125 s`):** FMM is now down to ~10% of total `step_s`; further gains target active-subset forward redistribution and dual-tree traversal balance.
 5. **Cleanup / maintenance items carried from D5:** decide whether to make the `L55` settings code defaults; audit branch-guarded FP speculation under `-fp-model precise`; push EasyHDF5 `f3c26ed`; fix pre-existing THUNDER `individual_box_growth` request-coverage test.
 
+---
+
+## D9. Wave 2A (`s56c`) Results & Updated Baseline (2026-12-07)
+
+Wave 2A (`rich_s56c_20261207`, sha256 `e8938e8b9d1e52937bcaf05dc511cf286ee446c1c427e5d58472f8c34d1b1b6c`, `DIR/s56.patch` 13,581 lines vs `f5ddfa09c`, 29 modified source files under `source/`, 0 submodule edits) passed adversarial code review, serial (`#ifndef RICH_MPI`) compilation on all modified `.cpp` files, local 4-rank unit & FPE-armed FMM MPI suites (`run_unit56.sh`, `test_fmm_wave1_mpi.cpp`, `test_fmm_wave2_mpi.cpp`), all 10 256-rank Slurm gates (`10583177`, `10583261..10583265`, `10583288`, `10583312..10583313`, `10583960` — all `COMPLETED 0:0`, 0 crashes/FPEs/NaNs/verify mismatches), and a full 6-snapshot (`snap_full_71..76.h5`) 3D HDF5 physics audit (`DIR/physics_compare.py`, `FLAGS: NONE`) on both whole-run profiles.
+
+### Shipping Wave 2A env (`NODWELL` default, on top of Wave 1 `L55` shipping env)
+
+```
+# 13 pure-algorithmic Wave 2A switches (all default 0; mode 2 verifies against baseline):
+RICH_INDIVIDUAL_WAKE_FAST=1
+RICH_INDIVIDUAL_COMMIT_FAST=1
+RICH_INDIVIDUAL_HYDRO_SYNC_FAST=1
+RICH_INDIVIDUAL_EXTENSIVE_FAST=1
+RICH_ROUND_CELLS_CS_CACHE=1
+RICH_RADIATION_MATRIX_FAST=1
+RICH_RADIATION_POST_WRAPPER_FAST=1
+RICH_MG_SOLVER_FAST=1
+RICH_FMM_PARTIAL_DIRECT_TRAVERSAL=1
+RICH_FMM_LET_M2L_FAST=1
+RICH_FMM_ORDER2_DIRECT_M2L=1
+RICH_FMM_FORWARD_FAST=1
+RICH_FMM_SIMD_P2P=1
+
+# 4 previously committed s52 / MG switches newly adopted into shipping env:
+RICH_INDIVIDUAL_FLUX_PASSES=1
+RICH_INDIVIDUAL_GHOST_SLOPE_REQUEST=1
+RICH_INDIVIDUAL_CELL_UPDATE_SPARSE=1
+RICH_MG_FUSED_REDUCTIONS=1
+
+# Restart dwell policy (default pure-algorithmic = 0; set both = 1 for validated opt-in DWELL profile):
+RICH_ADAPTIVE_DWELL_FAST=0
+RICH_ADAPTIVE_STALE_RECHECK=0
+```
+
+All 14 new Wave 2A switches default to `0` (bit-identical to `f5ddfa09c` on frozen LATE `Z56b` / `Z56C_BITV` and MIDF `M56b`, 13/13 verify modes `mismatches=0`, bit-identical 128/128 forced rejections on `FR56b`, and 0 mismatches across 2,000+ FMM solves in 3-box-growth `GV56`). In `s56c`, `LimitIndividualTreeWakeTimeStepsFast` (`Simulation.cpp:2458-2466`) delegates periodic `full_source_sweep == true` events bitwise to `limitIndividualTreeWakeTimeSteps` (`DistributedOctTree`), eliminating a `+172.7 s` (`L56_NODWELL`) / `+106.6 s` (`L56_DWELL`) sweep routing regression verified by `SWEEP56C` (`10583960`, `sweep_s 57.3 -> 9.26 s`, `-83.8%` / `6.8x` faster per sweep; `max_wake_out 6.63M -> 1.05M`).
+
+### New whole-run baseline (`snap_full_70 -> t=50.0`, 256 ranks / 16 `d26g` nodes)
+
+- **Measured `L56_NODWELL` (`10583312`, `s56b`, `d26g[123-138]`):**
+  - **Slurm wall:** **`3:02:25` (`10,945 s`)** (`-34m12s / -15.8%` vs `L55` `3:36:37`; `-1h03m07s / -25.7%` vs `F51` `4:05:32`; `-1h39m40s / -35.3%` vs `F47` `4:42:05`).
+  - **Total `step_s`:** **`10,250.4 s`** (`-2,045.9 s / -16.6%` vs `L55` `12,296.3 s`; `-27.0%` vs `F51` `14,037.4 s`; `-36.8%` vs `F47` `16,220.6 s`).
+  - **Projected `s56c` `NODWELL`** (applying verified `-160 s` `SWEEP56C` recovery across 32 full-source sweeps): **`~2:59:45` (`~10,785 s` wall) / `~10,090 s` `step_s`** (**`-17.9%` vs `L55`, `-28.1%` vs `F51`, `-37.8%` vs `F47`**).
+- **Measured `L56_DWELL` (`10583313`, `s56b`, opt-in `DWELL_FAST=1 STALE_RECHECK=1`, slower `d26g[1-16]`):**
+  - **Slurm wall / `step_s`:** **`3:04:25` (`11,065 s`) / `10,351.9 s`** (`global 132/998.2 s -> 26/175.3 s`, `-82.4%`); normalized to `d26g[123-138]` speed + `s56c` sweep recovery (`-104 s`), **`~2:50–2:53` wall (`~9,550–9,700 s` `step_s`)**.
+- **Speedup vs single-timestep (global) references (`snap_full_70 -> t=50.0`):**
+  - vs **`J1` (`M18G_GLOBAL`, `10522402`, positivity-on `socket d26g[186..]`, `35,360.4 s` `step_s` / `10:00:53` = `36,053 s` wall):** measured `L56_NODWELL` **`3.45x` `step_s` / `3.29x` wall** (`s56c` **`~3.50x` / `~3.34x`**; `s56c` `DWELL` on `d26g[123-138]` **`~3.65–3.70x` / `~3.47–3.53x`**).
+  - vs **`G50_GLOBAL` (`10233031`, pre-positivity `bigrun d25g[22-37]` — same Xeon Gold 6534 CPUs, `29,173 s` `step_s` / `08:17:16` = `29,836 s` wall):** measured `L56_NODWELL` **`2.85x` `step_s` / `2.73x` wall** (`s56c` **`~2.89x` / `~2.77x`**; `s56c` `DWELL` **`~3.01–3.05x` / `~2.87–2.93x`**).
+- **Phase gains (`L55 -> L56_NODWELL`):** `hydro_s 6,869.3 -> 5,915.7 s (-13.9%)`, `radiation_s 2,565.0 -> 1,955.4 s (-23.8%; -47.4% vs F51)`, `fmm_total_s 1,227.9 -> 675.7 s (-45.0%; -63.3% vs F51)`, `amr_s 1,383.7 -> 1,203.4 s (-13.0%)`, `suggest_s 239.3 -> 79.2 s (-66.9%)`, `wake_s 612.0 -> 427.4 s (-30.2%)`, `commit_s 303.8 -> 184.1 s (-39.4%)`, peak RSS `2,283 -> 2,271 MiB`.
+- **Verified hydro/gravity/radiation parity (`snap_full_71..76.h5`, `/data/users/elads/TDE_L56_WAVE2A_ADAPT` & `TDE_L56_WAVE2A_DWELL_ADAPT`):** 0 flags across all 14 3D HDF5 comparisons, 0 NaN/Inf, 0 negative fields, 5/5 identical box growths. `L56_NODWELL` is statistically indistinguishable from the `F47/F47B` identical-binary live repeat (`E_rad +0.17%` at `snap_full_76.h5` vs repeat `+0.50%`, `radML1(Erad)` `~100x` below `M18G_GLOBAL`, `FMM_DIRECT_ERROR` `rms_rel +0.29%` / `p99_rel_max -9.5%`). Opt-in `L56_DWELL` passes with 0 defects, `+5.89%` better `min_dt_indiv`, `+137%` `min_row_margin`, and an understood `-2.65%` `E_rad` / `+2.80%` `dM/dt` shift (`~19x` smaller than adaptive-vs-global).
+
+### Updated Wave 2B / next priorities (remaining bottlenecks on `s56c NODWELL ≈ 10,090 s`)
+
+1. **Wave 2B — MadVoro partial-mesh & Voronoi construction (`M1–M4`, `hydro_s = 5,916 s`, ~59% of total `step_s`):** now the single dominant remaining pool (`~2.5 ks` in partial/full MadVoro Voronoi builds & ghost exchange + `~3.4 ks` in hydro flux/slope/cell passes). Target submodule `source/3D/tessellation/voronoi` (requires clean submodule branch/PR discipline): partial-build active/neighbor search pruning (`M1`), ghost-point & face-list buffer reuse (`M2`), Hilbert/oct-tree query overhead (`M3`), and partial-mesh imbalance (`M4`).
+2. **All-active radiation (`~1,200 s`) & AMR (`1,203 s`):** together ~24% of `step_s`. AMR cadence (user decision U1, ~600–800 s) and stronger block/additive-Schwarz preconditioning or error-controlled stopping criteria for all-active BiCGSTAB are the main remaining levers outside hydro/mesh.
+3. **Remaining FMM (`676 s`, ~6.7% of `step_s`) & wake (`427 s`, ~4.2%):** both already cut >45–63% vs `F51`; diminishing returns compared to MadVoro/hydro (`5,916 s`).
+4. **Cleanup / maintenance:** decide whether to promote validated Wave 1 + Wave 2A switches to code defaults; push EasyHDF5 `f3c26ed`; fix pre-existing THUNDER `individual_box_growth` request-coverage test.
