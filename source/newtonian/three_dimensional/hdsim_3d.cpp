@@ -871,6 +871,71 @@ namespace
 			std::cout << "MADVORO_CLOSEST_RANKS_RESTRICTED mode=" << extrema[0] << std::endl;
 	}
 
+	int ParseTernaryModeEnv(char const* name)
+	{
+		char const* const value = std::getenv(name);
+		std::string const text = value == nullptr ? "" : value;
+		if(text.empty() || text == "0")
+			return 0;
+		if(text == "1")
+			return 1;
+		if(text == "2")
+			return 2;
+		return -1;
+	}
+
+	void AgreeMadVoroWave2BModes()
+	{
+		static bool agreed = false;
+		if(agreed)
+			return;
+		static char const* const names[4] = {
+			"MADVORO_FLAT_LOCAL_TREE",
+			"MADVORO_FLAT_ROUTING",
+			"MADVORO_DELAUNAY_FAST",
+			"MADVORO_VORONOI_FAST"
+		};
+		int extrema[8];
+		for(int i = 0; i < 4; ++i)
+		{
+			int const mode = ParseTernaryModeEnv(names[i]);
+			extrema[2 * i] = mode;
+			extrema[2 * i + 1] = -mode;
+		}
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, extrema, 8, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+		for(int i = 0; i < 4; ++i)
+		{
+			if(extrema[2 * i] != -extrema[2 * i + 1])
+				throw std::invalid_argument(std::string(names[i]) + " differs across MPI ranks");
+			if(extrema[2 * i] < 0)
+				throw std::invalid_argument(std::string(names[i]) + " must be 0, 1 or 2");
+		}
+		MadVoro::SetFlatLocalTreeMode(extrema[0]);
+		MadVoro::SetFlatRoutingMode(extrema[2]);
+		MadVoro::SetDelaunayFastMode(extrema[4]);
+		MadVoro::SetVoronoiFastMode(extrema[6]);
+		agreed = true;
+		int rank = 0;
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+#endif
+		if(rank == 0)
+			std::cout << "MADVORO_WAVE2B modes: MADVORO_FLAT_LOCAL_TREE=" << extrema[0]
+				<< " MADVORO_FLAT_ROUTING=" << extrema[2]
+				<< " MADVORO_DELAUNAY_FAST=" << extrema[4]
+				<< " MADVORO_VORONOI_FAST=" << extrema[6] << std::endl;
+	}
+
+	bool IsMadVoroVerifyError(std::runtime_error const& error)
+	{
+		char const* const text = error.what();
+		std::size_t const prefix_len = std::strlen(MadVoro::Exception::VerifyMismatchPrefix);
+		return text != nullptr &&
+			std::strncmp(text, MadVoro::Exception::VerifyMismatchPrefix, prefix_len) == 0;
+	}
+
 	double IndividualPartialBuildFraction(double configured)
 	{
 		double const override_value =
@@ -3197,6 +3262,7 @@ HDSim3D::HDSim3D(Tessellation3D& tess,
 	#endif // RICH_MPI
 {
 	AgreeClosestRanksRestrictedMode();
+	AgreeMadVoroWave2BModes();
 	const bool validity_check = tess.GetPointNo() <= cells.size();
 	assert(validity_check);
 	assert(tsn.second.size() <= MAX_STICKERS);
@@ -3927,10 +3993,16 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 					ActiveMeshView restored_view(tess_, canonical_count);
 					(void)restored_view;
 				}
-				catch(MadVoro::Exception::ClosestRanksVerifyError const&)
+				catch(MadVoro::Exception::MadVoroVerifyError const&)
 				{
 					// Thrown by every rank together; never a reason for a fallback build.
 					throw;
+				}
+				catch(std::runtime_error const& error)
+				{
+					if(IsMadVoroVerifyError(error))
+						throw;
+					restore_failed = true;
 				}
 				catch(...)
 				{
@@ -4443,7 +4515,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				}
 #endif
 			}
-			catch(MadVoro::Exception::ClosestRanksVerifyError const&)
+			catch(MadVoro::Exception::MadVoroVerifyError const&)
 			{
 				// Thrown by every rank together; never a reason for a fallback build.
 				throw;
@@ -4457,6 +4529,13 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			{
 				partial_build_failed = true;
 				partial_build_error = error.getErrorMessage();
+			}
+			catch(std::runtime_error const& error)
+			{
+				if(IsMadVoroVerifyError(error))
+					throw;
+				partial_build_failed = true;
+				partial_build_error = error.what();
 			}
 			catch(std::exception const& error)
 			{
@@ -4998,9 +5077,15 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 						MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
 						tess_.BuildPartiallyParallel(points, target, true, true);
 					}
-					catch(MadVoro::Exception::ClosestRanksVerifyError const&)
+					catch(MadVoro::Exception::MadVoroVerifyError const&)
 					{
 						throw;
+					}
+					catch(std::runtime_error const& error)
+					{
+						if(IsMadVoroVerifyError(error))
+							throw;
+						rebuild_failed = true;
 					}
 					catch(...)
 					{
@@ -5117,9 +5202,15 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 						tess_.BuildPartially(points, target);
 #endif
 					}
-					catch(MadVoro::Exception::ClosestRanksVerifyError const&)
+					catch(MadVoro::Exception::MadVoroVerifyError const&)
 					{
 						throw;
+					}
+					catch(std::runtime_error const& error)
+					{
+						if(IsMadVoroVerifyError(error))
+							throw;
+						rebuild_failed = true;
 					}
 					catch(...)
 					{

@@ -2752,3 +2752,48 @@ All 14 new Wave 2A switches default to `0` (bit-identical to `f5ddfa09c` on froz
 2. **All-active radiation (`~1,200 s`) & AMR (`1,203 s`):** together ~24% of `step_s`. AMR cadence (user decision U1, ~600–800 s) and stronger block/additive-Schwarz preconditioning or error-controlled stopping criteria for all-active BiCGSTAB are the main remaining levers outside hydro/mesh.
 3. **Remaining FMM (`676 s`, ~6.7% of `step_s`) & wake (`427 s`, ~4.2%):** both already cut >45–63% vs `F51`; diminishing returns compared to MadVoro/hydro (`5,916 s`).
 4. **Cleanup / maintenance:** decide whether to promote validated Wave 1 + Wave 2A switches to code defaults; push EasyHDF5 `f3c26ed`; fix pre-existing THUNDER `individual_box_growth` request-coverage test.
+
+---
+
+## D10. Wave 2B (`s57`) Results & Current Shipping Baseline (2026-12-07)
+
+Wave 2B (`runs/M05R05MBH1e4MGComptonIndividual/rich_s57_20261207`, sha256 `5deeee8d130a876a16ca74ecfe2a053fdda4d370684dce8f6b78b0f0ba926291`, `DIR/s57.patch` + 4 submodule patches `s57_{voronoi,meshdecomposer,spatial_ds,mpi_utils}.patch`, provenance next to binary) delivers strictly **0-ULP bitwise-exact, zero-approximate-math** MadVoro partial- and full-mesh speedups (`M1`, `M2a`, `M3`, `M4`) across `source/newtonian/three_dimensional/hdsim_3d.cpp` and 4 pushed submodules:
+
+- **Pushed submodule commits:**
+  - `source/3D/tessellation/voronoi` (`codex/individual-timesteps` -> `git@github.com:maormizrachi/MadVoro.git`): `69833c613b996b0b047114062d395d70bbff1050`
+  - `source/3D/tessellation/MeshDecomposer3D` (`codex/baseline-individual-timesteps-20260825` -> `git@github.com:maormizrachi/MeshDecomposer3D.git`): `f18729500dab98b2dee12571fc85f39e38e349d4`
+  - `source/utils/spatial_ds` (`codex/individual-timesteps` -> `git@github.com:maormizrachi/spatial_ds.git`): `c32644e313291636aac51a092328bd13a845ae2f`
+  - `source/utils/mpi_utils` (`codex/baseline-individual-timesteps-20260825` -> `git@github.com:maormizrachi/mpi_utils.git`): `2a1a2f7f0dd71cd632dc94edf34d3d37eb53d2ab`
+  - *(Nested `voronoi/range/finders` untouched; `RUN/rich` untouched.)*
+
+### Shipping Wave 2B env (add on top of shipping Wave 2A `s56c NODWELL` env)
+
+```
+# 4 strictly 0-ULP bitwise-exact MadVoro switches (all default 0; strict 0/1/2 MPI-agreed; mode 2 verifies inline):
+MADVORO_FLAT_LOCAL_TREE=1   # M1: 80-byte FlatOctTreeFinder, dense uint64_t bitsets, lazy myPointsTree
+MADVORO_FLAT_ROUTING=1      # M2a: direct-partition DistributedOctTree, flat bitmask-pruned mirror, O(1) BuffersManager
+MADVORO_DELAUNAY_FAST=1     # M3: packed Tetrahedron::isEmpty, cached big-tetra normals, WalkFast, inline Shewchuk filters
+MADVORO_VORONOI_FAST=1      # M4: valid-guarded cached tetra_centers_ reuse, CleanSameLineFast, generation-stamped neighs
+```
+
+All 4 switches default to `0` and passed adversarial code review, serial (`#ifndef RICH_MPI`) compilation on 5/5 affected TUs, 4-rank `run_unit57.sh` (`UNIT57_DONE FAILS=0` incl. 4x `NEG_INVALID` and `NEG_DISAGREE`), FPE-armed (`FE_DIVBYZERO|FE_INVALID|FE_OVERFLOW`) 4-rank & 1-rank `DIR/test_madvoro_wave2b_mpi.cpp` (0-ULP `memcmp == 0` across multi-scale moving, degenerate exact-lattice/micro-cluster, and `MPI_COMM_SELF` suites), all 7 256-rank Slurm gates (`Z57` `10584628`, `M57` `10584629`, `FR57` `10584630`, `GV57` `10584631`, `P57` `10584685`, `A57` `10584688`, `L57_NODWL` `10584788` — all `COMPLETED 0:0`, `0` verify throws/mismatches, `0` crashes/FPEs, `0` partial-Voronoi fallbacks; `P57` 6/6 `128/128` bitwise exact `-55.79 s / -7.19%` over `s56c`, `12.6x` repeat spread; `A57` 6/6 `128/128` + `116/116` bitwise exact with all 4 switches independently positive across full mesh, partial mesh, and AMR), and full 6-snapshot (`snap_full_71..76.h5`) 3D HDF5 physics QA (`DIR/physics_compare.py`, `FLAGS: NONE`).
+
+### Whole-run benchmark table (`snap_full_70 -> t=50.0`, 256 ranks / 16 nodes)
+
+| Milestone (JobID) | `step_s` | Slurm wall | Partial `s/ev` | vs `J1` global (`step_s` / wall) | vs `G50` global (`step_s` / wall) |
+|---|---:|---:|---:|---|---|
+| `J1` (`M18G_GLOBAL`, `10522402`, positivity on) | 35,360.4 s | 10:00:53 (36,053 s) | — | 1.00x / 1.00x | — |
+| `G50_GLOBAL` (`10233031`, pre-positivity) | 29,173.0 s | 08:17:16 (29,836 s) | — | — | 1.00x / 1.00x |
+| `F47` (`10524192`) | 16,220.6 s | 04:42:05 (16,925 s) | 2.215 s | 2.18x / 2.13x | 1.80x / 1.76x |
+| `F51` (`10525917`) | 14,037.4 s | 04:05:32 (14,732 s) | 1.802 s | 2.52x / 2.45x | 2.08x / 2.03x |
+| `L55` (`10583058`, Wave 1 `s55`) | 12,296.3 s | 03:36:37 (12,997 s) | 1.669 s | 2.88x / 2.77x | 2.37x / 2.30x |
+| `L56_NODWELL` (`10583312`, Wave 2A `s56b`) | 10,250.4 s | 03:02:25 (10,945 s) | 1.329 s | 3.45x / 3.29x | 2.85x / 2.73x |
+| **`L57_NODWELL` (`10584788`, Wave 2B `s57`)** | **`8,842.3 s`** | **`02:37:39` (`9,459 s`)** | **`1.096 s`** | **`4.00x` (`-75.0%`) / `3.81x` (`-73.8%`)** | **`3.30x` (`-69.7%`) / `3.15x` (`-68.3%`)** |
+
+- **`L57_NODWELL` vs `L56_NODWELL` (`-1,486 s / -24m46s` wall, `-1,408.1 s / -13.74%` `step_s`):** Wave 2B MadVoro cut `mesh_s` `3,715.5 -> 2,809.2 s` (`-906.3 s / -24.39%`: `glob_m -15.7%`, `ind_fm -20.1%`, `ind_pm -28.2%` / `-27.0%`/ev) and `amr_s` `1,203.4 -> 1,125.2 s` (`-78.2 s / -6.50%`), while the first whole-run `s56c` `full_source_sweep` fix recovered `sweep_s` `187.7 -> 13.8 s` (`-174.0 s / -92.7%`). Per-cycle normalized gain over `s56c`-adjusted `L56_NODWELL`: **`-10.8%`** (`2.123 -> 1.893 s/cycle`). Peak RSS `2,382.2 MiB` (median `1,787 MiB`), `rad_failures 58` (`retry_s 29.8 s`, best since `F47`), 5/5 box growths, `0` partial-Voronoi fallbacks.
+- **Verified physics parity (`/data/users/elads/TDE_L57_WAVE2B_ADAPT`, `snap_full_71..76.h5`):** 0 flags across all 3 log comparisons and all 8 3D HDF5 comparisons (`E_rad +5.80e-4` log / `-0.26%` `s76` vs `F51`, `0.52x` of `F47/F47B` repeat `+0.50%`; `s76` vs `L56_NODWELL` `E_tot +2.51e-7`, `|P| +1.63e-7`, `E_rad -4.34e-3`; `FMM_DIRECT_ERROR` `p99_rel_max -22.1%`, `max_rel_max -13.2%` vs `F51`).
+
+### Remaining bottlenecks on `L57_NODWELL` (`8,842.3 s` `step_s`)
+1. **MadVoro mesh (`2,809 s`, 31.8% of `step_s`) + non-mesh hydro (`2,087 s`, 23.6% incl. FMM `657 s`):** still 55.4% combined (`hydro_s = 4,896 s`). Next bitwise MadVoro opportunities: ghost-round MPI overlap / fewer tail rounds, persistent face/tetra memory pooling across partial builds, and hydro flux/slope vectorization.
+2. **Radiation (`1,854 s`, 21.0%) & AMR (`1,125 s`, 12.7%):** together 33.7% of `step_s`. AMR cadence (user decision U1) and stronger all-active preconditioning remain the main levers outside hydro/mesh.
+3. **Cleanup / maintenance:** decide whether to promote validated Wave 1 + Wave 2A + Wave 2B switches to code defaults; push EasyHDF5 `f3c26ed`; fix pre-existing THUNDER `individual_box_growth` request-coverage test.
