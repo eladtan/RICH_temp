@@ -105,8 +105,7 @@ void accumulateP2P(const std::vector<Vector3D>& targetPositions,
                    std::vector<Vector3D>& acceleration,
                    std::vector<double>* positiveKernelPotential,
                    std::uint64_t& evaluatedPairs,
-                   const std::vector<unsigned char>* particleTargetMask = nullptr,
-                   bool useSimd = false);
+                   const std::vector<unsigned char>* particleTargetMask = nullptr);
 
 // SIMD-accelerated P2P from contiguous SoA source arrays onto active target
 // indices (subtracting targetOriginOffset from each target position). Returns

@@ -26,6 +26,8 @@
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 #include <vector>
 #include <unistd.h>
 
@@ -128,15 +130,67 @@ namespace
         return shock_x;
     }
 
-    double EstimateShockPositionGlobal(Tessellation3D const& tess, std::vector<ComputationalCell3D> const& cells,
+    bool EnvironmentFlag(char const* name)
+    {
+        char const* value = std::getenv(name);
+        return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+    }
+
+    std::string ParseIndividualMode()
+    {
+        char const* value = std::getenv("RICH_INDIVIDUAL_MODE");
+        if(value == nullptr || value[0] == '\0')
+            return std::string();
+        std::string mode(value);
+        if(mode == "global")
+            return std::string();
+        if(mode != "full" && mode != "full-variable" && mode != "partial")
+            throw std::invalid_argument(
+                "RICH_INDIVIDUAL_MODE must be 'global', 'full', 'full-variable', or 'partial'");
+        return mode;
+    }
+
+    bool PrepareIndividualTerminalEvent(Simulation& simulation, double final_time)
+    {
+        IndividualTimeStepScheduler* scheduler =
+            simulation.GetIndividualTimeStepScheduler();
+        if(scheduler == nullptr || !scheduler->initialized())
+            return true;
+
+        long double const origin = static_cast<long double>(scheduler->timeOrigin());
+        long double const quantum = static_cast<long double>(scheduler->timeQuantum());
+        long double const target = static_cast<long double>(final_time);
+        if(!(std::isfinite(origin) && std::isfinite(quantum) && quantum > 0 &&
+             std::isfinite(target)))
+            throw std::runtime_error(
+                "invalid individual timeline parameters for terminal clamp");
+        if(target <= origin)
+            return false;
+        long double const relative_tick = (target - origin) / quantum;
+        if(!(std::isfinite(relative_tick) && relative_tick >= 0) ||
+           relative_tick > static_cast<long double>(
+               std::numeric_limits<std::uint64_t>::max() - 4096))
+            throw std::runtime_error(
+                "requested final time is outside the individual tick timeline");
+        std::uint64_t const terminal_tick = static_cast<std::uint64_t>(
+            std::round(relative_tick));
+        if(terminal_tick <= scheduler->currentTick())
+            return false;
+        scheduler->clampToTerminalTick(terminal_tick);
+        return true;
+    }
+
+    double EstimateShockPositionGlobal(Simulation const& simulation,
         int rank, int nprocs, const double density_threshold)
     {
-        const size_t nlocal = tess.GetPointNo();
+        std::vector<Vector3D> const points = simulation.CommittedGeneratorPoints();
+        auto const& cells = simulation.getCells();
+        const size_t nlocal = points.size();
         const int local_n = static_cast<int>(nlocal);
         std::vector<double> local_x(nlocal), local_rho(nlocal);
         for (size_t i = 0; i < nlocal; ++i)
         {
-            local_x[i] = tess.GetMeshPoint(i).x;
+            local_x[i] = points[i].x;
             local_rho[i] = cells[i].density;
         }
 
@@ -321,30 +375,48 @@ int main(void)
     simulation.addPhysics(radStep);
     simulation.SetTimeStep(1e-20);
 
-    char const* individual_mode = std::getenv("RICH_INDIVIDUAL_MODE");
-    if(individual_mode != nullptr && individual_mode[0] != '\0')
+    const double shock_target = 0.75 * domain_length;
+    const size_t max_cycles = EnvironmentSize("RICH_TEST_MAX_CYCLES", 100000);
+    const double max_time = 9e4;
+    const double density_threshold = 2.0 * left_cell.density;
+
+    std::string const individual_mode_name = ParseIndividualMode();
+    bool const individual_requested = !individual_mode_name.empty();
+    bool const synchronized = individual_mode_name == "full";
+    bool const auto_partial = individual_mode_name == "partial";
+    bool const sparse_initial_bin =
+        EnvironmentFlag("RICH_TEST_SPARSE_INITIAL_BIN");
+    bool const immediate_individual = sparse_initial_bin || max_cycles <= 200;
+    double const safe_time_quantum = max_time / 1e17;
+    double const ramp_entry_dt = std::ldexp(safe_time_quantum, 16);
+    bool individual_enabled = false;
+    bool clamp_individual_terminal = false;
+
+    auto enable_individual = [&](double time_quantum,
+                                 bool enable_terminal_clamp)
     {
         IndividualTimeStepOptions options;
-        std::string const mode(individual_mode);
-        bool const synchronized = mode == "full";
-        bool const auto_partial = mode == "partial";
-        if(!synchronized && !auto_partial && mode != "full-variable")
-            throw std::invalid_argument(
-                "RICH_INDIVIDUAL_MODE must be 'full', 'full-variable', or 'partial'");
-        options.initial_bin = synchronized ? 0 : 4;
-        options.maximum_bin = synchronized ? 0 : 60;
-        options.time_quantum = std::ldexp(1e-20,
-            -static_cast<int>(options.initial_bin));
+        options.maximum_bin = 60;
+        options.initial_bin = options.maximum_bin;
+        options.force_synchronized = synchronized;
+        options.time_quantum = time_quantum;
         options.mesh_build_policy = auto_partial ?
             IndividualMeshBuildPolicy::AutoPartial :
             IndividualMeshBuildPolicy::FullReference;
-        options.verify_partial_build = std::getenv(
-            "RICH_VERIFY_PARTIAL_BUILD") != nullptr;
+        options.verify_partial_build = EnvironmentFlag(
+            "RICH_VERIFY_PARTIAL_BUILD");
         simulation.EnableIndividualTimeSteps(options);
+        individual_enabled = true;
+        clamp_individual_terminal = enable_terminal_clamp;
+    };
 
-        if(std::getenv("RICH_TEST_SPARSE_INITIAL_BIN") != nullptr)
+    if(individual_requested && immediate_individual)
+    {
+        enable_individual(std::ldexp(1e-20, -4), false);
+
+        if(sparse_initial_bin)
         {
-            if(synchronized || options.initial_bin < 2)
+            if(synchronized)
                 throw std::invalid_argument(
                     "RICH_TEST_SPARSE_INITIAL_BIN requires variable individual timesteps");
             IndividualTimeStepScheduler* scheduler =
@@ -356,19 +428,17 @@ int main(void)
                 throw std::logic_error(
                     "RICH_TEST_SPARSE_INITIAL_BIN requires at least one cell");
             CellTimeState& sparse_state = states[states.size() / 2];
+            if(sparse_state.time_bin < 2)
+                throw std::invalid_argument(
+                    "RICH_TEST_SPARSE_INITIAL_BIN requires initial time bin >= 2");
             sparse_state.time_bin = static_cast<std::uint8_t>(
-                options.initial_bin - 2);
+                sparse_state.time_bin - 2);
             sparse_state.end_tick = std::uint64_t(1) << sparse_state.time_bin;
         }
     }
 
-    const double shock_target = 0.75 * domain_length;
-    const size_t max_cycles = EnvironmentSize("RICH_TEST_MAX_CYCLES", 100000);
-    const double max_time = 9e4;
-    const double density_threshold = 2.0 * left_cell.density;
-
     bool aborted_early = false;
-    double shock_position = EstimateShockPositionGlobal(tess, simulation.getCells(), rank, nprocs, density_threshold);
+    double shock_position = EstimateShockPositionGlobal(simulation, rank, nprocs, density_threshold);
     while (simulation.GetCycle() < max_cycles && simulation.GetTime() < max_time && shock_position < shock_target)
     {
         try
@@ -376,18 +446,33 @@ int main(void)
             const auto step_start = std::chrono::steady_clock::now();
             double old_time = simulation.GetTime();
 
+            if(individual_enabled && clamp_individual_terminal &&
+               !PrepareIndividualTerminalEvent(simulation, max_time))
+                break;
+
             simulation.step();
 
             double current_dt = simulation.GetTime() - old_time;
-            if (simulation.GetCycle() >= 1000)
+            if (!individual_enabled && simulation.GetCycle() >= 1000)
             {
                 const double boosted_dt = std::min(5.0, current_dt * 1.05);
                 double suggested = simulation.GetTimeStep();
                 simulation.SetTimeStep(std::max(suggested, boosted_dt));
             }
+            if (individual_requested && !individual_enabled &&
+                simulation.GetTimeStep() >= ramp_entry_dt)
+            {
+                enable_individual(safe_time_quantum, true);
+                if (rank == 0)
+                    std::cout << "Enabled individual timesteps (" << individual_mode_name
+                              << ") at cycle " << simulation.GetCycle()
+                              << " time " << simulation.GetTime()
+                              << " dt " << simulation.GetTimeStep()
+                              << " quantum " << safe_time_quantum << "\n";
+            }
 
             if (simulation.GetCycle() % 25 == 0)
-                shock_position = EstimateShockPositionGlobal(tess, simulation.getCells(), rank, nprocs, density_threshold);
+                shock_position = EstimateShockPositionGlobal(simulation, rank, nprocs, density_threshold);
 
             if (rank == 0)
             {
@@ -410,20 +495,7 @@ int main(void)
         }
     }
 
-    // Global diagnostics require canonical point ordering, not a partial view.
-    if(tess.GetPointNo() != simulation.getCells().size())
-    {
-        std::vector<Vector3D> output_points;
-        if(!hydroStep->getIndividualGeneratorPoints(output_points) ||
-           output_points.size() != simulation.getCells().size())
-            throw UniversalError("Missing canonical generator positions for free-free MG diagnostics");
-#ifdef RICH_MPI
-        tess.BuildParallel(output_points, true, true);
-#else
-        tess.Build(output_points);
-#endif
-    }
-    shock_position = EstimateShockPositionGlobal(tess, sim.getCells(), rank, nprocs, density_threshold);
+    shock_position = EstimateShockPositionGlobal(simulation, rank, nprocs, density_threshold);
     if (rank == 0 && aborted_early)
         std::cerr << "Run ended early after runtime error.\n";
 
@@ -436,12 +508,13 @@ int main(void)
     const std::string profile_path = output_dir + "/temperature_profile.txt";
     const std::string shock_path = output_dir + "/shock_position.txt";
 
-    const size_t local_n = tess.GetPointNo();
+    std::vector<Vector3D> const final_points = simulation.CommittedGeneratorPoints();
+    const size_t local_n = final_points.size();
     std::vector<double> local_x(local_n), local_rho(local_n), local_T(local_n), local_Trad(local_n), local_vx(local_n);
-    auto const& final_cells = sim.getCells();
+    auto const& final_cells = simulation.getCells();
     for (size_t i = 0; i < local_n; ++i)
     {
-        local_x[i] = tess.GetMeshPoint(i).x;
+        local_x[i] = final_points[i].x;
         local_rho[i] = final_cells[i].density;
         local_T[i] = final_cells[i].temperature;
         local_Trad[i] = std::pow(final_cells[i].Erad * final_cells[i].density / CG::radiation_constant, 0.25);

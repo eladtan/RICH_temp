@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <unordered_set>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -42,6 +43,9 @@ class STAMGopacityMC : public OpacityCalculator
 private:
     std::vector<double> rho_, T_;
     std::vector<std::vector<std::vector<double>>> planck_, scatter_;
+    // Total (absorption + scattering) group Rosseland opacity, for the hydro's
+    // group diffusion coefficient (CalcDiffusionCoefficient(cell, energy)).
+    std::vector<std::vector<std::vector<double>>> rosseland_;
     std::unordered_map<size_t, double> rosselandScale_;
 
 public:
@@ -75,29 +79,77 @@ public:
 
         planck_.resize(Ng);
         scatter_.resize(Ng);
+        rosseland_.resize(Ng);
         for (size_t i = 0; i < Ng; ++i)
         {
             auto temp_planck = read_vector(file_directory + "sigma_absorption_rossland_" + std::to_string(i + 1) + ".txt");
             auto temp_scatter = read_vector(file_directory + "sigma_scattering_planck_" + std::to_string(i + 1) + ".txt");
+            auto temp_rosseland = read_vector(file_directory + "sigma_rossland_" + std::to_string(i + 1) + ".txt");
+            if (temp_rosseland.size() != Nrho * Nt)
+                throw UniversalError("STAMGopacityMC: sigma_rossland_" + std::to_string(i + 1) +
+                                     ".txt does not match the rho x T table size");
             planck_[i].resize(Nrho);
             scatter_[i].resize(Nrho);
+            rosseland_[i].resize(Nrho);
             for (size_t j = 0; j < Nrho; ++j)
             {
                 planck_[i][j].resize(Nt);
                 scatter_[i][j].resize(Nt);
+                rosseland_[i][j].resize(Nt);
                 for (size_t k = 0; k < Nt; ++k)
                 {
                     planck_[i][j][k] = std::log(temp_planck[j * Nt + k]) + rho_[j];
                     scatter_[i][j][k] = std::log(temp_scatter[j * Nt + k]) + rho_[j];
+                    rosseland_[i][j][k] = std::log(temp_rosseland[j * Nt + k]) + rho_[j];
                 }
             }
         }
     }
 
-    double CalcAbsorptionOpacity(ComputationalCell3D const& cell, double energy) const override
+    // The hydro's group diffusion coefficient c / (3 sigma_Ross,g), as the
+    // multigroup RHD runs compute it (runs/BaseTDECompton STAMGopacity, used by
+    // MultigroupDiffusion): total group Rosseland table, temperature clamped
+    // to the table, linear in density beyond it, and below the table's lowest
+    // density at least c / (3 sigma_scattering). Without the post-process
+    // opacity scale factors and without Compton's group-transfer term. The
+    // transport does not use it; the flux-source diagnostics do.
+    double CalcDiffusionCoefficient(ComputationalCell3D const& cell, double energy) const override
     {
         size_t const group = findGroup(energy);
         double T = std::log(cell.temperature);
+        double d = std::log(cell.density);
+        double d_ratio = 1;
+        if (T < T_[0])
+            T = T_[0];
+        if (T > T_.back())
+            T = T_.back();
+        bool const belowTable = d < rho_[0];
+        if (belowTable)
+        {
+            d_ratio = cell.density / std::exp(rho_[0]);
+            d = rho_[0];
+        }
+        if (d > rho_.back())
+        {
+            d_ratio = cell.density / std::exp(rho_.back());
+            d = rho_.back();
+        }
+        double sigma = std::exp(BiLinearInterpolation(rho_, T_, rosseland_[group], d, T)) * d_ratio;
+        if (belowTable)
+            sigma = std::max(sigma, CalcScatteringOpacityAtTemperature(
+                cell, energy_groups_center[group], cell.temperature));
+        return CG::speed_of_light / (3.0 * sigma);
+    }
+
+    double CalcAbsorptionOpacity(const ComputationalCell3D &cell, double energy) const override
+    {
+        return CalcAbsorptionOpacityAtTemperature(cell, energy, cell.temperature);
+    }
+
+    double CalcAbsorptionOpacityAtTemperature(const ComputationalCell3D &cell, double energy, double temperature) const override
+    {
+        size_t const group = findGroup(energy);
+        double T = std::log(temperature);
         double d = std::log(cell.density);
         double d_ratio = 1;
         double T_ratio = 1;
@@ -115,7 +167,7 @@ public:
             T = T_[0];
         if (T > T_.back())
         {
-            T_ratio = std::pow(cell.temperature / std::exp(T_.back()), -1.5);
+            T_ratio = std::pow(temperature / std::exp(T_.back()), -1.5);
             T = T_.back();
         }
         double result = std::exp(BiLinearInterpolation(rho_, T_, planck_[group], d, T)) * d_ratio * T_ratio;
@@ -129,10 +181,15 @@ public:
         return result;
     }
 
-    double CalcScatteringOpacity(ComputationalCell3D const& cell, double energy) const override
+    double CalcScatteringOpacity(const ComputationalCell3D &cell, double energy) const override
+    {
+        return CalcScatteringOpacityAtTemperature(cell, energy, cell.temperature);
+    }
+
+    double CalcScatteringOpacityAtTemperature(const ComputationalCell3D &cell, double energy, double temperature) const override
     {
         size_t const group = findGroup(energy);
-        double T = std::log(cell.temperature);
+        double T = std::log(temperature);
         double d = std::log(cell.density);
         double d_ratio = 1;
         if (d < rho_[0])
@@ -152,29 +209,54 @@ public:
         return std::exp(BiLinearInterpolation(rho_, T_, scatter_[group], d, T)) * d_ratio;
     }
 
-    double CalcScatteringOpacity(ComputationalCell3D const& cell) const override
+    double CalcScatteringOpacity(const ComputationalCell3D &cell) const override
+    {
+        return CalcScatteringOpacityAtTemperature(cell, cell.temperature);
+    }
+
+    double CalcScatteringOpacityAtTemperature(const ComputationalCell3D &cell, double temperature) const override
     {
         double avg = 0.0;
         for (size_t g = 0; g < energy_groups_center.size(); ++g)
-            avg += CalcScatteringOpacity(cell, energy_groups_center[g]);
+            avg += CalcScatteringOpacityAtTemperature(cell, energy_groups_center[g], temperature);
         return avg / static_cast<double>(energy_groups_center.size());
     }
 
-    double CalcPlanckOpacity(ComputationalCell3D const& cell) const override
+    double CalcPlanckOpacity(const ComputationalCell3D &cell) const override
     {
-        double kT = CG::boltzmann_constant * cell.temperature;
+        return CalcPlanckOpacityAtTemperature(cell, cell.temperature);
+    }
+
+    double CalcPlanckOpacityAtTemperature(const ComputationalCell3D &cell, double temperature) const override
+    {
+        // Planck mean of the group opacities with the *integrated* Planck
+        // fraction of each group as weight. This is the same average the
+        // opacity scale factors are fitted with, so after scaling the mean
+        // reproduces the grey Planck opacity, and it matches the group sums
+        // used for thermal emission in the transport. (The former point
+        // weights x^3/(e^x-1) at the group centres were off by ~2x for these
+        // broad log-spaced groups.)
+        double const kT = CG::boltzmann_constant * temperature;
+        if (!(kT > 0.0) || !std::isfinite(kT))
+            return 0.0;
         double weightedSum = 0.0;
         double totalWeight = 0.0;
         for (size_t g = 0; g < energy_groups_center.size(); ++g)
         {
-            double nu = energy_groups_center[g];
-            double x = nu / kT;
-            double planckWeight = (x > 0.0 && x < 500.0) ? x * x * x / std::expm1(x) : 0.0;
-            weightedSum += CalcAbsorptionOpacity(cell, nu) * planckWeight;
+            double const a = energy_groups_boundary[g] / kT;
+            double const b = std::min(energy_groups_boundary[g + 1] / kT, 500.0);
+            if (!(b > a) || a > 500.0)
+                continue;
+            double const planckWeight = planck_integral::planck_integral(a, b);
+            if (!(planckWeight > 0.0) || !std::isfinite(planckWeight))
+                continue;
+            weightedSum += CalcAbsorptionOpacityAtTemperature(cell, energy_groups_center[g], temperature) * planckWeight;
             totalWeight += planckWeight;
         }
         return (totalWeight > 0.0) ? weightedSum / totalWeight : 0.0;
     }
+
+    bool ComptonIncludedInTransport() const override { return true; }
 };
 
 
@@ -252,12 +334,196 @@ public:
     std::vector<Vector3D> fluxSourceDirections;
     std::vector<double> fluxSourceRadius;
     std::vector<int> fluxSourceRadiusDirectlyResolved;
+    // Probe channels kept for diagnostics: the grey radius per direction, and in
+    // mg-innermost mode the per-group radii the surface was taken from.
+    std::vector<double> fluxSourceGreyRadius;
+    std::vector<int> fluxSourceGreyResolved;
+    std::vector<std::vector<double>> fluxSourceGroupRadius;
+    std::vector<std::vector<int>> fluxSourceGroupResolved;
+    // Photosphere (total optical depth 2/3) along each construction ray: grey,
+    // and per group in mg-innermost mode (-1 / 0 where the ray never reached
+    // it); and per ray the deepest photosphere of the channels the surface is
+    // built from (-1 if none), the smoothing ceiling and the face check's
+    // reference.
+    std::vector<double> fluxSourceGreyPhotosphere;
+    std::vector<int> fluxSourceGreyPhotosphereResolved;
+    std::vector<std::vector<double>> fluxSourceGroupPhotosphere;
+    std::vector<std::vector<int>> fluxSourceGroupPhotosphereResolved;
+    std::vector<double> fluxSourceSurfacePhotosphere;
     double fluxSourceDirectlyResolvedFraction = 0.0;
     double fluxSourceInjectedLuminosity = 0.0;
     double fluxSourceNetLuminosity = 0.0;
     double fluxSourceInwardLuminosity = 0.0;
     uint64_t fluxSourceBoundaryFaceCount = 0;
     uint64_t fluxSourceEmittingFaceCount = 0;
+    // Outside cells removed because they were enclosed by the surface (cell
+    // IDs, the same on every rank), and the positive face luminosity their
+    // walls would have injected. Computed once; later decompositions reuse it.
+    // Surface radii before smoothing, the directions smoothing raised, and the
+    // per-run diagnostic file holding both (written by rank 0 at setup).
+    std::vector<double> fluxSourceRawRadius;
+    std::vector<size_t> fluxSourceSmoothedDirections;
+    // Radii after smoothing and before the neighbour mapping (fluxSourceRadius
+    // holds the final ones), the directions the photosphere ceiling held below
+    // the smoothing value, the directions the mapping lowered, and the
+    // neighbour count it used.
+    std::vector<double> fluxSourceSmoothedRadius;
+    std::vector<size_t> fluxSourceCappedDirections;
+    std::vector<size_t> fluxSourceMappedDirections;
+    size_t fluxSourceMappingNeighbours = 0;
+    // The mapping's depth floor per ray (radius where tau_eff reaches
+    // fluxSourceMappingFloorTau; 0 = none on that ray) and the directions it
+    // held above their neighbours' radius.
+    double fluxSourceMappingFloorTau = 0.0;
+    std::vector<double> fluxSourceMappingFloor;
+    std::vector<size_t> fluxSourceFloorHeldDirections;
+    // First source setup: boundary faces lying above the photosphere of the
+    // construction ray their outer cell is mapped to, and faces on a ray where
+    // the channel never reaches total depth 2/3 (transparent), each with their
+    // positive face luminosity. Entry 0 is grey, then one per group in
+    // mg-innermost mode; "deepest" uses fluxSourceSurfacePhotosphere.
+    struct FluxSourcePhotosphereCheck
+    {
+        bool computed = false;
+        uint64_t faces = 0;
+        double luminosity = 0.0;
+        std::vector<uint64_t> facesAbove;
+        std::vector<double> luminosityAbove;
+        std::vector<uint64_t> facesTransparent;
+        std::vector<double> luminosityTransparent;
+        uint64_t facesAboveDeepest = 0;
+        double luminosityAboveDeepest = 0.0;
+        uint64_t facesTransparentDeepest = 0;
+        double luminosityTransparentDeepest = 0.0;
+    } fluxSourcePhotosphereCheck;
+    std::string fluxSourceSurfaceFile;
+    bool fluxSourceEnclosedComputed = false;
+    std::unordered_set<size_t> fluxSourceEnclosedCellIDs;
+    double fluxSourceEnclosedLuminosity = 0.0;
+    // Global IDs of the cells that own emitting faces (all ranks hold the
+    // full set; ~1e5 entries at most). Used to tell face cells from volume
+    // cells in the learned allocation.
+    std::unordered_set<size_t> fluxSourceCellIDs;
+    // Volume emission of the current decomposition (global counts).
+    uint64_t volumeEmissionOutsideCells = 0;
+    uint64_t volumeEmissionCells = 0;
+    double volumeEmissionLuminosity = 0.0;      // all outside cells
+    double volumeEmissionKeptLuminosity = 0.0;  // cells above the cutoff
+    // Volume emission luminosity of each local cell of the current
+    // decomposition (erg/s, 0 for cells below the cutoff), from the last
+    // ConfigureFluxSourceForCurrentDecomposition call. Empty when volume
+    // emission is off. Predicts exploration packet counts for load balancing.
+    std::vector<double> volumeEmissionCellLuminosity;
+    // Face-source luminosity owned by each local cell of the current
+    // decomposition (erg/s), from the last
+    // ConfigureFluxSourceForCurrentDecomposition call.
+    std::vector<double> fluxSourceCellLuminosity;
+    bool volumeEmissionReported = false;
+    // FLUX_SOURCE_GROUPS is printed at the first multigroup source setup.
+    bool fluxSourceGroupsReported = false;
+    // Signed luminosity of every CER face of the whole surface (erg/s), per
+    // group for flux-source.face-flux hydro-multigroup, one grey value
+    // otherwise, keyed by (outer cell ID, interior cell ID). Built at the
+    // first source setup from the snapshot temperatures (with the multigroup
+    // opacity, which the grey pass releases) and read by every later setup,
+    // so both passes and every repartition emit the same faces. Flat, sorted
+    // arrays: every rank holds the whole table.
+    struct FluxSourceFaceTable
+    {
+        size_t channels = 0;
+        std::vector<std::pair<uint64_t, uint64_t>> keys;  // sorted
+        std::vector<double> values;                      // channels per key, in key order
+
+        bool empty() const { return keys.empty(); }
+
+        // ids: (outer, interior) pairs flattened; values: channels per face.
+        void Build(size_t channelCount, std::vector<uint64_t> const& ids, std::vector<double> const& faceValues)
+        {
+            size_t const faces = ids.size() / 2;
+            if(channelCount == 0 || ids.size() != 2 * faces || faceValues.size() != faces * channelCount)
+                throw UniversalError("Flux-source face table: inconsistent face data");
+            std::vector<size_t> order(faces);
+            for(size_t f = 0; f < faces; ++f)
+                order[f] = f;
+            std::sort(order.begin(), order.end(), [&ids](size_t a, size_t b) {
+                return std::make_pair(ids[2 * a], ids[2 * a + 1]) < std::make_pair(ids[2 * b], ids[2 * b + 1]);
+            });
+            channels = channelCount;
+            keys.resize(faces);
+            values.resize(faces * channelCount);
+            for(size_t k = 0; k < faces; ++k)
+            {
+                size_t const f = order[k];
+                keys[k] = std::make_pair(ids[2 * f], ids[2 * f + 1]);
+                if(k > 0 && keys[k] == keys[k - 1])
+                {
+                    UniversalError eo("Duplicate CER face in the flux-source face table");
+                    eo.addEntry("Outer cell ID", keys[k].first);
+                    eo.addEntry("Interior cell ID", keys[k].second);
+                    throw eo;
+                }
+                std::copy(faceValues.begin() + static_cast<std::ptrdiff_t>(f * channelCount),
+                          faceValues.begin() + static_cast<std::ptrdiff_t>((f + 1) * channelCount),
+                          values.begin() + static_cast<std::ptrdiff_t>(k * channelCount));
+            }
+        }
+
+        // The face's channels values, or nullptr when it is not in the table.
+        double const* Find(uint64_t outer, uint64_t interior) const
+        {
+            auto const key = std::make_pair(outer, interior);
+            auto const it = std::lower_bound(keys.begin(), keys.end(), key);
+            if(it == keys.end() || *it != key)
+                return nullptr;
+            return values.data() + static_cast<size_t>(it - keys.begin()) * channels;
+        }
+    } fluxSourceFaceTable;
+    // Temperatures of the owned cells before the cooling limit, for the face
+    // fluxes of the first source setup (then released).
+    std::vector<double> fluxSourceSnapshotTemperature;
+    // Escaping (observer-crossing) luminosity of the last transported
+    // generation, erg/s; 0 before the first one. Reference for the volume
+    // emission cutoff.
+    double lastEscapingLuminosity = 0.0;
+    // Volume-emission cooling limit (ApplyVolumeEmissionCoolingLimit), applied
+    // once to the snapshot temperatures before the first source setup. Global
+    // values, the same on every rank.
+    struct CoolingLimitSummary
+    {
+        bool applied = false;
+        double hydroTime = 0.0;            // s
+        bool hydroTimeFromCourant = false; // false: explicit cooling-limit-dt
+        size_t courantCellID = 0;          // cell with the smallest Courant time
+        double courantCellRadius = 0.0;    // cm from the observer centre
+        double courantCellDensity = 0.0;   // g/cm^3
+        double courantCellTemperature = 0.0;
+        uint64_t outsideCells = 0;
+        uint64_t hotLimitedCells = 0;
+        uint64_t coldLimitedCells = 0;
+        double netEmissionBefore = 0.0;    // erg/s, c kappa_P (aT^4 - E) V summed
+        double netEmissionAfter = 0.0;
+        double maxRelativeTemperatureChange = 0.0;
+        // The limit used the grey table's Planck mean, the one the grey pass
+        // emits with (false: the group opacities, unscaled or alpha-scaled).
+        bool greyPlanckOpacity = true;
+    } coolingLimit;
+    // The grey pass's own limit (ApplyGreyPassCoolingLimit), when the
+    // multigroup one did not use the grey table; applied = false otherwise.
+    CoolingLimitSummary greyCoolingLimit;
+    // (cell ID, snapshot temperature) of every cell, in the whole snapshot,
+    // whose temperature the multigroup limit changed, sorted by ID. Kept only
+    // when the grey pass redoes the limit, which starts from these.
+    std::vector<std::pair<size_t, double>> coolingLimitSnapshotTemperatures;
+    // volume-emission.cooling-limit-mode emission: (cell ID, cap on the net
+    // emission in erg/s) of every hot-limited cell of the whole snapshot,
+    // sorted by ID. The cells keep their temperature; each source setup turns
+    // the cap into an emission scale (CoolingLimitEmissionScale).
+    std::vector<std::pair<size_t, double>> coolingLimitEmissionCaps;
+    // Escape-origin diagnostic: (cell ID, class) of every volume cell at or
+    // beyond the flux-source surface hotter than 1e5 K after the cooling limit
+    // (class 2 [1e5,1e6) K, 3 [1e6,1e7) K, 4 >= 1e7 K), sorted by ID, the same
+    // on every rank. See SphericalObserver::setEscapeOriginClassification.
+    std::vector<std::pair<size_t, unsigned char>> escapeOriginHotCells;
 };
 
 using PostprocessRuntime = PostProcessSession;
@@ -265,10 +531,30 @@ using PostprocessRuntime = PostProcessSession;
 struct ForwardPostprocessResult
 {
     bool ran = false;
+    // Final generations run this segment, and in the statistics overall
+    // (they differ on a restart).
+    size_t finalGenerationsAdded = 0;
+    size_t finalGenerationsTotal = 0;
     bool usesVelocity = false;
     bool usesDDMC = false;
     bool usesPolarization = false;
     bool usesCompton = false;
+    // Weight-window copies made over the pass (all generations).
+    uint64_t splitCopies = 0;
+    // Splits the copy budget reduced or refused, and the per-group window's
+    // copies per lab-frame group (empty when that report is off).
+    uint64_t splitRefusals = 0;
+    std::vector<uint64_t> groupSplitCopies;
+    // Packets added by the learned packet-weight cap over the pass, the cells
+    // it raised and all cells given packets, summed over generations (global,
+    // the same on every rank).
+    uint64_t weightCapExtraPhotons = 0;
+    uint64_t weightCappedCells = 0;
+    uint64_t allocatedCells = 0;
+    // Packets of the learned-only probe generation: predicted for the load
+    // balance before it (0 when that balance did not run) and created.
+    uint64_t probePredictedPackets = 0;
+    uint64_t probePackets = 0;
     std::vector<double> fleckFactors;
     double sourceLuminosity = 0.0;
     double emittedLuminosity = 0.0;

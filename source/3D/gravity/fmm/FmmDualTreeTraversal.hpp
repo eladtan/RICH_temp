@@ -17,7 +17,7 @@ struct FmmLocalInteractionPlan
         std::uint32_t targetNode = 0;
         std::uint32_t sourceNode = 0;
         std::uint32_t geometryIndex = 0;
-        double admissibleRadiusSum = 0.0;
+        float admissibleRadiusSum = 0.0f;
     };
 
     struct P2PPair
@@ -64,9 +64,7 @@ class FmmDualTreeTraversal
 public:
     static void buildLocalPlan(const FmmTree& tree,
                                double thetaCritical,
-                               FmmLocalInteractionPlan& plan,
-                               bool usePlanSlack = false,
-                               bool buildTargetRanges = false);
+                               FmmLocalInteractionPlan& plan);
 
     static bool localPlanReusable(const FmmTree& tree,
                                   const FmmLocalInteractionPlan& plan);
@@ -86,15 +84,7 @@ public:
                              FmmTraversalProgress progress = nullptr,
                              void* progressContext = nullptr,
                              const std::vector<unsigned char>* targetNodeMask = nullptr,
-                             const std::vector<unsigned char>* particleTargetMask = nullptr,
-                             std::vector<Vector3D>* verifyAcceleration = nullptr,
-                             std::vector<double>* verifyPotential = nullptr,
-                             bool useOrder2DirectM2L = false,
-                             bool allowCacheReset = false,
-                             bool useSimdP2P = false,
-                             std::vector<double>* verifyDirectM2LLocals = nullptr,
-                             std::vector<Vector3D>* verifySimdP2PAcc = nullptr,
-                             std::vector<double>* verifySimdP2PPot = nullptr);
+                             const std::vector<unsigned char>* particleTargetMask = nullptr);
 
     // Direct target-pruned DFS traversal of a single local tree at exact
     // thetaCritical, skipping untargeted subtrees without building a full plan.
@@ -113,15 +103,7 @@ public:
                                FmmTraversalProgress progress = nullptr,
                                void* progressContext = nullptr,
                                const std::vector<unsigned char>* targetNodeMask = nullptr,
-                               const std::vector<unsigned char>* particleTargetMask = nullptr,
-                               std::vector<Vector3D>* verifyAcceleration = nullptr,
-                               std::vector<double>* verifyPotential = nullptr,
-                               bool useOrder2DirectM2L = false,
-                               bool allowCacheReset = false,
-                               bool useSimdP2P = false,
-                               std::vector<double>* verifyDirectM2LLocals = nullptr,
-                               std::vector<Vector3D>* verifySimdP2PAcc = nullptr,
-                               std::vector<double>* verifySimdP2PPot = nullptr);
+                               const std::vector<unsigned char>* particleTargetMask = nullptr);
 
     static void run(const FmmTree& targetTree,
                     const FmmTree& sourceTree,

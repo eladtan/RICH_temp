@@ -34,6 +34,8 @@
 #include "newtonian/three_dimensional/default_cell_updater.hpp"
 #include "newtonian/three_dimensional/default_extensive_updater.hpp"
 #include "newtonian/three_dimensional/eulerian_3d.hpp"
+#include "newtonian/three_dimensional/Lagrangian3D.hpp"
+#include "newtonian/three_dimensional/RoundCells3D.hpp"
 #include "newtonian/three_dimensional/hdsim_3d.hpp"
 #include "newtonian/three_dimensional/Hllc3D.hpp"
 #include "newtonian/three_dimensional/SourceTerm3D.hpp"
@@ -53,6 +55,7 @@
 #include "CMMC/src/compton_matrix_mc.hpp"
 #ifdef RICH_MPI
 #include <mpi.h>
+#include "mpi/mpi_commands.hpp"
 #endif
 
 namespace {
@@ -1925,7 +1928,7 @@ void runChangeWakeFinalization(double const origin, double const quantum, bool c
         // As AMR or the closure do after the commit: one cell now ends at 11.
         if(rank == 0 && !far.empty()) {
             scheduler.states()[far.front()].end_tick = 11;
-            // A direct state edit bypasses the scheduler's per-bin counts (RICH_INDIVIDUAL_SCHEDULER_COUNTS=1).
+            // A direct state edit bypasses the scheduler's maintained per-bin counts.
             scheduler.rebuildIndex(cells);
         }
         expected = 11;
@@ -1958,11 +1961,8 @@ void runChangeWakeFinalization(double const origin, double const quantum, bool c
     IndividualTimeStepScheduler::ChangeWakeFinalization const wakes =
         scheduler.finalizeChangeWakes(true);
     std::uint64_t const woken = requested + merged;
-    // Under the reference rule (RICH_INDIVIDUAL_CHANGE_WAKE_RULE=spacing_ticks, run in its own
-    // invocation) a wake ends at the event plus the largest power of two within the last spacing
-    // (10 - 8 = 2), i.e. 12, whatever the next event is; the next event itself is unchanged here.
-    bool const join = IndividualTimeStepScheduler::changeWakesJoinNextEvent();
-    std::uint64_t const woken_end = join ? expected : 12;
+    // Conserved-change wakes always join the next scheduled event.
+    std::uint64_t const woken_end = expected;
     requireCollectively(requested > 0 && wakes.applied == woken &&
         wakes.shortened == woken - (lower_after_commit ? 1 : 0) &&
         wakes.next_tick_before == expected && wakes.next_tick_after == expected &&
@@ -1978,7 +1978,7 @@ void runChangeWakeFinalization(double const origin, double const quantum, bool c
     for(std::size_t const i : far)
     {
         // Indices are unchanged: the removed cell was the last passive one.
-        // The lowered cell (variant) keeps its earlier endpoint 11 under both rules.
+        // The lowered cell (variant) keeps its earlier endpoint 11.
         CellTimeState const& state = scheduler.states()[i];
         bool const lowered = lower_after_commit && rank == 0 && i == far.front();
         bad = bad || state.end_tick != (lowered ? 11 : woken_end) || state.time_bin != 3;
@@ -2132,12 +2132,9 @@ void testAnchoredInitialization()
     require(threw, "an initial step below one anchored quantum was accepted");
 }
 
-// The reference wake rule (RICH_INDIVIDUAL_CHANGE_WAKE_RULE=spacing_ticks) ends a
-// woken cell at the event plus the largest power of two within the spacing of
-// the event just committed: spacings 3, 4, 5 give 2, 4, 4.  Only rank 0 holds
-// the active and the woken cell; with spacing 3 the wake (at 15) creates the
-// next event before the active cell's (16), so the global minimum moves on
-// ranks with no local wake.  Under the default rule the wake joins 16.
+// A conserved-change wake joins the next scheduled event (16), independent of
+// the spacing of the event just committed (spacings 3, 4, 5).  Only rank 0
+// holds the active and the woken cell.
 void testChangeWakeSpacingReference()
 {
     std::vector<Vector3D> points = {
@@ -2179,15 +2176,12 @@ void testChangeWakeSpacingReference()
     };
     std::size_t const active = extreme(false);
     std::size_t const woken = extreme(true);
-    bool const join = IndividualTimeStepScheduler::changeWakesJoinNextEvent();
     IndividualTimeStepOptions options;
     options.time_quantum = 1;
     for(std::uint64_t const event : {std::uint64_t(13), std::uint64_t(14), std::uint64_t(15)})
     {
-        std::uint64_t const spacing = event - 10;
-        std::uint64_t const power = spacing >= 4 ? 4 : 2;
-        std::uint64_t const expected_end = join ? 16 : event + power;
-        std::uint64_t const expected_next = std::min<std::uint64_t>(16, expected_end);
+        std::uint64_t const expected_end = 16;
+        std::uint64_t const expected_next = 16;
         std::vector<CellTimeState> states(cells.size());
         for(std::size_t i = 0; i < cells.size(); ++i)
         {
@@ -2409,21 +2403,20 @@ void testBinSpreadCap()
     }
 }
 
-// RICH_INDIVIDUAL_OVERDUE_ACTIVATION_NOMINAL (default on): a cell whose scheduled interval ends at this event and
-// lasted at least its bin's length (it overran after a mid-interval bin lowering) completes a nominal interval, so
-// commitEvent forwards its pending neighbour-bin request.  Rank 0's first cell (bin 3 = 8 ticks, pending neighbour
-// bin 1) is committed at tick 32; every other cell sits in bin 5 over [16, 48).  Three source intervals:
+// Overdue nominal activation: a cell whose scheduled interval ends at this event and lasted at least its bin's length
+// (it overran after a mid-interval bin lowering) completes a nominal interval, so commitEvent forwards its pending
+// neighbour-bin request.  Rank 0's first cell (bin 3 = 8 ticks, pending neighbour bin 1) is committed at tick 32;
+// every other cell sits in bin 5 over [16, 48).  Three source intervals:
 //   overdue [16, 32), activated at its end, 16 >= 8 ticks: the request is forwarded and cleared, and exactly the
 //           source's face neighbours (one hop, on any rank) drop to bin 2 = 1 + 1, carrying request 2, with end 36
 //           (overdue, so the next bin-2 tick);
 //   short   [28, 32), activated at its end, 4 < 8 ticks: the request stays;
 //   forced  [16, 40), activated early at 32 by an all-active overlay: the request stays.
 // The source grows to bin 4 at the aligned tick 32, so the full closure after the restore lowers nothing and every
-// lowered cell comes from the forwarded request.  With the switch 0 the overdue case keeps its request and the test
-// fails.  Anchor bin 5: any bin-spread ceiling, 5 + K, leaves the bin-5 cells uncapped.
+// lowered cell comes from the forwarded request.  Anchor bin 5: any bin-spread ceiling, 5 + K, leaves the bin-5 cells
+// uncapped.
 void TestOverdueActivationNominal()
 {
-    bool const Switch = IndividualOverdueActivationNominal();
     int Rank = 0;
     std::vector<Vector3D> Points;
     for(double const X : {0.1, 0.3, 0.5, 0.7, 0.9})
@@ -2435,9 +2428,6 @@ void TestOverdueActivationNominal()
     int RankCount = 1;
     MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
     MPI_Comm_size(MPI_COMM_WORLD, &RankCount);
-    int SwitchExtrema[2] = {Switch ? 1 : 0, Switch ? -1 : 0};
-    MPI_Allreduce(MPI_IN_PLACE, SwitchExtrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    require(SwitchExtrema[0] == -SwitchExtrema[1], "RICH_INDIVIDUAL_OVERDUE_ACTIVATION_NOMINAL differs between ranks");
     for(Vector3D& Point : Points)
         Point.x = (Rank + Point.x) / RankCount;
     Tess.BuildParallel(Points);
@@ -2563,7 +2553,7 @@ void TestOverdueActivationNominal()
     bool const ControlsPass = !Forwarded(Short) && Short.Stray == 0 && !Forwarded(ForcedEarly) &&
         ForcedEarly.Stray == 0;
     std::ostringstream Line;
-    Line << "OVERDUE_NOMINAL switch=" << (Switch ? 1 : 0) << " forwarded=" << (Forwarded(Overdue) ? 1 : 0)
+    Line << "OVERDUE_NOMINAL forwarded=" << (Forwarded(Overdue) ? 1 : 0)
          << " request_cleared=" << Overdue.Cleared << " lowered=" << Overdue.Lowered
          << " neighbours=" << SourceNeighbours << " stray=" << Overdue.Stray
          << " short_forwarded=" << (Forwarded(Short) ? 1 : 0)
@@ -2873,37 +2863,38 @@ void testDefaultCellUpdaterAllActiveCommit()
               all_active.active_mask.begin() + owned_count, 1);
 
     DefaultCellUpdater updater;
-    ScopedEnvironmentVariable option(
-        "RICH_INDIVIDUAL_ALL_ACTIVE_CELL_UPDATE");
 
-    option.set(nullptr);
-    std::vector<ComputationalCell3D> legacy_cells = initial_cells;
-    std::vector<Conserved3D> legacy_extensives = initial_extensives;
-    ComputationalCell3D const* const legacy_cells_data = legacy_cells.data();
-    Conserved3D const* const legacy_extensives_data =
-        legacy_extensives.data();
+    IndividualStepContext fallback_all_active = all_active;
+    std::reverse(fallback_all_active.active_indices.begin(),
+                 fallback_all_active.active_indices.end());
+    std::vector<ComputationalCell3D> reference_cells = initial_cells;
+    std::vector<Conserved3D> reference_extensives = initial_extensives;
     updater.UpdateIndividual(
-        legacy_cells, eos, tess, legacy_extensives, all_active);
-    require(legacy_cells.data() == legacy_cells_data &&
-            legacy_extensives.data() == legacy_extensives_data,
-            "default-off cell update unexpectedly replaced whole vectors");
+        reference_cells, eos, tess, reference_extensives, fallback_all_active);
 
-    option.set("1");
     std::vector<ComputationalCell3D> fast_cells = initial_cells;
     std::vector<Conserved3D> fast_extensives = initial_extensives;
     ComputationalCell3D const* const fast_cells_data = fast_cells.data();
     Conserved3D const* const fast_extensives_data = fast_extensives.data();
     updater.UpdateIndividual(fast_cells, eos, tess, fast_extensives, all_active);
-    require(fast_cells.data() != fast_cells_data &&
-            fast_extensives.data() != fast_extensives_data,
-            "all-active cell update did not use whole-vector commit");
+    require(fast_cells.data() == fast_cells_data &&
+            fast_extensives.data() == fast_extensives_data,
+            "sparse all-active cell update unexpectedly reallocated vectors");
     requireCellUpdateStateEqual(
-        legacy_cells, legacy_extensives, fast_cells, fast_extensives,
-        "all-active cell update differs from legacy");
+        reference_cells, reference_extensives, fast_cells, fast_extensives,
+        "sparse all-active cell update differs from full fallback");
 
     IndividualStepContext partial = all_active;
     partial.active_indices.pop_back();
     partial.active_mask[owned_count - 1] = 0;
+    IndividualStepContext fallback_partial = partial;
+    std::reverse(fallback_partial.active_indices.begin(),
+                 fallback_partial.active_indices.end());
+    std::vector<ComputationalCell3D> partial_reference_cells = initial_cells;
+    std::vector<Conserved3D> partial_reference_extensives = initial_extensives;
+    updater.UpdateIndividual(
+        partial_reference_cells, eos, tess, partial_reference_extensives,
+        fallback_partial);
     std::vector<ComputationalCell3D> partial_cells = initial_cells;
     std::vector<Conserved3D> partial_extensives = initial_extensives;
     ComputationalCell3D const* const partial_cells_data = partial_cells.data();
@@ -2913,7 +2904,11 @@ void testDefaultCellUpdaterAllActiveCommit()
         partial_cells, eos, tess, partial_extensives, partial);
     require(partial_cells.data() == partial_cells_data &&
             partial_extensives.data() == partial_extensives_data,
-            "partial cell update did not retain the generic commit path");
+            "partial cell update unexpectedly reallocated vectors");
+    requireCellUpdateStateEqual(
+        partial_reference_cells, partial_reference_extensives,
+        partial_cells, partial_extensives,
+        "sparse partial cell update differs from full fallback");
 
     std::vector<ComputationalCell3D> invalid_cells = initial_cells;
     std::vector<Conserved3D> invalid_extensives = initial_extensives;
@@ -3936,10 +3931,6 @@ void testBiCGSTABWorkspaceRelease()
     Workspace.A_row_ptr.assign(9, 0);
     Workspace.A_col_idx.assign(16, 0);
     Workspace.A_values.assign(16, 1);
-    Workspace.fixed16_block_stencil.LocalCellCount = 1;
-    Workspace.fixed16_block_stencil.VectorCellCount = 1;
-    Workspace.fixed16_block_stencil.LocalBlockValues.assign(256, 1);
-    Workspace.fixed16_block_stencil.NeighborOffsets = {0, 0};
     Workspace.historical_correction.pre_correction_solution.assign(8, 1);
     require(Workspace.HasAllocatedStorage(),
             "BiCGSTAB workspace fixture did not allocate storage");
@@ -3948,155 +3939,9 @@ void testBiCGSTABWorkspaceRelease()
 
     require(!Workspace.HasAllocatedStorage() && Workspace.A.capacity() == 0 &&
             Workspace.A_indeces.capacity() == 0 &&
-            !Workspace.fixed16_block_stencil.HasAllocatedStorage() &&
             Workspace.historical_correction.pre_correction_solution.empty() &&
             Workspace.historical_correction.pre_correction_solution.capacity() == 0,
             "BiCGSTAB workspace release retained solver storage");
-}
-
-void testFixed16BlockStencilCore()
-{
-    std::size_t constexpr block_size =
-        CG::Fixed16BlockStencilMatrix::BlockSize;
-    std::size_t constexpr cell_count = 2;
-    std::size_t constexpr row_count = cell_count * block_size;
-    std::vector<std::size_t> row_offsets(row_count + 1, 0);
-    std::vector<std::size_t> columns;
-    std::vector<double> values;
-    columns.reserve(row_count * (block_size + 1));
-    values.reserve(row_count * (block_size + 1));
-    for(std::size_t cell = 0; cell < cell_count; ++cell)
-        for(std::size_t row_group = 0; row_group < block_size; ++row_group)
-        {
-            std::size_t const row = cell * block_size + row_group;
-            columns.push_back(row);
-            values.push_back(4.0 + static_cast<double>(row) / 32.0);
-            for(std::size_t group = 0; group < block_size; ++group)
-                if(group != row_group)
-                {
-                    columns.push_back(cell * block_size + group);
-                    values.push_back(-0.001 * static_cast<double>(group + 1));
-                }
-            std::size_t const neighbor_cell = 1 - cell;
-            columns.push_back(neighbor_cell * block_size + row_group);
-            values.push_back(-0.125 -
-                0.001 * static_cast<double>(row_group));
-            row_offsets[row + 1] = columns.size();
-        }
-
-    CG::Fixed16BlockStencilMatrix stencil;
-    require(CG::BuildFixed16BlockStencilFromCSR(
-                row_offsets, columns, values, row_count, stencil) ==
-                CG::Fixed16BlockStencilFallback::None &&
-            CG::ValidateFixed16BlockStencil(stencil) ==
-                CG::Fixed16BlockStencilFallback::None &&
-            CG::ValidateFixed16BlockStencilCSRShadow(
-                stencil, row_offsets, columns, values) ==
-                CG::Fixed16BlockStencilFallback::None,
-            "valid fixed-16 block stencil failed construction");
-    require(stencil.LocalCellCount == cell_count &&
-            stencil.VectorCellCount == cell_count &&
-            stencil.LocalBlockValues.size() == cell_count * 256 &&
-            stencil.NeighborOffsets ==
-                std::vector<std::size_t>({0, 1, 2}) &&
-            stencil.NeighborCells ==
-                std::vector<std::size_t>({1, 0}) &&
-            stencil.NeighborValues.size() == row_count,
-            "fixed-16 block-stencil layout changed");
-
-    std::vector<double> input(row_count);
-    for(std::size_t row = 0; row < row_count; ++row)
-        input[row] = 0.25 + static_cast<double>(row) / 17.0;
-    std::vector<double> csr_output(row_count, 0.0);
-    std::vector<double> stencil_output;
-    for(std::size_t row = 0; row < row_count; ++row)
-        for(std::size_t entry = row_offsets[row];
-            entry < row_offsets[row + 1]; ++entry)
-            csr_output[row] += values[entry] * input[columns[entry]];
-    CG::mat_times_vec_fixed16_block_stencil(
-        stencil, input, stencil_output);
-    require(stencil_output == csr_output,
-            "fixed-16 block stencil changed exact CSR operation order");
-    std::vector<double> vectorized_stencil_output;
-    CG::mat_times_vec_fixed16_block_stencil(
-        stencil, input, vectorized_stencil_output, true);
-    require(vectorized_stencil_output == stencil_output,
-            "fixed-16 AVX2 neighbor kernel changed scalar operation order");
-
-    std::vector<double> aliased = input;
-    CG::mat_times_vec_fixed16_block_stencil(stencil, aliased, aliased);
-    require(aliased == csr_output,
-            "fixed-16 block-stencil matvec is not alias safe");
-    std::vector<double> vectorized_aliased = input;
-    CG::mat_times_vec_fixed16_block_stencil(
-        stencil, vectorized_aliased, vectorized_aliased, true);
-    require(vectorized_aliased == csr_output,
-            "fixed-16 AVX2 neighbor kernel is not alias safe");
-
-    std::vector<double> inverse_diagonal(row_count);
-    for(std::size_t row = 0; row < row_count; ++row)
-        inverse_diagonal[row] = 1.0 / values[row_offsets[row]];
-    CG::CellBlockJacobiPreconditioner csr_preconditioner;
-    CG::CellBlockJacobiPreconditioner stencil_preconditioner;
-    require(csr_preconditioner.SetupCSR(
-                row_offsets, columns, values, block_size,
-                CG::PreconditionerKind::CellBlockJacobi,
-                inverse_diagonal) &&
-            stencil_preconditioner.SetupFixed16BlockStencil(
-                stencil, CG::PreconditionerKind::CellBlockJacobi,
-                inverse_diagonal),
-            "fixed-16 block-stencil preconditioner setup failed");
-    std::vector<double> csr_preconditioned;
-    std::vector<double> stencil_preconditioned;
-    csr_preconditioner.Apply(input, csr_preconditioned);
-    stencil_preconditioner.Apply(input, stencil_preconditioned);
-    require(stencil_preconditioned.size() == csr_preconditioned.size(),
-            "fixed-16 block preconditioner changed output size");
-    for(std::size_t row = 0; row < row_count; ++row)
-        require(close(stencil_preconditioned[row],
-                      csr_preconditioned[row], 2e-14),
-                "fixed-16 block preconditioner diverged from CSR");
-
-    CG::Fixed16BlockStencilMatrix shadow_candidate = stencil;
-    shadow_candidate.NeighborValues[0] += 1.0;
-    require(CG::ValidateFixed16BlockStencilCSRShadow(
-                shadow_candidate, row_offsets, columns, values) ==
-                CG::Fixed16BlockStencilFallback::CSRValueMismatch,
-            "fixed-16 CSR shadow accepted a value mismatch");
-    std::vector<double> shadow_output;
-    CG::mat_times_vec_fixed16_block_stencil(
-        shadow_candidate, input, shadow_output);
-    require(shadow_output != csr_output,
-            "fixed-16 block-stencil shadow did not detect a value mismatch");
-
-    CG::Fixed16BlockStencilMatrix invalid = stencil;
-    invalid.NeighborCells[0] = 0;
-    require(CG::ValidateFixed16BlockStencil(invalid) ==
-                CG::Fixed16BlockStencilFallback::NeighborCells,
-            "same-cell spatial neighbor did not fail closed");
-    std::vector<std::size_t> malformed_columns = columns;
-    malformed_columns[row_offsets[1] + block_size] = block_size + 2;
-    require(CG::BuildFixed16BlockStencilFromCSR(
-                row_offsets, malformed_columns, values, row_count, invalid) ==
-                CG::Fixed16BlockStencilFallback::CSRNeighborOrder &&
-            !invalid.HasAllocatedStorage(),
-            "malformed neighbor ordering retained a stencil candidate");
-
-    CG::Fixed16BlockStencilMatrix empty;
-    require(CG::BuildFixed16BlockStencilFromCSR(
-                {0}, {}, {}, 0, empty) ==
-                CG::Fixed16BlockStencilFallback::None &&
-            CG::ValidateFixed16BlockStencil(empty) ==
-                CG::Fixed16BlockStencilFallback::None,
-            "zero-owned fixed-16 block stencil failed validation");
-    std::vector<double> empty_output{1.0};
-    CG::mat_times_vec_fixed16_block_stencil(empty, {}, empty_output);
-    require(empty_output.empty(),
-            "zero-owned fixed-16 block stencil produced output");
-    CG::mat_times_vec_fixed16_block_stencil(
-        empty, empty_output, empty_output);
-    require(empty_output.empty(),
-            "zero-owned aliased block-stencil matvec produced output");
 }
 
 void testPrecomputedComptonLinearTables()
@@ -4534,10 +4379,9 @@ void testRankLocalILU0()
 // exactly as a local one.  The requester used to send nextAlignedTick(event,
 // bin), which ignores the owner's begin tick: an overdue or unaligned cell kept
 // an end beyond its allowance (the job-10196266 overrun).
-// Re-expansion of a remote depth promotion on the existing mesh (A1,
-// RICH_INDIVIDUAL_CLOSURE_REEXPAND), through the real closure loop of
-// HDSim3D::timeAdvanceIndividual via IndividualClosureTestProbe.  Only A is
-// active; B is A's remote neighbour and every other cell is prebuilt at
+// Re-expansion of a remote depth promotion on the existing mesh (A1), through
+// the real closure loop of HDSim3D::timeAdvanceIndividual via
+// IndividualClosureTestProbe.  Only A is active; B is A's remote neighbour and every other cell is prebuilt at
 // depth two, so A's closure asks B's owner (which has no active cell) to
 // promote B to depth one while no rank adds a target cell.  Off: one
 // depth-only rebuild.  On: B is expanded at depth one on the first mesh.  Both
@@ -6544,21 +6388,6 @@ void testDistributedActiveLargeCountHelpersMPI()
             std::numeric_limits<std::size_t>::max() - 3, 4);
     require(!overflow.add_valid && !overflow.multiply_valid,
             "distributed layout arithmetic accepted size_t overflow");
-
-    auto const enabled =
-        RadiationDriverTestHooks::ProbeDistributedActiveToggle("YES", false);
-    auto const disabled =
-        RadiationDriverTestHooks::ProbeDistributedActiveToggle("off", true);
-    auto const invalid =
-        RadiationDriverTestHooks::ProbeDistributedActiveToggle(
-            "sometimes", true);
-    require(enabled.valid && enabled.value && disabled.valid &&
-                !disabled.value && !invalid.valid && invalid.value,
-            "distributed runtime toggle parser accepted an ambiguous value");
-    require(!RadiationDriverTestHooks::
-                ProbeDistributedActiveOverlapDefault(),
-            "distributed active overlap did not default to the measured "
-            "simpler path");
 }
 #endif
 
@@ -7383,15 +7212,6 @@ void testRepairOrderingAroundComptonSubsteps()
 
 void testActiveHilbertSelectorCompatibility()
 {
-    char const* const selector =
-        std::getenv("RICH_INDIVIDUAL_ACTIVE_HILBERT_CACHE");
-    require(selector == nullptr || selector[0] == '\0' ||
-            std::strcmp(selector, "0") == 0 ||
-            std::strcmp(selector, "1") == 0,
-            "active-Hilbert selector test requires unset, 0, or 1");
-    bool const expect_required_error =
-        selector != nullptr && std::strcmp(selector, "1") == 0;
-
     Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
     std::vector<Vector3D> points;
     int rank = 0;
@@ -7418,61 +7238,79 @@ void testActiveHilbertSelectorCompatibility()
     tess.Build(points);
 #endif
 
-    std::vector<ComputationalCell3D> cells(tess.GetPointNo());
-    for(std::size_t index = 0; index < cells.size(); ++index)
+    std::vector<ComputationalCell3D> base_cells(tess.GetPointNo());
+    for(std::size_t index = 0; index < base_cells.size(); ++index)
     {
-        cells[index].ID = 900000 +
+        base_cells[index].ID = 900000 +
             static_cast<std::size_t>(rank) * 10000 + index;
-        cells[index].density = 1;
-        cells[index].pressure = 1;
-        cells[index].internal_energy = 1.5;
+        base_cells[index].density = 1;
+        base_cells[index].pressure = 1;
+        base_cells[index].internal_energy = 1.5;
     }
     IdealGas eos(5.0 / 3.0);
-    Simulation simulation(tess, cells, eos);
-    simulation.SetTimeStepFunction(std::make_shared<ManualTimeStep>(0.125));
-    std::shared_ptr<NonRebalancingIndividualStep> const physics =
-        std::make_shared<NonRebalancingIndividualStep>();
-    simulation.addPhysics(physics);
-    IndividualTimeStepOptions options;
-    options.initial_bin = 0;
-    options.time_quantum = 0.125;
-    simulation.EnableIndividualTimeSteps(options);
 
-    bool caught = false;
-    std::string diagnostic;
-    try
+    struct SelectorCase
     {
-        simulation.step();
-    }
-    catch(std::logic_error const& error)
-    {
-        caught = true;
-        diagnostic = error.what();
-    }
+        bool cache;
+        bool require_support;
+        bool expect_error;
+    };
+    SelectorCase const cases[] = {
+        {true, false, false},
+        {false, false, false},
+        {true, true, true}};
 
-    if(expect_required_error)
+    for(SelectorCase const& tc : cases)
     {
-        require(caught,
-                "explicit active-Hilbert request accepted an incompatible setup");
+        std::vector<ComputationalCell3D> cells = base_cells;
+        Simulation simulation(tess, cells, eos);
+        simulation.SetTimeStepFunction(std::make_shared<ManualTimeStep>(0.125));
+        std::shared_ptr<NonRebalancingIndividualStep> const physics =
+            std::make_shared<NonRebalancingIndividualStep>();
+        simulation.addPhysics(physics);
+        IndividualTimeStepOptions options;
+        options.initial_bin = 0;
+        options.time_quantum = 0.125;
+        options.active_hilbert_cache = tc.cache;
+        options.active_hilbert_require = tc.require_support;
+        simulation.EnableIndividualTimeSteps(options);
+
+        bool caught = false;
+        std::string diagnostic;
+        try
+        {
+            simulation.step();
+        }
+        catch(std::logic_error const& error)
+        {
+            caught = true;
+            diagnostic = error.what();
+        }
+
+        if(tc.expect_error)
+        {
+            require(caught,
+                    "explicit active-Hilbert request accepted an incompatible setup");
 #ifdef RICH_MPI
-        std::string const expected =
-            "Active Hilbert balancing has no supporting physics step";
+            std::string const expected =
+                "Active Hilbert balancing has no supporting physics step";
 #else
-        std::string const expected =
-            "Active Hilbert balancing requires an MPI build";
+            std::string const expected =
+                "Active Hilbert balancing requires an MPI build";
 #endif
-        require(diagnostic == expected,
-                "explicit active-Hilbert request returned the wrong diagnostic: " +
-                diagnostic);
-        require(physics->individualSteps() == 0,
-                "explicit active-Hilbert incompatibility reached physics");
-    }
-    else
-    {
-        require(!caught,
-                "automatic or disabled active-Hilbert mode rejected legacy setup");
-        require(physics->individualSteps() == 1,
-                "automatic or disabled active-Hilbert mode missed physics");
+            require(diagnostic == expected,
+                    "explicit active-Hilbert request returned the wrong diagnostic: " +
+                    diagnostic);
+            require(physics->individualSteps() == 0,
+                    "explicit active-Hilbert incompatibility reached physics");
+        }
+        else
+        {
+            require(!caught,
+                    "automatic or disabled active-Hilbert mode rejected legacy setup");
+            require(physics->individualSteps() == 1,
+                    "automatic or disabled active-Hilbert mode missed physics");
+        }
     }
 }
 
@@ -7484,9 +7322,6 @@ void testRuntimeStepStdout()
     runtime_color.set("never");
     ScopedEnvironmentVariable no_color("NO_COLOR");
     no_color.set(nullptr);
-    ScopedEnvironmentVariable active_hilbert(
-        "RICH_INDIVIDUAL_ACTIVE_HILBERT_CACHE");
-    active_hilbert.set("0");
 
     int rank = 0;
     int rank_count = 1;
@@ -7591,6 +7426,7 @@ void testRuntimeStepStdout()
     IndividualTimeStepOptions options;
     options.initial_bin = 0;
     options.time_quantum = 0.0004;
+    options.active_hilbert_cache = false;
     individual.EnableIndividualTimeSteps(options);
     individual.SetIndividualAMR([](IndividualStepContext const&) {
         IndividualAMRChangeSet changes;
@@ -8335,11 +8171,10 @@ namespace {
 // The controller's dwell backoff (job 10222326: a multiplier of 16 held a slow
 // individual phase for 1036 events).  A domain change, in a dwell or a probe,
 // restarts the samples at multiplier 1 and keeps a probe's spent wall and
-// budget; the dwell also ends after RICH_ADAPTIVE_DWELL_WALL_MAX seconds (read
-// here as the controller reads it; 0 disables) but never before the ramp and
-// sample gates; a stale-baseline revert requests the switch at multiplier 1.
-// Assumes the other RICH_ADAPTIVE_* settings are unset (ramp 12 events, 6
-// samples, dwell 64 steps).
+// budget; the dwell also ends after adaptive_dwell_wall_max_seconds (0
+// disables) but never before the ramp and sample gates; a stale-baseline
+// revert requests the switch at multiplier 1.  Uses the default controller
+// parameters (ramp 12 events, 6 samples, dwell 64 steps).
 void testAdaptiveControllerBackoff()
 {
     std::vector<Vector3D> const points = {
@@ -8355,15 +8190,14 @@ void testAdaptiveControllerBackoff()
         cell.internal_energy = 1.5;
     }
     IdealGas eos(5.0 / 3.0);
-    char const* const wall_setting = std::getenv("RICH_ADAPTIVE_DWELL_WALL_MAX");
-    double const wall_limit = wall_setting != nullptr && wall_setting[0] != '\0' ? std::atof(wall_setting) : 1800;
     std::size_t const gate = 12 + 6;
     using Access = AdaptiveControllerTestAccess;
-    auto const fresh = [&](Voronoi3D& tess)
+    auto const fresh = [&](Voronoi3D& tess, double const wall_limit = 1800.0)
     {
         tess.Build(points);
         auto simulation = std::make_unique<Simulation>(tess, cells, eos);
         IndividualTimeStepOptions options;
+        options.adaptive_dwell_wall_max_seconds = wall_limit;
         simulation->EnableIndividualTimeSteps(options);
         simulation->SetAdaptiveIntegrationMode(true, options);
         return simulation;
@@ -8372,8 +8206,8 @@ void testAdaptiveControllerBackoff()
         // Domain change during a backed-off dwell, then the dwell at multiplier 1.
         Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
         std::unique_ptr<Simulation> simulation = fresh(tess);
-        // 12 + 64 steps stay within half of any wall limit, so only the step threshold ends the dwell.
-        double const seconds = wall_limit > 0 ? wall_limit / (2 * (12 + 64)) : 10;
+        // 12 + 64 steps stay within half of the default wall limit, so only the step threshold ends the dwell.
+        double const seconds = 1800.0 / (2 * (12 + 64));
         Access::state(*simulation).dwellMultiplier = 16;
         for(std::size_t i = 0; i < gate + 2; ++i)
             Access::step(*simulation, seconds, 1e-3);
@@ -8401,12 +8235,13 @@ void testAdaptiveControllerBackoff()
         require(a.dwellMultiplier == 1 && a.stepsInMode == 0 && a.wallMeasured == 0 && a.probing &&
             a.wallTotalInMode == 50 && a.probeWallBudget == 500, "a domain change during a probe reset it wrongly");
     }
+    for(double const wall_limit : {1800.0, 0.0})
     {
         // A backed-off dwell at 100 s per event: with the wall limit it ends at
         // the first event past both the gates and the limit; without it only
         // after 12 + 64 x 16 events.
         Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
-        std::unique_ptr<Simulation> simulation = fresh(tess);
+        std::unique_ptr<Simulation> simulation = fresh(tess, wall_limit);
         Simulation::AdaptiveModeState const& a = Access::state(*simulation);
         Access::state(*simulation).dwellMultiplier = 16;
         std::size_t const by_steps = 12 + 64 * 16;
@@ -8789,16 +8624,10 @@ private:
     double const accept_limit_;
 };
 
-// RICH_INDIVIDUAL_RADIATION_ENTRY_PROBE.  The suite is run twice, once with the
-// flag off and once with it on (the flag is cached statically, so the two cases
-// need separate processes); every case below states both expectations.
+// IndividualStepContext::radiation_entry_probe.  Both modes (false and true)
+// are exercised directly via the context policy option.
 void testIndividualRadiationEntryProbeController()
 {
-    char const* const flag_value =
-        std::getenv("RICH_INDIVIDUAL_RADIATION_ENTRY_PROBE");
-    bool const entry_probe =
-        flag_value != nullptr && std::string(flag_value) == "1";
-
     Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
     std::vector<Vector3D> points;
 #ifdef RICH_MPI
@@ -8868,7 +8697,8 @@ void testIndividualRadiationEntryProbeController()
 
     auto run_event = [&](IndividualRadiationDefectAccounting& accounting,
                          double const accept_limit,
-                         std::size_t const active_cells)
+                         std::size_t const active_cells,
+                         bool const entry_probe)
     {
         EntryProbeIndividualRadiationDriver driver(eos, accept_limit);
         RadiationStep step(tess, cells, extensives, tracker,
@@ -8877,6 +8707,7 @@ void testIndividualRadiationEntryProbeController()
 #endif
             driver, false);
         IndividualStepContext local = context;
+        local.radiation_entry_probe = entry_probe;
         local.radiation_defect_accounting = &accounting;
         // Keep the mask and the index list describing the same active set; a
         // shorter index list alone is not a valid context.
@@ -8893,6 +8724,8 @@ void testIndividualRadiationEntryProbeController()
         return result;
     };
 
+    for(bool const entry_probe : {false, true})
+    {
     // 1. Cross-event recovery out of the 1/2 trap: an earned entry probe tests
     //    the full interval as the event's first candidate and, once accepted,
     //    commits the recovered ceiling.  Without the flag the two accepted
@@ -8901,7 +8734,7 @@ void testIndividualRadiationEntryProbeController()
     {
         TEST_MARKER("entry_probe/1-cross-event-recovery");
         IndividualRadiationDefectAccounting accounting = seeded(0.5, 8, 8);
-        EventResult const result = run_event(accounting, 1.0, cells.size());
+        EventResult const result = run_event(accounting, 1.0, cells.size(), entry_probe);
         require(!result.attempted.empty(), "entry-probe event attempted nothing");
         require(close(result.attempted.front(), entry_probe ? 1.0 : 0.5, 2e-15),
                 "entry probe did not schedule the recovery interval first");
@@ -8924,7 +8757,7 @@ void testIndividualRadiationEntryProbeController()
     {
         TEST_MARKER("entry_probe/2-progressive-recovery");
         IndividualRadiationDefectAccounting accounting = seeded(0.25, 8, 8);
-        EventResult const result = run_event(accounting, 1.0, cells.size());
+        EventResult const result = run_event(accounting, 1.0, cells.size(), entry_probe);
         require(close(result.attempted.front(), entry_probe ? 0.5 : 0.25, 2e-15),
                 "entry probe did not double the persisted ceiling");
         require(close(result.accepted_fraction, 1.0, 2e-15),
@@ -8939,7 +8772,7 @@ void testIndividualRadiationEntryProbeController()
     {
         TEST_MARKER("entry_probe/3-unearned-probe");
         IndividualRadiationDefectAccounting accounting = seeded(0.5, 7, 8);
-        EventResult const result = run_event(accounting, 1.0, cells.size());
+        EventResult const result = run_event(accounting, 1.0, cells.size(), entry_probe);
         require(close(result.attempted.front(), 0.5, 2e-15),
                 "unearned entry probe fired");
         require(result.acceptances == 2,
@@ -8954,7 +8787,7 @@ void testIndividualRadiationEntryProbeController()
     {
         TEST_MARKER("entry_probe/4-genuine-failure");
         IndividualRadiationDefectAccounting accounting = seeded(0.5, 8, 8);
-        EventResult const result = run_event(accounting, 0.5, cells.size());
+        EventResult const result = run_event(accounting, 0.5, cells.size(), entry_probe);
         require(result.rejections == (entry_probe ? 1u : 0u),
                 "rejected entry probe accounting is wrong");
         require(close(result.accepted_fraction, 1.0, 2e-15),
@@ -8984,7 +8817,7 @@ void testIndividualRadiationEntryProbeController()
     if(!entry_probe) {
         TEST_MARKER("entry_probe/6a-legacy-common-state");
         IndividualRadiationDefectAccounting accounting = seeded(0.5, 8, 8);
-        EventResult const result = run_event(accounting, 1.0, cells.size());
+        EventResult const result = run_event(accounting, 1.0, cells.size(), entry_probe);
         agreed(result.attempted.front(),
                "legacy ranks attempted different first radiation fractions");
         agreed(static_cast<double>(result.attempted.size()),
@@ -9024,7 +8857,7 @@ void testIndividualRadiationEntryProbeController()
         for(; events < 16 && !probed; ++events) {
             std::uint64_t const previous_successes =
                 accounting.cooldown_accepted_candidates;
-            EventResult const result = run_event(accounting, 1.0, cells.size());
+            EventResult const result = run_event(accounting, 1.0, cells.size(), entry_probe);
             agreed(result.attempted.front(),
                    "ranks attempted different first radiation fractions");
             agreed(static_cast<double>(result.attempted.size()),
@@ -9070,6 +8903,7 @@ void testIndividualRadiationEntryProbeController()
                 "the accepted recovery probe did not reset the cooldown");
     }
 #endif
+    }
 }
 
 // Real grey diffusion driver that records the interval of every accepted
@@ -9098,24 +8932,19 @@ public:
     }
 };
 
-// RICH_INDIVIDUAL_RADIATION_ENTRY_PROBE against the real grey solver.  The
-// controller cases above use a fake driver, so they prove the scheduling but
-// not that an earned entry probe actually produces the reference solve.  Here
-// one event runs twice over identical initial state: once with a fresh
-// controller (the reference, a single full-interval solve) and once with a
-// persisted controller pinned at a ceiling of 1/2 whose probe is earned.  With
-// the flag on the probe must recover the reference solve exactly -- same
-// accepted interval, same cells, same extensives, same energy-defect
-// accounting -- and commit the recovered ceiling.  With the flag off the same
-// persisted state must still split the event into the two halves that the
-// 1/2 trap forces, which is the behaviour the flag is there to escape.
+// IndividualStepContext::radiation_entry_probe against the real grey solver.
+// The controller cases above use a fake driver, so they prove the scheduling
+// but not that an earned entry probe actually produces the reference solve.
+// Here one event runs over identical initial state: once with a fresh
+// controller (the reference, a single full-interval solve) and once per mode
+// with a persisted controller pinned at a ceiling of 1/2 whose probe is
+// earned.  With entry_probe enabled the probe must recover the reference solve
+// exactly -- same accepted interval, same cells, same extensives, same
+// energy-defect accounting -- and commit the recovered ceiling.  With
+// entry_probe disabled the same persisted state must still split the event
+// into the two halves that the 1/2 trap forces.
 void testIndividualRadiationEntryProbeRealSolver()
 {
-    char const* const flag_value =
-        std::getenv("RICH_INDIVIDUAL_RADIATION_ENTRY_PROBE");
-    bool const entry_probe =
-        flag_value != nullptr && std::string(flag_value) == "1";
-
     Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
     std::vector<Vector3D> points;
     int rank = 0;
@@ -9166,7 +8995,8 @@ void testIndividualRadiationEntryProbeRealSolver()
         PrimitiveToConserved(cell, tess.GetVolume(i), initial_extensives[i]);
     }
 
-    auto make_context = [&](IndividualRadiationDefectAccounting& accounting)
+    auto make_context = [&](IndividualRadiationDefectAccounting& accounting,
+                            bool const entry_probe)
     {
         IndividualStepContext context;
         context.previous_event_tick = 0;
@@ -9175,6 +9005,7 @@ void testIndividualRadiationEntryProbeRealSolver()
         context.event_time = 1.0;
         context.time_quantum = 0.5;
         context.mesh_build_policy = IndividualMeshBuildPolicy::FullReference;
+        context.radiation_entry_probe = entry_probe;
         context.active_indices.resize(initial_cells.size());
         std::iota(context.active_indices.begin(), context.active_indices.end(), 0);
         context.active_mask.assign(initial_cells.size(), 1);
@@ -9199,77 +9030,80 @@ void testIndividualRadiationEntryProbeRealSolver()
         nullptr,
 #endif
         reference_driver, false);
-    reference_step.stepIndividual(make_context(reference_accounting));
+    reference_step.stepIndividual(make_context(reference_accounting, false));
     require(reference_driver.accepted_intervals.size() == 1 &&
             close(reference_driver.accepted_intervals.front(), 1.0, 2e-15),
             "the unrestricted reference did not solve the event in one candidate");
     require(reference_accounting.defect_rejections == 0,
             "the unrestricted reference rejected a candidate");
 
-    // Probe run: the controller is pinned at a ceiling of 1/2 with its
-    // measured-success quota already met, so the probe is earned.
-    std::vector<ComputationalCell3D> probe_cells = initial_cells;
-    std::vector<Conserved3D> probe_extensives = initial_extensives;
-    ProgressTracker probe_tracker;
-    RecordingGreyDiffusion probe_driver(opacity, boundary, eos);
-    IndividualRadiationDefectAccounting probe_accounting;
-    probe_accounting.defect_rejections = 1;
-    probe_accounting.cooldown_fraction_ceiling = 0.5;
-    probe_accounting.cooldown_accepted_candidates = 8;
-    probe_accounting.cooldown_required_candidates = 8;
-    RadiationStep probe_step(tess, probe_cells, probe_extensives, probe_tracker,
+    for(bool const entry_probe : {false, true})
+    {
+        // Probe run: the controller is pinned at a ceiling of 1/2 with its
+        // measured-success quota already met, so the probe is earned.
+        std::vector<ComputationalCell3D> probe_cells = initial_cells;
+        std::vector<Conserved3D> probe_extensives = initial_extensives;
+        ProgressTracker probe_tracker;
+        RecordingGreyDiffusion probe_driver(opacity, boundary, eos);
+        IndividualRadiationDefectAccounting probe_accounting;
+        probe_accounting.defect_rejections = 1;
+        probe_accounting.cooldown_fraction_ceiling = 0.5;
+        probe_accounting.cooldown_accepted_candidates = 8;
+        probe_accounting.cooldown_required_candidates = 8;
+        RadiationStep probe_step(tess, probe_cells, probe_extensives, probe_tracker,
 #ifdef RICH_MPI
-        nullptr,
+            nullptr,
 #endif
-        probe_driver, false);
-    probe_step.stepIndividual(make_context(probe_accounting));
+            probe_driver, false);
+        probe_step.stepIndividual(make_context(probe_accounting, entry_probe));
 
-    if(entry_probe) {
-        require(probe_driver.accepted_intervals.size() == 1 &&
-                close(probe_driver.accepted_intervals.front(), 1.0, 2e-15),
-                "the earned entry probe did not solve the full interval");
-        require(close(probe_accounting.cooldown_fraction_ceiling, 1.0, 2e-15),
-                "the accepted entry probe did not commit the recovered ceiling");
-        require(probe_accounting.defect_rejections == 1,
-                "the entry probe was rejected by the real solver");
-        // Same interval from the same state: the probe must reproduce the
-        // reference solve, state and energy-defect accounting alike.
-        for(std::size_t i = 0; i < probe_cells.size(); ++i)
-            require(close(probe_cells[i].Erad, reference_cells[i].Erad, 2e-12) &&
-                    close(probe_cells[i].temperature,
-                          reference_cells[i].temperature, 2e-12) &&
-                    close(probe_cells[i].internal_energy,
-                          reference_cells[i].internal_energy, 2e-12) &&
-                    close(probe_extensives[i].Erad,
-                          reference_extensives[i].Erad, 2e-12) &&
-                    close(probe_extensives[i].energy,
-                          reference_extensives[i].energy, 2e-12),
-                    "the recovered entry probe did not reproduce the reference solve");
-        require(close(static_cast<double>(
-                          probe_accounting.cumulative_signed_extent),
-                      static_cast<double>(
-                          reference_accounting.cumulative_signed_extent),
-                      2e-12) &&
-                close(static_cast<double>(
-                          probe_accounting.cumulative_absolute_extent),
-                      static_cast<double>(
-                          reference_accounting.cumulative_absolute_extent),
-                      2e-12),
-                "the recovered entry probe did not reproduce the reference "
-                "energy-defect accounting");
-        require(probe_accounting.accepted_dirichlet_candidates ==
-                    reference_accounting.accepted_dirichlet_candidates,
-                "the recovered entry probe accepted a different number of "
-                "candidates than the reference");
-    }
-    else {
-        require(probe_driver.accepted_intervals.size() == 2,
-                "legacy mode did not split the event at the persisted ceiling");
-        for(double const interval : probe_driver.accepted_intervals)
-            require(close(interval, 0.5, 2e-15),
-                    "legacy mode used an interval other than the persisted half");
-        require(close(probe_accounting.cooldown_fraction_ceiling, 0.5, 2e-15),
-                "legacy mode escaped the persisted ceiling without the flag");
+        if(entry_probe) {
+            require(probe_driver.accepted_intervals.size() == 1 &&
+                    close(probe_driver.accepted_intervals.front(), 1.0, 2e-15),
+                    "the earned entry probe did not solve the full interval");
+            require(close(probe_accounting.cooldown_fraction_ceiling, 1.0, 2e-15),
+                    "the accepted entry probe did not commit the recovered ceiling");
+            require(probe_accounting.defect_rejections == 1,
+                    "the entry probe was rejected by the real solver");
+            // Same interval from the same state: the probe must reproduce the
+            // reference solve, state and energy-defect accounting alike.
+            for(std::size_t i = 0; i < probe_cells.size(); ++i)
+                require(close(probe_cells[i].Erad, reference_cells[i].Erad, 2e-12) &&
+                        close(probe_cells[i].temperature,
+                              reference_cells[i].temperature, 2e-12) &&
+                        close(probe_cells[i].internal_energy,
+                              reference_cells[i].internal_energy, 2e-12) &&
+                        close(probe_extensives[i].Erad,
+                              reference_extensives[i].Erad, 2e-12) &&
+                        close(probe_extensives[i].energy,
+                              reference_extensives[i].energy, 2e-12),
+                        "the recovered entry probe did not reproduce the reference solve");
+            require(close(static_cast<double>(
+                              probe_accounting.cumulative_signed_extent),
+                          static_cast<double>(
+                              reference_accounting.cumulative_signed_extent),
+                          2e-12) &&
+                    close(static_cast<double>(
+                              probe_accounting.cumulative_absolute_extent),
+                          static_cast<double>(
+                              reference_accounting.cumulative_absolute_extent),
+                          2e-12),
+                    "the recovered entry probe did not reproduce the reference "
+                    "energy-defect accounting");
+            require(probe_accounting.accepted_dirichlet_candidates ==
+                        reference_accounting.accepted_dirichlet_candidates,
+                    "the recovered entry probe accepted a different number of "
+                    "candidates than the reference");
+        }
+        else {
+            require(probe_driver.accepted_intervals.size() == 2,
+                    "legacy mode did not split the event at the persisted ceiling");
+            for(double const interval : probe_driver.accepted_intervals)
+                require(close(interval, 0.5, 2e-15),
+                        "legacy mode used an interval other than the persisted half");
+            require(close(probe_accounting.cooldown_fraction_ceiling, 0.5, 2e-15),
+                    "legacy mode escaped the persisted ceiling without the flag");
+        }
     }
 }
 
@@ -9481,15 +9315,6 @@ struct RemoteActiveFaceRun {
     double MaxRemoteNeighborChange = 0;
 };
 
-// RICH_INDIVIDUAL_RADIATION_REMOTE_ACTIVE_SCATTER as RadiationDriver parses it (default on).
-int RemoteActiveScatterSetting() {
-    char const* const Value = std::getenv("RICH_INDIVIDUAL_RADIATION_REMOTE_ACTIVE_SCATTER");
-    if(Value == nullptr || *Value == '\0')
-        return 1;
-    std::string const Text(Value);
-    return Text == "0" || Text == "false" || Text == "off" ? 0 : 1;
-}
-
 std::vector<double> GatherRemoteFaceRecords(std::vector<double> const& Local) {
     int Rank = 0;
     int RankCount = 1;
@@ -9630,8 +9455,7 @@ RemoteActiveFaceRun RunRemoteActiveFaceDecomposition(std::vector<int> const& Col
 // One partial grey event with moving gas runs on two decompositions of the same lattice: A keeps the active band and
 // its passive neighbours on rank 0, so no active face crosses ranks; B cuts the band with a rank face at x = 1/2.
 // The changes of momentum (radiation force), internal energy, gas energy and radiation energy of every active cell
-// must agree between A and B by stable ID.  RICH_INDIVIDUAL_RADIATION_REMOTE_ACTIVE_SCATTER=0 restores the stale
-// remote values; the test then fails on the cells beside x = 1/2 and prints the measured difference.
+// must agree between A and B by stable ID.
 void testRemoteActiveFacePostCGMPI() {
     int Rank = 0;
     int RankCount = 1;
@@ -9643,7 +9467,6 @@ void testRemoteActiveFacePostCGMPI() {
             std::cout << "REMOTE_ACTIVE_FACE skipped: needs 2-7 ranks, have " << RankCount << std::endl;
         return;
     }
-    int const Switch = RemoteActiveScatterSetting();
     double const Tolerance = 1e-8;
 
     // A: columns 0-13 on rank 0, columns 14-19 shared by the other ranks.  B: x-slabs, with ranks 0..R/2-1 left of
@@ -9729,7 +9552,7 @@ void testRemoteActiveFacePostCGMPI() {
 
         std::ostringstream Line;
         Line.precision(3);
-        Line << std::scientific << "REMOTE_ACTIVE_FACE switch=" << Switch << " max_rel_diff=" << MaxRelDiff
+        Line << std::scientific << "REMOTE_ACTIVE_FACE max_rel_diff=" << MaxRelDiff
              << " tolerance=" << Tolerance << " momentum_beside_rank_face=" << ImpulseFace
              << " momentum_elsewhere=" << ImpulseOther << " internal_energy=" << Internal << " gas_energy=" << Gas
              << " radiation_energy=" << Radiation << " face_radiation_change=" << FaceRadiationChange
@@ -9756,6 +9579,201 @@ void testRemoteActiveFacePostCGMPI() {
     require(Verdict == 0, Rank == 0 ? Message : std::string("remote active face test failed (details on rank 0)"));
 }
 #endif
+
+void testRoundCellsRelativeVelocitySpeed()
+{
+    std::array<double, 4> const xs = {0.10, 0.35, 0.67, 0.91};
+    std::array<double, 4> const yz = {0.125, 0.375, 0.625, 0.875};
+    std::vector<Vector3D> all_points;
+    all_points.reserve(64);
+    for(double x : xs)
+        for(double y : yz)
+            for(double z : yz)
+                all_points.emplace_back(x, y, z);
+
+    Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
+    int rank = 0;
+    int rank_count = 1;
+#ifdef RICH_MPI
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &rank_count);
+    std::vector<Vector3D> local_points;
+    for(std::size_t g = 0; g < all_points.size(); ++g)
+        if(static_cast<int>(g % static_cast<std::size_t>(rank_count)) == rank)
+            local_points.push_back(all_points[g]);
+    tess.BuildParallel(local_points);
+#else
+    (void)rank;
+    (void)rank_count;
+    tess.Build(all_points);
+#endif
+
+    std::size_t const n = tess.GetPointNo();
+    IdealGas eos(5.0 / 3.0);
+    Lagrangian3D base_pm;
+    double const chi = 1.25;
+    double const eta = 0.02;
+    double const dt = 1e-4;
+    double const dt_speed = 1e-9;
+    double const rho = 1.0;
+    double const pressure = 1e-4;
+    double const sound_speed = std::sqrt((5.0 / 3.0) * pressure / rho);
+    Vector3D const v_bulk(50.0, 0.0, 0.0);
+    double const shear_dv = 12.0;
+    double const custom_boundary_speed = 25.0;
+
+    auto make_cells = [&](Vector3D const& base_v, bool with_y_shear)
+    {
+        std::vector<ComputationalCell3D> cells(n);
+        for(std::size_t i = 0; i < n; ++i)
+        {
+            cells[i].density = rho;
+            cells[i].pressure = pressure;
+            cells[i].velocity = base_v;
+            if(with_y_shear && tess.GetMeshPoint(i).y > 0.5)
+                cells[i].velocity.y += shear_dv;
+            cells[i].internal_energy = eos.dp2e(rho, pressure,
+                cells[i].tracers, ComputationalCell3D::tracerNames);
+        }
+#ifdef RICH_MPI
+        ComputationalCell3D example_cell;
+        MPI_exchange_data(tess, cells, true, 1, &example_cell);
+#endif
+        return cells;
+    };
+
+    std::vector<ComputationalCell3D> const cells_bulk = make_cells(v_bulk, false);
+    std::vector<ComputationalCell3D> const cells_rest = make_cells(Vector3D(0.0, 0.0, 0.0), false);
+    std::vector<ComputationalCell3D> const cells_shear = make_cells(v_bulk, true);
+
+    auto run_fix = [&](RoundCells3D const& rc, std::vector<ComputationalCell3D> const& cells)
+    {
+        std::vector<Vector3D> vel;
+        std::feclearexcept(FE_ALL_EXCEPT);
+        rc(tess, cells, 0.0, vel);
+        rc.ApplyFix(tess, cells, 0.0, dt, vel);
+        int const fpe = std::fetestexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
+        require(fpe == 0, "RoundCells3D::ApplyFix raised FPE flags on box/interior mesh");
+        require(vel.size() == n, "RoundCells3D::ApplyFix returned unexpected velocity size");
+        for(std::size_t i = 0; i < n; ++i)
+            require(std::isfinite(vel[i].x) && std::isfinite(vel[i].y) && std::isfinite(vel[i].z),
+                "RoundCells3D::ApplyFix produced non-finite velocity");
+        return vel;
+    };
+
+    for(bool cold : {false, true})
+    {
+        RoundCells3D rc(base_pm, eos, chi, eta, cold, 0.0, dt_speed);
+        require(!rc.GetRelativeVelocitySpeed(),
+            "RoundCells3D::GetRelativeVelocitySpeed() must default to false");
+
+        std::vector<Vector3D> const vel_bulk = run_fix(rc, cells_bulk);
+
+        rc.SetRelativeVelocitySpeed(true);
+        require(rc.GetRelativeVelocitySpeed(),
+            "RoundCells3D::SetRelativeVelocitySpeed(true) did not take effect");
+        std::vector<Vector3D> const vel_rel = run_fix(rc, cells_bulk);
+        std::vector<Vector3D> const vel_rel_rest = run_fix(rc, cells_rest);
+        std::vector<Vector3D> const vel_rel_shear = run_fix(rc, cells_shear);
+
+        rc.SetBoundarySpeed([custom_boundary_speed](Tessellation3D const&, std::size_t,
+            Vector3D const&, Vector3D const&) { return custom_boundary_speed; });
+        std::vector<Vector3D> const vel_bdy_true = run_fix(rc, cells_rest);
+        rc.SetRelativeVelocitySpeed(false);
+        std::vector<Vector3D> const vel_bdy_false = run_fix(rc, cells_rest);
+
+        unsigned long long counts[4] = {0, 0, 0, 0}; // interior, +x wall, -x wall, interior shear
+        std::vector<std::size_t> neigh;
+        for(std::size_t i = 0; i < n; ++i)
+        {
+            Vector3D const r = tess.GetMeshPoint(i);
+            Vector3D const s = tess.GetCellCM(i);
+            double const d = fastabs(s - r);
+            double const R = tess.GetWidth(i);
+            if(d < 0.9 * eta * R)
+                continue;
+
+            tess.GetNeighbors(i, neigh);
+            int outside_count = 0;
+            bool plus_x_only = false;
+            bool minus_x_only = false;
+            bool has_y_shear_neighbor = false;
+            for(std::size_t nb : neigh)
+            {
+                if(tess.IsPointOutsideBox(nb))
+                {
+                    ++outside_count;
+                    Vector3D const diff = tess.GetMeshPoint(nb) - r;
+                    double const dist = fastabs(diff);
+                    require(dist > 0.0, "box mirror neighbor collapsed onto generator");
+                    Vector3D const normal = diff / dist;
+                    if(normal.x > 0.99)
+                        plus_x_only = true;
+                    if(normal.x < -0.99)
+                        minus_x_only = true;
+                }
+                else if((tess.GetMeshPoint(nb).y > 0.5) != (r.y > 0.5))
+                {
+                    has_y_shear_neighbor = true;
+                }
+            }
+            auto expected_dw = [&](double cs_scale)
+            {
+                return chi * cs_scale * (s - r) / std::max(R, d);
+            };
+            auto close_to_expected = [&](Vector3D const& actual, double cs_scale)
+            {
+                Vector3D const exp_dw = expected_dw(cs_scale);
+                return abs(actual - exp_dw) <= 1e-5 * std::max(1.0, abs(exp_dw));
+            };
+
+            if(outside_count == 0)
+            {
+                ++counts[0];
+                Vector3D const dw_bulk = vel_bulk[i] - v_bulk;
+                Vector3D const dw_rel = vel_rel[i] - v_bulk;
+                require(close_to_expected(dw_bulk, 50.0),
+                    "RoundCells3D bulk mode did not scale interior kick by bulk speed");
+                require(close_to_expected(dw_rel, sound_speed),
+                    "RoundCells3D relative mode did not scale uniform-flow interior kick by c_s");
+                require(abs(dw_rel - vel_rel_rest[i]) < 1e-10,
+                    "RoundCells3D relative mode violated Galilean invariance on interior cell");
+                require(close_to_expected(vel_bdy_true[i], custom_boundary_speed),
+                    "RoundCells3D SetBoundarySpeed failed with relative mode enabled");
+                require(close_to_expected(vel_bdy_false[i], custom_boundary_speed),
+                    "RoundCells3D SetBoundarySpeed failed with relative mode disabled");
+                if(has_y_shear_neighbor)
+                {
+                    ++counts[3];
+                    Vector3D const dw_shear = vel_rel_shear[i] - cells_shear[i].velocity;
+                    require(close_to_expected(dw_shear, shear_dv),
+                        "RoundCells3D relative mode did not scale sheared interior kick by |v_j - v_i|");
+                }
+            }
+            else if(outside_count == 1 && plus_x_only)
+            {
+                ++counts[1];
+                Vector3D const dw_rel = vel_rel[i] - v_bulk;
+                require(close_to_expected(dw_rel, 50.0),
+                    "RoundCells3D relative mode missed outward +x box-wall normal speed");
+            }
+            else if(outside_count == 1 && minus_x_only)
+            {
+                ++counts[2];
+                Vector3D const dw_rel = vel_rel[i] - v_bulk;
+                require(close_to_expected(dw_rel, sound_speed),
+                    "RoundCells3D relative mode inflated inward -x box-wall normal speed");
+            }
+        }
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, counts, 4, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+        require(counts[0] >= 8, "RoundCells3D test did not exercise interior cells");
+        require(counts[1] >= 4, "RoundCells3D test did not exercise +x box-wall cells");
+        require(counts[2] >= 4, "RoundCells3D test did not exercise -x box-wall cells");
+        require(counts[3] >= 4, "RoundCells3D test did not exercise relative-shear interior cells");
+    }
+}
 
 } // namespace
 
@@ -9830,7 +9848,6 @@ int main(int argc, char** argv)
         {
             testHistoricalFinalCorrectionGate();
             testBiCGSTABWorkspaceRelease();
-            testFixed16BlockStencilCore();
             testPrecomputedComptonLinearTables();
             testCompactWideRadiationMatrixRows();
             testCellBlockCSRProductionShapes();
@@ -9843,10 +9860,12 @@ int main(int argc, char** argv)
             testSpectralRoundoffPositivityRepair();
             testActiveTimeBinMask();
             testHydroFaceIntervalContract();
+			testActiveHilbertSelectorCompatibility();
 			testRuntimeStepStdout();
 			testIndividualThermodynamicSlopeCoupling();
 				testIndividualNegativeMassDiagnostic();
 				testHydroMaterialStateValidation();
+				testRoundCellsRelativeVelocitySpeed();
 #ifdef RICH_MPI
 				testRestoreMinimumOccupiedBin();
 				testChangeWakeFinalization();

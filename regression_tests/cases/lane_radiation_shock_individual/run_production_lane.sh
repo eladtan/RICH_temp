@@ -57,7 +57,6 @@ if [[ -f "${restart_pointer}" ]]; then
 fi
 
 export RICH_TEST_MG_PRECONDITIONER="${RICH_TEST_MG_PRECONDITIONER:-cell_block}"
-unset RICH_MG_INDIVIDUAL_SHADOW_RESERVOIRS
 if [[ "${lane}" == partial ]]; then
   export RICH_MG_INDIVIDUAL_PASSIVE_POLICY=dirichlet
 else
@@ -312,10 +311,10 @@ unset RICH_TEST_DISABLE_AMR RICH_TEST_PRESCRIBED_AMR \
   RICH_TEST_DISABLE_COMPTON RICH_TEST_DISABLE_DOPPLER
 if [[ "${lane}" == global ]]; then
   unset RICH_INDIVIDUAL_MODE
-  unset RICH_MG_DISTRIBUTED_ACTIVE_PROFILE
+  unset RICH_RUNTIME_LOG
 else
   export RICH_INDIVIDUAL_MODE="${lane}"
-  export RICH_MG_DISTRIBUTED_ACTIVE_PROFILE=1
+  export RICH_RUNTIME_LOG=detailed
 fi
 
 cd "${case_dir}"

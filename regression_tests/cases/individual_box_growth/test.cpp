@@ -1467,9 +1467,13 @@ int main(void)
 		double const initial_dt = 0.5 * cfl_number * min_crossing;
 		simulation.SetTimeStep(initial_dt);
 
+		if(initial_bin > maximum_bin || maximum_bin > 62)
+			throw std::invalid_argument(
+				"RICH_TEST_INITIAL_BIN must be <= RICH_TEST_MAXIMUM_BIN <= 62");
 		IndividualTimeStepOptions options;
-		options.initial_bin = static_cast<std::uint8_t>(initial_bin);
 		options.maximum_bin = static_cast<std::uint8_t>(maximum_bin);
+		options.initial_bin = options.maximum_bin;
+		options.time_quantum = std::ldexp(initial_dt, -static_cast<int>(initial_bin));
 		options.maximum_neighbor_bin_difference = 1;
 		options.mesh_build_policy = force_synchronized ?
 			IndividualMeshBuildPolicy::FullReference : IndividualMeshBuildPolicy::AutoPartial;

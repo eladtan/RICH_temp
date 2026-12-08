@@ -653,7 +653,8 @@ GravityResampleObservation exerciseGravityResampling(
         result.domainReasonReported =
             (resampled.stats().gravityResampleReason &
              FmmSolveStats::gravityResampleDomain) != 0 &&
-            resampled.stats().gravityResampleCount == 2 &&
+            resampled.stats().gravityResampleCount == 1 &&
+            resampled.stats().gravitySplitterEpoch == 2 &&
             resampled.stats().gravityResampleEnabled;
         result.domainRebuiltPlans = onEveryRank(
             resampled.stats().processTopologyRebuilt &&
@@ -668,7 +669,8 @@ GravityResampleObservation exerciseGravityResampling(
         result.frozenImbalance = ownedImbalance(frozen, size);
         result.frozenKeptSplitters =
             frozen.stats().gravityResampleReason == 0 &&
-            frozen.stats().gravityResampleCount == 1 &&
+            frozen.stats().gravityResampleCount == 0 &&
+            frozen.stats().gravitySplitterEpoch == 1 &&
             !frozen.stats().gravityResampleEnabled;
 
         DistributedFmmGravityCalculator fresh(options, distributed);
@@ -690,7 +692,13 @@ GravityResampleObservation exerciseGravityResampling(
     // The domain is unchanged, so only the measured straggler debt can trigger
     // the re-sampling.  Timing-based, so the trigger is given many solves.
     {
-        DistributedFmmGravityCalculator solver(options, distributed);
+        FmmDistributedOptions debtDistributed = distributed;
+        // Keep the instantaneous imbalance guard above the maximum possible
+        // ratio (size) so any rank count exercises the straggler-debt path.
+        debtDistributed.gravityOwnerImbalanceTrigger = std::max(
+            distributed.gravityOwnerImbalanceTrigger,
+            static_cast<double>(size) + 2.0);
+        DistributedFmmGravityCalculator solver(options, debtDistributed);
         std::vector<Vector3D> acceleration;
         std::vector<double> potential;
         solver.solve(positions, masses, ids, lower, upper, acceleration,
@@ -1646,12 +1654,9 @@ int main(int argc, char** argv)
             localBodies, allBodies(size, 1.0, BodyLayout::Baseline),
             acceleration, potential);
         localMaximumError = std::max(localMaximumError, localScenarioErrors[10]);
-        int ranksWithBodies = positions.empty() ? 0 : 1;
-        MPI_Allreduce(MPI_IN_PLACE, &ranksWithBodies, 1, MPI_INT, MPI_SUM,
-                      MPI_COMM_WORLD);
         domainGrowthRebuilt =
             static_cast<int>(growthSolver.stats().ranksWithRootGeometryChange) ==
-                ranksWithBodies &&
+                size &&
             growthSolver.stats().processTopologyRebuilt &&
             growthSolver.stats().letTopologyRebuilt &&
             growthSolver.stats().processTopologyRebuildCount == rebuildsBefore + 1;

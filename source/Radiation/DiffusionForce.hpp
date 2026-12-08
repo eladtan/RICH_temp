@@ -33,9 +33,9 @@ public:
 	      const IndividualStepContext& context,
 	      vector<double>& time_step_limits) const override;
 
-	    // Its per-cell limits come from the last radiation-force evaluation of
-	    // each cell and cannot be re-evaluated on a rebuilt mesh here: a box
-	    // growth during individual stepping is refused (every rank throws).
+	    // Evaluates the dt-independent radiation-enthalpy-advection rate limit
+	    // on every owned cell of a synchronized full mesh (entry bound or
+	    // rebuilt mesh after box growth), reducing into `limits` by minimum.
 	    void SynchronizedIndividualLimits(const Tessellation3D& tess,
 	      const vector<ComputationalCell3D>& cells,
 	      const vector<Conserved3D>& extensives,

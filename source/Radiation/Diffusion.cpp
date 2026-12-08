@@ -7,8 +7,6 @@
 #include <boost/math/special_functions.hpp>
 #include <algorithm>
 #include <cmath>
-#include <cerrno>
-#include <cfenv>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -53,6 +51,47 @@ ComputationalCell3D radiationCellInCgs(
         (time_scale * time_scale * time_scale * time_scale);
     result.velocity *= length_scale / time_scale;
     return result;
+}
+
+bool ComptonTracerGateOpen(int const Gate, ComputationalCell3D const& Cell)
+{
+    if(Gate < 0)
+        return true;
+    std::size_t const GateIndex = static_cast<std::size_t>(Gate);
+    return GateIndex < Cell.tracers.size() && Cell.tracers[GateIndex] > 0.5;
+}
+
+double CalcEnthalpyEddingtonFactor(Vector3D const& Grad, double const DiffCoeff, double const ErCell)
+{
+    if(!(ErCell > 0.0))
+        return 1.0; // no radiation: no enthalpy flux
+    double const GradMag = abs(Grad);
+    if(!(GradMag > 0.0) || !(DiffCoeff > 0.0))
+        return 1.0 / 3.0;
+    if(!std::isfinite(GradMag) || !std::isfinite(DiffCoeff))
+        return 1.0;
+    if(!std::isfinite(ErCell) || ErCell > std::numeric_limits<double>::max() / (2.0 * CG::speed_of_light))
+        return 1.0 / 3.0;
+    double const Denom = CG::speed_of_light * ErCell + 1e-200;
+    if(!std::isfinite(Denom))
+        return 1.0 / 3.0;
+    // Mirror DiffusionForce's R-based Levermore-Pomraning Eddington factor while guarding
+    // 3 * |grad E| * D / (c * E + 1e-200) against FE_OVERFLOW when Er is tiny.
+    double const LogR = std::log(3.0) + std::log(GradMag) + std::log(DiffCoeff) - std::log(Denom);
+    if(LogR >= 36.841361487904734) // R >= 1e16: R2 == 1.0 to IEEE-754 precision
+        return 1.0;
+    if(LogR <= -20.0) // R <= 2.1e-9: R2 == 1/3 to IEEE-754 precision
+        return 1.0 / 3.0;
+    double const R = (GradMag < 1e70 && DiffCoeff < 1e70 && Denom > 1e-70)
+        ? 3.0 * GradMag * DiffCoeff / Denom
+        : std::exp(LogR);
+    double const Lambda = R < 1e-2
+        ? 1.0 - R * R / 15.0 + 2.0 * R * R * R * R / 315.0
+        : 3.0 * (1.0 / std::tanh(R) - 1.0 / R) / R;
+    double const LimiterTimesR = R < 1e-2
+        ? R * (1.0 - R * R / 15.0 + 2.0 * boost::math::pow<4>(R) / 315.0)
+        : 3.0 * (1.0 / std::tanh(R) - 1.0 / R);
+    return Lambda / 3.0 + boost::math::pow<2>(LimiterTimesR / 3.0);
 }
 
 }
@@ -191,13 +230,11 @@ bool Diffusion::prestepIndividual(
 	std::vector<ComputationalCell3D> const& cells,
 	IndividualStepContext const&) const
 {
-	bool const AllocateTemps = RadiationS49RuntimeSwitches().PostWrapperFast == 0;
-	bool const result = PrestepCore(tess, cells, AllocateTemps);
+	if(implicit_enthalpy_advection_)
+		throw UniversalError("Diffusion::implicit_enthalpy_advection_ is not supported with individual time steps");
+	bool const result = PrestepCore(tess, cells, false);
 	individual_event_old_Er = old_Er;
 	individual_event_old_T = old_T;
-	individual_event_old_Eint.resize(cells.size());
-	for(std::size_t i = 0; i < cells.size(); ++i)
-		individual_event_old_Eint[i] = cells[i].internal_energy * cells[i].density;
 	return result;
 }
 
@@ -205,11 +242,12 @@ void Diffusion::prepareIndividualCandidate(
 	Tessellation3D const& tess,
 	std::vector<ComputationalCell3D> const& cells) const
 {
+	if(implicit_enthalpy_advection_)
+		throw UniversalError("Diffusion::implicit_enthalpy_advection_ is not supported with individual time steps");
 	// A rejected candidate is rolled back to the latest accepted state before
 	// this hook runs.  Refresh candidate-local radiation/material baselines here;
 	// keep individual_event_old_* fixed for event-level timestep feedback.
-	bool const AllocateTemps = RadiationS49RuntimeSwitches().PostWrapperFast == 0;
-	if(!PrestepCore(tess, cells, AllocateTemps))
+	if(!PrestepCore(tess, cells, false))
 		throw std::runtime_error("grey individual candidate preparation failed");
 }
 
@@ -228,8 +266,7 @@ void Diffusion::ReleaseDormantGlobalSolverStorage() const
 }
 
 bool Diffusion::poststep() const {    
-    const size_t N = cells_temp.empty() && RadiationS49RuntimeSwitches().PostWrapperFast != 0 ?
-        old_Er.size() : cells_temp.size();
+    const size_t N = cells_temp.empty() ? old_Er.size() : cells_temp.size();
     const size_t Nnz = cg_workspace_.A_values.size();
     cells_temp.clear();
     extensives_temp.clear();
@@ -416,76 +453,6 @@ double Diffusion::calculate_dt(double const dt,
 }
 
 
-namespace
-{
-	// Relative-increment limit (decision 2026-09-22 D5, R1'): the fraction of a
-	// cell's internal or radiation energy that one radiation update may change;
-	// the next step is bounded by applied_dt * fraction / r with
-	// r = max(|de_int| / e_int0, |dE_r| / E_r0) over the event.  0 (unset) = off;
-	// 0.15 is the value D5 specified.  Must agree on every rank.
-	double IndividualRadiationIncrementLimit()
-	{
-		static double const value = []()
-		{
-			char const* const text = std::getenv("RICH_INDIVIDUAL_RADIATION_INCREMENT_LIMIT");
-			if(text == nullptr || text[0] == '\0')
-				return 0.0;
-			char* end = nullptr;
-			double const parsed = std::strtod(text, &end);
-			if(end == text || *end != '\0' || !std::isfinite(parsed) || parsed < 0)
-				throw std::invalid_argument(
-					"RICH_INDIVIDUAL_RADIATION_INCREMENT_LIMIT must be a finite number >= 0");
-			return parsed;
-		}();
-		return value;
-	}
-
-	// RICH_RADIATION_MOMENTUM_POSITIVITY caps: the largest fraction of a cell's
-	// available radiation energy the radiation force's kinetic-energy gain, and
-	// of its gas internal energy the relativistic exchange, may take in one
-	// update (the analogue of RICH_INDIVIDUAL_THERMAL_LOSS_FRACTION).  Default
-	// 0.5; RICH_RADIATION_MOMENTUM_KINETIC_LOSS_FRACTION in (0, 1).  First call
-	// is collective (PostCG start on every rank) and requires one value on all ranks.
-	double RadiationMomentumKineticLossFraction()
-	{
-		static double const value = []()
-		{
-			char const* const text = std::getenv("RICH_RADIATION_MOMENTUM_KINETIC_LOSS_FRACTION");
-			double parsed = 0.5;
-			int invalid = 0;
-			if(text != nullptr && text[0] != '\0')
-			{
-				int const traps = fegetexcept();
-				fedisableexcept(FE_ALL_EXCEPT);
-				char* end = nullptr;
-				errno = 0;
-				parsed = std::strtod(text, &end);
-				bool const range_error = errno == ERANGE;
-				feclearexcept(FE_ALL_EXCEPT);
-				feenableexcept(traps);
-				if(end == text || *end != '\0' || range_error || !std::isfinite(parsed) || !(parsed > 0) ||
-				   !(parsed < 1))
-				{
-					invalid = 1;
-					parsed = 0.5;
-				}
-			}
-			bool agreed = true;
-#ifdef RICH_MPI
-			double extrema[2] = {parsed, -parsed};
-			MPI_Allreduce(MPI_IN_PLACE, extrema, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-			MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-			agreed = extrema[0] == -extrema[1];
-#endif
-			if(invalid != 0 || !agreed)
-				throw std::invalid_argument(
-					"RICH_RADIATION_MOMENTUM_KINETIC_LOSS_FRACTION must be one number in (0, 1) on every rank");
-			return parsed;
-		}();
-		return value;
-	}
-}
-
 void Diffusion::calculateIndividualTimeSteps(
     IndividualStepContext const& context,
     Tessellation3D& tess,
@@ -562,11 +529,6 @@ void Diffusion::calculateIndividualTimeSteps(
 	std::size_t representative = cells.size();
 	double representative_suggested_dt = 0;
 	unsigned long long active_cells = 0;
-	double const increment_fraction = IndividualRadiationIncrementLimit();
-	unsigned long long increment_limited = 0;
-	double increment_tightest = std::numeric_limits<double>::infinity();
-	unsigned long long increment_example_id = 0;
-	double increment_example_r = 0;
     for(std::size_t i : context.active_indices) {
         if(i >= cells.size() || i >= time_step_limits.size() ||
            i >= event_old_Er.size())
@@ -606,36 +568,6 @@ void Diffusion::calculateIndividualTimeSteps(
             nominal_dt * 2.0);
         time_step_limits.at(i) = std::min(
 			time_step_limits.at(i), suggested_dt);
-		// Relative-increment limit on the net change of this event: both
-		// budgets positive and finite, else the cell is skipped.  Shortens
-		// only; relaxes as the coupling weakens.
-		if(increment_fraction > 0 && i < individual_event_old_Eint.size())
-		{
-			double const e_old = individual_event_old_Eint[i];
-			double const e_new = cells[i].internal_energy * cells[i].density;
-			double const er_old = event_old_Er.at(i);
-			if(e_old > 0 && er_old > 0 && std::isfinite(e_old) && std::isfinite(er_old) &&
-				std::isfinite(e_new) && std::isfinite(new_Er_cell) && applied_dt > 0)
-			{
-				double const r = std::max(std::abs(e_new - e_old) / e_old,
-					std::abs(new_Er_cell - er_old) / er_old);
-				if(r > 0)
-				{
-					double const limit = applied_dt * increment_fraction / r;
-					if(limit < time_step_limits.at(i))
-					{
-						time_step_limits.at(i) = limit;
-						++increment_limited;
-						if(limit / applied_dt < increment_tightest)
-						{
-							increment_tightest = limit / applied_dt;
-							increment_example_id = static_cast<unsigned long long>(cells[i].ID);
-							increment_example_r = r;
-						}
-					}
-				}
-			}
-		}
 		if(difference > local_max_difference)
 		{
 			local_max_difference = difference;
@@ -655,29 +587,6 @@ void Diffusion::calculateIndividualTimeSteps(
 	MPI_Allreduce(MPI_IN_PLACE, &active_cells, 1, MPI_UNSIGNED_LONG_LONG,
 		MPI_SUM, MPI_COMM_WORLD);
 #endif
-	if(increment_fraction > 0)
-	{
-		// Rank-0 aggregate: cells limited this event and the tightest one.
-		unsigned long long limited_total = increment_limited;
-		struct { double val; int mpi_id; } tightest = {increment_tightest, rank};
-#ifdef RICH_MPI
-		MPI_Allreduce(MPI_IN_PLACE, &limited_total, 1, MPI_UNSIGNED_LONG_LONG,
-			MPI_SUM, MPI_COMM_WORLD);
-		MPI_Allreduce(MPI_IN_PLACE, &tightest, 1, MPI_DOUBLE_INT, MPI_MINLOC,
-			MPI_COMM_WORLD);
-		MPI_Bcast(&increment_example_id, 1, MPI_UNSIGNED_LONG_LONG, tightest.mpi_id,
-			MPI_COMM_WORLD);
-		MPI_Bcast(&increment_example_r, 1, MPI_DOUBLE, tightest.mpi_id, MPI_COMM_WORLD);
-#endif
-		if(rank == 0 && limited_total > 0)
-			std::cout << std::setprecision(6)
-				<< "INDIVIDUAL_RADIATION_INCREMENT_LIMITED event_time=" << context.event_time
-				<< " cells=" << limited_total << " fraction=" << increment_fraction
-				<< " tightest_limit_over_interval=" << tightest.val
-				<< " example_cell_id=" << increment_example_id
-				<< " example_r=" << increment_example_r
-				<< " example_rank=" << tightest.mpi_id << std::endl;
-	}
 	bool const detailed_runtime_log = RuntimeLogDetailed();
 	unsigned long long representative_cell_id =
 		std::numeric_limits<unsigned long long>::max();
@@ -819,6 +728,39 @@ bool Diffusion::step(double const tolerance,
             min_index = i;
         }
     }
+    if(clamp_conservative_negative_)
+    {
+        // Same guard for the conservative result PostCG stores; counts reduce with sums, one example cell
+        double clamped[2] = {0, 0};   // number of cells, clamped energy density sum (cgs)
+        bool have_example = false;
+        size_t example_id = 0;
+        double example_value = 0;
+        for(std::size_t i = 0; i < N; ++i)
+        {
+            if(new_Er_full[i] < 0.0 && std::abs(new_Er_full[i]) < convergence_floor_factor_ * max_Er &&
+               new_Er[i] >= 0.0)
+            {
+                if(!have_example)
+                {
+                    have_example = true;
+                    example_id = cells[i].ID;
+                    example_value = new_Er_full[i];
+                }
+                clamped[0] += 1;
+                clamped[1] += new_Er[i] - new_Er_full[i];
+                new_Er_full[i] = new_Er[i];
+            }
+        }
+        // One line per step: global counts from MPI sums, the example from the lowest rank that has one
+        int example_rank = have_example ? rank : std::numeric_limits<int>::max();
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, clamped, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &example_rank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+        if(clamped[0] > 0 && rank == example_rank)
+            std::cout << "rad_clamp cells=" << clamped[0] << " dEr_sum=" << clamped[1] << " max_Er=" << max_Er << " example_id=" << example_id
+                      << " example_value=" << example_value << std::endl;
+    }
 
 #ifdef RICH_MPI
 		MPI_Allreduce(MPI_IN_PLACE, &minErData, 1, MPI_DOUBLE_INT, MPI_MINLOC, MPI_COMM_WORLD);
@@ -875,131 +817,17 @@ void Diffusion::BuildMatrix(Tessellation3D const& tess, mat& A, size_t_mat& A_in
     std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b, std::vector<double>& x0,
     double const current_time) const
 {
-    int const MatrixFast = typeid(*this) == typeid(Diffusion) ? RadiationS49RuntimeSwitches().MatrixFast : 0;
-    if(MatrixFast == 0) {
-        BuildMatrixReference(tess, A, A_indeces, cells, dt, b, x0, current_time, false);
-        return;
-    }
-    if(MatrixFast == 1) {
+    if(implicit_enthalpy_advection_ && individual_context_ != nullptr)
+        throw UniversalError("Diffusion::implicit_enthalpy_advection_ is not supported with individual time steps");
+    if(typeid(*this) == typeid(Diffusion))
         BuildMatrixFast(tess, A, A_indeces, cells, dt, b, x0, current_time);
-        return;
-    }
-    std::vector<IndividualFaceCoefficient> const SavedFaceCoefficients = individual_face_coefficients_;
-    mat RefA;
-    size_t_mat RefCols;
-    std::vector<double> RefB;
-    std::vector<double> RefX0;
-    BuildMatrixReference(tess, RefA, RefCols, cells, dt, RefB, RefX0, current_time, true);
-    std::vector<double> const RefD = D;
-    std::vector<double> const RefFleck = fleck_factor;
-    std::vector<double> const RefSigmaPlanck = sigma_planck;
-    std::vector<double> const RefSigmaS = sigma_s;
-    std::vector<double> const RefR2 = R2;
-    std::vector<double> const RefLimiter = cell_flux_limiter;
-    bool const RefMomReject = momentum_positivity_reject_;
-    std::string const RefMomReason = momentum_positivity_reason_;
-    std::size_t const RefMomRejectCell = momentum_positivity_reject_cell_;
-    std::vector<std::vector<double>> const RefMomWeight = momentum_face_weight_;
-    std::vector<double> const RefMomVRatio = momentum_v_ratio_;
-    std::vector<char> const RefMomRowBnd = momentum_row_boundary_;
-    std::vector<std::vector<double>> const RefMomTerm = momentum_face_term_;
-    std::vector<std::vector<double>> const RefMomExcess = momentum_face_excess_;
-    std::vector<IndividualFaceCoefficient> const RefFaces = individual_face_coefficients_;
-
-    individual_face_coefficients_ = SavedFaceCoefficients;
-    BuildMatrixFast(tess, A, A_indeces, cells, dt, b, x0, current_time);
-
-    auto const SameDouble = [](double const Lhs, double const Rhs) -> bool {
-        return std::memcmp(&Lhs, &Rhs, sizeof(double)) == 0;
-    };
-    auto const SameDoubleVec = [&](std::vector<double> const& Lhs, std::vector<double> const& Rhs) -> bool {
-        if(Lhs.size() != Rhs.size())
-            return false;
-        for(size_t Idx = 0; Idx < Lhs.size(); ++Idx)
-            if(!SameDouble(Lhs[Idx], Rhs[Idx]))
-                return false;
-        return true;
-    };
-    auto const SameNestedDoubleVec = [&](std::vector<std::vector<double>> const& Lhs,
-                                         std::vector<std::vector<double>> const& Rhs) -> bool {
-        if(Lhs.size() != Rhs.size())
-            return false;
-        for(size_t Idx = 0; Idx < Lhs.size(); ++Idx)
-            if(!SameDoubleVec(Lhs[Idx], Rhs[Idx]))
-                return false;
-        return true;
-    };
-
-    bool LocalOk = true;
-    std::string MismatchMsg;
-    auto const Fail = [&](std::string const& Detail) {
-        if(LocalOk) {
-            LocalOk = false;
-            MismatchMsg = "RICH_RADIATION_MATRIX_FAST verify mismatch in Diffusion::BuildMatrix: " + Detail;
-        }
-    };
-    if(!SameDoubleVec(b, RefB))
-        Fail("rhs vector mismatch");
-    if(!SameDoubleVec(x0, RefX0))
-        Fail("initial x0 vector mismatch");
-    if(A.size() != RefA.size() || A_indeces.size() != RefCols.size() || A.size() != A_indeces.size())
-        Fail("matrix row count mismatch");
-    for(size_t Row = 0; LocalOk && Row < A.size(); ++Row) {
-        if(individual_context_ != nullptr && !individualCellActive(Row)) {
-            if(!A[Row].empty() || !A_indeces[Row].empty())
-                Fail("inactive row expected empty at row " + std::to_string(Row));
-            continue;
-        }
-        if(individual_context_ != nullptr) {
-            size_t NonPad = 0;
-            for(size_t ColIdx = 0; ColIdx < RefCols[Row].size(); ++ColIdx) {
-                if(RefCols[Row][ColIdx] == max_size_t)
-                    continue;
-                if(NonPad >= A[Row].size() || NonPad >= A_indeces[Row].size() ||
-                   A_indeces[Row][NonPad] != RefCols[Row][ColIdx] ||
-                   !SameDouble(A[Row][NonPad], RefA[Row][ColIdx])) {
-                    Fail("active row entry mismatch at row " + std::to_string(Row));
-                    break;
-                }
-                ++NonPad;
-            }
-            if(LocalOk && (NonPad != A[Row].size() || NonPad != A_indeces[Row].size()))
-                Fail("active row length mismatch at row " + std::to_string(Row));
-        }
-        else {
-            if(A_indeces[Row] != RefCols[Row] || !SameDoubleVec(A[Row], RefA[Row]))
-                Fail("global row mismatch at row " + std::to_string(Row));
-        }
-    }
-    if(LocalOk && (!SameDoubleVec(D, RefD) || !SameDoubleVec(fleck_factor, RefFleck) ||
-       !SameDoubleVec(sigma_planck, RefSigmaPlanck) || !SameDoubleVec(sigma_s, RefSigmaS) ||
-       !SameDoubleVec(R2, RefR2) || !SameDoubleVec(cell_flux_limiter, RefLimiter)))
-        Fail("grey coefficient vector mismatch");
-    if(LocalOk && (momentum_positivity_reject_ != RefMomReject || momentum_positivity_reason_ != RefMomReason ||
-       momentum_positivity_reject_cell_ != RefMomRejectCell || !SameDoubleVec(momentum_v_ratio_, RefMomVRatio) ||
-       momentum_row_boundary_ != RefMomRowBnd || !SameNestedDoubleVec(momentum_face_weight_, RefMomWeight) ||
-       !SameNestedDoubleVec(momentum_face_term_, RefMomTerm) ||
-       !SameNestedDoubleVec(momentum_face_excess_, RefMomExcess)))
-        Fail("momentum positivity state mismatch");
-    if(LocalOk) {
-        if(individual_face_coefficients_.size() != RefFaces.size())
-            Fail("individual_face_coefficients count mismatch");
-        for(size_t Idx = 0; LocalOk && Idx < RefFaces.size(); ++Idx) {
-            IndividualFaceCoefficient const& FastFace = individual_face_coefficients_[Idx];
-            IndividualFaceCoefficient const& RefFace = RefFaces[Idx];
-            if(FastFace.left != RefFace.left || FastFace.right != RefFace.right || FastFace.group != RefFace.group ||
-               !SameDouble(FastFace.coefficient, RefFace.coefficient) ||
-               !SameDouble(FastFace.time_step, RefFace.time_step))
-                Fail("individual_face_coefficients entry mismatch at " + std::to_string(Idx));
-        }
-    }
-    RequireRadiationVerifyCollective(LocalOk, MismatchMsg);
-    RecordRadiationMatrixFastCheck();
+    else
+        BuildMatrixReference(tess, A, A_indeces, cells, dt, b, x0, current_time);
 }
 
 void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
     std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b, std::vector<double>& x0,
-    double const current_time, bool const SuppressMomentumLog) const
+    double const current_time) const
 {
     double const max_v = 0.1 * CG::speed_of_light * length_scale_ / time_scale_;
     int rank = 0;
@@ -1038,26 +866,6 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
         zero_indeces.push_back(binary_index_find(ComputationalCell3D::stickerNames, zero_cells_[i]));
     double const zero_value = 1e-10;
     std::vector<double> new_Er(Nlocal, 0), Er_for_limit(Nlocal, 0);
-    // RICH_RADIATION_PARTIAL_SETUP_FAST (individual events).  An inactive target has dt_cell = 0, so its matrix
-    // diagonal is its volume, its right-hand side volume * Er and its initial value Er, whatever its opacities and
-    // heat capacity, and nothing downstream reads its D, opacities or Fleck factor (the face loops, PostCG and the
-    // individual time steps visit active rows only).  Mode 1 skips the table lookups of such a row when Er > 0 and
-    // the products that meet dt_cell are finite, which makes those identities exact; mode 2 evaluates the row as
-    // before and checks the identities bit for bit.
-    int const PartialSetupFast = individual_context_ != nullptr && typeid(*this) == typeid(Diffusion) ?
-        RadiationS49RuntimeSwitches().PartialSetupFast : 0;
-    std::vector<unsigned char> FastInactiveRow(PartialSetupFast != 0 ? Nlocal : 0, 0);
-    auto const AbortPartialSetupMismatch = [&](char const* const Field, size_t const Index, double const Old,
-                                               double const New)
-    {
-        std::cerr << std::setprecision(17) << "RICH_RADIATION_PARTIAL_SETUP_FAST verify mismatch: rank=" << rank
-                  << " check=" << Field << " cell_id=" << cells[Index].ID << " old=" << Old << " new=" << New
-                  << std::endl;
-#ifdef RICH_MPI
-        MPI_Abort(MPI_COMM_WORLD, 1);
-#endif
-        std::abort();
-    };
     for(size_t i = 0; i < Nlocal; ++i)
     {
         double const dt_cell = individualCellTimeStep(i, dt);
@@ -1069,23 +877,6 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
                 set_to_zero = true;
         double const Er = cells_cgs[i].Erad * cells_cgs[i].density * (set_to_zero ? zero_value : 1);
         new_Er[i] = Er;
-        if(PartialSetupFast != 0 && !individualCellActive(i) && Er > 0 && std::isfinite(Er) &&
-           std::isfinite(volume * Er) && volume > 0 &&
-           std::isfinite(CG::radiation_constant * cells_cgs[i].temperature * cells_cgs[i].temperature *
-                         cells_cgs[i].temperature * cells_cgs[i].temperature) &&
-           std::isfinite(cells_cgs[i].Erad_dt * cells_cgs[i].density) &&
-           std::isfinite(0.5 * cells_cgs[i].Erad_dt_dt * cells_cgs[i].density))
-            FastInactiveRow[i] = 1;
-        if(PartialSetupFast == 1 && FastInactiveRow[i] != 0) {
-            D[i] = 0;
-            sigma_planck[i] = 0;
-            sigma_s[i] = 0;
-            fleck_factor[i] = 0;
-            b[i] = volume * Er;
-            x0[i] = Er;
-            Er_for_limit[i] = Er;
-            continue;
-        }
 
         D[i] = D_coefficient_calcualtor.CalcDiffusionCoefficient(cells_cgs[i]);
         if(D[i] < 0)
@@ -1169,13 +960,6 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
             x0[i] = std::min(2 * Er, std::max(0.5 * Er, Er + cells_cgs[i].Erad_dt * cells_cgs[i].density * dt_cell * time_scale_  + 0.5 * cells_cgs[i].Erad_dt_dt * cells_cgs[i].density * dt_cell * dt_cell * time_scale_ * time_scale_));//std::max(Er + 0.5 * std::min(fleck_factor[i] * dt_cell * sigma_planck[i] * CG::speed_of_light * time_scale_, 1.0) * (CG::radiation_constant * T * T * T * T - Er), 0.25 * Er);
         b[i] += volume * fleck_factor[i] * dt_cell * CG::speed_of_light * sigma_planck[i] * T * T * T * T * CG::radiation_constant * time_scale_;
         Er_for_limit[i] = std::min(Er, std::max(1e-5 * Er, Er + dt_cell * time_scale_ * fleck_factor[i] * sigma_planck[i] * CG::speed_of_light * (CG::radiation_constant * T * T * T * T - Er)));
-        if(PartialSetupFast == 2 && FastInactiveRow[i] != 0) {
-            double const FastB = volume * Er;
-            if(std::memcmp(&FastB, &b[i], sizeof(double)) != 0)
-                AbortPartialSetupMismatch("inactive_rhs", i, b[i], FastB);
-            if(std::memcmp(&Er, &x0[i], sizeof(double)) != 0)
-                AbortPartialSetupMismatch("inactive_initial", i, x0[i], Er);
-        }
     }
     if(individual_context_ != nullptr)
         for(size_t i = Nlocal; i < cells_cgs.size(); ++i)
@@ -1196,9 +980,7 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
 		// from the already synchronized primitive state is exact and avoids using
 		// canonical all-point indices on a compact array.
 		D.resize(cells_cgs.size());
-        // RICH_RADIATION_PARTIAL_SETUP_FAST=1: no reader takes D of a non-target (only a detailed-log message of
-        // PostCG prints it), so the lookups are skipped.
-		for(size_t i = Nlocal; PartialSetupFast != 1 && i < cells_cgs.size(); ++i)
+		for(size_t i = Nlocal; i < cells_cgs.size(); ++i)
 		{
 			// Physical boundary generators have no primitive state and their
 			// diffusion coefficient is never used as an interior-cell value.
@@ -1240,7 +1022,7 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
         double const volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
         double const T = cells_cgs[i].temperature;
         A[i].push_back(volume * (1 + fleck_factor[i] * dt_cell * CG::speed_of_light * sigma_planck[i] * time_scale_));
-        if(compton_on_ && cells[i].tracers[1] > 0.5)
+        if(compton_on_ && ComptonTracerGateOpen(compton_tracer_gate_, cells[i]))
         {
             double const Tr = std::pow(new_Er[i] / CG::radiation_constant, 0.25);
 	        double const pre_factor = fleck_factor[i] * dt_cell * time_scale_ * 4 * sigma_s[i] * CG::boltzmann_constant / (CG::electron_mass * CG::speed_of_light);
@@ -1254,15 +1036,6 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
 	        " sig_P "<<sigma_planck[i]<<" sig_s "<<sigma_s[i]<<" dt "<<dt_cell * time_scale_<<" Erad "<<cells_cgs[i].Erad * cells_cgs[i].density<<" compton term "<<fleck_factor[i] * dt_cell * time_scale_ * 4 * sigma_s[i] * CG::boltzmann_constant / (CG::electron_mass * CG::speed_of_light)<<std::endl;
     }
 
-    if(PartialSetupFast == 2) {
-        // Mode-1 rows keep the diagonal of the loop above only if it is exactly the volume.
-        for(size_t i = 0; i < Nlocal; ++i) {
-            double const Volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
-            if(FastInactiveRow[i] != 0 && std::memcmp(&Volume, &A[i][0], sizeof(double)) != 0)
-                AbortPartialSetupMismatch("inactive_diagonal", i, A[i][0], Volume);
-        }
-        RecordRadiationPartialSetupRowCheck();
-    }
     std::vector<double> max_R;
     max_R.reserve(Nlocal);
     for(size_t i = 0; i < Nlocal; ++i)
@@ -1321,6 +1094,7 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
     double momentum_counts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     double momentum_maxima[2] = {0, 0}; // max w, max lumped excess / diagonal
     double momentum_minima[1] = {std::numeric_limits<double>::infinity()}; // min row sum / diagonal
+    std::vector<double> R2_enthalpy(implicit_enthalpy_advection_ ? Nlocal : 0, 1.0 / 3.0);
     // With RICH_RADIATION_MOMENTUM_POSITIVITY a rank-local exception in either
     // assembly loop (neither contains a collective) becomes the build's
     // rejection state, so every rank reaches the same collectives: the aggregate
@@ -1420,6 +1194,13 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
         double const dt_cell = individualCellTimeStep(i, dt);
         double const volume = tess.GetVolume(i) * length_scale_ * length_scale_* length_scale_;
         gradE[i] *= -1.0 / volume;
+        if(implicit_enthalpy_advection_ && flux_limiter_)
+        {
+            // DiffusionForce's Eddington factor (Levermore-Pomraning, in [1/3, 1]) from the cell's own face-average gradient and
+            // E. The R2 below uses the matrix's limiter, whose gradient is floored and E lowered (Er_for_limit), and can fall
+            // below 1/3, which would make the enthalpy coefficient (1 - R2) / 2 exceed 1/3
+            R2_enthalpy[i] = CalcEnthalpyEddingtonFactor(gradE[i], D[i], cells_cgs[i].Erad * cells_cgs[i].density);
+        }
         faces = tess.GetCellFaces(i);
         tess.GetNeighbors(i, neighbors);
         size_t const Nneigh = neighbors.size();
@@ -1672,7 +1453,7 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
         std::copy(momentum_maxima, momentum_maxima + 2, maxima);
         std::copy(momentum_minima, momentum_minima + 1, minima);
 #endif
-        if(rank == 0 && !SuppressMomentumLog)
+        if(rank == 0)
             std::cout << std::setprecision(4) << "RICH_RADIATION_MOMENTUM_POSITIVITY stage=matrix time=" << current_time
                       << " rows_changed=" << counts[0] << " faces_lumped=" << counts[1]
                       << " unexplained_positive_rows=" << counts[2] << " positive_diffusion_rows=" << counts[6]
@@ -1680,6 +1461,70 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
                       << " lumped_faces_alpha_gt_1=" << counts[4] << " rows_with_boundary_faces=" << counts[5]
                       << " max_w=" << maxima[0] << " max_excess_over_diagonal=" << maxima[1]
                       << " min_row_margin=" << minima[0] << std::endl;
+    }
+    if(implicit_enthalpy_advection_)
+    {
+        // Radiation enthalpy flux, the (1 - R2) / 2 E v.n part of the lab-frame flux F0 + (E + P) v that the hydro step does not
+        // carry (it advects E with the mass). Same faces, upwind cell and Eddington factor as DiffusionForce's explicit version,
+        // with E at the new time: outflow on the diagonal, inflow in the upwind neighbor's column (its outflow, so every face is
+        // conservative), inflow through a box face into b. Faces of zero cells are left out on both sides.
+        std::vector<double> R2_all(R2_enthalpy);
+#ifdef RICH_MPI
+        MPI_exchange_data(tess, R2_all, true);
+#endif
+        auto is_zero = [&](size_t index)
+        {
+            for(size_t k = 0; k < Nzero; ++k)
+                if(cells_cgs[index].stickers[zero_indeces[k]])
+                    return true;
+            return false;
+        };
+        for(size_t i = 0; i < Nlocal; ++i)
+        {
+            if(is_zero(i))
+                continue;
+            faces = tess.GetCellFaces(i);
+            tess.GetNeighbors(i, neighbors);
+            Vector3D const point = tess.GetMeshPoint(i);
+            for(size_t j = 0; j < neighbors.size(); ++j)
+            {
+                size_t const neighbor_j = neighbors[j];
+                bool const outside = tess.IsPointOutsideBox(neighbor_j);
+                if(!outside && is_zero(neighbor_j))
+                    continue;
+                Vector3D r_ij = point - tess.GetMeshPoint(neighbor_j);
+                double const dist = abs(r_ij);
+                if(!(dist > 0.0))
+                    continue;
+                r_ij *= 1.0 / dist;
+                Vector3D velocity_outside;
+                double Er_outside = 0;
+                if(outside)
+                    boundary_calc_.GetOutSideValues(tess, cells_cgs, i, neighbor_j, new_Er, Er_outside, velocity_outside);
+                else
+                    velocity_outside = cells_cgs[neighbor_j].velocity;
+                double const v_cell0 = ScalarProd(r_ij, cells_cgs[i].velocity);
+                double const v_cell1 = ScalarProd(r_ij, velocity_outside);
+                if(!(v_cell0 * v_cell1 > 0))
+                    continue;
+                double const area_dt = tess.GetArea(faces[j]) * length_scale_ * length_scale_ * dt * time_scale_;
+                if(v_cell1 < 0)
+                {
+                    A[i][0] -= (0.5 - 0.5 * R2_all[i]) * v_cell0 * area_dt;   // outflow (v_cell0 < 0)
+                }
+                else if(outside)
+                {
+                    b[i] += (0.5 - 0.5 * R2_all[i]) * Er_outside * v_cell1 * area_dt;
+                }
+                else
+                {
+                    auto it = std::find(A_indeces[i].begin(), A_indeces[i].end(), neighbor_j);
+                    if(it == A_indeces[i].end())
+                        throw UniversalError("Missing neighbor column for the enthalpy flux in diffusion");
+                    A[i][static_cast<size_t>(it - A_indeces[i].begin())] -= (0.5 - 0.5 * R2_all[neighbor_j]) * v_cell1 * area_dt;
+                }
+            }
+        }
     }
     for(size_t i = 0; i < Nlocal; ++i)
     {
@@ -1707,7 +1552,7 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
         typeid(boundary_calc_) != typeid(DiffusionOpenBoundary) &&
         typeid(boundary_calc_) != typeid(DiffusionClosedBox) &&
         typeid(boundary_calc_) != typeid(DiffusionSideBoundary);
-    bool const UseOnTheFlyCgs = !NeedGhostCellExchange && !BoundaryNeedsCgsVector;
+    bool const UseOnTheFlyCgs = !NeedGhostCellExchange && !BoundaryNeedsCgsVector && !implicit_enthalpy_advection_;
     double const DensityScale = mass_scale_ / (length_scale_ * length_scale_ * length_scale_);
     double const EradScale = length_scale_ * length_scale_ / (time_scale_ * time_scale_);
     double const EradDtScale = length_scale_ * length_scale_ / (time_scale_ * time_scale_ * time_scale_);
@@ -1790,20 +1635,7 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
         zero_indeces.push_back(binary_index_find(ComputationalCell3D::stickerNames, zero_cells_[i]));
     double const zero_value = 1e-10;
     std::vector<double> new_Er(Nlocal, 0), Er_for_limit(Nlocal, 0);
-    int const PartialSetupFast = individual_context_ != nullptr && typeid(*this) == typeid(Diffusion) ?
-        RadiationS49RuntimeSwitches().PartialSetupFast : 0;
-    std::vector<unsigned char> FastInactiveRow(PartialSetupFast != 0 ? Nlocal : 0, 0);
-    auto const AbortPartialSetupMismatch = [&](char const* const Field, size_t const Index, double const Old,
-                                               double const New)
-    {
-        std::cerr << std::setprecision(17) << "RICH_RADIATION_PARTIAL_SETUP_FAST verify mismatch: rank=" << rank
-                  << " check=" << Field << " cell_id=" << cells[Index].ID << " old=" << Old << " new=" << New
-                  << std::endl;
-#ifdef RICH_MPI
-        MPI_Abort(MPI_COMM_WORLD, 1);
-#endif
-        std::abort();
-    };
+    bool const PartialSetupFast = individual_context_ != nullptr;
     for(size_t i = 0; i < Nlocal; ++i) {
         double const dt_cell = individualCellTimeStep(i, dt);
         double const volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
@@ -1816,13 +1648,11 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
         double const Er = CellEradCgs(i) * DensityCgs * (set_to_zero ? zero_value : 1);
         new_Er[i] = Er;
         double const T = SourceCells[i].temperature;
-        if(PartialSetupFast != 0 && !individualCellActive(i) && Er > 0 && std::isfinite(Er) &&
+        if(PartialSetupFast && !individualCellActive(i) && Er > 0 && std::isfinite(Er) &&
            std::isfinite(volume * Er) && volume > 0 &&
            std::isfinite(CG::radiation_constant * T * T * T * T) &&
            std::isfinite(CellEradDtCgs(i) * DensityCgs) &&
-           std::isfinite(0.5 * CellEradDtDtCgs(i) * DensityCgs))
-            FastInactiveRow[i] = 1;
-        if(PartialSetupFast == 1 && FastInactiveRow[i] != 0) {
+           std::isfinite(0.5 * CellEradDtDtCgs(i) * DensityCgs)) {
             D[i] = 0;
             sigma_planck[i] = 0;
             sigma_s[i] = 0;
@@ -1930,13 +1760,6 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
             CG::radiation_constant * time_scale_;
         Er_for_limit[i] = std::min(Er, std::max(1e-5 * Er, Er + dt_cell * time_scale_ * fleck_factor[i] *
             sigma_planck[i] * CG::speed_of_light * (CG::radiation_constant * T * T * T * T - Er)));
-        if(PartialSetupFast == 2 && FastInactiveRow[i] != 0) {
-            double const FastB = volume * Er;
-            if(std::memcmp(&FastB, &b[i], sizeof(double)) != 0)
-                AbortPartialSetupMismatch("inactive_rhs", i, b[i], FastB);
-            if(std::memcmp(&Er, &x0[i], sizeof(double)) != 0)
-                AbortPartialSetupMismatch("inactive_initial", i, x0[i], Er);
-        }
     }
     if(individual_context_ != nullptr) {
         for(size_t i = Nlocal; i < SourceCellCount; ++i) {
@@ -1953,20 +1776,6 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
     }
     else {
         D.resize(SourceCellCount);
-        for(size_t i = Nlocal; PartialSetupFast != 1 && i < SourceCellCount; ++i) {
-            if(tess.IsPointOutsideBox(i))
-                continue;
-            if(StaOpacity != nullptr) {
-                double const DensityCgs = CellDensityCgs(i);
-                D[i] = StaOpacity->CalcDiffusionCoefficientFast(DensityCgs, GetLogDensity(i, DensityCgs),
-                    std::log(SourceCells[i].temperature));
-            }
-            else {
-                D[i] = D_coefficient_calcualtor.CalcDiffusionCoefficient(FillCellCgs(i, ScratchCell));
-            }
-            if(D[i] < 0)
-                throw UniversalError("Negative D");
-        }
     }
 #endif
     bool const SparseIndividualRows = individual_context_ != nullptr;
@@ -2006,26 +1815,11 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
         double const dt_cell = individualCellTimeStep(i, dt);
         double const volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
         double const T = SourceCells[i].temperature;
-        if(SparseIndividualRows && !individualCellActive(i)) {
-            if(PartialSetupFast == 2 && FastInactiveRow[i] != 0) {
-                double Diag = volume * (1 + fleck_factor[i] * dt_cell * CG::speed_of_light * sigma_planck[i] *
-                    time_scale_);
-                if(compton_on_ && cells[i].tracers[1] > 0.5) {
-                    double const Tr = std::pow(new_Er[i] / CG::radiation_constant, 0.25);
-                    double const pre_factor = fleck_factor[i] * dt_cell * time_scale_ * 4 * sigma_s[i] *
-                        CG::boltzmann_constant / (CG::electron_mass * CG::speed_of_light);
-                    double const compton_term = pre_factor * (Tr - T);
-                    double const theta = (fleck_factor[i] < 0.5 || std::abs(compton_term) > 1e-3) ? 1 : 0.1;
-                    Diag += pre_factor * (Tr - (1 - theta) * T) * volume;
-                }
-                if(std::memcmp(&volume, &Diag, sizeof(double)) != 0)
-                    AbortPartialSetupMismatch("inactive_diagonal", i, Diag, volume);
-            }
+        if(SparseIndividualRows && !individualCellActive(i))
             continue;
-        }
         A_indeces[i].push_back(i);
         A[i].push_back(volume * (1 + fleck_factor[i] * dt_cell * CG::speed_of_light * sigma_planck[i] * time_scale_));
-        if(compton_on_ && cells[i].tracers[1] > 0.5) {
+        if(compton_on_ && ComptonTracerGateOpen(compton_tracer_gate_, cells[i])) {
             double const Tr = std::pow(new_Er[i] / CG::radiation_constant, 0.25);
             double const pre_factor = fleck_factor[i] * dt_cell * time_scale_ * 4 * sigma_s[i] *
                 CG::boltzmann_constant / (CG::electron_mass * CG::speed_of_light);
@@ -2040,17 +1834,6 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
                       << " dt " << dt_cell * time_scale_ << " Erad " << CellEradCgs(i) * CellDensityCgs(i)
                       << " compton term " << fleck_factor[i] * dt_cell * time_scale_ * 4 * sigma_s[i] *
                          CG::boltzmann_constant / (CG::electron_mass * CG::speed_of_light) << std::endl;
-    }
-
-    if(PartialSetupFast == 2) {
-        if(!SparseIndividualRows) {
-            for(size_t i = 0; i < Nlocal; ++i) {
-                double const Volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
-                if(FastInactiveRow[i] != 0 && std::memcmp(&Volume, &A[i][0], sizeof(double)) != 0)
-                    AbortPartialSetupMismatch("inactive_diagonal", i, A[i][0], Volume);
-            }
-        }
-        RecordRadiationPartialSetupRowCheck();
     }
 
     std::vector<unsigned char> NeedMaxR;
@@ -2174,6 +1957,7 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
     double momentum_minima[1] = {std::numeric_limits<double>::infinity()};
     std::vector<size_t> FaceSlot;
     std::vector<unsigned char> SlotSeen;
+    std::vector<double> R2_enthalpy(implicit_enthalpy_advection_ ? Nlocal : 0, 1.0 / 3.0);
     try {
     for(size_t i = 0; i < Nlocal; ++i) {
         if(!individualCellActive(i))
@@ -2281,6 +2065,8 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
         double const dt_cell = individualCellTimeStep(i, dt);
         double const volume = tess.GetVolume(i) * length_scale_ * length_scale_ * length_scale_;
         gradE[i] *= -1.0 / volume;
+        if(implicit_enthalpy_advection_ && flux_limiter_)
+            R2_enthalpy[i] = CalcEnthalpyEddingtonFactor(gradE[i], D[i], CellEradCgs(i) * CellDensityCgs(i));
         faces = tess.GetCellFaces(i);
         tess.GetNeighbors(i, neighbors);
         size_t const Nneigh = neighbors.size();
@@ -2553,6 +2339,61 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
                       << " max_w=" << maxima[0] << " max_excess_over_diagonal=" << maxima[1]
                       << " min_row_margin=" << minima[0] << std::endl;
     }
+    if(implicit_enthalpy_advection_) {
+        std::vector<double> R2_all(R2_enthalpy);
+#ifdef RICH_MPI
+        MPI_exchange_data(tess, R2_all, true);
+#endif
+        auto is_zero = [&](size_t index) {
+            for(size_t k = 0; k < Nzero; ++k)
+                if(SourceCells[index].stickers[zero_indeces[k]])
+                    return true;
+            return false;
+        };
+        for(size_t i = 0; i < Nlocal; ++i) {
+            if(is_zero(i))
+                continue;
+            faces = tess.GetCellFaces(i);
+            tess.GetNeighbors(i, neighbors);
+            Vector3D const point = tess.GetMeshPoint(i);
+            for(size_t j = 0; j < neighbors.size(); ++j) {
+                size_t const neighbor_j = neighbors[j];
+                bool const outside = tess.IsPointOutsideBox(neighbor_j);
+                if(!outside && is_zero(neighbor_j))
+                    continue;
+                Vector3D r_ij = point - tess.GetMeshPoint(neighbor_j);
+                double const dist = abs(r_ij);
+                if(!(dist > 0.0))
+                    continue;
+                r_ij *= 1.0 / dist;
+                Vector3D velocity_outside;
+                double Er_outside = 0;
+                if(outside)
+                    boundary_calc_.GetOutSideValues(tess, SourceCells, i, neighbor_j, new_Er, Er_outside,
+                        velocity_outside);
+                else
+                    velocity_outside = SourceCells[neighbor_j].velocity;
+                double const v_cell0 = ScalarProd(r_ij, SourceCells[i].velocity);
+                double const v_cell1 = ScalarProd(r_ij, velocity_outside);
+                if(!(v_cell0 * v_cell1 > 0))
+                    continue;
+                double const area_dt = tess.GetArea(faces[j]) * length_scale_ * length_scale_ * dt * time_scale_;
+                if(v_cell1 < 0) {
+                    A[i][0] -= (0.5 - 0.5 * R2_all[i]) * v_cell0 * area_dt;
+                }
+                else if(outside) {
+                    b[i] += (0.5 - 0.5 * R2_all[i]) * Er_outside * v_cell1 * area_dt;
+                }
+                else {
+                    auto it = std::find(A_indeces[i].begin(), A_indeces[i].end(), neighbor_j);
+                    if(it == A_indeces[i].end())
+                        throw UniversalError("Missing neighbor column for the enthalpy flux in diffusion");
+                    A[i][static_cast<size_t>(it - A_indeces[i].begin())] -=
+                        (0.5 - 0.5 * R2_all[neighbor_j]) * v_cell1 * area_dt;
+                }
+            }
+        }
+    }
     for(size_t i = 0; i < Nlocal; ++i) {
         if(!SparseIndividualRows) {
             A[i].resize(max_neigh, 0);
@@ -2586,19 +2427,10 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
     int good_end = 1;
     std::string local_failure_details;
     old_T.resize(N, 0);
-    // Mean active cell volume (code units) for the failing-cell record
-    // (decision 2026-09-22 D5); computed only when the detailed log or the D5
-    // trace switch below is on; no effect on the update.
-    // RICH_INDIVIDUAL_D5_TRACE=1 emits the D5 aggregate at production speed;
-    // RICH_RUNTIME_LOG=detailed (which slows every phase ~11x on the TDE)
-    // additionally prints the per-cell detail blocks.
-    static bool const d5_trace = []()
-    {
-        char const* const value = std::getenv("RICH_INDIVIDUAL_D5_TRACE");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
-    }();
+    // Mean active cell volume (code units) for the failing-cell record; computed
+    // only when RICH_RUNTIME_LOG=detailed is on; no effect on the update.
     double mean_active_volume = 0;
-    if(RuntimeLogDetailed() || d5_trace)
+    if(RuntimeLogDetailed())
     {
         std::size_t active_count = 0;
         for(size_t i = 0; i < N; ++i)
@@ -2631,8 +2463,7 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank_postcg);
 #endif
-    // Collective first use, before the cell loop (zero-active ranks included).
-    double const loss_fraction = momentum_positivity_post ? RadiationMomentumKineticLossFraction() : 0.5;
+    double constexpr loss_fraction = 0.5;
     // signed and absolute lumping energy delta Q, interior pressure work,
     // relativity to gas, kinetic change, capped cells, impulse dropped, impulse
     // total, kinetic energy kept in radiation by the cap, |(v_primitive -
@@ -3085,9 +2916,7 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
                     old_e_therm, Erad0, extensives[i].internal_energy - old_e_therm,
                     extensives[i].Erad - Erad0, Erad_dE};
             }
-            // RICH_INDIVIDUAL_D5_TRACE with RICH_RADIATION_MOMENTUM_POSITIVITY: one
-            // rank-local line per failing rank with the terms of the final energies.
-            if(d5_trace && momentum_exchange)
+            if(RuntimeLogDetailed() && momentum_exchange)
                 std::cout << std::setprecision(6) << "RICH_RADIATION_MOMENTUM_FAILURE rank=" << rank_postcg
                           << " cell_id=" << cells[i].ID << " Erad=" << extensives[i].Erad
                           << " internal_energy=" << extensives[i].internal_energy << " Erad0=" << Erad0
@@ -3149,9 +2978,7 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
     int rank = 0;
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    bool const FusePostCGCollectives = momentum_positivity_post &&
-        (RadiationS49RuntimeSwitches().MatrixFast != 0 || RadiationS49RuntimeSwitches().PostWrapperFast != 0);
-    if(!FusePostCGCollectives)
+    if(!momentum_positivity_post)
         MPI_Allreduce(MPI_IN_PLACE, &good_end, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 #endif
     if(momentum_positivity_post)
@@ -3161,22 +2988,15 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
         double minima[2] = {momentum_minimum_scale, momentum_minimum_verification_rhs_};
         double maxima[2] = {momentum_maximum_closure, momentum_maximum_reservoir_closure};
 #ifdef RICH_MPI
-        if(FusePostCGCollectives) {
-            int const LocalGoodEnd = good_end;
-            double const LocalMinima[2] = {minima[0], minima[1]};
-            double const LocalMaxima[2] = {maxima[0], maxima[1]};
-            MPI_Request Requests[4];
-            MPI_Iallreduce(&LocalGoodEnd, &good_end, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD, &Requests[0]);
-            MPI_Iallreduce(momentum_exchange_sums, sums, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD, &Requests[1]);
-            MPI_Iallreduce(LocalMinima, minima, 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD, &Requests[2]);
-            MPI_Iallreduce(LocalMaxima, maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD, &Requests[3]);
-            MPI_Waitall(4, Requests, MPI_STATUSES_IGNORE);
-        }
-        else {
-            MPI_Allreduce(momentum_exchange_sums, sums, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-            MPI_Allreduce(MPI_IN_PLACE, minima, 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-            MPI_Allreduce(MPI_IN_PLACE, maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        }
+        int const LocalGoodEnd = good_end;
+        double const LocalMinima[2] = {minima[0], minima[1]};
+        double const LocalMaxima[2] = {maxima[0], maxima[1]};
+        MPI_Request Requests[4];
+        MPI_Iallreduce(&LocalGoodEnd, &good_end, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD, &Requests[0]);
+        MPI_Iallreduce(momentum_exchange_sums, sums, 18, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD, &Requests[1]);
+        MPI_Iallreduce(LocalMinima, minima, 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD, &Requests[2]);
+        MPI_Iallreduce(LocalMaxima, maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD, &Requests[3]);
+        MPI_Waitall(4, Requests, MPI_STATUSES_IGNORE);
 #else
         std::copy(momentum_exchange_sums, momentum_exchange_sums + 18, sums);
 #endif
@@ -3219,7 +3039,7 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
             std::cout << " zero_scale_rows=" << sums[17] << std::endl;
         }
     }
-    if((RuntimeLogDetailed() || d5_trace) && good_end == 0)
+    if(RuntimeLogDetailed() && good_end == 0)
     {
         int world_size = 1;
 #ifdef RICH_MPI
@@ -3470,9 +3290,14 @@ double PowerLawOpacity::CalcDiffusionCoefficient(ComputationalCell3D const& cell
     return D0_ * std::pow(cell.density, alpha_) * std::pow(cell.temperature, beta_);
 }
 
-double PowerLawOpacity::CalcPlanckOpacity(ComputationalCell3D const& cell) const
+double PowerLawOpacity::CalcPlanckOpacity(const ComputationalCell3D &cell) const
 {
-    return planck0_ * std::pow(cell.density, alpha_planck_) * std::pow(cell.temperature, beta_planck_);
+    return CalcPlanckOpacityAtTemperature(cell, cell.temperature);
+}
+
+double PowerLawOpacity::CalcPlanckOpacityAtTemperature(const ComputationalCell3D &cell, double temperature) const
+{
+    return planck0_ * std::pow(cell.density, alpha_planck_) * std::pow(temperature, beta_planck_);
 }
 
 void DiffusionXInflowBoundary::SetBoundaryValues(Tessellation3D const& tess, size_t const index, size_t const outside_point, double const dt, 

@@ -100,16 +100,6 @@ DistributedActiveSizeArithmeticProbeResult
 ProbeDistributedActiveSizeArithmetic(std::size_t left,
                                      std::size_t right);
 
-struct DistributedActiveToggleProbeResult
-{
-    bool valid = false;
-    bool value = false;
-};
-
-DistributedActiveToggleProbeResult ProbeDistributedActiveToggle(
-    std::string const& setting, bool fallback);
-bool ProbeDistributedActiveOverlapDefault();
-
 // Used only by the focused MPI subprocess test.  The selected rank enters the
 // same fail-stop path used after an unrecoverable communication-call error.
 [[noreturn]] void TriggerDistributedActiveFailStopForTest();

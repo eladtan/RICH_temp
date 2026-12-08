@@ -32,10 +32,12 @@
 #include "monte/population/CombPopulationControl.hpp"
 #include "newtonian/three_dimensional/simulation/steps/RadiationMCStep.hpp"
 
-#include "3D/monte/Voronoi3DMovement.hpp"
+#include "3D/monte/STORMVoronoi3DMovement.hpp"
 #include "HohlraumOpacity.hpp"
 #include "HohlraumBoundary.hpp"
+#include "utils/debug/SmartTimer.hpp"
 #include "utils/debug/vtune.h"
+#include "runs/mc_results_dir.hpp"
 
 namespace fs = std::filesystem;
 
@@ -375,14 +377,25 @@ void WriteProfile(const Voronoi3D &tess, const std::vector<ComputationalCell3D> 
     if(rank == 0)
     {
         std::sort(cellData.begin(), cellData.end());
-        std::ofstream out(filename);
-        out << "# t_ns=" << time_ns << " r_line=" << r_line << "\n";
-        out << "# x(cm), T(K), T(keV)\n";
-        for(const auto &cd : cellData)
-            out << cd.x << ", " << cd.temperature << ", "
-                << cd.temperature / units::kev_kelvin << "\n";
-        out.close();
-        std::cout << "Wrote " << filename << " (" << cellData.size() << " cells)" << std::endl;
+        auto writeOne = [&](const std::string &path)
+        {
+            std::ofstream out(path);
+            if(!out)
+            {
+                std::cerr << "Failed to open profile file " << path << std::endl;
+                return;
+            }
+            out << "# t_ns=" << time_ns << " r_line=" << r_line << "\n";
+            out << "# x(cm), T(K), T(keV)\n";
+            for(const CellData &cd : cellData)
+            {
+                out << cd.x << ", " << cd.temperature << ", "
+                    << cd.temperature / units::kev_kelvin << "\n";
+            }
+            out.close();
+            std::cout << "Wrote " << path << " (" << cellData.size() << " cells)" << std::endl;
+        };
+        writeOne(filename);
     }
 }
 
@@ -498,18 +511,24 @@ int main(int argc, char *argv[]) {
             minPhotonsPerCell = std::stoul(positionalArgs[1]);
         }
 
-        const std::string hohlraumDir = useP2P ? "Hohlraum_P2P" : "Hohlraum";
-        const std::string outputDir =
-            "/data/shared/maorm/Hohlraum/" + hohlraumDir + "/N_base_" +
-            std::to_string(N_base) + "/size_" + std::to_string(ws);
-        char prefixBuf[256];
-        std::snprintf(prefixBuf, sizeof(prefixBuf), "Hohlraum_%s_%d_", argv[1], ws);
-        const std::string prefix = outputDir + "/" + prefixBuf;
-
-        if(rank == 0)
+        const std::string outputDir = McResultsDirectory("Hohlraum");
+        const char *commTag = "RDMA";
+        if(useP2P)
         {
-            fs::create_directories(outputDir);
+            commTag = "P2P";
         }
+        else if(useMpiRma)
+        {
+            commTag = "RMA";
+        }
+        else if(useIBV or useNewIbv)
+        {
+            commTag = "IBV";
+        }
+        char prefixBuf[256];
+        std::snprintf(prefixBuf, sizeof(prefixBuf), "Hohlraum_%s_N%zu_%d_", commTag, N_base, ws);
+        const std::string prefix = outputDir + "/" + prefixBuf;
+        EnsureDirectory(outputDir, rank);
         MPI_Barrier(MPI_COMM_WORLD);
 
         // --- Physical parameters (Section 4.2) ---
@@ -517,7 +536,7 @@ int main(int argc, char *argv[]) {
         const double T_boundary = T_boundary_keV * units::kev_kelvin; // Kelvin
         const double T_init = 300.0;                                  // Kelvin
         const double init_dt = 1e-11; // 1e-11 / (std::pow(ws / (static_cast<double>(5 * 112)), 0.333333333)); // seconds
-        const double t_final = 3e-9; // dt * 150;                    // 1e-9;
+        const double t_final = 1e-8; // 10 ns, Steinberg & Heizler Fig. 5
         const double max_dt = 5e-11; 
         constexpr size_t boundaryPhotonsPerCell = 1000;
         constexpr size_t dumpInterval = 25;
@@ -593,24 +612,27 @@ int main(int argc, char *argv[]) {
         STORM::RadiationIMCParameters<ENERGY_GROUPS_NUM> params = {.newPhotonsPerCell = newPhotonsPerCell,
                 .withHydro = withHydro,
                 .withRandomWalk = true};
+        // HohlraumOpacity is gray, so nothing ever fills the multigroup
+        // ComputationalCell3D::energyBoundaries static and it stays NaN.  State
+        // the single group spanning all energies explicitly, matching STORM's
+        // own hohlraum_parallel example.
+        static_assert(ENERGY_GROUPS_NUM == 1,
+            "the hohlraum case is gray; rebuild without --energy_groups_num");
+        params.energyBoundaries = {0.0, 1e30};
+        params.energyBoundariesProvided = true;
         std::shared_ptr<MonteCarloRadiationPhysics3D> physics =
             std::make_shared<::RadiationIMC>(tess, boundaryCond, cells, extensives,
                 eosPtr, opacityPtr, params);
 
         size_t comb_factor = 6;
         std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> popControl =
-            std::make_shared<CombPopulationControl<Vector3D, Tessellation3D>>(
+            std::make_shared<STORM::CombPopulationControl<Vector3D, Tessellation3D>>(
                 tess, minPhotonsPerCell, comb_factor);
 
         MonteCarloConfig monteCarloConfig;
-        monteCarloConfig.holdSmallIdleFlushes = holdSmallIdleFlushes;
-        if(rank == 0)
+        if(rank == 0 and holdSmallIdleFlushes)
         {
-            std::cout << "Hohlraum MonteCarloConfig: holdSmallIdleFlushes="
-                << monteCarloConfig.holdSmallIdleFlushes
-                << ", smallIdleFlushHoldoffCycles="
-                << monteCarloConfig.GetSmallIdleFlushHoldoffCycles()
-                << std::endl;
+            std::cout << "Small-idle flush handling is automatic in the current communication manager." << std::endl;
         }
 
         std::vector<Particle3D> initialParticles;

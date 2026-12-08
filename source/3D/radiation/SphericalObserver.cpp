@@ -1,6 +1,8 @@
 #include "SphericalObserver.hpp"
 #include "PolarizationStatistics.hpp"
 #include "misc/mesh_generator3D.hpp"
+#include "StateHdf5IO.hpp"
+#include "utils/hdf5/HDF5Reader.hpp"
 #include "utils/hdf5/HDF5Writer.hpp"
 #include "misc/universal_error.hpp"
 #include <algorithm>
@@ -81,6 +83,22 @@ std::vector<double> vectorStderr(SphericalObserver::RunningVectorStats const& st
         result[i] = std::sqrt(var / n);
     }
     return result;
+}
+
+// Generation variance of a luminosity-weighted ratio x = sum_g X_g / sum_g I_g
+// over n generations (delta method):
+//   var(x) = n/(n-1) sum_g (X_g - x I_g)^2 / (sum_g I_g)^2,
+//   sum_g (X_g - x I_g)^2 = sum X^2 - 2 x sum I X + x^2 sum I^2.
+// Negative when it cannot be estimated (n < 2 or no intensity).
+double generationRatioVariance(double sumI, double sumI2, double sumX, double sumX2,
+                               double sumIX, size_t n)
+{
+    if (n < 2 || !(sumI > 0.0))
+        return -1.0;
+    double const x = sumX / sumI;
+    double const squares = std::max(0.0, sumX2 - 2.0 * x * sumIX + x * x * sumI2);
+    double const samples = static_cast<double>(n);
+    return samples / (samples - 1.0) * squares / (sumI * sumI);
 }
 
 std::vector<double> relativeError(std::vector<double> const& mean,
@@ -328,6 +346,14 @@ void writeMatrixStatErrors(HDF5Writer& writer, std::string const& path,
                            size_t samples)
 {
     auto stderr = matrixStderr(stat, samples);
+    writer.WriteElement(path + "_stderr_gen", stderr);
+    writer.WriteElement(path + "_relerr_gen", relativeError(mean, stderr));
+}
+
+template<typename Values>
+void writeGenerationErrors(HDF5Writer& writer, std::string const& path,
+                           Values const& mean, Values const& stderr)
+{
     writer.WriteElement(path + "_stderr_gen", stderr);
     writer.WriteElement(path + "_relerr_gen", relativeError(mean, stderr));
 }
@@ -647,19 +673,32 @@ SphericalObserver::SphericalObserver(Vector3D center, double radius,
     groupEnergy_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
     groupEnergyWeightSq_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
     groupCrossingCount_.assign(numObservers_, std::vector<size_t>(numGroups_, 0));
+    heavyCrossingByBin_.assign(numObservers_ * numGroups_, HeavyCrossing{});
+    escapeOriginEnergy_.assign(kEscapeOriginClasses * numGroups_, 0.0);
+    escapeOriginConvertedEnergy_.assign(numGroups_, 0.0);
+    escapeWeightEnergy_.assign(numGroups_ * kEscapeWeightBins, 0.0);
+    escapeWeightCount_.assign(numGroups_ * kEscapeWeightBins, 0.0);
+    escapeWeightEnergySum_.assign(numGroups_ * kEscapeWeightBins, 0.0);
+    escapeWeightCountSum_.assign(numGroups_ * kEscapeWeightBins, 0.0);
+    overweightEnergy_.assign(numGroups_, 0.0);
+    overweightCount_.assign(numGroups_, 0.0);
 #ifdef MONTECARLO_POLARIZATION
     observerStokesQ_.assign(numObservers_, 0.0);
     observerStokesU_.assign(numObservers_, 0.0);
     observerSumWeightSq_.assign(numObservers_, 0.0);
-    observerSumWQ2_.assign(numObservers_, 0.0);
-    observerSumWU2_.assign(numObservers_, 0.0);
+    observerSumKW2Q_.assign(numObservers_, 0.0);
+    observerSumKW2QQ_.assign(numObservers_, 0.0);
+    observerSumKW2U_.assign(numObservers_, 0.0);
+    observerSumKW2UU_.assign(numObservers_, 0.0);
     mismatchWeightedSum_.assign(numObservers_, 0.0);
     mismatchWeighted2Sum_.assign(numObservers_, 0.0);
     mismatchMax_.assign(numObservers_, 0.0);
     groupStokesQ_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
     groupStokesU_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
-    groupSumWQ2_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
-    groupSumWU2_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+    groupSumKW2Q_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+    groupSumKW2QQ_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+    groupSumKW2U_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+    groupSumKW2UU_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
     buildSkyBases();
 #endif
 }
@@ -751,24 +790,35 @@ void SphericalObserver::recordCrossing(::ObserverCrossingRecord const& rec)
     Vector3D const khat = rec.direction * (1.0 / dirNorm);
 
     size_t obs = findNearestObserverDirection(khat);
+    // k w^2: the weight-squared of the unsplit packet, so the copies of a
+    // weight-window split count once in every packet-level error.
+    double const kw2 = std::max(1.0, rec.splitFactor) * rec.weight * rec.weight;
     observerEnergy_[obs] += rec.weight;
-    observerEnergyWeightSq_[obs] += rec.weight * rec.weight;
-    recordGenerationSourceCellEscape(obs, rec.sourceCellID, rec.weight);
+    observerEnergyWeightSq_[obs] += kw2;
+    recordGenerationSourceCellEscape(obs, rec.sourceCellID, rec.weight, rec.splitFactor);
     if (rec.weight > observerMaxPacketEnergy_[obs])
         observerMaxPacketEnergy_[obs] = rec.weight;
     ++observerCrossingCount_[obs];
+    recordHeavyCrossing(obs, findGroup(rec.frequency), rec);
+    if (provenanceEnabled_)
+        provenanceGeneration_.record(findGroup(rec.frequency), rec.weight, rec.splitFactor,
+                                     rec.birthGroup, rec.provenance0, rec.provenance1);
 
     if (numGroups_ > 1) {
         size_t g = findGroup(rec.frequency);
         groupEnergy_[obs][g] += rec.weight;
-        groupEnergyWeightSq_[obs][g] += rec.weight * rec.weight;
+        groupEnergyWeightSq_[obs][g] += kw2;
         ++groupCrossingCount_[obs][g];
         if (generationSourceCellGroupStatsEnabled_)
-            recordGenerationSourceCellGroupEscape(obs, g, rec.sourceCellID, rec.weight);
+            recordGenerationSourceCellGroupEscape(obs, g, rec.sourceCellID, rec.weight, rec.splitFactor);
     }
 
 #ifdef MONTECARLO_POLARIZATION
     if (polarizationOutputEnabled_) {
+        // Every crossing enters sum k w^2, the unpolarized ones (whose Stokes
+        // parameters rotateAndAccumulate skips) with q = u = 0, as in the
+        // intensity.
+        observerSumWeightSq_[obs] += kw2;
         rotateAndAccumulate(rec, obs);
         accumulateMismatch(rec, obs, rhat);
     }
@@ -806,9 +856,12 @@ void SphericalObserver::recordCrossing(Vector3D const& crossingPoint,
         observerMaxPacketEnergy_[obs] = weight;
     observerStokesQ_[obs] += weight * qObserver;
     observerStokesU_[obs] += weight * uObserver;
-    observerSumWeightSq_[obs] += weight * weight;
-    observerSumWQ2_[obs] += weight * qObserver * qObserver;
-    observerSumWU2_[obs] += weight * uObserver * uObserver;
+    double const w2 = weight * weight;
+    observerSumWeightSq_[obs] += w2;
+    observerSumKW2Q_[obs] += w2 * qObserver;
+    observerSumKW2QQ_[obs] += w2 * qObserver * qObserver;
+    observerSumKW2U_[obs] += w2 * uObserver;
+    observerSumKW2UU_[obs] += w2 * uObserver * uObserver;
     ++observerCrossingCount_[obs];
 
     if (numGroups_ > 1) {
@@ -817,8 +870,10 @@ void SphericalObserver::recordCrossing(Vector3D const& crossingPoint,
         groupEnergyWeightSq_[obs][g] += weight * weight;
         groupStokesQ_[obs][g] += weight * qObserver;
         groupStokesU_[obs][g] += weight * uObserver;
-        groupSumWQ2_[obs][g] += weight * qObserver * qObserver;
-        groupSumWU2_[obs][g] += weight * uObserver * uObserver;
+        groupSumKW2Q_[obs][g] += w2 * qObserver;
+        groupSumKW2QQ_[obs][g] += w2 * qObserver * qObserver;
+        groupSumKW2U_[obs][g] += w2 * uObserver;
+        groupSumKW2UU_[obs][g] += w2 * uObserver * uObserver;
         ++groupCrossingCount_[obs][g];
     }
 }
@@ -922,18 +977,22 @@ void SphericalObserver::rotateAndAccumulate(::ObserverCrossingRecord const& rec,
     double const qRot = rec.stokesQ * cos2psi + rec.stokesU * sin2psi;
     double const uRot = -rec.stokesQ * sin2psi + rec.stokesU * cos2psi;
 
+    double const kw2 = std::max(1.0, rec.splitFactor) * rec.weight * rec.weight;
     observerStokesQ_[obs] += rec.weight * qRot;
     observerStokesU_[obs] += rec.weight * uRot;
-    observerSumWeightSq_[obs] += rec.weight * rec.weight;
-    observerSumWQ2_[obs] += rec.weight * qRot * qRot;
-    observerSumWU2_[obs] += rec.weight * uRot * uRot;
+    observerSumKW2Q_[obs] += kw2 * qRot;
+    observerSumKW2QQ_[obs] += kw2 * qRot * qRot;
+    observerSumKW2U_[obs] += kw2 * uRot;
+    observerSumKW2UU_[obs] += kw2 * uRot * uRot;
 
     if (numGroups_ > 1) {
         size_t g = findGroup(rec.frequency);
         groupStokesQ_[obs][g] += rec.weight * qRot;
         groupStokesU_[obs][g] += rec.weight * uRot;
-        groupSumWQ2_[obs][g] += rec.weight * qRot * qRot;
-        groupSumWU2_[obs][g] += rec.weight * uRot * uRot;
+        groupSumKW2Q_[obs][g] += kw2 * qRot;
+        groupSumKW2QQ_[obs][g] += kw2 * qRot * qRot;
+        groupSumKW2U_[obs][g] += kw2 * uRot;
+        groupSumKW2UU_[obs][g] += kw2 * uRot * uRot;
     }
 }
 
@@ -974,6 +1033,7 @@ void SphericalObserver::addAbsorbedEnergy(double energy) { absorbedEnergy_ += en
 void SphericalObserver::addBoxEscapeEnergy(double energy) { boxEscapeEnergy_ += energy; }
 void SphericalObserver::addTimedOutEnergy(double energy) { timedOutEnergy_ += energy; }
 void SphericalObserver::addCutoffEnergy(double energy) { cutoffEnergy_ += energy; }
+void SphericalObserver::addCompressionWork(double energy) { compressionWork_ += energy; }
 
 void SphericalObserver::setPhotosphereData(PhotosphereData data)
 {
@@ -987,7 +1047,7 @@ SphericalObserver::PhotosphereData const& SphericalObserver::getPhotosphereData(
 
 bool SphericalObserver::hasPhotosphereData() const
 {
-    return photosphereData_.hasAny();
+    return photosphereData_.hasAny() || photosphereData_.hasEmissionSurface();
 }
 
 void SphericalObserver::resetGenerationSourceCellEscapeStats()
@@ -1024,16 +1084,20 @@ SphericalObserver::getObserverQualitySnapshot() const
     snap.stokesQ.assign(n, 0.0);
     snap.stokesU.assign(n, 0.0);
     snap.polarizationWeightSq.assign(n, 0.0);
-    snap.sumWQ2.assign(n, 0.0);
-    snap.sumWU2.assign(n, 0.0);
+    snap.sumKW2Q.assign(n, 0.0);
+    snap.sumKW2QQ.assign(n, 0.0);
+    snap.sumKW2U.assign(n, 0.0);
+    snap.sumKW2UU.assign(n, 0.0);
 #ifdef MONTECARLO_POLARIZATION
     snap.polarizationEnabled = polarizationOutputEnabled_;
     if (polarizationOutputEnabled_) {
         snap.stokesQ = observerStokesQ_;
         snap.stokesU = observerStokesU_;
         snap.polarizationWeightSq = observerSumWeightSq_;
-        snap.sumWQ2 = observerSumWQ2_;
-        snap.sumWU2 = observerSumWU2_;
+        snap.sumKW2Q = observerSumKW2Q_;
+        snap.sumKW2QQ = observerSumKW2QQ_;
+        snap.sumKW2U = observerSumKW2U_;
+        snap.sumKW2UU = observerSumKW2UU_;
     }
 #endif
     return snap;
@@ -1073,22 +1137,502 @@ SphericalObserver::getObserverGroupQualitySnapshot() const
     snap.polarizationEnabled = false;
     snap.stokesQ.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
     snap.stokesU.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
-    snap.sumWQ2.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
-    snap.sumWU2.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+    snap.sumKW2Q.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+    snap.sumKW2QQ.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+    snap.sumKW2U.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+    snap.sumKW2UU.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
 #ifdef MONTECARLO_POLARIZATION
     if (polarizationOutputEnabled_) {
         snap.polarizationEnabled = true;
         snap.stokesQ = groupStokesQ_;
         snap.stokesU = groupStokesU_;
-        snap.sumWQ2 = groupSumWQ2_;
-        snap.sumWU2 = groupSumWU2_;
+        snap.sumKW2Q = groupSumKW2Q_;
+        snap.sumKW2QQ = groupSumKW2QQ_;
+        snap.sumKW2U = groupSumKW2U_;
+        snap.sumKW2UU = groupSumKW2UU_;
     }
 #endif
     return snap;
 }
 
+void SphericalObserver::recordHeavyCrossing(size_t obs, size_t group,
+                                            ::ObserverCrossingRecord const& rec)
+{
+    double const w = std::abs(rec.weight);
+    size_t bin = 0;
+    if (rec.initialWeight > 0.0) {
+        double const growth = w / rec.initialWeight;
+        maxWeightGrowth_ = std::max(maxWeightGrowth_, growth);
+        bin = growth <= 1.01 ? 1 : growth <= 10.0 ? 2 : growth <= 1.0e3 ? 3 : 4;
+    }
+    growthBinEnergy_[bin] += w;
+    growthBinCount_[bin] += 1.0;
+    size_t weightBin = kEscapeWeightBins - 1;  // w0 unknown
+    if (rec.initialWeight > 0.0)
+        weightBin = static_cast<size_t>(
+            std::upper_bound(kEscapeWeightEdges.begin(), kEscapeWeightEdges.end(), w / rec.initialWeight) -
+            kEscapeWeightEdges.begin());
+    escapeWeightEnergy_[group * kEscapeWeightBins + weightBin] += w;
+    escapeWeightCount_[group * kEscapeWeightBins + weightBin] += 1.0;
+    double const threshold = group < overweightGroupThreshold_.size()
+        ? overweightGroupThreshold_[group] : overweightThreshold_;
+    if (threshold > 0.0 && w > threshold) {
+        overweightEnergy_[group] += w;
+        overweightCount_[group] += 1.0;
+    }
+    if (escapeOriginFaceCells_ != nullptr || escapeOriginHotCells_ != nullptr) {
+        escapeOriginEnergy_[escapeOriginClass(rec.sourceCellID) * numGroups_ + group] += rec.weight;
+        if (rec.compressionConverted)
+            escapeOriginConvertedEnergy_[group] += rec.weight;
+    }
+
+    HeavyCrossing& heaviest = heavyCrossingByBin_[obs * numGroups_ + group];
+    if (w > heaviest.weight) {
+        heaviest.weight = w;
+        heaviest.initialWeight = rec.initialWeight;
+        heaviest.frequency = rec.frequency;
+        heaviest.sourceCellID = rec.sourceCellID;
+        heaviest.steps = rec.steps;
+        heaviest.compressionConverted = rec.compressionConverted;
+    }
+}
+
+void SphericalObserver::printHeavyPacketReport(std::string const& label,
+                                               size_t generation,
+                                               size_t topBins) const
+{
+    int rank = 0;
+    int mpiSize = 1;
+#ifdef RICH_MPI
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &mpiSize);
+#endif
+    size_t const nBins = numObservers_ * numGroups_;
+    if (nBins > static_cast<size_t>(std::numeric_limits<int>::max() / 2))
+        throw UniversalError("SphericalObserver heavy-packet report: too many observer/group bins");
+    int const n = static_cast<int>(nBins);
+
+    // Bin energy and crossing count summed over ranks, on every rank.
+    std::vector<double> binEnergy(nBins, 0.0);
+    std::vector<double> binCount(nBins, 0.0);
+    for (size_t o = 0; o < numObservers_; ++o) {
+        for (size_t g = 0; g < numGroups_; ++g) {
+            binEnergy[o * numGroups_ + g] = numGroups_ > 1
+                ? std::abs(groupEnergy_[o][g]) : std::abs(observerEnergy_[o]);
+            binCount[o * numGroups_ + g] = static_cast<double>(numGroups_ > 1
+                ? groupCrossingCount_[o][g] : observerCrossingCount_[o]);
+        }
+    }
+    // Heaviest packet of each bin and the rank holding it.
+    struct DoubleInt { double value; int rank; };
+    std::vector<DoubleInt> binMax(nBins);
+    for (size_t b = 0; b < nBins; ++b)
+        binMax[b] = DoubleInt{heavyCrossingByBin_[b].weight, rank};
+    std::array<double, kGrowthBins> growthEnergy = growthBinEnergy_;
+    std::array<double, kGrowthBins> growthCount = growthBinCount_;
+    double maxGrowth = maxWeightGrowth_;
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, binEnergy.data(), n, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, binCount.data(), n, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, binMax.data(), n, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+    MPI_Reduce(rank == 0 ? MPI_IN_PLACE : growthEnergy.data(), growthEnergy.data(),
+               static_cast<int>(kGrowthBins), MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(rank == 0 ? MPI_IN_PLACE : growthCount.data(), growthCount.data(),
+               static_cast<int>(kGrowthBins), MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(rank == 0 ? MPI_IN_PLACE : &maxGrowth, &maxGrowth, 1,
+               MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+#endif
+    std::vector<double> overweightEnergy = overweightEnergy_;
+    std::vector<double> overweightCount = overweightCount_;
+#ifdef RICH_MPI
+    if (!overweightEnergy.empty()) {
+        MPI_Reduce(rank == 0 ? MPI_IN_PLACE : overweightEnergy.data(), overweightEnergy.data(),
+                   static_cast<int>(overweightEnergy.size()), MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        MPI_Reduce(rank == 0 ? MPI_IN_PLACE : overweightCount.data(), overweightCount.data(),
+                   static_cast<int>(overweightCount.size()), MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    }
+#endif
+
+    // Bins ranked by the share of their energy carried by one packet. Only
+    // bins with many crossings are ranked: in a bin with a handful of
+    // crossings one packet dominating is ordinary sampling noise. Every rank
+    // computes the same ranking from the reduced arrays.
+    constexpr double kMinRankedCrossings = 100.0;
+    std::vector<size_t> order;
+    size_t dominatedHalf = 0;
+    size_t dominated90 = 0;
+    size_t nonEmpty = 0;
+    size_t ranked = 0;
+    std::vector<size_t> rankedByGroup(numGroups_, 0);
+    std::vector<size_t> dominatedHalfByGroup(numGroups_, 0);
+    std::vector<size_t> dominated90ByGroup(numGroups_, 0);
+    for (size_t b = 0; b < nBins; ++b) {
+        if (!(binEnergy[b] > 0.0))
+            continue;
+        ++nonEmpty;
+        if (binCount[b] < kMinRankedCrossings)
+            continue;
+        ++ranked;
+        size_t const g = b % numGroups_;
+        ++rankedByGroup[g];
+        double const share = binMax[b].value / binEnergy[b];
+        if (share > 0.5) { ++dominatedHalf; ++dominatedHalfByGroup[g]; }
+        if (share > 0.9) { ++dominated90; ++dominated90ByGroup[g]; }
+        order.push_back(b);
+    }
+    auto share = [&](size_t b) { return binMax[b].value / binEnergy[b]; };
+    size_t const nTop = std::min(topBins, order.size());
+    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(nTop), order.end(),
+                      [&](size_t a, size_t b) {
+                          double const sa = share(a), sb = share(b);
+                          return sa != sb ? sa > sb : a < b;
+                      });
+    order.resize(nTop);
+
+    // The owner of each top bin's heaviest packet contributes its details.
+    constexpr size_t kFields = 5;
+    std::vector<double> details(nTop * kFields, 0.0);
+    for (size_t i = 0; i < nTop; ++i) {
+        size_t const b = order[i];
+        if (binMax[b].rank != rank)
+            continue;
+        HeavyCrossing const& h = heavyCrossingByBin_[b];
+        details[i * kFields + 0] = h.initialWeight;
+        details[i * kFields + 1] = h.frequency;
+        details[i * kFields + 2] = h.sourceCellID == std::numeric_limits<size_t>::max()
+            ? -1.0 : static_cast<double>(h.sourceCellID);
+        details[i * kFields + 3] = static_cast<double>(h.steps);
+        details[i * kFields + 4] = h.compressionConverted ? 1.0 : 0.0;
+    }
+#ifdef RICH_MPI
+    if (!details.empty())
+        MPI_Reduce(rank == 0 ? MPI_IN_PLACE : details.data(), details.data(),
+                   static_cast<int>(details.size()), MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+#endif
+    (void)mpiSize;
+    if (rank != 0)
+        return;
+
+    double const totalEnergy = std::accumulate(growthEnergy.begin(), growthEnergy.end(), 0.0);
+    double const totalCount = std::accumulate(growthCount.begin(), growthCount.end(), 0.0);
+    char const* const binNames[kGrowthBins] = {"w0_unknown", "le1.01", "1.01_10", "10_1e3", "gt1e3"};
+    std::ostringstream summary;
+    summary << std::setprecision(4) << "HEAVY_PACKETS " << label << " gen=" << generation
+            << " crossings=" << totalCount << " energy=" << totalEnergy
+            << " max_w_over_w0=" << maxGrowth
+            << " bins_nonempty=" << nonEmpty
+            << " bins_ge100_crossings=" << ranked
+            << " bins_ge100_one_packet_gt50pct=" << dominatedHalf
+            << " bins_ge100_one_packet_gt90pct=" << dominated90;
+    for (size_t k = 0; k < kGrowthBins; ++k) {
+        summary << " growth_" << binNames[k] << "_count=" << growthCount[k]
+                << " growth_" << binNames[k] << "_energy_frac="
+                << (totalEnergy > 0.0 ? growthEnergy[k] / totalEnergy : 0.0);
+    }
+    std::cout << summary.str() << std::endl;
+    if (numGroups_ > 1) {
+        std::vector<double> groupEnergy(numGroups_, 0.0);
+        for (size_t b = 0; b < nBins; ++b)
+            groupEnergy[b % numGroups_] += binEnergy[b];
+        auto list = [](auto const& values) {
+            std::ostringstream out;
+            out << std::setprecision(4) << "[";
+            for (size_t g = 0; g < values.size(); ++g)
+                out << (g ? "," : "") << values[g];
+            out << "]";
+            return out.str();
+        };
+        std::ostringstream byGroup;
+        byGroup << "HEAVY_PACKETS_BY_GROUP " << label << " gen=" << generation
+                << " bins_ge100_crossings=" << list(rankedByGroup)
+                << " one_packet_gt50pct=" << list(dominatedHalfByGroup)
+                << " one_packet_gt90pct=" << list(dominated90ByGroup);
+        if (overweightThreshold_ > 0.0 || !overweightGroupThreshold_.empty()) {
+            std::vector<double> overweightFraction(numGroups_, 0.0);
+            for (size_t g = 0; g < numGroups_; ++g)
+                overweightFraction[g] = groupEnergy[g] > 0.0 ? overweightEnergy[g] / groupEnergy[g] : 0.0;
+            byGroup << std::setprecision(4);
+            if (overweightGroupThreshold_.empty())
+                byGroup << " overweight_threshold=" << overweightThreshold_;
+            else
+                byGroup << " overweight_group_threshold=" << list(overweightGroupThreshold_);
+            byGroup
+                    << " overweight_count=" << list(overweightCount)
+                    << " overweight_energy_frac=" << list(overweightFraction);
+        }
+        std::cout << byGroup.str() << std::endl;
+    }
+    for (size_t i = 0; i < nTop; ++i) {
+        size_t const b = order[i];
+        double const w = binMax[b].value;
+        double const w0 = details[i * kFields + 0];
+        double const meanWeight = binCount[b] > 0.0 ? binEnergy[b] / binCount[b] : 0.0;
+        std::ostringstream line;
+        line << std::setprecision(4) << "  HEAVY_PACKET " << label << " gen=" << generation
+             << " observer=" << b / numGroups_ << " group=" << b % numGroups_
+             << " share_of_bin=" << share(b)
+             << " weight=" << w << " w0=" << w0
+             << " w_over_w0=" << (w0 > 0.0 ? w / w0 : 0.0)
+             << " bin_mean_weight=" << meanWeight
+             << " w_over_bin_mean=" << (meanWeight > 0.0 ? w / meanWeight : 0.0)
+             << " bin_crossings=" << binCount[b]
+             << " source_cell=" << (details[i * kFields + 2] < 0.0 ? std::string("unknown")
+                                    : std::to_string(static_cast<size_t>(details[i * kFields + 2])))
+             << " steps=" << static_cast<size_t>(details[i * kFields + 3])
+             << " frequency=" << details[i * kFields + 1]
+             << " compression_converted=" << (details[i * kFields + 4] > 0.5 ? 1 : 0)
+             << " rank=" << binMax[b].rank;
+        std::cout << line.str() << std::endl;
+    }
+}
+
+void SphericalObserver::setOverweightThreshold(double weight)
+{
+    overweightThreshold_ = (weight > 0.0 && std::isfinite(weight)) ? weight : 0.0;
+}
+
+void SphericalObserver::setOverweightGroupThresholds(std::vector<double> weights)
+{
+    if (!weights.empty() && weights.size() != numGroups_)
+        throw UniversalError("setOverweightGroupThresholds: one threshold per observer group required");
+    overweightGroupThreshold_ = std::move(weights);
+}
+
+void SphericalObserver::configureProvenance(bool enabled, std::vector<double> const& referenceEnergy,
+                                            bool accumulate)
+{
+    provenanceEnabled_ = enabled && numGroups_ > 1;
+    provenanceAccumulate_ = provenanceEnabled_ && accumulate;
+    if (!provenanceEnabled_)
+        return;
+    if (provenanceGeneration_.groups() != numGroups_) {
+        provenanceGeneration_ = PacketProvenanceTally(numGroups_);
+        provenancePass_ = PacketProvenanceTally(numGroups_);
+        provenancePassGenerations_ = 0;
+    }
+    std::vector<double> reference = referenceEnergy;
+    if (reference.empty())
+        reference.assign(numGroups_, 0.0);   // every crossing in the missing-reference bin
+    provenanceGeneration_.setReference(reference);
+    provenancePass_.setReference(reference);
+}
+
+void SphericalObserver::reportProvenanceGeneration(std::string const& label, size_t generation, int rank)
+{
+    if (!provenanceEnabled_)
+        return;
+    std::vector<double>& local = provenanceGeneration_.data();
+#ifdef RICH_MPI
+    std::vector<double> reduced(rank == 0 ? local.size() : 0, 0.0);
+    MPI_Reduce(local.data(), rank == 0 ? reduced.data() : nullptr, static_cast<int>(local.size()),
+               MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if (rank == 0)
+        local.swap(reduced);
+#endif
+    if (rank == 0) {
+        auto const bands = provenanceGeneration_.summarize();
+        std::ostringstream line;
+        line << std::setprecision(4) << "PROVENANCE_TAIL " << label << " gen=" << generation
+             << " accumulate=" << (provenanceAccumulate_ ? 1 : 0) << " tail_w2=[";
+        for (size_t g = 0; g < bands.size(); ++g)
+            line << (g ? "," : "") << bands[g].tailW2;
+        for (size_t c = 0; c < PacketProvenanceTally::kCandidates; ++c) {
+            line << "] useful_share_candidate" << c << "=[";
+            for (size_t g = 0; g < bands.size(); ++g) {
+                double const t = bands[g].tailW2;
+                line << (g ? "," : "") << (t > 0.0 ? bands[g].classW2[c][0] / t : -1.0);
+            }
+        }
+        line << "] tail_crossings=[";
+        for (size_t g = 0; g < bands.size(); ++g)
+            line << (g ? "," : "") << bands[g].crossings;
+        line << "]";
+        std::cout << line.str() << std::endl;
+        if (provenanceAccumulate_) {
+            provenancePass_.add(provenanceGeneration_);
+            ++provenancePassGenerations_;
+        }
+    }
+    provenanceGeneration_.clear();
+}
+
+void SphericalObserver::printProvenanceSummary(std::string const& label) const
+{
+    if (provenancePassGenerations_ == 0 || provenancePass_.groups() == 0)
+        return;
+    static char const* const classNames[PacketProvenanceTally::kClasses] = {
+        "useful", "ballistic", "zero_importance", "ddmc", "none"};
+    auto const bands = provenancePass_.summarize();
+    for (size_t c = 0; c < PacketProvenanceTally::kCandidates; ++c) {
+        for (size_t g = 0; g < bands.size(); ++g) {
+            auto const& band = bands[g];
+            std::ostringstream line;
+            line << std::setprecision(4) << "PROVENANCE_GATE " << label << " candidate=" << c
+                 << " group=" << g << " generations=" << provenancePassGenerations_
+                 << " tail_crossings=" << band.crossings << " tail_w2=" << band.tailW2;
+            if (!(band.tailW2 > 0.0)) {
+                line << " no_observed_tail";
+            } else {
+                line << " F=" << band.classW2[c][0] / band.tailW2;
+                for (size_t k = 1; k < PacketProvenanceTally::kClasses; ++k)
+                    line << " " << classNames[k] << "=" << band.classW2[c][k] / band.tailW2;
+                line << " born_elsewhere=" << band.bornElsewhereW2 / band.tailW2
+                     << " unknown_birth=" << band.unknownBirthW2 / band.tailW2
+                     << " refused_ancestor=" << band.refusedW2 / band.tailW2;
+            }
+            std::cout << line.str() << std::endl;
+        }
+    }
+}
+
+void SphericalObserver::setGenerationRecords(bool enabled)
+{
+    generationRecordsEnabled_ = enabled;
+}
+
+void SphericalObserver::setGenerationRecordId(long long id)
+{
+    generationRecordId_ = id;
+}
+
+void SphericalObserver::setEscapeOriginClassification(
+    std::unordered_set<size_t> const* faceCellIDs,
+    std::vector<std::pair<size_t, unsigned char>> const* hotCells)
+{
+    escapeOriginFaceCells_ = faceCellIDs;
+    escapeOriginHotCells_ = hotCells;
+}
+
+size_t SphericalObserver::escapeOriginClass(size_t sourceCellID) const
+{
+    if (sourceCellID == std::numeric_limits<size_t>::max())
+        return 5;
+    if (escapeOriginFaceCells_ != nullptr && escapeOriginFaceCells_->count(sourceCellID) > 0)
+        return 0;
+    if (escapeOriginHotCells_ != nullptr) {
+        auto const it = std::lower_bound(
+            escapeOriginHotCells_->begin(), escapeOriginHotCells_->end(), sourceCellID,
+            [](std::pair<size_t, unsigned char> const& entry, size_t id) { return entry.first < id; });
+        if (it != escapeOriginHotCells_->end() && it->first == sourceCellID)
+            return it->second;
+    }
+    return 1;
+}
+
+void SphericalObserver::printEscapeOriginReport(std::string const& label, size_t generation) const
+{
+    if (escapeOriginFaceCells_ == nullptr && escapeOriginHotCells_ == nullptr)
+        return;
+    int rank = 0;
+    std::vector<double> total(escapeOriginEnergy_.size(), 0.0);
+    std::vector<double> converted(escapeOriginConvertedEnergy_.size(), 0.0);
+#ifdef RICH_MPI
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Reduce(escapeOriginEnergy_.data(), total.data(), static_cast<int>(total.size()),
+               MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(escapeOriginConvertedEnergy_.data(), converted.data(), static_cast<int>(converted.size()),
+               MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+#else
+    total = escapeOriginEnergy_;
+    converted = escapeOriginConvertedEnergy_;
+#endif
+    if (rank != 0)
+        return;
+    static char const* const names[kEscapeOriginClasses] = {
+        "surface_cell", "vol_lt1e5K", "vol_1e5_1e6K", "vol_1e6_1e7K", "vol_ge1e7K", "unknown"};
+    double sum = 0.0;
+    std::array<double, kEscapeOriginClasses> classEnergy{};
+    for (size_t k = 0; k < kEscapeOriginClasses; ++k)
+        for (size_t g = 0; g < numGroups_; ++g)
+            classEnergy[k] += total[k * numGroups_ + g];
+    for (double e : classEnergy)
+        sum += e;
+    std::ostringstream line;
+    line << std::setprecision(4) << "ESCAPE_ORIGIN " << label << " gen=" << generation
+         << " energy=" << sum << " erg";
+    for (size_t k = 0; k < kEscapeOriginClasses; ++k)
+        line << " " << names[k] << "=" << classEnergy[k] << "("
+             << (sum > 0.0 ? classEnergy[k] / sum : 0.0) << ")";
+    // Packets that reached their band through the DDMC compression cutoff,
+    // whatever their source class.
+    double const convertedSum = std::accumulate(converted.begin(), converted.end(), 0.0);
+    line << " compression_converted=" << convertedSum << "("
+         << (sum > 0.0 ? convertedSum / sum : 0.0) << ")";
+    if (numGroups_ > 1) {
+        for (size_t k = 0; k < kEscapeOriginClasses; ++k) {
+            if (!(classEnergy[k] > 0.0))
+                continue;
+            line << " " << names[k] << "_group_shares=[";
+            for (size_t g = 0; g < numGroups_; ++g)
+                line << (g ? "," : "") << total[k * numGroups_ + g] / classEnergy[k];
+            line << "]";
+        }
+        if (convertedSum > 0.0) {
+            line << " compression_converted_group_shares=[";
+            for (size_t g = 0; g < numGroups_; ++g)
+                line << (g ? "," : "") << converted[g] / convertedSum;
+            line << "]";
+        }
+    }
+    std::cout << line.str() << std::endl;
+}
+
+void SphericalObserver::printEscapeWeightSummary(std::string const& label) const
+{
+    int rank = 0;
+#ifdef RICH_MPI
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+#endif
+    if (rank != 0 || escapeWeightGenerations_ == 0)
+        return;
+    std::ostringstream bins;
+    bins << "<" << kEscapeWeightEdges.front();
+    for (size_t k = 0; k + 1 < kEscapeWeightEdges.size(); ++k)
+        bins << "," << kEscapeWeightEdges[k] << "-" << kEscapeWeightEdges[k + 1];
+    bins << ",>=" << kEscapeWeightEdges.back() << ",unknown_w0";
+    std::cout << "ESCAPE_WEIGHT " << label << " generations=" << escapeWeightGenerations_
+              << " w/w0 bins=[" << bins.str() << "]" << std::endl;
+    // Bins entirely below 1e-3 (the default weight cutoff fraction): bin b
+    // spans [edge b-1, edge b), so the bins up to the one ending at 1e-3.
+    size_t const belowMilli = static_cast<size_t>(
+        std::upper_bound(kEscapeWeightEdges.begin(), kEscapeWeightEdges.end(), 1e-3) - kEscapeWeightEdges.begin());
+    for (size_t g = 0; g < numGroups_; ++g) {
+        double total = 0.0;
+        double below = 0.0;
+        for (size_t b = 0; b < kEscapeWeightBins; ++b) {
+            double const e = escapeWeightEnergySum_[g * kEscapeWeightBins + b];
+            total += e;
+            if (b < belowMilli)
+                below += e;
+        }
+        if (!(total > 0.0))
+            continue;
+        std::ostringstream line;
+        line << std::setprecision(4) << "ESCAPE_WEIGHT " << label << " group=" << g
+             << " energy_per_gen=" << total / static_cast<double>(escapeWeightGenerations_)
+             << " erg below_1e-3=" << below / total << " energy_shares=[";
+        for (size_t b = 0; b < kEscapeWeightBins; ++b)
+            line << (b ? "," : "") << escapeWeightEnergySum_[g * kEscapeWeightBins + b] / total;
+        line << "] crossings=[";
+        for (size_t b = 0; b < kEscapeWeightBins; ++b)
+            line << (b ? "," : "") << escapeWeightCountSum_[g * kEscapeWeightBins + b];
+        line << "]";
+        std::cout << line.str() << std::endl;
+    }
+}
+
 void SphericalObserver::resetTallies()
 {
+    std::fill(heavyCrossingByBin_.begin(), heavyCrossingByBin_.end(), HeavyCrossing{});
+    std::fill(escapeOriginEnergy_.begin(), escapeOriginEnergy_.end(), 0.0);
+    std::fill(escapeOriginConvertedEnergy_.begin(), escapeOriginConvertedEnergy_.end(), 0.0);
+    std::fill(escapeWeightEnergy_.begin(), escapeWeightEnergy_.end(), 0.0);
+    std::fill(escapeWeightCount_.begin(), escapeWeightCount_.end(), 0.0);
+    growthBinEnergy_.fill(0.0);
+    growthBinCount_.fill(0.0);
+    maxWeightGrowth_ = 0.0;
+    std::fill(overweightEnergy_.begin(), overweightEnergy_.end(), 0.0);
+    std::fill(overweightCount_.begin(), overweightCount_.end(), 0.0);
     std::fill(observerEnergy_.begin(), observerEnergy_.end(), 0.0);
     std::fill(observerEnergyWeightSq_.begin(), observerEnergyWeightSq_.end(), 0.0);
     std::fill(observerMaxPacketEnergy_.begin(), observerMaxPacketEnergy_.end(), 0.0);
@@ -1103,8 +1647,10 @@ void SphericalObserver::resetTallies()
     std::fill(observerStokesQ_.begin(), observerStokesQ_.end(), 0.0);
     std::fill(observerStokesU_.begin(), observerStokesU_.end(), 0.0);
     std::fill(observerSumWeightSq_.begin(), observerSumWeightSq_.end(), 0.0);
-    std::fill(observerSumWQ2_.begin(), observerSumWQ2_.end(), 0.0);
-    std::fill(observerSumWU2_.begin(), observerSumWU2_.end(), 0.0);
+    std::fill(observerSumKW2Q_.begin(), observerSumKW2Q_.end(), 0.0);
+    std::fill(observerSumKW2QQ_.begin(), observerSumKW2QQ_.end(), 0.0);
+    std::fill(observerSumKW2U_.begin(), observerSumKW2U_.end(), 0.0);
+    std::fill(observerSumKW2UU_.begin(), observerSumKW2UU_.end(), 0.0);
     std::fill(mismatchWeightedSum_.begin(), mismatchWeightedSum_.end(), 0.0);
     std::fill(mismatchWeighted2Sum_.begin(), mismatchWeighted2Sum_.end(), 0.0);
     std::fill(mismatchMax_.begin(), mismatchMax_.end(), 0.0);
@@ -1112,25 +1658,64 @@ void SphericalObserver::resetTallies()
         std::fill(row.begin(), row.end(), 0.0);
     for (auto& row : groupStokesU_)
         std::fill(row.begin(), row.end(), 0.0);
-    for (auto& row : groupSumWQ2_)
-        std::fill(row.begin(), row.end(), 0.0);
-    for (auto& row : groupSumWU2_)
-        std::fill(row.begin(), row.end(), 0.0);
+    for (auto* moments : {&groupSumKW2Q_, &groupSumKW2QQ_, &groupSumKW2U_, &groupSumKW2UU_})
+        for (auto& row : *moments)
+            std::fill(row.begin(), row.end(), 0.0);
 #endif
     emittedEnergy_ = 0.0;
     absorbedEnergy_ = 0.0;
     boxEscapeEnergy_ = 0.0;
     timedOutEnergy_ = 0.0;
     cutoffEnergy_ = 0.0;
+    compressionWork_ = 0.0;
 }
 
 void SphericalObserver::clearGenerationStatistics()
 {
     generationStats_ = GenerationStatistics{};
+    provenancePass_.clear();
+    provenancePassGenerations_ = 0;
+    generationRecordIds_.clear();
+    generationRecordEnergy_.clear();
+    generationRecordStokesQ_.clear();
+    generationRecordStokesU_.clear();
+    generationRecordGroups_ = 0;
+    std::fill(escapeWeightEnergySum_.begin(), escapeWeightEnergySum_.end(), 0.0);
+    std::fill(escapeWeightCountSum_.begin(), escapeWeightCountSum_.end(), 0.0);
+    escapeWeightGenerations_ = 0;
 }
 
 void SphericalObserver::accumulateCurrentTalliesForStatistics(double sourceDt)
 {
+    if (generationRecordsEnabled_) {
+        // Raw I, Q, U of this generation, [observer][group] (multigroup) or
+        // the observer totals (single group).
+        size_t const groups = numGroups_ > 1 ? numGroups_ : 1;
+        if (generationRecordIds_.empty())
+            generationRecordGroups_ = groups;
+        generationRecordIds_.push_back(static_cast<long>(generationRecordId_));
+        for (size_t i = 0; i < numObservers_; ++i) {
+            for (size_t g = 0; g < groups; ++g) {
+                double energy = numGroups_ > 1 ? groupEnergy_[i][g] : observerEnergy_[i];
+                double q = 0.0;
+                double u = 0.0;
+#ifdef MONTECARLO_POLARIZATION
+                if (polarizationOutputEnabled_) {
+                    q = numGroups_ > 1 ? groupStokesQ_[i][g] : observerStokesQ_[i];
+                    u = numGroups_ > 1 ? groupStokesU_[i][g] : observerStokesU_[i];
+                }
+#endif
+                generationRecordEnergy_.push_back(energy);
+                generationRecordStokesQ_.push_back(q);
+                generationRecordStokesU_.push_back(u);
+            }
+        }
+    }
+    for (size_t k = 0; k < escapeWeightEnergy_.size(); ++k) {
+        escapeWeightEnergySum_[k] += escapeWeightEnergy_[k];
+        escapeWeightCountSum_[k] += escapeWeightCount_[k];
+    }
+    ++escapeWeightGenerations_;
     double const invDt = (sourceDt > 0.0) ? 1.0 / sourceDt : 0.0;
     double const fourPi = 4.0 * M_PI;
     std::vector<double> lum = scaleVector(observerEnergy_, invDt);
@@ -1165,6 +1750,9 @@ void SphericalObserver::accumulateCurrentTalliesForStatistics(double sourceDt)
         }
         addVectorStat(generationStats_.stokesQ, observerStokesQ_);
         addVectorStat(generationStats_.stokesU, observerStokesU_);
+        // The per-generation q, u, P and angle stay in the statistics (and the
+        // restart state) but give no reported error: those are delta-method
+        // errors of the summed tallies (getGenerationPolarizationError).
         addVectorStat(generationStats_.q, q);
         addVectorStat(generationStats_.u, u);
         addVectorStat(generationStats_.stokesQLuminosity, qLum);
@@ -1206,7 +1794,8 @@ void SphericalObserver::accumulateCurrentTalliesForStatistics(double sourceDt)
     addScalarStat(generationStats_.boxEscapeEnergy, boxEscapeEnergy_);
     addScalarStat(generationStats_.timedOutEnergy, timedOutEnergy_);
     addScalarStat(generationStats_.cutoffEnergy, cutoffEnergy_);
-    double const transportSinkResidual = emittedEnergy_ - absorbedEnergy_
+    addScalarStat(generationStats_.compressionWork, compressionWork_);
+    double const transportSinkResidual = emittedEnergy_ + compressionWork_ - absorbedEnergy_
         - boxEscapeEnergy_ - timedOutEnergy_ - cutoffEnergy_;
     double const timedOutFraction = (emittedEnergy_ > 0.0)
         ? timedOutEnergy_ / emittedEnergy_ : 0.0;
@@ -1221,10 +1810,18 @@ void SphericalObserver::accumulateCurrentTalliesForStatistics(double sourceDt)
         generationStats_.observerMaxPacketEnergyMax.assign(numObservers_, 0.0);
 #ifdef MONTECARLO_POLARIZATION
         generationStats_.observerSumWeightSqSum.assign(numObservers_, 0.0);
-        generationStats_.observerSumWQ2Sum.assign(numObservers_, 0.0);
-        generationStats_.observerSumWU2Sum.assign(numObservers_, 0.0);
-        generationStats_.groupSumWQ2Sum.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
-        generationStats_.groupSumWU2Sum.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+        generationStats_.observerSumKW2QSum.assign(numObservers_, 0.0);
+        generationStats_.observerSumKW2QQSum.assign(numObservers_, 0.0);
+        generationStats_.observerSumKW2USum.assign(numObservers_, 0.0);
+        generationStats_.observerSumKW2UUSum.assign(numObservers_, 0.0);
+        generationStats_.groupSumKW2QSum.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+        generationStats_.groupSumKW2QQSum.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+        generationStats_.groupSumKW2USum.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+        generationStats_.groupSumKW2UUSum.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+        generationStats_.energyStokesQCrossSum.assign(numObservers_, 0.0);
+        generationStats_.energyStokesUCrossSum.assign(numObservers_, 0.0);
+        generationStats_.groupEnergyStokesQCrossSum.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
+        generationStats_.groupEnergyStokesUCrossSum.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
         generationStats_.mismatchWeightedSumSum.assign(numObservers_, 0.0);
         generationStats_.mismatchWeighted2SumSum.assign(numObservers_, 0.0);
         generationStats_.mismatchMaxMax.assign(numObservers_, 0.0);
@@ -1241,12 +1838,20 @@ void SphericalObserver::accumulateCurrentTalliesForStatistics(double sourceDt)
         }
 #ifdef MONTECARLO_POLARIZATION
         generationStats_.observerSumWeightSqSum[i] += observerSumWeightSq_[i];
-        generationStats_.observerSumWQ2Sum[i] += observerSumWQ2_[i];
-        generationStats_.observerSumWU2Sum[i] += observerSumWU2_[i];
+        generationStats_.observerSumKW2QSum[i] += observerSumKW2Q_[i];
+        generationStats_.observerSumKW2QQSum[i] += observerSumKW2QQ_[i];
+        generationStats_.observerSumKW2USum[i] += observerSumKW2U_[i];
+        generationStats_.observerSumKW2UUSum[i] += observerSumKW2UU_[i];
         for (size_t g = 0; g < numGroups_; ++g) {
-            generationStats_.groupSumWQ2Sum[i][g] += groupSumWQ2_[i][g];
-            generationStats_.groupSumWU2Sum[i][g] += groupSumWU2_[i][g];
+            generationStats_.groupSumKW2QSum[i][g] += groupSumKW2Q_[i][g];
+            generationStats_.groupSumKW2QQSum[i][g] += groupSumKW2QQ_[i][g];
+            generationStats_.groupSumKW2USum[i][g] += groupSumKW2U_[i][g];
+            generationStats_.groupSumKW2UUSum[i][g] += groupSumKW2UU_[i][g];
+            generationStats_.groupEnergyStokesQCrossSum[i][g] += groupEnergy_[i][g] * groupStokesQ_[i][g];
+            generationStats_.groupEnergyStokesUCrossSum[i][g] += groupEnergy_[i][g] * groupStokesU_[i][g];
         }
+        generationStats_.energyStokesQCrossSum[i] += observerEnergy_[i] * observerStokesQ_[i];
+        generationStats_.energyStokesUCrossSum[i] += observerEnergy_[i] * observerStokesU_[i];
         generationStats_.mismatchWeightedSumSum[i] += mismatchWeightedSum_[i];
         generationStats_.mismatchWeighted2SumSum[i] += mismatchWeighted2Sum_[i];
         generationStats_.mismatchMaxMax[i] =
@@ -1270,6 +1875,7 @@ void SphericalObserver::loadStatisticalMeanTallies()
     boxEscapeEnergy_ = scalarMean(generationStats_.boxEscapeEnergy, samples);
     timedOutEnergy_ = scalarMean(generationStats_.timedOutEnergy, samples);
     cutoffEnergy_ = scalarMean(generationStats_.cutoffEnergy, samples);
+    compressionWork_ = scalarMean(generationStats_.compressionWork, samples);
     observerEnergyWeightSq_ = generationStats_.energyWeightSqSum;
     groupEnergyWeightSq_ = generationStats_.groupEnergyWeightSqSum;
     observerCrossingCount_ = generationStats_.observerCrossingCountSum;
@@ -1284,10 +1890,14 @@ void SphericalObserver::loadStatisticalMeanTallies()
         double const invSamples = 1.0 / static_cast<double>(samples);
         double const invSamplesSq = invSamples * invSamples;
         observerSumWeightSq_ = generationStats_.observerSumWeightSqSum;
-        observerSumWQ2_ = generationStats_.observerSumWQ2Sum;
-        observerSumWU2_ = generationStats_.observerSumWU2Sum;
-        groupSumWQ2_ = generationStats_.groupSumWQ2Sum;
-        groupSumWU2_ = generationStats_.groupSumWU2Sum;
+        observerSumKW2Q_ = generationStats_.observerSumKW2QSum;
+        observerSumKW2QQ_ = generationStats_.observerSumKW2QQSum;
+        observerSumKW2U_ = generationStats_.observerSumKW2USum;
+        observerSumKW2UU_ = generationStats_.observerSumKW2UUSum;
+        groupSumKW2Q_ = generationStats_.groupSumKW2QSum;
+        groupSumKW2QQ_ = generationStats_.groupSumKW2QQSum;
+        groupSumKW2U_ = generationStats_.groupSumKW2USum;
+        groupSumKW2UU_ = generationStats_.groupSumKW2UUSum;
         mismatchWeightedSum_ = generationStats_.mismatchWeightedSumSum;
         mismatchWeighted2Sum_ = generationStats_.mismatchWeighted2SumSum;
         mismatchMax_ = generationStats_.mismatchMaxMax;
@@ -1295,14 +1905,15 @@ void SphericalObserver::loadStatisticalMeanTallies()
         for (auto& row : groupEnergyWeightSq_)
             for (auto& e : row)
                 e *= invSamplesSq;
-        for (auto& e : observerSumWQ2_) e *= invSamples;
-        for (auto& e : observerSumWU2_) e *= invSamples;
-        for (auto& row : groupSumWQ2_)
-            for (auto& e : row)
-                e *= invSamples;
-        for (auto& row : groupSumWU2_)
-            for (auto& e : row)
-                e *= invSamples;
+        // Sums of k w^2 (q^n) scale like weight squares: the loaded energy
+        // and Stokes tallies are generation means.
+        for (auto* moments : {&observerSumKW2Q_, &observerSumKW2QQ_, &observerSumKW2U_, &observerSumKW2UU_})
+            for (auto& e : *moments)
+                e *= invSamplesSq;
+        for (auto* moments : {&groupSumKW2Q_, &groupSumKW2QQ_, &groupSumKW2U_, &groupSumKW2UU_})
+            for (auto& row : *moments)
+                for (auto& e : row)
+                    e *= invSamplesSq;
         for (auto& e : mismatchWeightedSum_) e *= invSamples;
         for (auto& e : mismatchWeighted2Sum_) e *= invSamples;
     }
@@ -1312,6 +1923,370 @@ void SphericalObserver::loadStatisticalMeanTallies()
 size_t SphericalObserver::getStatisticsSamples() const
 {
     return generationStats_.samples;
+}
+
+namespace {
+
+void writeVectorRunning(HDF5Writer& writer, std::string const& path,
+                        SphericalObserver::RunningVectorStats const& stat)
+{
+    state_hdf5::WriteVector(writer, path + "/sum", stat.sum);
+    state_hdf5::WriteVector(writer, path + "/sum_sq", stat.sumSq);
+}
+
+void writeMatrixRunning(HDF5Writer& writer, std::string const& path,
+                        SphericalObserver::RunningMatrixStats const& stat)
+{
+    state_hdf5::WriteMatrix(writer, path + "/sum", stat.sum);
+    state_hdf5::WriteMatrix(writer, path + "/sum_sq", stat.sumSq);
+}
+
+void writeScalarRunning(HDF5Writer& writer, std::string const& path,
+                        SphericalObserver::RunningScalarStats const& stat)
+{
+    writer.WriteElement(path + "/sum", stat.sum);
+    writer.WriteElement(path + "/sum_sq", stat.sumSq);
+}
+
+void readVectorRunning(HDF5Reader const& reader, std::string const& path,
+                       size_t n, SphericalObserver::RunningVectorStats& stat)
+{
+    stat.sum = state_hdf5::ReadVector<double>(reader, path + "/sum", n);
+    stat.sumSq = state_hdf5::ReadVector<double>(reader, path + "/sum_sq", n);
+    if (stat.sum.size() != stat.sumSq.size())
+        throw UniversalError("Restart observer statistics " + path + " has mismatched sum/sum_sq");
+}
+
+void readMatrixRunning(HDF5Reader const& reader, std::string const& path,
+                       size_t rows, size_t cols, SphericalObserver::RunningMatrixStats& stat)
+{
+    stat.sum = state_hdf5::ReadMatrix<double>(reader, path + "/sum", rows, cols);
+    stat.sumSq = state_hdf5::ReadMatrix<double>(reader, path + "/sum_sq", rows, cols);
+    if (stat.sum.size() != stat.sumSq.size())
+        throw UniversalError("Restart observer statistics " + path + " has mismatched sum/sum_sq");
+}
+
+void readScalarRunning(HDF5Reader const& reader, std::string const& path,
+                       SphericalObserver::RunningScalarStats& stat)
+{
+    if (!reader.Exists(path + "/sum") || !reader.Exists(path + "/sum_sq"))
+        throw UniversalError("Restart file is missing observer statistics " + path);
+    reader.ReadElement(path + "/sum", stat.sum);
+    reader.ReadElement(path + "/sum_sq", stat.sumSq);
+}
+
+} // namespace
+
+void SphericalObserver::writeStatisticsState(HDF5Writer& writer, std::string const& prefix) const
+{
+    GenerationStatistics const& s = generationStats_;
+    writer.WriteElement(prefix + "/samples", s.samples);
+    writer.WriteElement(prefix + "/num_observers", numObservers_);
+    writer.WriteElement(prefix + "/num_groups", numGroups_);
+#ifdef MONTECARLO_POLARIZATION
+    writer.WriteElement(prefix + "/polarization_build", 1);
+#else
+    writer.WriteElement(prefix + "/polarization_build", 0);
+#endif
+    writeVectorRunning(writer, prefix + "/energy", s.energy);
+    writeVectorRunning(writer, prefix + "/luminosity", s.luminosity);
+    writeVectorRunning(writer, prefix + "/iso_luminosity", s.isoLuminosity);
+    writeVectorRunning(writer, prefix + "/flux", s.flux);
+    writeMatrixRunning(writer, prefix + "/group_energy", s.groupEnergy);
+    writeMatrixRunning(writer, prefix + "/group_luminosity", s.groupLuminosity);
+    // The w / w0 escape histogram of the included generations.
+    writer.WriteElement(prefix + "/escape_weight_energy_sum", escapeWeightEnergySum_);
+    writer.WriteElement(prefix + "/escape_weight_count_sum", escapeWeightCountSum_);
+    writer.WriteElement(prefix + "/escape_weight_generations", escapeWeightGenerations_);
+#ifdef MONTECARLO_POLARIZATION
+    writeVectorRunning(writer, prefix + "/stokes_q", s.stokesQ);
+    writeVectorRunning(writer, prefix + "/stokes_u", s.stokesU);
+    writeVectorRunning(writer, prefix + "/q", s.q);
+    writeVectorRunning(writer, prefix + "/u", s.u);
+    writeVectorRunning(writer, prefix + "/stokes_q_luminosity", s.stokesQLuminosity);
+    writeVectorRunning(writer, prefix + "/stokes_u_luminosity", s.stokesULuminosity);
+    writeVectorRunning(writer, prefix + "/polarization_degree", s.polarizationDegree);
+    writeVectorRunning(writer, prefix + "/polarization_angle", s.polarizationAngle);
+    writeMatrixRunning(writer, prefix + "/group_stokes_q", s.groupStokesQ);
+    writeMatrixRunning(writer, prefix + "/group_stokes_u", s.groupStokesU);
+    writeMatrixRunning(writer, prefix + "/group_q", s.groupQ);
+    writeMatrixRunning(writer, prefix + "/group_u", s.groupU);
+    writeMatrixRunning(writer, prefix + "/group_q_luminosity", s.groupQLuminosity);
+    writeMatrixRunning(writer, prefix + "/group_u_luminosity", s.groupULuminosity);
+    writeMatrixRunning(writer, prefix + "/group_polarization_degree", s.groupPolarizationDegree);
+    writeMatrixRunning(writer, prefix + "/group_polarization_angle", s.groupPolarizationAngle);
+#endif
+    writeScalarRunning(writer, prefix + "/total_energy", s.totalEnergy);
+    writeScalarRunning(writer, prefix + "/total_luminosity", s.totalLuminosity);
+    writeScalarRunning(writer, prefix + "/emitted_energy", s.emittedEnergy);
+    writeScalarRunning(writer, prefix + "/absorbed_energy", s.absorbedEnergy);
+    writeScalarRunning(writer, prefix + "/box_escape_energy", s.boxEscapeEnergy);
+    writeScalarRunning(writer, prefix + "/timed_out_energy", s.timedOutEnergy);
+    writeScalarRunning(writer, prefix + "/cutoff_energy", s.cutoffEnergy);
+    writeScalarRunning(writer, prefix + "/compression_work", s.compressionWork);
+    writeScalarRunning(writer, prefix + "/transport_sink_residual", s.transportSinkResidual);
+    writeScalarRunning(writer, prefix + "/timed_out_fraction", s.timedOutFraction);
+    state_hdf5::WriteVector(writer, prefix + "/energy_weight_sq_sum", s.energyWeightSqSum);
+    state_hdf5::WriteMatrix(writer, prefix + "/group_energy_weight_sq_sum", s.groupEnergyWeightSqSum);
+    writer.WriteElement(prefix + "/total_energy_weight_sq_sum", s.totalEnergyWeightSqSum);
+    state_hdf5::WriteVector(writer, prefix + "/observer_crossing_count_sum", s.observerCrossingCountSum);
+    state_hdf5::WriteMatrix(writer, prefix + "/group_crossing_count_sum", s.groupCrossingCountSum);
+    state_hdf5::WriteVector(writer, prefix + "/observer_max_packet_energy_max", s.observerMaxPacketEnergyMax);
+#ifdef MONTECARLO_POLARIZATION
+    state_hdf5::WriteVector(writer, prefix + "/observer_sum_weight_sq_sum", s.observerSumWeightSqSum);
+    state_hdf5::WriteVector(writer, prefix + "/observer_sum_kw2q_sum", s.observerSumKW2QSum);
+    state_hdf5::WriteVector(writer, prefix + "/observer_sum_kw2qq_sum", s.observerSumKW2QQSum);
+    state_hdf5::WriteVector(writer, prefix + "/observer_sum_kw2u_sum", s.observerSumKW2USum);
+    state_hdf5::WriteVector(writer, prefix + "/observer_sum_kw2uu_sum", s.observerSumKW2UUSum);
+    state_hdf5::WriteMatrix(writer, prefix + "/group_sum_kw2q_sum", s.groupSumKW2QSum);
+    state_hdf5::WriteMatrix(writer, prefix + "/group_sum_kw2qq_sum", s.groupSumKW2QQSum);
+    state_hdf5::WriteMatrix(writer, prefix + "/group_sum_kw2u_sum", s.groupSumKW2USum);
+    state_hdf5::WriteMatrix(writer, prefix + "/group_sum_kw2uu_sum", s.groupSumKW2UUSum);
+    state_hdf5::WriteVector(writer, prefix + "/energy_stokes_q_cross_sum", s.energyStokesQCrossSum);
+    state_hdf5::WriteVector(writer, prefix + "/energy_stokes_u_cross_sum", s.energyStokesUCrossSum);
+    state_hdf5::WriteMatrix(writer, prefix + "/group_energy_stokes_q_cross_sum", s.groupEnergyStokesQCrossSum);
+    state_hdf5::WriteMatrix(writer, prefix + "/group_energy_stokes_u_cross_sum", s.groupEnergyStokesUCrossSum);
+    state_hdf5::WriteVector(writer, prefix + "/mismatch_weighted_sum_sum", s.mismatchWeightedSumSum);
+    state_hdf5::WriteVector(writer, prefix + "/mismatch_weighted2_sum_sum", s.mismatchWeighted2SumSum);
+    state_hdf5::WriteVector(writer, prefix + "/mismatch_max_max", s.mismatchMaxMax);
+#endif
+}
+
+void SphericalObserver::readStatisticsState(HDF5Reader const& reader, std::string const& prefix)
+{
+    if (!reader.Exists(prefix + "/samples"))
+        throw UniversalError("Restart file has no observer statistics at " + prefix);
+    size_t storedObservers = 0, storedGroups = 0;
+    int storedPolarization = 0;
+    reader.ReadElement(prefix + "/num_observers", storedObservers);
+    reader.ReadElement(prefix + "/num_groups", storedGroups);
+    reader.ReadElement(prefix + "/polarization_build", storedPolarization);
+    if (storedObservers != numObservers_ || storedGroups != numGroups_) {
+        UniversalError eo("Restart observer statistics do not match this observer");
+        eo.addEntry("stored observers", static_cast<double>(storedObservers));
+        eo.addEntry("observers", static_cast<double>(numObservers_));
+        eo.addEntry("stored groups", static_cast<double>(storedGroups));
+        eo.addEntry("groups", static_cast<double>(numGroups_));
+        throw eo;
+    }
+#ifdef MONTECARLO_POLARIZATION
+    int const buildPolarization = 1;
+#else
+    int const buildPolarization = 0;
+#endif
+    if (storedPolarization != buildPolarization)
+        throw UniversalError("Restart observer statistics were written by a build with a different MONTECARLO_POLARIZATION setting");
+
+    // A file written before the w / w0 histogram existed has none: it then
+    // covers this run's generations only, as its generation count records.
+    std::fill(escapeWeightEnergySum_.begin(), escapeWeightEnergySum_.end(), 0.0);
+    std::fill(escapeWeightCountSum_.begin(), escapeWeightCountSum_.end(), 0.0);
+    escapeWeightGenerations_ = 0;
+    if (reader.Exists(prefix + "/escape_weight_energy_sum")) {
+        std::vector<double> energy, count;
+        reader.ReadElement(prefix + "/escape_weight_energy_sum", energy);
+        reader.ReadElement(prefix + "/escape_weight_count_sum", count);
+        if (energy.size() != escapeWeightEnergySum_.size() || count.size() != escapeWeightCountSum_.size()) {
+            UniversalError eo("Restart w/w0 escape histogram has a different size");
+            eo.addEntry("stored bins", static_cast<double>(energy.size()));
+            eo.addEntry("bins", static_cast<double>(escapeWeightEnergySum_.size()));
+            throw eo;
+        }
+        escapeWeightEnergySum_ = energy;
+        escapeWeightCountSum_ = count;
+        reader.ReadElement(prefix + "/escape_weight_generations", escapeWeightGenerations_);
+    }
+
+    size_t const n = numObservers_;
+    size_t const g = numGroups_;
+    GenerationStatistics s;
+    reader.ReadElement(prefix + "/samples", s.samples);
+    readVectorRunning(reader, prefix + "/energy", n, s.energy);
+    readVectorRunning(reader, prefix + "/luminosity", n, s.luminosity);
+    readVectorRunning(reader, prefix + "/iso_luminosity", n, s.isoLuminosity);
+    readVectorRunning(reader, prefix + "/flux", n, s.flux);
+    readMatrixRunning(reader, prefix + "/group_energy", n, g, s.groupEnergy);
+    readMatrixRunning(reader, prefix + "/group_luminosity", n, g, s.groupLuminosity);
+#ifdef MONTECARLO_POLARIZATION
+    readVectorRunning(reader, prefix + "/stokes_q", n, s.stokesQ);
+    readVectorRunning(reader, prefix + "/stokes_u", n, s.stokesU);
+    readVectorRunning(reader, prefix + "/q", n, s.q);
+    readVectorRunning(reader, prefix + "/u", n, s.u);
+    readVectorRunning(reader, prefix + "/stokes_q_luminosity", n, s.stokesQLuminosity);
+    readVectorRunning(reader, prefix + "/stokes_u_luminosity", n, s.stokesULuminosity);
+    readVectorRunning(reader, prefix + "/polarization_degree", n, s.polarizationDegree);
+    readVectorRunning(reader, prefix + "/polarization_angle", n, s.polarizationAngle);
+    readMatrixRunning(reader, prefix + "/group_stokes_q", n, g, s.groupStokesQ);
+    readMatrixRunning(reader, prefix + "/group_stokes_u", n, g, s.groupStokesU);
+    readMatrixRunning(reader, prefix + "/group_q", n, g, s.groupQ);
+    readMatrixRunning(reader, prefix + "/group_u", n, g, s.groupU);
+    readMatrixRunning(reader, prefix + "/group_q_luminosity", n, g, s.groupQLuminosity);
+    readMatrixRunning(reader, prefix + "/group_u_luminosity", n, g, s.groupULuminosity);
+    readMatrixRunning(reader, prefix + "/group_polarization_degree", n, g, s.groupPolarizationDegree);
+    readMatrixRunning(reader, prefix + "/group_polarization_angle", n, g, s.groupPolarizationAngle);
+#endif
+    readScalarRunning(reader, prefix + "/total_energy", s.totalEnergy);
+    readScalarRunning(reader, prefix + "/total_luminosity", s.totalLuminosity);
+    readScalarRunning(reader, prefix + "/emitted_energy", s.emittedEnergy);
+    readScalarRunning(reader, prefix + "/absorbed_energy", s.absorbedEnergy);
+    readScalarRunning(reader, prefix + "/box_escape_energy", s.boxEscapeEnergy);
+    readScalarRunning(reader, prefix + "/timed_out_energy", s.timedOutEnergy);
+    readScalarRunning(reader, prefix + "/cutoff_energy", s.cutoffEnergy);
+    readScalarRunning(reader, prefix + "/compression_work", s.compressionWork);
+    readScalarRunning(reader, prefix + "/transport_sink_residual", s.transportSinkResidual);
+    readScalarRunning(reader, prefix + "/timed_out_fraction", s.timedOutFraction);
+    s.energyWeightSqSum = state_hdf5::ReadVector<double>(reader, prefix + "/energy_weight_sq_sum", n);
+    s.groupEnergyWeightSqSum = state_hdf5::ReadMatrix<double>(reader, prefix + "/group_energy_weight_sq_sum", n, g);
+    reader.ReadElement(prefix + "/total_energy_weight_sq_sum", s.totalEnergyWeightSqSum);
+    s.observerCrossingCountSum = state_hdf5::ReadVector<size_t>(reader, prefix + "/observer_crossing_count_sum", n);
+    s.groupCrossingCountSum = state_hdf5::ReadMatrix<size_t>(reader, prefix + "/group_crossing_count_sum", n, g);
+    s.observerMaxPacketEnergyMax = state_hdf5::ReadVector<double>(reader, prefix + "/observer_max_packet_energy_max", n);
+#ifdef MONTECARLO_POLARIZATION
+    s.observerSumWeightSqSum = state_hdf5::ReadVector<double>(reader, prefix + "/observer_sum_weight_sq_sum", n);
+    s.observerSumKW2QSum = state_hdf5::ReadVector<double>(reader, prefix + "/observer_sum_kw2q_sum", n);
+    s.observerSumKW2QQSum = state_hdf5::ReadVector<double>(reader, prefix + "/observer_sum_kw2qq_sum", n);
+    s.observerSumKW2USum = state_hdf5::ReadVector<double>(reader, prefix + "/observer_sum_kw2u_sum", n);
+    s.observerSumKW2UUSum = state_hdf5::ReadVector<double>(reader, prefix + "/observer_sum_kw2uu_sum", n);
+    s.groupSumKW2QSum = state_hdf5::ReadMatrix<double>(reader, prefix + "/group_sum_kw2q_sum", n, g);
+    s.groupSumKW2QQSum = state_hdf5::ReadMatrix<double>(reader, prefix + "/group_sum_kw2qq_sum", n, g);
+    s.groupSumKW2USum = state_hdf5::ReadMatrix<double>(reader, prefix + "/group_sum_kw2u_sum", n, g);
+    s.groupSumKW2UUSum = state_hdf5::ReadMatrix<double>(reader, prefix + "/group_sum_kw2uu_sum", n, g);
+    s.energyStokesQCrossSum = state_hdf5::ReadVector<double>(reader, prefix + "/energy_stokes_q_cross_sum", n);
+    s.energyStokesUCrossSum = state_hdf5::ReadVector<double>(reader, prefix + "/energy_stokes_u_cross_sum", n);
+    s.groupEnergyStokesQCrossSum = state_hdf5::ReadMatrix<double>(reader, prefix + "/group_energy_stokes_q_cross_sum", n, g);
+    s.groupEnergyStokesUCrossSum = state_hdf5::ReadMatrix<double>(reader, prefix + "/group_energy_stokes_u_cross_sum", n, g);
+    s.mismatchWeightedSumSum = state_hdf5::ReadVector<double>(reader, prefix + "/mismatch_weighted_sum_sum", n);
+    s.mismatchWeighted2SumSum = state_hdf5::ReadVector<double>(reader, prefix + "/mismatch_weighted2_sum_sum", n);
+    s.mismatchMaxMax = state_hdf5::ReadVector<double>(reader, prefix + "/mismatch_max_max", n);
+#endif
+    // accumulateCurrentTalliesForStatistics sizes these on its first call
+    // (samples == 0) and indexes them afterwards, so a non-empty state must
+    // carry every one of them.
+    if (s.samples > 0) {
+        bool const complete = s.energyWeightSqSum.size() == n &&
+            s.groupEnergyWeightSqSum.size() == n &&
+            s.observerCrossingCountSum.size() == n &&
+            s.groupCrossingCountSum.size() == n &&
+            s.observerMaxPacketEnergyMax.size() == n
+#ifdef MONTECARLO_POLARIZATION
+            && s.observerSumWeightSqSum.size() == n &&
+            s.observerSumKW2QSum.size() == n &&
+            s.observerSumKW2QQSum.size() == n &&
+            s.observerSumKW2USum.size() == n &&
+            s.observerSumKW2UUSum.size() == n &&
+            s.groupSumKW2QSum.size() == n &&
+            s.groupSumKW2QQSum.size() == n &&
+            s.groupSumKW2USum.size() == n &&
+            s.groupSumKW2UUSum.size() == n &&
+            s.energyStokesQCrossSum.size() == n &&
+            s.energyStokesUCrossSum.size() == n &&
+            s.groupEnergyStokesQCrossSum.size() == n &&
+            s.groupEnergyStokesUCrossSum.size() == n &&
+            s.mismatchWeightedSumSum.size() == n &&
+            s.mismatchWeighted2SumSum.size() == n &&
+            s.mismatchMaxMax.size() == n
+#endif
+            ;
+        if (!complete)
+            throw UniversalError("Restart observer statistics at " + prefix +
+                                 " have samples but incomplete per-observer sums");
+    }
+    generationStats_ = std::move(s);
+}
+
+SphericalObserver::GenerationPolarizationError
+SphericalObserver::getGenerationPolarizationError(size_t observer, size_t group) const
+{
+    GenerationPolarizationError result;
+#ifdef MONTECARLO_POLARIZATION
+    GenerationStatistics const& s = generationStats_;
+    size_t const n = s.samples;
+    if (observer >= numObservers_ || group > numGroups_ ||
+        s.energyStokesQCrossSum.size() != numObservers_)
+        return result;
+    double sumI = 0.0, sumI2 = 0.0, sumQ = 0.0, sumQ2 = 0.0, sumU = 0.0, sumU2 = 0.0;
+    double crossQ = 0.0, crossU = 0.0;
+    if (group == numGroups_) {
+        sumI = s.energy.sum[observer];
+        sumI2 = s.energy.sumSq[observer];
+        sumQ = s.stokesQ.sum[observer];
+        sumQ2 = s.stokesQ.sumSq[observer];
+        sumU = s.stokesU.sum[observer];
+        sumU2 = s.stokesU.sumSq[observer];
+        crossQ = s.energyStokesQCrossSum[observer];
+        crossU = s.energyStokesUCrossSum[observer];
+    } else {
+        sumI = s.groupEnergy.sum[observer][group];
+        sumI2 = s.groupEnergy.sumSq[observer][group];
+        sumQ = s.groupStokesQ.sum[observer][group];
+        sumQ2 = s.groupStokesQ.sumSq[observer][group];
+        sumU = s.groupStokesU.sum[observer][group];
+        sumU2 = s.groupStokesU.sumSq[observer][group];
+        crossQ = s.groupEnergyStokesQCrossSum[observer][group];
+        crossU = s.groupEnergyStokesUCrossSum[observer][group];
+    }
+    double const varQ = generationRatioVariance(sumI, sumI2, sumQ, sumQ2, crossQ, n);
+    double const varU = generationRatioVariance(sumI, sumI2, sumU, sumU2, crossU, n);
+    if (!(varQ >= 0.0) || !(varU >= 0.0))
+        return result;
+    result.sigmaP = std::sqrt(varQ + varU);
+    result.sigmaQ = std::sqrt(varQ);
+    result.sigmaU = std::sqrt(varU);
+    double const degree = std::hypot(sumQ, sumU) / sumI;
+    if (degree > 0.0) {
+        double const q = sumQ / sumI;
+        double const u = sumU / sumI;
+        result.sigmaDegree = std::sqrt(q * q * varQ + u * u * varU) / degree;
+        result.sigmaAngle = 0.5 * std::sqrt(u * u * varQ + q * q * varU) / (degree * degree);
+    }
+    result.snr = (result.sigmaP > 0.0) ? degree / result.sigmaP : 0.0;
+    result.generationNeff = (sumI2 > 0.0) ? sumI * sumI / sumI2 : 0.0;
+    result.measured = result.generationNeff >= kMinGenerationNeff && result.sigmaP > 0.0;
+#else
+    (void)observer;
+    (void)group;
+#endif
+    return result;
+}
+
+void SphericalObserver::printGenerationPolarizationSummary(std::string const& label) const
+{
+#ifdef MONTECARLO_POLARIZATION
+    int rank = 0;
+#ifdef RICH_MPI
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+#endif
+    if (rank != 0 || !polarizationOutputEnabled_)
+        return;
+    std::vector<double> sigma, snr, neff;
+    for (size_t i = 0; i < numObservers_; ++i) {
+        GenerationPolarizationError const e = getGenerationPolarizationError(i, numGroups_);
+        neff.push_back(e.generationNeff);
+        if (!e.measured)
+            continue;
+        sigma.push_back(e.sigmaP);
+        snr.push_back(e.snr);
+    }
+    auto percentile = [](std::vector<double> v, double f) {
+        if (v.empty())
+            return 0.0;
+        size_t const k = std::min(v.size() - 1, static_cast<size_t>(f * static_cast<double>(v.size() - 1) + 0.5));
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(k), v.end());
+        return v[k];
+    };
+    std::ostringstream line;
+    line << std::setprecision(4) << label << " generation polarization errors: samples="
+         << generationStats_.samples << " measured_observers=" << sigma.size() << "/" << numObservers_
+         << " (generation neff >= " << kMinGenerationNeff << ")"
+         << " generation_neff_p05/med=" << percentile(neff, 0.05) << "/" << percentile(neff, 0.5)
+         << " sigma_P_gen_p05/med/p95=" << percentile(sigma, 0.05) << "/" << percentile(sigma, 0.5)
+         << "/" << percentile(sigma, 0.95)
+         << " snr_gen_p05/med/p95=" << percentile(snr, 0.05) << "/" << percentile(snr, 0.5)
+         << "/" << percentile(snr, 0.95);
+    std::cout << line.str() << std::endl;
+#else
+    (void)label;
+#endif
 }
 
 double SphericalObserver::getTotalLuminosityStderrGen(double sourceDt) const
@@ -1326,7 +2301,8 @@ double SphericalObserver::getTotalLuminosityRelErrGen(double sourceDt) const
     return relativeError(mean, getTotalLuminosityStderrGen(sourceDt));
 }
 
-void SphericalObserver::recordGenerationSourceCellEscape(size_t observerIndex, size_t cellID, double energy)
+void SphericalObserver::recordGenerationSourceCellEscape(size_t observerIndex, size_t cellID, double energy,
+                                                         double splitFactor)
 {
     if (observerIndex == std::numeric_limits<size_t>::max() ||
         cellID == std::numeric_limits<size_t>::max() ||
@@ -1336,12 +2312,13 @@ void SphericalObserver::recordGenerationSourceCellEscape(size_t observerIndex, s
     stat.cellID = cellID;
     stat.observerIndex = observerIndex;
     stat.energy += energy;
-    stat.weightSq += energy * energy;
+    stat.weightSq += splitFactor * energy * energy;
     stat.maxWeight = std::max(stat.maxWeight, energy);
     ++stat.count;
 }
 
-void SphericalObserver::recordGenerationSourceCellGroupEscape(size_t observerIndex, size_t groupIndex, size_t cellID, double weight)
+void SphericalObserver::recordGenerationSourceCellGroupEscape(size_t observerIndex, size_t groupIndex, size_t cellID,
+                                                              double weight, double splitFactor)
 {
     if (observerIndex == std::numeric_limits<size_t>::max() ||
         groupIndex == std::numeric_limits<size_t>::max() ||
@@ -1354,7 +2331,7 @@ void SphericalObserver::recordGenerationSourceCellGroupEscape(size_t observerInd
     stat.observerIndex = observerIndex;
     stat.groupIndex = groupIndex;
     stat.energy += weight;
-    stat.weightSq += weight * weight;
+    stat.weightSq += splitFactor * weight * weight;
     stat.maxWeight = std::max(stat.maxWeight, weight);
     ++stat.count;
 }
@@ -1424,6 +2401,7 @@ double SphericalObserver::getAbsorbedEnergy() const { return absorbedEnergy_; }
 double SphericalObserver::getBoxEscapeEnergy() const { return boxEscapeEnergy_; }
 double SphericalObserver::getTimedOutEnergy() const { return timedOutEnergy_; }
 double SphericalObserver::getCutoffEnergy() const { return cutoffEnergy_; }
+double SphericalObserver::getCompressionWork() const { return compressionWork_; }
 
 std::vector<Vector3D> const& SphericalObserver::getDirections() const { return directions_; }
 Vector3D SphericalObserver::getCenter() const { return center_; }
@@ -1463,24 +2441,25 @@ void SphericalObserver::scale(double factor)
     for (auto& e : observerStokesQ_) e *= factor;
     for (auto& e : observerStokesU_) e *= factor;
     for (auto& e : observerSumWeightSq_) e *= factor * factor;
-    for (auto& e : observerSumWQ2_) e *= factor;
-    for (auto& e : observerSumWU2_) e *= factor;
+    for (auto* moments : {&observerSumKW2Q_, &observerSumKW2QQ_, &observerSumKW2U_, &observerSumKW2UU_})
+        for (auto& e : *moments)
+            e *= factor * factor;
     for (auto& e : mismatchWeightedSum_) e *= factor;
     for (auto& e : mismatchWeighted2Sum_) e *= factor;
     for (auto& gv : groupStokesQ_)
         for (auto& e : gv) e *= factor;
     for (auto& gv : groupStokesU_)
         for (auto& e : gv) e *= factor;
-    for (auto& gv : groupSumWQ2_)
-        for (auto& e : gv) e *= factor;
-    for (auto& gv : groupSumWU2_)
-        for (auto& e : gv) e *= factor;
+    for (auto* moments : {&groupSumKW2Q_, &groupSumKW2QQ_, &groupSumKW2U_, &groupSumKW2UU_})
+        for (auto& gv : *moments)
+            for (auto& e : gv) e *= factor * factor;
 #endif
     emittedEnergy_ *= factor;
     absorbedEnergy_ *= factor;
     boxEscapeEnergy_ *= factor;
     timedOutEnergy_ *= factor;
     cutoffEnergy_ *= factor;
+    compressionWork_ *= factor;
 }
 
 void SphericalObserver::mpiReduceToRank0()
@@ -1527,15 +2506,12 @@ void SphericalObserver::mpiReduceToRank0()
     if (rank == 0)
         observerSumWeightSq_ = recvBuf;
 
-    MPI_Reduce(observerSumWQ2_.data(), recvBuf.data(), count,
-               MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    if (rank == 0)
-        observerSumWQ2_ = recvBuf;
-
-    MPI_Reduce(observerSumWU2_.data(), recvBuf.data(), count,
-               MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    if (rank == 0)
-        observerSumWU2_ = recvBuf;
+    for (auto* moments : {&observerSumKW2Q_, &observerSumKW2QQ_, &observerSumKW2U_, &observerSumKW2UU_}) {
+        MPI_Reduce(moments->data(), recvBuf.data(), count,
+                   MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        if (rank == 0)
+            *moments = recvBuf;
+    }
 
     MPI_Reduce(mismatchWeightedSum_.data(), recvBuf.data(), count,
                MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
@@ -1615,28 +2591,18 @@ void SphericalObserver::mpiReduceToRank0()
                 groupStokesU_[i][g] = flatRecv[i * numGroups_ + g];
     }
 
-    for (size_t i = 0; i < numObservers_; ++i)
-        for (size_t g = 0; g < numGroups_; ++g)
-            flatSend[i * numGroups_ + g] = groupSumWQ2_[i][g];
-    std::fill(flatRecv.begin(), flatRecv.end(), 0.0);
-    MPI_Reduce(flatSend.data(), flatRecv.data(), static_cast<int>(flatSize),
-               MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    if (rank == 0) {
+    for (auto* moments : {&groupSumKW2Q_, &groupSumKW2QQ_, &groupSumKW2U_, &groupSumKW2UU_}) {
         for (size_t i = 0; i < numObservers_; ++i)
             for (size_t g = 0; g < numGroups_; ++g)
-                groupSumWQ2_[i][g] = flatRecv[i * numGroups_ + g];
-    }
-
-    for (size_t i = 0; i < numObservers_; ++i)
-        for (size_t g = 0; g < numGroups_; ++g)
-            flatSend[i * numGroups_ + g] = groupSumWU2_[i][g];
-    std::fill(flatRecv.begin(), flatRecv.end(), 0.0);
-    MPI_Reduce(flatSend.data(), flatRecv.data(), static_cast<int>(flatSize),
-               MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    if (rank == 0) {
-        for (size_t i = 0; i < numObservers_; ++i)
-            for (size_t g = 0; g < numGroups_; ++g)
-                groupSumWU2_[i][g] = flatRecv[i * numGroups_ + g];
+                flatSend[i * numGroups_ + g] = (*moments)[i][g];
+        std::fill(flatRecv.begin(), flatRecv.end(), 0.0);
+        MPI_Reduce(flatSend.data(), flatRecv.data(), static_cast<int>(flatSize),
+                   MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        if (rank == 0) {
+            for (size_t i = 0; i < numObservers_; ++i)
+                for (size_t g = 0; g < numGroups_; ++g)
+                    (*moments)[i][g] = flatRecv[i * numGroups_ + g];
+        }
     }
 #endif
 
@@ -1654,16 +2620,24 @@ void SphericalObserver::mpiReduceToRank0()
                 groupCrossingCount_[i][g] = flatCountRecv[i * numGroups_ + g];
     }
 
-    double scalars[5] = {emittedEnergy_, absorbedEnergy_, boxEscapeEnergy_,
-                         timedOutEnergy_, cutoffEnergy_};
-    double scalarRecv[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    MPI_Reduce(scalars, scalarRecv, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double scalars[6] = {emittedEnergy_, absorbedEnergy_, boxEscapeEnergy_,
+                         timedOutEnergy_, cutoffEnergy_, compressionWork_};
+    double scalarRecv[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    MPI_Reduce(scalars, scalarRecv, 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     if (rank == 0) {
         emittedEnergy_ = scalarRecv[0];
         absorbedEnergy_ = scalarRecv[1];
         boxEscapeEnergy_ = scalarRecv[2];
         timedOutEnergy_ = scalarRecv[3];
         cutoffEnergy_ = scalarRecv[4];
+        compressionWork_ = scalarRecv[5];
+    }
+    for (auto* histogram : {&escapeWeightEnergy_, &escapeWeightCount_}) {
+        std::vector<double> histogramRecv(histogram->size(), 0.0);
+        MPI_Reduce(histogram->data(), histogramRecv.data(), static_cast<int>(histogram->size()),
+                   MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        if (rank == 0)
+            *histogram = histogramRecv;
     }
 #endif
 }
@@ -1716,7 +2690,8 @@ void SphericalObserver::writeHDF5(std::string const& filename,
         for (size_t i = 0; i < numObservers_; ++i) {
             auto const quality = polarization_statistics::ComputeQuality(
                 observerEnergy_[i], observerStokesQ_[i], observerStokesU_[i],
-                observerSumWeightSq_[i], observerSumWQ2_[i], observerSumWU2_[i]);
+                observerSumWeightSq_[i], observerSumKW2Q_[i], observerSumKW2QQ_[i],
+                observerSumKW2U_[i], observerSumKW2UU_[i]);
             polDegree[i] = quality.degree;
             polAngle[i] = quality.angle;
             qNorm[i] = quality.q;
@@ -1744,6 +2719,22 @@ void SphericalObserver::writeHDF5(std::string const& filename,
         writer.WriteElement("/tally/observer_polarization_sigma_p", polSigmaP);
         writer.WriteElement("/tally/observer_polarization_snr", polSnr);
         writer.WriteElement("/tally/observer_polarization_snr_valid", polSnrValid);
+        {
+            std::vector<double> sigmaGen(numObservers_, 0.0), snrGen(numObservers_, 0.0);
+            std::vector<double> neffGen(numObservers_, 0.0);
+            std::vector<int> measured(numObservers_, 0);
+            for (size_t i = 0; i < numObservers_; ++i) {
+                GenerationPolarizationError const e = getGenerationPolarizationError(i, numGroups_);
+                sigmaGen[i] = e.sigmaP;
+                snrGen[i] = e.snr;
+                neffGen[i] = e.generationNeff;
+                measured[i] = e.measured ? 1 : 0;
+            }
+            writer.WriteElement("/tally/observer_polarization_sigma_p_gen", sigmaGen);
+            writer.WriteElement("/tally/observer_polarization_snr_gen", snrGen);
+            writer.WriteElement("/tally/observer_generation_neff", neffGen);
+            writer.WriteElement("/tally/observer_polarization_gen_measured", measured);
+        }
 
         std::vector<double> meanMismatch(numObservers_, 0.0);
         std::vector<double> rmsMismatch(numObservers_, 0.0);
@@ -1795,6 +2786,12 @@ void SphericalObserver::writeHDF5(std::string const& filename,
         writer.WriteElement("/photosphere/tau_total_threshold", photosphereData_.tauThreshold);
         writer.WriteElement("/photosphere/thermalization_tau_threshold",
                             photosphereData_.thermalizationTauThreshold);
+        writer.WriteElement("/photosphere/definition", std::string(
+            "Inward from each observer: radius_tau_total where k_abs + k_scat integrates to "
+            "tau_total_threshold (the photosphere); radius_thermalization where "
+            "sqrt(3 k_abs (k_abs + k_scat)) integrates to thermalization_tau_threshold. "
+            "radius_thermalization is a diagnostic, not the surface photons are emitted from "
+            "(that is /photosphere/emission_surface)."));
         if (photosphereData_.hasMG()) {
             if (!photosphereData_.mgGroupRadiusTauTotal.empty()) {
                 writer.WriteElement("/photosphere/mg/group_radius_tau_total",
@@ -1826,7 +2823,45 @@ void SphericalObserver::writeHDF5(std::string const& filename,
                                 photosphereData_.greyValidThermalization);
         }
     }
+    if (photosphereData_.hasEmissionSurface()) {
+        writer.WriteElement("/photosphere/emission_surface/tau", photosphereData_.emissionSurfaceTau);
+        writer.WriteElement("/photosphere/emission_surface/definition", std::string(
+            "The flux-source surface photons are emitted from, along each observer direction "
+            "(nearest construction ray): radius is the final surface the cells are tested "
+            "against; grey_radius and group_radius [observer][group] are where "
+            "sqrt(3 k_abs (k_abs + k_scat)) integrates to tau. -1: never reached."));
+        writer.WriteElement("/photosphere/emission_surface/radius",
+                            photosphereData_.emissionSurfaceRadius);
+        writer.WriteElement("/photosphere/emission_surface/grey_radius",
+                            photosphereData_.emissionSurfaceGreyRadius);
+        if (!photosphereData_.emissionSurfaceGroupRadius.empty())
+            writer.WriteElement("/photosphere/emission_surface/group_radius",
+                                photosphereData_.emissionSurfaceGroupRadius);
+    }
 
+    {
+        // w / w0 of the escaping packets (printEscapeWeightSummary): energy per
+        // generation and crossings over the included generations, [group][bin].
+        std::vector<std::vector<double>> energy(numGroups_, std::vector<double>(kEscapeWeightBins, 0.0));
+        std::vector<std::vector<double>> count = energy;
+        double const invGenerations = escapeWeightGenerations_ > 0 ? 1.0 / static_cast<double>(escapeWeightGenerations_) : 0.0;
+        for (size_t g = 0; g < numGroups_; ++g) {
+            for (size_t b = 0; b < kEscapeWeightBins; ++b) {
+                energy[g][b] = escapeWeightEnergySum_[g * kEscapeWeightBins + b] * invGenerations;
+                count[g][b] = escapeWeightCountSum_[g * kEscapeWeightBins + b];
+            }
+        }
+        writer.WriteElement("/tally/escape_weight_ratio/lower_edges",
+                            std::vector<double>(kEscapeWeightEdges.begin(), kEscapeWeightEdges.end()));
+        writer.WriteElement("/tally/escape_weight_ratio/energy_per_generation", energy);
+        writer.WriteElement("/tally/escape_weight_ratio/crossings", count);
+        writer.WriteElement("/tally/escape_weight_ratio/generations", static_cast<int>(escapeWeightGenerations_));
+        writer.WriteElement("/tally/escape_weight_ratio/definition", std::string(
+            "Escaping packets binned by w/w0 (weight at the crossing over the emission weight): bin 0 below "
+            "lower_edges[0], bin k in [lower_edges[k-1], lower_edges[k]), bin size(lower_edges) at or above the "
+            "last edge, the final bin w0 unknown. Over the generations counted in generations (a restart from a "
+            "file without the histogram starts it anew)."));
+    }
     if (numGroups_ > 1) {
         writer.WriteElement("/tally/multigroup/group_boundaries", groupBoundaries_);
 
@@ -1849,11 +2884,15 @@ void SphericalObserver::writeHDF5(std::string const& filename,
             std::vector<std::vector<double>> gSigmaP(numObservers_, std::vector<double>(numGroups_, 0.0));
             std::vector<std::vector<double>> gSnr(numObservers_, std::vector<double>(numGroups_, 0.0));
             std::vector<std::vector<int>> gSnrValid(numObservers_, std::vector<int>(numGroups_, 0));
+            std::vector<std::vector<double>> gDebiased(numObservers_, std::vector<double>(numGroups_, 0.0));
+            std::vector<double> gValidFraction(numGroups_, 0.0);
+            std::vector<double> gSnrGt3Fraction(numGroups_, 0.0);
             for (size_t i = 0; i < numObservers_; ++i) {
                 for (size_t g = 0; g < numGroups_; ++g) {
                     auto const quality = polarization_statistics::ComputeQuality(
                         groupEnergy_[i][g], groupStokesQ_[i][g], groupStokesU_[i][g],
-                        groupEnergyWeightSq_[i][g], groupSumWQ2_[i][g], groupSumWU2_[i][g]);
+                        groupEnergyWeightSq_[i][g], groupSumKW2Q_[i][g], groupSumKW2QQ_[i][g],
+                        groupSumKW2U_[i][g], groupSumKW2UU_[i][g]);
                     gDegree[i][g] = quality.degree;
                     gAngle[i][g] = quality.angle;
                     gQNorm[i][g] = quality.q;
@@ -1866,6 +2905,21 @@ void SphericalObserver::writeHDF5(std::string const& filename,
                     gSigmaP[i][g] = quality.sigmaP;
                     gSnr[i][g] = quality.snr;
                     gSnrValid[i][g] = quality.uncertaintyValid ? 1 : 0;
+                    gDebiased[i][g] = quality.uncertaintyValid
+                        ? std::sqrt(std::max(0.0, quality.degree * quality.degree
+                                                      - quality.sigmaP * quality.sigmaP))
+                        : quality.degree;
+                    if (quality.uncertaintyValid) {
+                        gValidFraction[g] += 1.0;
+                        if (quality.snr > 3.0)
+                            gSnrGt3Fraction[g] += 1.0;
+                    }
+                }
+            }
+            if (numObservers_ > 0) {
+                for (size_t g = 0; g < numGroups_; ++g) {
+                    gValidFraction[g] /= static_cast<double>(numObservers_);
+                    gSnrGt3Fraction[g] /= static_cast<double>(numObservers_);
                 }
             }
             writer.WriteElement("/tally/multigroup/group_stokes_Q", groupStokesQ_);
@@ -1882,6 +2936,34 @@ void SphericalObserver::writeHDF5(std::string const& filename,
             writer.WriteElement("/tally/multigroup/group_polarization_sigma_p", gSigmaP);
             writer.WriteElement("/tally/multigroup/group_polarization_snr", gSnr);
             writer.WriteElement("/tally/multigroup/group_polarization_snr_valid", gSnrValid);
+            writer.WriteElement("/tally/multigroup/group_polarization_degree_debiased", gDebiased);
+            writer.WriteElement("/tally/multigroup/group_polarization_snr_valid_fraction", gValidFraction);
+            writer.WriteElement("/tally/multigroup/group_polarization_snr_gt3_fraction", gSnrGt3Fraction);
+            writer.WriteElement("/tally/multigroup/group_polarization_debiased_definition", std::string(
+                "group_polarization_degree_debiased[observer][group] = sqrt(max(0, P^2 - sigma_P^2)) with the "
+                "packet-level sigma_P^2 = sigma_q^2 + sigma_u^2; a bin with fewer than 10 effective packets "
+                "(group_polarization_snr_valid = 0) keeps its raw degree. Per group, over all observers: "
+                "group_polarization_snr_valid_fraction is the fraction with a packet-level uncertainty and "
+                "group_polarization_snr_gt3_fraction the fraction with one and SNR = P / sigma_P > 3. Pure "
+                "noise gives P / sigma_P near 0.89, so where the true degree is below sigma_P the SNR does "
+                "not grow with packets; judge convergence there by sigma_P."));
+            std::vector<std::vector<double>> gSigmaGen(numObservers_, std::vector<double>(numGroups_, 0.0));
+            std::vector<std::vector<double>> gSnrGen(numObservers_, std::vector<double>(numGroups_, 0.0));
+            std::vector<std::vector<double>> gNeffGen(numObservers_, std::vector<double>(numGroups_, 0.0));
+            std::vector<std::vector<int>> gMeasured(numObservers_, std::vector<int>(numGroups_, 0));
+            for (size_t i = 0; i < numObservers_; ++i) {
+                for (size_t g = 0; g < numGroups_; ++g) {
+                    GenerationPolarizationError const e = getGenerationPolarizationError(i, g);
+                    gSigmaGen[i][g] = e.sigmaP;
+                    gSnrGen[i][g] = e.snr;
+                    gNeffGen[i][g] = e.generationNeff;
+                    gMeasured[i][g] = e.measured ? 1 : 0;
+                }
+            }
+            writer.WriteElement("/tally/multigroup/group_polarization_sigma_p_gen", gSigmaGen);
+            writer.WriteElement("/tally/multigroup/group_polarization_snr_gen", gSnrGen);
+            writer.WriteElement("/tally/multigroup/group_generation_neff", gNeffGen);
+            writer.WriteElement("/tally/multigroup/group_polarization_gen_measured", gMeasured);
         }
 #endif
     }
@@ -1896,8 +2978,10 @@ void SphericalObserver::writeHDF5(std::string const& filename,
     writer.WriteElement("/diagnostics/box_escape_energy", diagnostics.boxEscapeEnergy);
     writer.WriteElement("/diagnostics/timed_out_energy", diagnostics.timedOutEnergy);
     writer.WriteElement("/diagnostics/cutoff_energy", diagnostics.cutoffEnergy);
+    writer.WriteElement("/diagnostics/compression_work", diagnostics.compressionWork);
 
-    double residual = diagnostics.emittedEnergy - diagnostics.absorbedEnergy
+    double residual = diagnostics.emittedEnergy + diagnostics.compressionWork
+                    - diagnostics.absorbedEnergy
                     - diagnostics.boxEscapeEnergy - diagnostics.timedOutEnergy
                     - diagnostics.cutoffEnergy;
     writer.WriteElement("/diagnostics/transport_sink_residual", residual);
@@ -1923,9 +3007,6 @@ void SphericalObserver::writeHDF5(std::string const& filename,
     writer.WriteElement("/adaptive/config/group_min_crossings", diagnostics.adaptiveGroupMinCrossings);
     writer.WriteElement("/adaptive/config/group_min_luminosity", diagnostics.adaptiveGroupMinLuminosity);
     writer.WriteElement("/adaptive/config/group_min_luminosity_frac_of_group_max", diagnostics.adaptiveGroupMinLuminosityFracOfGroupMax);
-    writer.WriteElement("/adaptive/config/group_latest_weight", diagnostics.adaptiveGroupLatestWeight);
-    writer.WriteElement("/adaptive/config/group_cumulative_weight", diagnostics.adaptiveGroupCumulativeWeight);
-    writer.WriteElement("/adaptive/config/group_ema_weight", diagnostics.adaptiveGroupEmaWeight);
     writer.WriteElement("/adaptive/group_sampling/enabled", diagnostics.adaptiveGroupFrequencySamplingEnabled);
     writer.WriteElement("/adaptive/group_sampling/strength", diagnostics.adaptiveGroupSamplingStrength);
     writer.WriteElement("/adaptive/group_sampling/pdf_floor", diagnostics.adaptiveGroupSamplingPdfFloor);
@@ -2073,18 +3154,30 @@ void SphericalObserver::writeHDF5(std::string const& filename,
                                   generationStats_.stokesQ, observerStokesQ_, samples);
             writeVectorStatErrors(writer, "/tally/observer_stokes_U",
                                   generationStats_.stokesU, observerStokesU_, samples);
-            writeVectorStatErrors(writer, "/tally/observer_q",
-                                  generationStats_.q, qNorm, samples);
-            writeVectorStatErrors(writer, "/tally/observer_u",
-                                  generationStats_.u, uNorm, samples);
             writeVectorStatErrors(writer, "/tally/observer_Q_luminosity",
                                   generationStats_.stokesQLuminosity, qLum, samples);
             writeVectorStatErrors(writer, "/tally/observer_U_luminosity",
                                   generationStats_.stokesULuminosity, uLum, samples);
-            writeVectorStatErrors(writer, "/tally/observer_polarization_degree",
-                                  generationStats_.polarizationDegree, polDegree, samples);
-            writeVectorStatErrors(writer, "/tally/observer_polarization_angle",
-                                  generationStats_.polarizationAngle, polAngle, samples);
+            // q, u, P and the angle are ratios of the summed tallies, so their
+            // generation errors come from the delta method
+            // (getGenerationPolarizationError). The scatter of the
+            // per-generation ratios is noise-biased for P and wraps at +-90
+            // degrees for the angle.
+            {
+                std::vector<double> qErr(numObservers_, 0.0), uErr(numObservers_, 0.0);
+                std::vector<double> degreeErr(numObservers_, 0.0), angleErr(numObservers_, 0.0);
+                for (size_t i = 0; i < numObservers_; ++i) {
+                    GenerationPolarizationError const e = getGenerationPolarizationError(i, numGroups_);
+                    qErr[i] = e.sigmaQ;
+                    uErr[i] = e.sigmaU;
+                    degreeErr[i] = e.sigmaDegree;
+                    angleErr[i] = e.sigmaAngle;
+                }
+                writeGenerationErrors(writer, "/tally/observer_q", qNorm, qErr);
+                writeGenerationErrors(writer, "/tally/observer_u", uNorm, uErr);
+                writeGenerationErrors(writer, "/tally/observer_polarization_degree", polDegree, degreeErr);
+                writeGenerationErrors(writer, "/tally/observer_polarization_angle", polAngle, angleErr);
+            }
             if (numGroups_ > 1) {
                 std::vector<std::vector<double>> gQ(numObservers_, std::vector<double>(numGroups_, 0.0));
                 std::vector<std::vector<double>> gU(numObservers_, std::vector<double>(numGroups_, 0.0));
@@ -2105,18 +3198,26 @@ void SphericalObserver::writeHDF5(std::string const& filename,
                                       generationStats_.groupStokesQ, groupStokesQ_, samples);
                 writeMatrixStatErrors(writer, "/tally/multigroup/group_stokes_U",
                                       generationStats_.groupStokesU, groupStokesU_, samples);
-                writeMatrixStatErrors(writer, "/tally/multigroup/group_q",
-                                      generationStats_.groupQ, gQ, samples);
-                writeMatrixStatErrors(writer, "/tally/multigroup/group_u",
-                                      generationStats_.groupU, gU, samples);
                 writeMatrixStatErrors(writer, "/tally/multigroup/group_Q_luminosity",
                                       generationStats_.groupQLuminosity, gQLum, samples);
                 writeMatrixStatErrors(writer, "/tally/multigroup/group_U_luminosity",
                                       generationStats_.groupULuminosity, gULum, samples);
-                writeMatrixStatErrors(writer, "/tally/multigroup/group_polarization_degree",
-                                      generationStats_.groupPolarizationDegree, gDegree, samples);
-                writeMatrixStatErrors(writer, "/tally/multigroup/group_polarization_angle",
-                                      generationStats_.groupPolarizationAngle, gAngle, samples);
+                // Delta-method generation errors, as for the observer totals.
+                std::vector<std::vector<double>> gQErr(numObservers_, std::vector<double>(numGroups_, 0.0));
+                std::vector<std::vector<double>> gUErr = gQErr, gDegreeErr = gQErr, gAngleErr = gQErr;
+                for (size_t i = 0; i < numObservers_; ++i) {
+                    for (size_t g = 0; g < numGroups_; ++g) {
+                        GenerationPolarizationError const e = getGenerationPolarizationError(i, g);
+                        gQErr[i][g] = e.sigmaQ;
+                        gUErr[i][g] = e.sigmaU;
+                        gDegreeErr[i][g] = e.sigmaDegree;
+                        gAngleErr[i][g] = e.sigmaAngle;
+                    }
+                }
+                writeGenerationErrors(writer, "/tally/multigroup/group_q", gQ, gQErr);
+                writeGenerationErrors(writer, "/tally/multigroup/group_u", gU, gUErr);
+                writeGenerationErrors(writer, "/tally/multigroup/group_polarization_degree", gDegree, gDegreeErr);
+                writeGenerationErrors(writer, "/tally/multigroup/group_polarization_angle", gAngle, gAngleErr);
             }
         }
 #endif
@@ -2131,6 +3232,8 @@ void SphericalObserver::writeHDF5(std::string const& filename,
                               generationStats_.timedOutEnergy, diagnostics.timedOutEnergy, samples);
         writeScalarStatErrors(writer, "/diagnostics/cutoff_energy",
                               generationStats_.cutoffEnergy, diagnostics.cutoffEnergy, samples);
+        writeScalarStatErrors(writer, "/diagnostics/compression_work",
+                              generationStats_.compressionWork, diagnostics.compressionWork, samples);
     }
 #ifdef MONTECARLO_POLARIZATION
     writer.WriteElement("/diagnostics/polarization_compiled", 1);
@@ -2154,6 +3257,44 @@ void SphericalObserver::writeHDF5(std::string const& filename,
     writer.WriteElement("/diagnostics/polarization_positive_Q_convention",
                         std::string("aligned_with_projected_reference_axis"));
 #endif
+    if (provenancePassGenerations_ > 0 && provenancePass_.groups() > 0) {
+        // Segment-local (a restarted run covers its own generations).
+        std::string const p = "/diagnostics/packet_provenance/";
+        writer.WriteElement(p + "generations", provenancePassGenerations_);
+        writer.WriteElement(p + "x_edges", std::vector<double>(PacketProvenanceTally::kXEdges.begin(),
+                                                               PacketProvenanceTally::kXEdges.end()));
+        writer.WriteElement(p + "candidate_scales", std::vector<double>{1.0, 0.2});
+        writer.WriteElement(p + "last_reference_energy", provenancePass_.reference());
+        writer.WriteElement(p + "layout", std::string(
+            "segment-local (this run's final generations; not restart state). "
+            "flat tables with <name>_shape; last axis (count, sum_w, sum_w2, sum_kw2); x bins: "
+            "[0,1e-3],(1e-3,1e-2],(1e-2,3e-2],(3e-2,0.1],(0.1,0.3],(0.3,1],(1,10],(10,inf),missing_reference; "
+            "class axis: useful, ballistic, zero_importance, ddmc, none; birth_group axis: groups then unknown; "
+            "channel axis: bit0 elastic, bit1 thermal, bit2 ddmc, bit3 face; birth_kind axis: kind (bit0 learned "
+            "pdf, bit1 face) + 4 x exploration"));
+        std::vector<double> const& data = provenancePass_.data();
+        for (auto const& section : provenancePass_.sections()) {
+            size_t n = 1;
+            for (size_t const d : section.shape)
+                n *= d;
+            writer.WriteElement(p + section.name + "_shape", section.shape);
+            writer.WriteElement(p + section.name, std::vector<double>(data.begin() + static_cast<std::ptrdiff_t>(section.offset),
+                                                                      data.begin() + static_cast<std::ptrdiff_t>(section.offset + n)));
+        }
+    }
+    if (generationRecordsEnabled_ && !generationRecordIds_.empty()) {
+        std::string const p = "/diagnostics/generation_stokes/";
+        std::vector<size_t> const shape{generationRecordIds_.size(), numObservers_, generationRecordGroups_};
+        writer.WriteElement(p + "generation_id", generationRecordIds_);
+        for (char const* name : {"energy", "stokes_q", "stokes_u"})
+            writer.WriteElement(p + name + std::string("_shape"), shape);
+        writer.WriteElement(p + "energy", generationRecordEnergy_);
+        writer.WriteElement(p + "stokes_q", generationRecordStokesQ_);
+        writer.WriteElement(p + "stokes_u", generationRecordStokesU_);
+        writer.WriteElement(p + "layout", std::string(
+            "[generation][observer][group] raw outward-crossing energy and absolute Stokes Q, U (erg) of each "
+            "final generation of this segment; generation_id is the absolute generation index"));
+    }
 }
 
 void SphericalObserver::writeVTK(std::string const& filename, double sourceDt) const
@@ -2278,6 +3419,20 @@ void SphericalObserver::writeVTK(std::string const& filename, double sourceDt) c
                        photosphereData_.greyValidThermalization, N);
     }
 
+    // photosphere_ names are shared between the passes when their VTK files
+    // are merged (PostProcessResultWriter), so these appear once.
+    if (photosphereData_.hasEmissionSurface()) {
+        writeVtkScalar(file, "photosphere_emission_surface_radius",
+                       photosphereData_.emissionSurfaceRadius, N);
+        writeVtkScalar(file, "photosphere_emission_surface_grey_radius",
+                       photosphereData_.emissionSurfaceGreyRadius, N);
+        size_t const groupCount = photosphereData_.emissionSurfaceGroupRadius.empty()
+            ? 0 : photosphereData_.emissionSurfaceGroupRadius.front().size();
+        for (size_t g = 0; g < groupCount; ++g)
+            writeVtkScalar(file, "photosphere_emission_surface_g" + std::to_string(g) + "_radius",
+                           groupColumn(photosphereData_.emissionSurfaceGroupRadius, g), N);
+    }
+
 #ifdef MONTECARLO_POLARIZATION
     if(polarizationOutputEnabled_)
     {
@@ -2301,77 +3456,25 @@ void SphericalObserver::writeVTK(std::string const& filename, double sourceDt) c
         for (size_t i = 0; i < N; ++i)
             file << PolarizationAngle(observerStokesQ_[i], observerStokesU_[i]) << "\n";
 
-        file << "SCALARS polarization_effective_packets double 1\n";
-        file << "LOOKUP_TABLE default\n";
-        for (size_t i = 0; i < N; ++i) {
-            double neff = (observerSumWeightSq_[i] > 0.0)
-                ? (observerEnergy_[i] * observerEnergy_[i]) / observerSumWeightSq_[i] : 0.0;
-            file << neff << "\n";
-        }
-
-        file << "SCALARS polarization_sigma_q double 1\n";
-        file << "LOOKUP_TABLE default\n";
-        for (size_t i = 0; i < N; ++i) {
-            double Iv = observerEnergy_[i];
-            double W2 = observerSumWeightSq_[i];
-            if (Iv <= 0.0 || W2 <= 0.0) { file << 0.0 << "\n"; continue; }
-            double q = observerStokesQ_[i] / Iv;
-            double varQ = observerSumWQ2_[i] / Iv - q * q;
-            if (varQ < 0.0) varQ = 0.0;
-            double neff = Iv * Iv / W2;
-            file << std::sqrt(varQ / neff) << "\n";
-        }
-
-        file << "SCALARS polarization_sigma_u double 1\n";
-        file << "LOOKUP_TABLE default\n";
-        for (size_t i = 0; i < N; ++i) {
-            double Iv = observerEnergy_[i];
-            double W2 = observerSumWeightSq_[i];
-            if (Iv <= 0.0 || W2 <= 0.0) { file << 0.0 << "\n"; continue; }
-            double u = observerStokesU_[i] / Iv;
-            double varU = observerSumWU2_[i] / Iv - u * u;
-            if (varU < 0.0) varU = 0.0;
-            double neff = Iv * Iv / W2;
-            file << std::sqrt(varU / neff) << "\n";
-        }
-
-        file << "SCALARS polarization_sigma_p double 1\n";
-        file << "LOOKUP_TABLE default\n";
-        for (size_t i = 0; i < N; ++i) {
-            double Iv = observerEnergy_[i];
-            double W2 = observerSumWeightSq_[i];
-            if (Iv <= 0.0 || W2 <= 0.0) { file << 0.0 << "\n"; continue; }
-            double q = observerStokesQ_[i] / Iv;
-            double u = observerStokesU_[i] / Iv;
-            double varQ = observerSumWQ2_[i] / Iv - q * q;
-            double varU = observerSumWU2_[i] / Iv - u * u;
-            if (varQ < 0.0) varQ = 0.0;
-            if (varU < 0.0) varU = 0.0;
-            double neff = Iv * Iv / W2;
-            double sigQ = std::sqrt(varQ / neff);
-            double sigU = std::sqrt(varU / neff);
-            file << std::sqrt(sigQ * sigQ + sigU * sigU) << "\n";
-        }
-
-        file << "SCALARS polarization_snr double 1\n";
-        file << "LOOKUP_TABLE default\n";
-        for (size_t i = 0; i < N; ++i) {
-            double Iv = observerEnergy_[i];
-            double W2 = observerSumWeightSq_[i];
-            if (Iv <= 0.0 || W2 <= 0.0) { file << 0.0 << "\n"; continue; }
-            double q = observerStokesQ_[i] / Iv;
-            double u = observerStokesU_[i] / Iv;
-            double p = std::sqrt(q * q + u * u);
-            double varQ = observerSumWQ2_[i] / Iv - q * q;
-            double varU = observerSumWU2_[i] / Iv - u * u;
-            if (varQ < 0.0) varQ = 0.0;
-            if (varU < 0.0) varU = 0.0;
-            double neff = Iv * Iv / W2;
-            double sigQ = std::sqrt(varQ / neff);
-            double sigU = std::sqrt(varU / neff);
-            double sigP = std::sqrt(sigQ * sigQ + sigU * sigU);
-            file << ((sigP > 0.0) ? p / sigP : 0.0) << "\n";
-        }
+        // Packet-level errors from the same split-aware estimator as the HDF5
+        // output (PolarizationStatistics.hpp).
+        std::vector<polarization_statistics::Quality> quality(N);
+        for (size_t i = 0; i < N; ++i)
+            quality[i] = polarization_statistics::ComputeQuality(
+                observerEnergy_[i], observerStokesQ_[i], observerStokesU_[i],
+                observerSumWeightSq_[i], observerSumKW2Q_[i], observerSumKW2QQ_[i],
+                observerSumKW2U_[i], observerSumKW2UU_[i]);
+        auto writeQuality = [&](char const* name, double polarization_statistics::Quality::*field) {
+            file << "SCALARS " << name << " double 1\n";
+            file << "LOOKUP_TABLE default\n";
+            for (size_t i = 0; i < N; ++i)
+                file << quality[i].*field << "\n";
+        };
+        writeQuality("polarization_effective_packets", &polarization_statistics::Quality::effectivePackets);
+        writeQuality("polarization_sigma_q", &polarization_statistics::Quality::sigmaQ);
+        writeQuality("polarization_sigma_u", &polarization_statistics::Quality::sigmaU);
+        writeQuality("polarization_sigma_p", &polarization_statistics::Quality::sigmaP);
+        writeQuality("polarization_snr", &polarization_statistics::Quality::snr);
 
         file << "SCALARS mean_direction_mismatch double 1\n";
         file << "LOOKUP_TABLE default\n";
@@ -2416,22 +3519,11 @@ void SphericalObserver::writeVTK(std::string const& filename, double sourceDt) c
 
             for (size_t g = 0; g < numGroups_; ++g) {
                 std::vector<double> values(N, 0.0);
-                for (size_t i = 0; i < N; ++i) {
-                    double const Iv = groupEnergy_[i][g];
-                    double const W2 = groupEnergyWeightSq_[i][g];
-                    if (Iv <= 0.0 || W2 <= 0.0)
-                        continue;
-                    double const q = groupStokesQ_[i][g] / Iv;
-                    double const u = groupStokesU_[i][g] / Iv;
-                    double const p = std::sqrt(q * q + u * u);
-                    double varQ = groupSumWQ2_[i][g] / Iv - q * q;
-                    double varU = groupSumWU2_[i][g] / Iv - u * u;
-                    if (varQ < 0.0) varQ = 0.0;
-                    if (varU < 0.0) varU = 0.0;
-                    double const neff = Iv * Iv / W2;
-                    double const sigP = std::sqrt(varQ / neff + varU / neff);
-                    values[i] = (sigP > 0.0) ? p / sigP : 0.0;
-                }
+                for (size_t i = 0; i < N; ++i)
+                    values[i] = polarization_statistics::ComputeQuality(
+                        groupEnergy_[i][g], groupStokesQ_[i][g], groupStokesU_[i][g],
+                        groupEnergyWeightSq_[i][g], groupSumKW2Q_[i][g], groupSumKW2QQ_[i][g],
+                        groupSumKW2U_[i][g], groupSumKW2UU_[i][g]).snr;
                 writeScalarVtk(file, groupScalarName("polarization_snr_group_", g), values);
             }
         }
@@ -2503,8 +3595,20 @@ void SphericalObserver::writeVTK(std::string const& filename, double sourceDt) c
             }
             auto stokesQStderr = vectorStderr(generationStats_.stokesQ, samples);
             auto stokesUStderr = vectorStderr(generationStats_.stokesU, samples);
-            auto polDegreeStderr = vectorStderr(generationStats_.polarizationDegree, samples);
-            auto polAngleStderr = vectorStderr(generationStats_.polarizationAngle, samples);
+            // Delta-method errors of the summed-tally P and angle (see the
+            // HDF5 output), and sigma_P = sqrt(sigma_q^2 + sigma_u^2) with
+            // P / sigma_P.
+            std::vector<double> polDegreeStderr(N, 0.0), polAngleStderr(N, 0.0);
+            std::vector<double> sigmaPGen(N, 0.0), snrGen(N, 0.0);
+            for (size_t i = 0; i < N; ++i) {
+                GenerationPolarizationError const e = getGenerationPolarizationError(i, numGroups_);
+                polDegreeStderr[i] = e.sigmaDegree;
+                polAngleStderr[i] = e.sigmaAngle;
+                sigmaPGen[i] = e.sigmaP;
+                snrGen[i] = e.snr;
+            }
+            writeScalarVtk(file, "polarization_sigma_p_gen", sigmaPGen);
+            writeScalarVtk(file, "polarization_snr_gen", snrGen);
             writeScalarVtk(file, "stokes_Q_stderr_gen", stokesQStderr);
             writeScalarVtk(file, "stokes_Q_relerr_gen", relativeError(observerStokesQ_, stokesQStderr));
             writeScalarVtk(file, "stokes_U_stderr_gen", stokesUStderr);

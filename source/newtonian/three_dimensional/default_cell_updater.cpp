@@ -1,10 +1,7 @@
 #include "default_cell_updater.hpp"
 #include "../../misc/utils.hpp"
 #include <algorithm>
-#include <cstdlib>
-#include <cstring>
 #include <iostream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #ifdef RICH_MPI
@@ -13,31 +10,6 @@
 
 namespace
 {
-	bool IndividualAllActiveCellUpdateRequested()
-	{
-		char const* const value =
-			std::getenv("RICH_INDIVIDUAL_ALL_ACTIVE_CELL_UPDATE");
-		return value != nullptr &&
-			(std::strcmp(value, "1") == 0 ||
-			 std::strcmp(value, "true") == 0 ||
-			 std::strcmp(value, "on") == 0 ||
-			 std::strcmp(value, "yes") == 0);
-	}
-
-	bool HasCompleteOrderedOwnedActivity(
-		IndividualStepContext const& context, size_t const owned_count)
-	{
-		if(owned_count == 0 ||
-		   context.active_indices.size() != owned_count ||
-		   context.active_mask.size() < owned_count)
-			return false;
-		for(size_t owned = 0; owned < owned_count; ++owned)
-			if(context.active_indices[owned] != owned ||
-			   !context.isActive(owned))
-				return false;
-		return true;
-	}
-
 	void EntropyFix(EquationOfState const& eos, ComputationalCell3D &res, size_t entropy_index, double &energy,
 			Conserved3D &extensive, double Et_min)
 	{
@@ -418,29 +390,6 @@ namespace
 		}
 	}
 
-    // RICH_INDIVIDUAL_CELL_UPDATE_SPARSE: strict (unset means 0), read once by its caller's static and agreed across
-    // ranks in one reduction.
-    int AgreedSparseCellUpdateSwitch(void)
-    {
-        char const* const Name = "RICH_INDIVIDUAL_CELL_UPDATE_SPARSE";
-        char const* const Value = std::getenv(Name);
-        std::string const Text = Value == nullptr ? "" : Value;
-        int Local = -1;
-        if(Text.empty())
-            Local = 0;
-        else if(Text.size() == 1 && Text[0] >= '0' && Text[0] <= '2')
-            Local = Text[0] - '0';
-        int Extrema[2] = {Local, -Local};
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, Extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-#endif
-        if(Extrema[0] != -Extrema[1])
-            throw std::invalid_argument(std::string(Name) + " differs across MPI ranks or is invalid on some rank");
-        if(Extrema[0] < 0)
-            throw std::invalid_argument(std::string(Name) + " must be 0, 1 or 2");
-        return Extrema[0];
-    }
-
     // The sparse sweep needs the active targets owned, strictly ascending (the order of the full sweep), and arrays
     // that hold every owned target; otherwise the full path runs.
     bool SparseRecoveryApplies(vector<ComputationalCell3D> const& Cells, vector<Conserved3D> const& Extensives,
@@ -454,112 +403,6 @@ namespace
                 return false;
         return true;
     }
-
-    bool SameBits(double First, double Second)
-    {
-        return std::memcmp(&First, &Second, sizeof(double)) == 0;
-    }
-
-    bool SameVector(Vector3D const& First, Vector3D const& Second)
-    {
-        return SameBits(First.x, Second.x) && SameBits(First.y, Second.y) && SameBits(First.z, Second.z);
-    }
-
-    bool SameCell(ComputationalCell3D const& First, ComputationalCell3D const& Second)
-    {
-        if(!(SameBits(First.density, Second.density) && SameBits(First.pressure, Second.pressure) &&
-            SameBits(First.internal_energy, Second.internal_energy) && SameBits(First.temperature, Second.temperature) &&
-            First.ID == Second.ID && SameVector(First.velocity, Second.velocity) && SameBits(First.dt, Second.dt) &&
-            SameBits(First.Erad, Second.Erad) && SameBits(First.Erad_dt, Second.Erad_dt) &&
-            SameBits(First.Erad_dt_dt, Second.Erad_dt_dt) && SameBits(First.cs, Second.cs) &&
-            First.Eg.size() == Second.Eg.size() && First.stickers == Second.stickers))
-            return false;
-        for(size_t Group = 0; Group < First.Eg.size(); ++Group)
-            if(!SameBits(First.Eg[Group], Second.Eg[Group]))
-                return false;
-        for(size_t Tracer = 0; Tracer < First.tracers.size(); ++Tracer)
-            if(!SameBits(First.tracers[Tracer], Second.tracers[Tracer]))
-                return false;
-        return true;
-    }
-
-    bool SameConserved(Conserved3D const& First, Conserved3D const& Second)
-    {
-        if(!(SameBits(First.mass, Second.mass) && SameVector(First.momentum, Second.momentum) &&
-            SameBits(First.energy, Second.energy) && SameBits(First.internal_energy, Second.internal_energy) &&
-            SameBits(First.Erad, Second.Erad) && SameBits(First.Erad_dt, Second.Erad_dt) &&
-            SameBits(First.Erad_dt_dt, Second.Erad_dt_dt) && First.Eg.size() == Second.Eg.size()))
-            return false;
-        for(size_t Group = 0; Group < First.Eg.size(); ++Group)
-            if(!SameBits(First.Eg[Group], Second.Eg[Group]))
-                return false;
-        for(size_t Tracer = 0; Tracer < First.tracers.size(); ++Tracer)
-            if(!SameBits(First.tracers[Tracer], Second.tracers[Tracer]))
-                return false;
-        return true;
-    }
-
-    // Mode 2 of RICH_INDIVIDUAL_CELL_UPDATE_SPARSE: every active target's recovered primitive and extensive state from
-    // the sparse sweep against the kept full path, bit for bit.  One reduction; rank 0 prints the counts; on a
-    // difference the lowest rank that found one prints an example and every rank throws.
-    void VerifySparseCellUpdate(vector<ComputationalCell3D> const& KeptCells, vector<Conserved3D> const& KeptExtensives,
-        vector<ComputationalCell3D> const& SparseCells, vector<Conserved3D> const& SparseExtensives,
-        IndividualStepContext const& Context, bool Applied, std::string const& SparseFailure)
-    {
-        unsigned long long Counts[3] = {0, 0, Applied ? 0ULL : 1ULL};
-        std::ostringstream Example;
-        Example.precision(17);
-        if(Applied && !SparseFailure.empty()) {
-            Counts[1] = 1;
-            Example << " sparse_exception=\"" << SparseFailure << '"';
-        }
-        else if(Applied) {
-            for(size_t const Index : Context.active_indices) {
-                ++Counts[0];
-                bool const Same = Index < KeptCells.size() && Index < SparseCells.size() &&
-                    Index < KeptExtensives.size() && Index < SparseExtensives.size() &&
-                    SameCell(KeptCells[Index], SparseCells[Index]) &&
-                    SameConserved(KeptExtensives[Index], SparseExtensives[Index]);
-                if(Same || Counts[1]++ != 0)
-                    continue;
-                Example << " index=" << Index;
-                if(Index < KeptCells.size() && Index < SparseCells.size() && Index < KeptExtensives.size() &&
-                    Index < SparseExtensives.size())
-                    Example << " kept=" << KeptCells[Index] << " sparse=" << SparseCells[Index] << " kept_mass="
-                        << KeptExtensives[Index].mass << " sparse_mass=" << SparseExtensives[Index].mass
-                        << " kept_energy=" << KeptExtensives[Index].energy << " sparse_energy="
-                        << SparseExtensives[Index].energy;
-            }
-        }
-        unsigned long long const LocalMismatches = Counts[1];
-        int Rank = 0;
-        int RankCount = 1;
-#ifdef RICH_MPI
-        MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
-        MPI_Comm_size(MPI_COMM_WORLD, &RankCount);
-        MPI_Allreduce(MPI_IN_PLACE, Counts, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-#endif
-        if(Rank == 0)
-            std::cout << "RICH_B10_CELL_VERIFY event_tick=" << Context.event_tick << " checks=" << Counts[0]
-                << " mismatches=" << Counts[1] << " full_path_ranks=" << Counts[2] << std::endl;
-        if(Counts[1] == 0)
-            return;
-        int FirstRank = LocalMismatches != 0 ? Rank : RankCount;
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-#endif
-        if(Rank == FirstRank)
-            std::cerr << "RICH_B10_CELL_VERIFY_MISMATCH rank=" << Rank << " event_tick=" << Context.event_tick
-                << " local=" << LocalMismatches << Example.str() << std::endl;
-        throw std::runtime_error("RICH_INDIVIDUAL_CELL_UPDATE_SPARSE=2: the sparse cell update differs from the full "
-            "update (" + std::to_string(Counts[1]) + " mismatches)");
-    }
-}
-
-int IndividualCellUpdateSparseMode(void)
-{
-    static int const Mode = AgreedSparseCellUpdateSwitch();
-    return Mode;
 }
 
 DefaultCellUpdater::DefaultCellUpdater(bool SR, double G, bool const includes_temperature, double const min_temperature, const RadiationDriver* diffusion) :SR_(SR), G_(G), includes_temperature_(includes_temperature), min_temperature_(min_temperature), diffusion_(diffusion), entropy_index_(9999999) {}
@@ -572,56 +415,17 @@ void DefaultCellUpdater::UpdateIndividual(
 	const IndividualStepContext& context) const
 {
 	size_t const owned_count = tess.GetPointNo();
-	bool const replace_whole_vectors =
-		IndividualAllActiveCellUpdateRequested() &&
-		HasCompleteOrderedOwnedActivity(context, owned_count) &&
-		res.size() >= owned_count && extensives.size() >= owned_count;
-    // RICH_INDIVIDUAL_CELL_UPDATE_SPARSE: agreed on every rank (collective on first use; the hydro step calls this on
-    // every rank, twice per event).  The sparse sweep replaces the copy-sweep-select path below; with whole-vector
-    // replacement or special relativity this rank keeps that path.
-    int const SparseMode = IndividualCellUpdateSparseMode();
-    bool const SparseApplies = SparseMode != 0 && !SR_ && !replace_whole_vectors &&
-        SparseRecoveryApplies(res, extensives, owned_count, context.active_indices);
-    if(SparseMode == 1 && SparseApplies) {
-        UpdateActiveCells(res, eos, tess, extensives, context.active_indices);
-        return;
-    }
-    // Verify: the sparse sweep on copies of the incoming state, then the path below, whose result is kept.
-    vector<ComputationalCell3D> SparseCells;
-    vector<Conserved3D> SparseExtensives;
-    std::string SparseFailure;
-    if(SparseMode == 2 && SparseApplies) {
-        SparseCells = res;
-        SparseExtensives = extensives;
-        try {
-            UpdateActiveCells(SparseCells, eos, tess, SparseExtensives, context.active_indices);
-        }
-        catch(UniversalError const& Error) {
-            SparseFailure = "UniversalError: " + Error.getErrorMessage();
-        }
-        catch(std::exception const& Error) {
-            SparseFailure = Error.what();
-        }
-    }
-
-	// When the entropy fix is enabled, the individual hydro path refreshes every
-	// compact ghost cell through SyncPartialBuildData before primitive recovery.
-	// MadVoro's duplicate send indices address the much larger all-points array
-	// during a sparse build, so repeating the legacy MPI exchange here would
-	// index the compact event vectors with all-point indices.
-	vector<ComputationalCell3D> candidate_cells = res;
-	vector<Conserved3D> candidate_extensives = extensives;
-	UpdateCells(candidate_cells, eos, tess, candidate_extensives, false);
-	if(replace_whole_vectors && candidate_cells.size() == res.size() &&
-	   candidate_extensives.size() == extensives.size())
+	if(!SR_ && SparseRecoveryApplies(res, extensives, owned_count, context.active_indices))
 	{
-		res.swap(candidate_cells);
-		extensives.swap(candidate_extensives);
-        if(SparseMode == 2)
-            VerifySparseCellUpdate(res, extensives, SparseCells, SparseExtensives, context, SparseApplies, SparseFailure);
+		UpdateActiveCells(res, eos, tess, extensives, context.active_indices);
 		return;
 	}
 
+	// Fallback for special relativity or non-canonical active index order:
+	// recover on copies and write back only the active targets.
+	vector<ComputationalCell3D> candidate_cells = res;
+	vector<Conserved3D> candidate_extensives = extensives;
+	UpdateCells(candidate_cells, eos, tess, candidate_extensives, false);
 	for(size_t index : context.active_indices)
 	{
 		if(index >= res.size() || index >= candidate_cells.size() ||
@@ -631,8 +435,6 @@ void DefaultCellUpdater::UpdateIndividual(
 		res[index] = candidate_cells[index];
 		extensives[index] = candidate_extensives[index];
 	}
-    if(SparseMode == 2)
-        VerifySparseCellUpdate(res, extensives, SparseCells, SparseExtensives, context, SparseApplies, SparseFailure);
 }
 
 void DefaultCellUpdater::UpdateActiveCells(vector<ComputationalCell3D>& Cells, EquationOfState const& Eos,

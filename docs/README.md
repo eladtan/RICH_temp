@@ -15,6 +15,12 @@ RICH is a compressible hydrodynamic simulation code on a 3D moving Voronoi mesh,
 | [Output and Visualization](user-guide/output-and-visualization.md) | HDF5 snapshots, VTK, Python post-processing |
 | [Equations of State](user-guide/equations-of-state.md) | IdealGas, Tillotson, OndrejEOS, MixedEOS |
 | [Radiation Transport](user-guide/radiation.md) | Grey diffusion, multigroup, Compton/CMMC |
+| [STORM GPU offload](radiation/gpu_offload.md) | What runs on GPU, what should not, and a review of the current path |
+| [Post-process band weight window](radiation/postprocess-band-weight-window.md) | Per-group weight window, packet provenance, generation Stokes records, seed offset, restart schema 3 |
+| [Post-process restart](radiation/postprocess-restart.md) | Adding Monte Carlo generations to an existing post-process result |
+| [Post-process cooling limit](radiation/postprocess-cooling-limit.md) | Capping volume emission of cells that cool faster than the hydro step |
+| [Post-process generation batches](radiation/postprocess-generation-batches.md) | Generating and transporting a generation in per-rank batches to bound packet memory |
+| [Post-process sharded learned scores](radiation/postprocess-sharded-learned-scores.md) | Learned-cell score maps held only by their owner rank: updates, Neyman plan, STORM hand-off and restart |
 | [Gravity](user-guide/gravity.md) | Self-gravity trees, TDE gravity |
 | [AMR](user-guide/amr.md) | Adaptive mesh refinement |
 | [Boundary Conditions](user-guide/boundary-conditions.md) | Rigid wall, periodic, inflow/outflow |
@@ -37,6 +43,7 @@ RICH is a compressible hydrodynamic simulation code on a 3D moving Voronoi mesh,
 | [FAQ](faq.md) | Frequently asked questions |
 | [Troubleshooting](troubleshooting.md) | Common errors and solutions |
 | [Contributing](contributing.md) | Code style, adding tests, workflow |
+| [Scientific Writing](scientific-writing.md) | Manuscript style, citation integrity, LaTeX rules |
 | [Changelog](changelog.md) | Version history |
 
 ## Publications

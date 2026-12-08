@@ -45,7 +45,7 @@ public:
 			if(local < mesh_local_to_global_.size() &&
 			   remote_ghost[local] == 0 &&
 			   global < global_cell_count &&
-			   !tess.IsPointOutsideBox(local))
+			   (!tess.IsPointOutsideBox(local) || tess.IsPeriodicImage(local)))
                 mesh_local_to_global_[local] = global;
         }
 		for(std::size_t local = 0; local < local_to_global_.size(); ++local) {

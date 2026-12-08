@@ -241,8 +241,16 @@ int main()
         OwnershipCheck const positional_ownership = check_ownership(tess, *positional, rank);
         unsigned long long const positional_io = round_trip(*positional, owned_points(tess), rank, "positional");
 
+        auto const clone_hilbert = [](HilbertLoadBalancer<Vector3D> const& source)
+        {
+            auto cloned = std::dynamic_pointer_cast<HilbertLoadBalancer<Vector3D>>(source.clone());
+            if(!cloned)
+                throw UniversalError("segmented_hilbert_ownership: clone() did not return a HilbertLoadBalancer");
+            return cloned;
+        };
+
         // Stage 1: interleaved segments.
-        std::shared_ptr<HilbertLoadBalancer<Vector3D>> interleaved = positional->clone();
+        std::shared_ptr<HilbertLoadBalancer<Vector3D>> interleaved = clone_hilbert(*positional);
         interleaved->rebalanceInterleaved(owned_points(tess), std::vector<double>(), 4);
         tess.SetLoadBalancer(interleaved);
         tess.BuildParallel(owned_points(tess), true /* keep the partition */, false);
@@ -252,7 +260,7 @@ int main()
 
         // Stage 2: scrambled owners over 3 pieces per rank (a stride coprime
         // with the rank count keeps every rank non-empty).
-        std::shared_ptr<HilbertLoadBalancer<Vector3D>> scrambled = positional->clone();
+        std::shared_ptr<HilbertLoadBalancer<Vector3D>> scrambled = clone_hilbert(*positional);
         scrambled->rebalanceInterleaved(owned_points(tess), std::vector<double>(), 3);
         std::vector<int> owners(scrambled->getSegmentOwner().size());
         int stride = 7;
@@ -270,7 +278,7 @@ int main()
         // Stage 3: the scrambled balancer after a box change.  The owner
         // multiset must survive and owners must stay attached to their
         // (remapped) boundaries.
-        std::shared_ptr<HilbertLoadBalancer<Vector3D>> boxed = scrambled->clone();
+        std::shared_ptr<HilbertLoadBalancer<Vector3D>> boxed = clone_hilbert(*scrambled);
         std::vector<int> owners_before = boxed->getSegmentOwner();
         Vector3D const new_ll(-0.05, -0.02, -0.03);
         Vector3D const new_ur(1.04, 1.03, 1.06);

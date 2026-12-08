@@ -18,8 +18,13 @@
 #include <fstream>
 #include <iomanip>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <numeric>
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 #include <fenv.h>
 #include <libgen.h>
 #include <string.h>
@@ -28,6 +33,71 @@
 // kappa_R = kappa_P = 100*(T/keV)^{-3} (equilibrium limit)
 // u(T) = 6.860085e14*(T/keV)^4, rho=1, uniform grid
 // T_bath(t) = 1.014565*(t/ns)^{1/3} keV
+
+namespace
+{
+	size_t EnvironmentSize(char const* name, size_t fallback)
+	{
+		char const* value = std::getenv(name);
+		if(value == nullptr || value[0] == '\0')
+			return fallback;
+		char* end = nullptr;
+		unsigned long long const parsed = std::strtoull(value, &end, 10);
+		if(end == value || *end != '\0' || parsed == 0)
+			throw std::invalid_argument(std::string("Invalid positive integer in ") + name);
+		return static_cast<size_t>(parsed);
+	}
+
+	bool EnvironmentFlag(char const* name)
+	{
+		char const* value = std::getenv(name);
+		return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+	}
+
+	std::string ParseIndividualMode()
+	{
+		char const* value = std::getenv("RICH_INDIVIDUAL_MODE");
+		if(value == nullptr || value[0] == '\0')
+			return std::string();
+		std::string mode(value);
+		if(mode == "global")
+			return std::string();
+		if(mode != "full" && mode != "full-variable" && mode != "partial")
+			throw std::invalid_argument(
+				"RICH_INDIVIDUAL_MODE must be 'global', 'full', 'full-variable', or 'partial'");
+		return mode;
+	}
+
+	bool PrepareIndividualTerminalEvent(Simulation& simulation, double final_time)
+	{
+		IndividualTimeStepScheduler* scheduler =
+			simulation.GetIndividualTimeStepScheduler();
+		if(scheduler == nullptr || !scheduler->initialized())
+			return true;
+
+		long double const origin = static_cast<long double>(scheduler->timeOrigin());
+		long double const quantum = static_cast<long double>(scheduler->timeQuantum());
+		long double const target = static_cast<long double>(final_time);
+		if(!(std::isfinite(origin) && std::isfinite(quantum) && quantum > 0 &&
+			 std::isfinite(target)))
+			throw std::runtime_error(
+				"invalid individual timeline parameters for terminal clamp");
+		if(target <= origin)
+			return false;
+		long double const relative_tick = (target - origin) / quantum;
+		if(!(std::isfinite(relative_tick) && relative_tick >= 0) ||
+		   relative_tick > static_cast<long double>(
+			   std::numeric_limits<std::uint64_t>::max() - 4096))
+			throw std::runtime_error(
+				"requested final time is outside the individual tick timeline");
+		std::uint64_t const terminal_tick = static_cast<std::uint64_t>(
+			std::round(relative_tick));
+		if(terminal_tick <= scheduler->currentTick())
+			return false;
+		scheduler->clampToTerminalTick(terminal_tick);
+		return true;
+	}
+}
 
 int main(void)
 {
@@ -115,8 +185,33 @@ int main(void)
 #endif
 		diffusion, true);
 	simulation.addPhysics(radStep);
+	simulation.SetTimeStep(old_dt);
 
-	while (simulation.GetTime() < tf)
+	std::string const individual_mode_name = ParseIndividualMode();
+	bool const individual_enabled = !individual_mode_name.empty();
+	if(individual_enabled)
+	{
+		IndividualTimeStepOptions options;
+		bool const synchronized = individual_mode_name == "full";
+		bool const auto_partial = individual_mode_name == "partial";
+		int constexpr start_bin = 10;
+		options.maximum_bin = 20;
+		options.initial_bin = options.maximum_bin;
+		options.force_synchronized = synchronized;
+		options.time_quantum = std::ldexp(old_dt, -start_bin);
+		options.mesh_build_policy = auto_partial ?
+			IndividualMeshBuildPolicy::AutoPartial :
+			IndividualMeshBuildPolicy::FullReference;
+		options.verify_partial_build = EnvironmentFlag(
+			"RICH_VERIFY_PARTIAL_BUILD");
+		simulation.EnableIndividualTimeSteps(options);
+	}
+
+	size_t const maximum_cycles = EnvironmentSize(
+		"RICH_TEST_MAX_CYCLES", std::numeric_limits<size_t>::max());
+
+	while (simulation.GetTime() < tf &&
+		   simulation.GetCycle() < maximum_cycles)
 	{
 		double const t_now = std::max(simulation.GetTime(), 1e-15);
 		double const T_bath = 1.014565 * std::pow(t_now / 1e-9, 1.0 / 3.0) * keV_K;
@@ -124,11 +219,23 @@ int main(void)
 
 		try
 		{
-			simulation.SetTimeStep(old_dt);
+			if(individual_enabled)
+			{
+				if(!PrepareIndividualTerminalEvent(simulation, tf))
+					break;
+			}
+			else
+				simulation.SetTimeStep(old_dt);
+			double const previous_time = simulation.GetTime();
 			simulation.step();
-			double new_dt = radStep->suggestTimeStep();
-			new_dt = std::min(std::max(1e-15, simulation.GetTime() * 1e-3), new_dt);
-			old_dt = new_dt;
+			if(individual_enabled)
+				old_dt = simulation.GetTime() - previous_time;
+			else
+			{
+				double new_dt = radStep->suggestTimeStep();
+				new_dt = std::min(std::max(1e-15, simulation.GetTime() * 1e-3), new_dt);
+				old_dt = new_dt;
+			}
 		}
 		catch (UniversalError const &eo)
 		{
@@ -155,14 +262,16 @@ int main(void)
 	std::string profile_path = dir_path + "/marshak_profile.txt";
 
 	{
-		size_t const N = tess.GetPointNo();
+		std::vector<Vector3D> const final_points =
+			simulation.CommittedGeneratorPoints();
+		size_t const N = final_points.size();
 		std::vector<size_t> idx(N);
 		std::iota(idx.begin(), idx.end(), 0);
 		std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
-			return tess.GetMeshPoint(a).x < tess.GetMeshPoint(b).x;
+			return final_points[a].x < final_points[b].x;
 		});
 
-		auto const& final_cells = sim.getCells();
+		auto const& final_cells = simulation.getCells();
 		std::ofstream out(profile_path);
 		out << std::scientific << std::setprecision(12);
 		for (size_t i = 0; i < N; ++i)
@@ -170,7 +279,7 @@ int main(void)
 			size_t const k = idx[i];
 			double const Trad = std::pow(final_cells[k].Erad * final_cells[k].density
 				/ CG::radiation_constant, 0.25);
-			out << tess.GetMeshPoint(k).x << " "
+			out << final_points[k].x << " "
 				<< final_cells[k].temperature << " "
 				<< Trad << "\n";
 		}

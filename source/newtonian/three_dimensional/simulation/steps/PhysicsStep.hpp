@@ -196,11 +196,6 @@ public:
         return false;
     }
 
-    // After afterLB of an applied individual migration (RICH_INDIVIDUAL_FULL_MESH_AFTER_MIGRATION): build the next
-    // individual event mesh in full, so its adjacency records cover every owned cell.
-    virtual void requestIndividualFullEventMesh(void)
-    {}
-
     // Drop storage that belongs only to the pre-latch partial-active layout.
     // The all-active latch is permanent, so this storage cannot be reused.
     virtual void onIndividualForceAllActiveLatch(void) noexcept

@@ -19,14 +19,6 @@
 class ComputationalCell3D;
 class Tessellation3D;
 
-// RICH_INDIVIDUAL_OVERDUE_ACTIVATION_NOMINAL (default on): a cell whose
-// scheduled interval ended at this event and lasted at least its bin's
-// length (it overran after a mid-interval bin lowering) counts as a nominal
-// completion, so it is a signal-wake source and forwards its pending
-// neighbour-bin request.  Read once per process; Simulation checks that every
-// rank agrees.
-bool IndividualOverdueActivationNominal();
-
 enum class TimeIntegrationMode
 {
     Global,
@@ -54,6 +46,45 @@ struct IndividualTimeStepOptions
     bool verify_partial_build = false;
     // Keep every owned cell on one adaptively selected shared bin.
     bool force_synchronized = false;
+    // Fraction in [0, 1] of the last global step's uncapped CFL/source limit
+    // used to anchor bin initial_bin when entering individual mode (0 = anchor
+    // at the global step itself).
+    double bin_anchor_margin = 0.8;
+    // Radiation subcycling and retry policy (copied into IndividualStepContext).
+    double radiation_anchor_band = 0.5;
+    bool radiation_entry_probe = false;
+    bool radiation_retry_limits_bins = true;
+    // Individual-mode automatic load rebalancing policy.
+    bool auto_rebalance = false;
+    bool rebalance_before_first_event = false;
+    double rebalance_threshold = 1.25;
+    double rebalance_amr_threshold = 1.5;
+    std::size_t rebalance_cooldown_events = 8;
+    double rebalance_amortization_factor = 2.0;
+    // Active-Hilbert segmented ownership policy.
+    bool active_hilbert_cache = true;
+    bool active_hilbert_require = false;
+    bool active_hilbert_bound_check = false;
+    double active_hilbert_threshold = 1.25;
+    double active_hilbert_max_owned_skew = 2.0;
+    int active_hilbert_segments_per_rank = 4;
+    bool active_hilbert_segment_bins = false;
+    bool active_hilbert_segment_revert = true;
+    double active_hilbert_segment_work = 0.0;
+    std::size_t active_hilbert_reference_age = 64;
+    // Adaptive global/individual controller tuning parameters.
+    std::size_t adaptive_dwell_min_steps = 64;
+    std::size_t adaptive_minimum_samples = 6;
+    std::size_t adaptive_ramp_individual_events = 12;
+    std::size_t adaptive_ramp_global_steps = 2;
+    std::size_t adaptive_gate_interval_steps = 16;
+    std::size_t adaptive_dwell_backoff_cap = 16;
+    double adaptive_probe_fraction = 0.1;
+    double adaptive_margin = 1.15;
+    double adaptive_gain_minimum = 1.5;
+    double adaptive_dwell_wall_max_seconds = 1800.0;
+    bool adaptive_stay_individual = false;
+    bool adaptive_stale_recheck = true;
 };
 
 struct CellTimeState
@@ -79,7 +110,7 @@ struct CellTimeState
     double change_wake_ratio = 0;
     // Gray radiation accuracy limit (seconds of code time, 0 = none) that the
     // cell's current interval exceeds by less than 2x: the radiation step
-    // subcycles to it at the interval's end (RICH_INDIVIDUAL_RADIATION_ANCHOR_SUBCYCLE).
+    // subcycles to it at the interval's end.
     double radiation_accuracy_limit = 0;
 
 #ifdef RICH_MPI
@@ -107,9 +138,9 @@ struct IndividualAMRChangeSet
     MeshBuildTiming mesh_build_timing;
 
     // Face neighbours of every owned cell on the mesh the AMR pass rebuilt, by stable ID with the owning rank, in the
-    // new canonical order (RICH_INDIVIDUAL_AMR_ADJACENCY_CAPTURE).  They replace the partial-build adjacency cache,
-    // whose records the pass made obsolete, survivors included.  Filled only when every rank passed the capture
-    // checks; AMR3D::GetLastChangeSet does not keep them.
+    // new canonical order.  They replace the partial-build adjacency cache, whose records the pass made obsolete,
+    // survivors included.  Filled only when every rank passed the capture checks; AMR3D::GetLastChangeSet does not
+    // keep them.
     struct AdjacencyEntry
     {
         std::size_t cell_id = 0;
@@ -117,10 +148,6 @@ struct IndividualAMRChangeSet
         std::vector<int> neighbor_owners;
     };
     std::vector<AdjacencyEntry> adjacency;
-    // 0 off, 1 captured and to be installed, 2 captured for timing only (not installed).
-    int adjacency_capture_mode = 0;
-    // This rank's seconds in the capture (checks included).
-    double adjacency_capture_seconds = 0;
 
     bool empty() const
     {
@@ -205,16 +232,6 @@ struct IndividualRadiationDefectAccounting
     bool history_complete = true;
 };
 
-// Final event-mesh targets of one individual event (RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN): the hydro step
-// fills it when the event context points at one.  Targets holds the canonical indices of this rank's owned cells in
-// the event mesh, only when the event mesh was partial on some rank (MeshPartial, the same on every rank).
-struct IndividualEventTargetRecord
-{
-    bool Recorded = false;
-    bool MeshPartial = false;
-    std::vector<std::size_t> Targets;
-};
-
 struct IndividualStepContext
 {
     std::uint64_t previous_event_tick = 0;
@@ -228,6 +245,9 @@ struct IndividualStepContext
     IndividualMeshBuildPolicy mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
     double partial_build_fraction = 0.5;
     bool verify_partial_build = false;
+    double radiation_anchor_band = 0.5;
+    bool radiation_entry_probe = false;
+    bool radiation_retry_limits_bins = true;
     std::vector<std::size_t> active_indices;
     std::vector<unsigned char> active_mask;
     // Actual interval applied by this event; it may be a short aligned
@@ -260,9 +280,6 @@ struct IndividualStepContext
     // every transactional radiation check has passed.
     RadiationRepairAccounting* radiation_repair_accounting = nullptr;
     IndividualRadiationDefectAccounting* radiation_defect_accounting = nullptr;
-    // Set by Simulation only under RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN: the hydro step records the event's
-    // final event-mesh targets here.  Null otherwise, and nothing is recorded.
-    IndividualEventTargetRecord* event_target_record = nullptr;
 
     bool isActive(std::size_t index) const;
     double cellTimeStep(std::size_t index) const;
@@ -293,6 +310,44 @@ public:
 
     bool initialized(void) const { return initialized_; }
     const IndividualTimeStepOptions &options(void) const { return options_; }
+    // Copy non-structural runtime policy fields (radiation, rebalancing,
+    // Active-Hilbert, adaptive tuning, anchor margin) without altering
+    // checkpoint-restored structural fields (quantum, bins, mesh policy).
+    void applyRuntimePolicyOptions(IndividualTimeStepOptions const& policy)
+    {
+        options_.bin_anchor_margin = policy.bin_anchor_margin;
+        options_.radiation_anchor_band = policy.radiation_anchor_band;
+        options_.radiation_entry_probe = policy.radiation_entry_probe;
+        options_.radiation_retry_limits_bins = policy.radiation_retry_limits_bins;
+        options_.auto_rebalance = policy.auto_rebalance;
+        options_.rebalance_before_first_event = policy.rebalance_before_first_event;
+        options_.rebalance_threshold = policy.rebalance_threshold;
+        options_.rebalance_amr_threshold = policy.rebalance_amr_threshold;
+        options_.rebalance_cooldown_events = policy.rebalance_cooldown_events;
+        options_.rebalance_amortization_factor = policy.rebalance_amortization_factor;
+        options_.active_hilbert_cache = policy.active_hilbert_cache;
+        options_.active_hilbert_require = policy.active_hilbert_require;
+        options_.active_hilbert_bound_check = policy.active_hilbert_bound_check;
+        options_.active_hilbert_threshold = policy.active_hilbert_threshold;
+        options_.active_hilbert_max_owned_skew = policy.active_hilbert_max_owned_skew;
+        options_.active_hilbert_segments_per_rank = policy.active_hilbert_segments_per_rank;
+        options_.active_hilbert_segment_bins = policy.active_hilbert_segment_bins;
+        options_.active_hilbert_segment_revert = policy.active_hilbert_segment_revert;
+        options_.active_hilbert_segment_work = policy.active_hilbert_segment_work;
+        options_.active_hilbert_reference_age = policy.active_hilbert_reference_age;
+        options_.adaptive_dwell_min_steps = policy.adaptive_dwell_min_steps;
+        options_.adaptive_minimum_samples = policy.adaptive_minimum_samples;
+        options_.adaptive_ramp_individual_events = policy.adaptive_ramp_individual_events;
+        options_.adaptive_ramp_global_steps = policy.adaptive_ramp_global_steps;
+        options_.adaptive_gate_interval_steps = policy.adaptive_gate_interval_steps;
+        options_.adaptive_dwell_backoff_cap = policy.adaptive_dwell_backoff_cap;
+        options_.adaptive_probe_fraction = policy.adaptive_probe_fraction;
+        options_.adaptive_margin = policy.adaptive_margin;
+        options_.adaptive_gain_minimum = policy.adaptive_gain_minimum;
+        options_.adaptive_dwell_wall_max_seconds = policy.adaptive_dwell_wall_max_seconds;
+        options_.adaptive_stay_individual = policy.adaptive_stay_individual;
+        options_.adaptive_stale_recheck = policy.adaptive_stale_recheck;
+    }
     double timeQuantum(void) const { return time_quantum_; }
     double timeOrigin(void) const { return time_origin_; }
     std::uint64_t currentTick(void) const { return current_tick_; }
@@ -399,10 +454,6 @@ public:
         std::uint64_t lowered_overdue[4] = {0, 0, 0, 0};
         double lowered_worst_ratio[4] = {0, 0, 0, 0};
     };
-    // False under RICH_INDIVIDUAL_CHANGE_WAKE_RULE=spacing_ticks, the
-    // reference rule (the old previous-spacing wake in exact ticks), which can
-    // create events.
-    static bool changeWakesJoinNextEvent(void);
     // RICH_INDIVIDUAL_MAX_BIN_SPREAD (default 2, -1 off).  Collective on first use.
     static int maximumBinSpread(void);
     /** Collective.  Ends every cell with a pending conserved-change wake (or
@@ -452,7 +503,7 @@ public:
         const Tessellation3D& tess,
         const std::vector<ComputationalCell3D>& cells);
 
-    // Clears cached mesh topology/ownership tables built for RICH_INDIVIDUAL_COMMIT_FAST.
+    // Clears cached mesh topology/ownership tables reused across neighbor-bin closures.
     void invalidateCachedClosureMesh(void);
 
     // Smallest bin any rank holds (collective value, see minimum_occupied_bin_).
@@ -500,13 +551,11 @@ private:
     // creating a new event.
     std::uint8_t minimum_occupied_bin_ = 0;
     // RICH_INDIVIDUAL_MAX_BIN_SPREAD (collective when RefreshMinimum is true; no-op when off).
-    void applyBinSpreadCap(std::uint64_t event_tick, bool RefreshMinimum = true, bool SuppressTrace = false);
+    void applyBinSpreadCap(std::uint64_t event_tick, bool RefreshMinimum = true);
     // Local finest occupied bin (matching refreshMinimumOccupiedBin without MPI reduction).
     unsigned int LocalMinimumOccupiedBin(void) const;
     // Passive merge recipients woken since the last finalizeChangeWakes.
     std::uint64_t merge_change_wakes_ = 0;
-    // Spacing of the event being committed, for the reference wake rule.
-    std::uint64_t committed_event_spacing_ = 0;
     // Bin-lowering diagnostics since the last finalizeChangeWakes (see ChangeWakeFinalization).
     std::uint64_t lowered_[4] = {0, 0, 0, 0};
     std::uint64_t lowered_overdue_[4] = {0, 0, 0, 0};
@@ -519,34 +568,13 @@ private:
                                std::uint64_t event_tick,
                                double time_step_limit) const;
     void validateCells(const std::vector<ComputationalCell3D> &cells) const;
-    // Per-call closure diagnostics (RICH_D2_TIMERS, RICH_INDIVIDUAL_CLOSURE_SCAN=2); defined in the .cpp.
-    struct ClosureSplit;
-    // Dispatches a full closure by RICH_INDIVIDUAL_CLOSURE_FAST; everything else runs the reference.
     void limitNeighborBins(const Tessellation3D &tess,
                            const std::vector<ComputationalCell3D> &cells,
                            std::uint64_t event_tick,
                            const std::vector<std::uint8_t>& propagation_bins,
-                           bool full_closure,
-                           ClosureSplit* Split = nullptr);
-    void LimitNeighborBinsReference(const Tessellation3D& tess, const std::vector<ComputationalCell3D>& cells,
-                                    std::uint64_t event_tick, const std::vector<std::uint8_t>& propagation_bins,
-                                    bool full_closure, ClosureSplit* Split);
-    // The full closure with the same requests, bins and collective outcome as the reference: neighbour lists built
-    // once per call, later iterations rescanning only targets next to a bin that changed, byte-sized bin exchanges
-    // after the first sync.  MPI builds only.
-    void LimitNeighborBinsFast(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
-                               std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
-                               ClosureSplit* Split);
-    // RICH_INDIVIDUAL_CLOSURE_FAST=2: the fast closure on a copy, then the reference; aborts on any difference.
-    void VerifyFastNeighborClosure(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
-                                   std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
-                                   ClosureSplit* Split);
-    // RICH_INDIVIDUAL_COMMIT_FAST=1/2 helpers: single-pass source-only propagation, post-wake commit path,
-    // full-closure verification against reference, and cached mesh topology/ownership reuse across commitEvent and
-    // non-AMR enforceNeighborBinClosure.
+                           bool full_closure);
     void CommitEventPostWakeFast(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
-                                 std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
-                                 bool SuppressTrace);
+                                 std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins);
 #ifdef RICH_MPI
     struct CachedClosureMesh
     {
@@ -591,46 +619,28 @@ private:
                                  const std::vector<std::uint8_t>* SourceBins,
                                  std::vector<std::uint8_t>& MeshBins,
                                  std::vector<std::uint8_t>* MeshSourceBins,
-                                 ClosureSplit* Split, bool AssumeCacheCold);
+                                 bool AssumeCacheCold);
     void LimitNeighborBinsCommitFast(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
                                      std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
-                                     ClosureSplit* Split, bool AssumeCacheCold = false,
+                                     bool AssumeCacheCold = false,
                                      std::uint8_t* OutMinAppliedBin = nullptr);
     void LimitNeighborBinsSinglePassFast(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
                                          std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
-                                         ClosureSplit* Split, bool AssumeCacheCold = false,
+                                         bool AssumeCacheCold = false,
                                          std::uint8_t* OutMinAppliedBin = nullptr);
-    void VerifyCommitFastFullClosure(const Tessellation3D& Tess, const std::vector<ComputationalCell3D>& Cells,
-                                     std::uint64_t EventTick, const std::vector<std::uint8_t>& PropagationBins,
-                                     ClosureSplit* Split);
 #endif
-    // RICH_INDIVIDUAL_CLOSURE_SCAN: 1 when some rank holds an owned mesh point and a neighbour that the full closure
-    // would act on (a bin difference beyond the rule, or an entry it would report as an error).  Collective.
-    int ScanNeighborBinClosure(const Tessellation3D& Tess, double& ExchangeSeconds) const;
-    // Rank 0 prints one RICH_D2_CLOSURE line; collective (timer reductions).
-    void ReportClosure(char const* Path, int ScanMode, int ScanFlag, bool RanFull, ClosureSplit const& Split,
-                       double ScanSeconds, double ScanExchangeSeconds, double FullSeconds) const;
 
-    // RICH_INDIVIDUAL_SCHEDULER_COUNTS (0 off, 1 tracked, 2 tracked and checked against the scans).  The mode is
-    // agreed at the first commitEvent, which starts tracking with a full rebuild.  Every scheduler writer of a
-    // state's bin, end tick or change-wake flag updates the counts; external reorders (migration, domain growth)
-    // end in rebuildIndex, which rebuilds them.
-    int CountsMode = 0;
+    // Tracked scheduler occupancy counts.  Every scheduler writer of a state's bin, end tick or change-wake flag
+    // updates them; external reorders (migration, domain growth, restore) end in rebuildIndex, which rebuilds them.
     // Owned states per time bin.
     std::array<std::uint64_t, 256> BinOccupancy{};
     // Owned states per end tick; the first key is the local next event.
     std::map<std::uint64_t, std::uint64_t> EndTickOccupancy;
     // Indices of states with a pending conserved-change wake, in the order they were set.
     std::vector<std::size_t> ChangeWakeIndices;
-    mutable std::uint64_t CountsChecks = 0;
-    std::uint64_t CountsCommits = 0;
-    void ActivateScheduleCounts(void);
     void RebuildScheduleCounts(void);
     // One state's bin or end tick changed from (OldBin, OldEnd) to its current values.
     void NoteScheduleChange(std::uint8_t OldBin, std::uint64_t OldEnd, CellTimeState const& State);
-    // Mode 2: rebuild the counts from states_ and abort with one example when they differ from the tracked ones.
-    void VerifyScheduleCounts(char const* Where) const;
-    std::uint64_t ScannedNextEventTick(void) const;
 
     IndividualTimeStepOptions options_;
     bool initialized_ = false;

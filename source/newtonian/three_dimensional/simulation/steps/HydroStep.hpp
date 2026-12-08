@@ -91,8 +91,6 @@ public:
 
     bool installIndividualAMRAdjacency(std::vector<IndividualAMRChangeSet::AdjacencyEntry>& entries) override;
 
-    void requestIndividualFullEventMesh(void) override;
-
     void onIndividualForceAllActiveLatch(void) noexcept override;
 
     void beforeIndividualRebalance(void) noexcept override;

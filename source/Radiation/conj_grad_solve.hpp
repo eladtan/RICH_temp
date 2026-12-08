@@ -1943,18 +1943,16 @@ namespace CG
         std::vector<double> const& physical_rhs,
         std::vector<double> const& diagonal,
         std::size_t runtime_group_count,
-        double* reduction_seconds = nullptr);
+        double* reduction_seconds = nullptr,
+        double convergence_floor_factor = historical_mg_max0_factor);
 
-    // MeasureHistoricalMG with reduction accounting.  ConcurrentReductions = false is MeasureHistoricalMG exactly
-    // (six blocking reductions).  true issues phase A (validity, maximum solution, weighted norms) and then phase B
-    // (maxima, negative rank) as two waits on nonblocking reductions, since phase B needs phase A's global maximum,
-    // and drops phase B's validity reduction, which repeats phase A's.  The weighted-norm sum then goes through
-    // MPI_Iallreduce instead of MPI_Allreduce; whether the two give the same bits depends on the MPI library.
+    // MeasureHistoricalMG with reduction accounting using batched nonblocking MPI reductions
+    // (phase A: validity, maximum solution, weighted norms; phase B: maxima, negative rank).
     HistoricalMGMetrics MeasureHistoricalMGCounted(std::vector<double> const& PhysicalSolution,
         std::vector<double> const& PreviousPhysicalSolution, std::vector<double> const& PhysicalResidual,
         std::vector<double> const& PhysicalRhs, std::vector<double> const& Diagonal, std::size_t RuntimeGroupCount,
-        double* ReductionSeconds, bool ConcurrentReductions, unsigned long long* CollectiveCalls,
-        unsigned long long* CausalRounds);
+        double* ReductionSeconds, unsigned long long* CollectiveCalls,
+        unsigned long long* CausalRounds, double ConvergenceFloorFactor = historical_mg_max0_factor);
 
     struct HistoricalMGFastOptions
     {
@@ -1964,6 +1962,7 @@ namespace CG
         bool AllowSkipPhaseB = false;
         std::size_t ZeroBasedIteration = 0;
         double SquaredTolerance = historical_mg_squared_tolerance;
+        double ConvergenceFloorFactor = historical_mg_max0_factor;
         double* CompanionSum = nullptr;
         bool PhaseBSkipped = false;
     };
@@ -1971,7 +1970,7 @@ namespace CG
     HistoricalMGMetrics MeasureHistoricalMGFast(std::vector<double> const& PhysicalSolution,
         std::vector<double> const& PreviousPhysicalSolution, std::vector<double> const& RawResidual,
         std::vector<double> const& PhysicalRhs, std::vector<double> const& Diagonal, std::size_t RuntimeGroupCount,
-        double* ReductionSeconds, bool ConcurrentReductions, unsigned long long* CollectiveCalls,
+        double* ReductionSeconds, unsigned long long* CollectiveCalls,
         unsigned long long* CausalRounds, HistoricalMGFastOptions& Options);
 
     HistoricalMGDecision ClassifyHistoricalMG(
@@ -1989,96 +1988,6 @@ namespace CG
         HistoricalMGMetrics const& metrics,
         std::size_t zero_based_iteration,
         double squared_tolerance);
-
-    /*! \brief Exact-order fixed-16 cell-block/spatial-stencil matrix.
-     *
-     * LocalBlockValues stores each 16-entry same-cell row in the matrix
-     * builder's encounter order: the diagonal first, followed by the other
-     * groups in ascending order.  NeighborCells and NeighborValues preserve
-     * the spatial-face order, with 16 group coefficients per neighbor.
-     */
-    struct Fixed16BlockStencilMatrix
-    {
-        static std::size_t constexpr BlockSize = 16;
-
-        std::size_t LocalCellCount = 0;
-        std::size_t VectorCellCount = 0;
-        std::vector<double> LocalBlockValues;
-        std::vector<std::size_t> NeighborOffsets;
-        std::vector<matrix_index_t> NeighborCells;
-        std::vector<double> NeighborValues;
-
-        bool HasAllocatedStorage() const
-        {
-            return LocalBlockValues.capacity() != 0 ||
-                NeighborOffsets.capacity() != 0 ||
-                NeighborCells.capacity() != 0 ||
-                NeighborValues.capacity() != 0;
-        }
-
-        /*! \brief Mark storage pending while preserving sizes for overwrite.
-         *
-         * The native builder resizes and overwrites every entry before this
-         * object may be validated.  Keeping the old vector sizes deliberately
-         * avoids value-initializing the full candidate on steady topology.
-         */
-        void PrepareForOverwrite() noexcept
-        {
-            LocalCellCount = 0;
-            VectorCellCount = 0;
-        }
-
-        void Release()
-        {
-            *this = Fixed16BlockStencilMatrix{};
-        }
-    };
-
-    enum class Fixed16BlockStencilFallback : unsigned int
-    {
-        None,
-        BuilderUnsupported,
-        BuilderIneligible,
-        GroupCount,
-        DirectCSRUnavailable,
-        LocalCellCount,
-        VectorCellCount,
-        LocalBlockValues,
-        NeighborOffsets,
-        NeighborCells,
-        NeighborValues,
-        NonFiniteValue,
-        InputSize,
-        CSRRowOffsets,
-        CSRBlockColumnOrder,
-        CSRNeighborOrder,
-        CSRValueMismatch
-    };
-
-    char const* Fixed16BlockStencilFallbackLabel(
-        Fixed16BlockStencilFallback fallback);
-
-    Fixed16BlockStencilFallback ValidateFixed16BlockStencil(
-        Fixed16BlockStencilMatrix const& matrix);
-
-    Fixed16BlockStencilFallback BuildFixed16BlockStencilFromCSR(
-        std::vector<std::size_t> const& row_offsets,
-        std::vector<matrix_index_t> const& columns,
-        std::vector<double> const& values,
-        std::size_t vector_row_count,
-        Fixed16BlockStencilMatrix& matrix);
-
-    Fixed16BlockStencilFallback ValidateFixed16BlockStencilCSRShadow(
-        Fixed16BlockStencilMatrix const& matrix,
-        std::vector<std::size_t> const& row_offsets,
-        std::vector<matrix_index_t> const& columns,
-        std::vector<double> const& values);
-
-    void mat_times_vec_fixed16_block_stencil(
-        Fixed16BlockStencilMatrix const& matrix,
-        std::vector<double> const& input,
-        std::vector<double>& output,
-        bool vectorize_neighbors = false);
 
     /*! \brief Runtime-sized, rank-local preconditioner for cell-major systems.
      *
@@ -2111,11 +2020,6 @@ namespace CG
                       size_t block_size,
                       PreconditionerKind kind,
                       std::vector<double> const& scalar_inverse_diagonal);
-
-        bool SetupFixed16BlockStencil(
-            Fixed16BlockStencilMatrix const& matrix,
-            PreconditionerKind kind,
-            std::vector<double> const& scalar_inverse_diagonal);
 
         void Apply(std::vector<double> const& input,
                    std::vector<double>& output);
@@ -2181,7 +2085,6 @@ namespace CG
             std::vector<matrix_index_t> const* csr_columns,
             std::vector<std::uint32_t> const* csr_columns32,
             std::vector<double> const* csr_values,
-            Fixed16BlockStencilMatrix const* fixed16_block_stencil,
             size_t row_count,
             size_t block_size,
             PreconditionerKind kind,
@@ -2255,7 +2158,6 @@ namespace CG
         std::vector<size_t> A_row_ptr;
         std::vector<size_t> A_col_idx;
         std::vector<double> A_values;
-        Fixed16BlockStencilMatrix fixed16_block_stencil;
         std::vector<double> M;
         std::vector<double> r_old;
         std::vector<double> sub_a_times_p;
@@ -2279,7 +2181,6 @@ namespace CG
                 A_diag.capacity() != 0 || b.capacity() != 0 ||
                 sub_x.capacity() != 0 || A_row_ptr.capacity() != 0 ||
                 A_col_idx.capacity() != 0 || A_values.capacity() != 0 ||
-                fixed16_block_stencil.HasAllocatedStorage() ||
                 M.capacity() != 0 || r_old.capacity() != 0 ||
                 sub_a_times_p.capacity() != 0 || sub_r.capacity() != 0 ||
                 sub_p.capacity() != 0 || sub_r0.capacity() != 0 ||
@@ -2325,6 +2226,10 @@ namespace CG
          * @return A double representing the length scale.
          */
         virtual double GetLengthScale() const {return 1.0;}
+        /*! \brief BiCGSTAB judges each cell's residual and update against |x_j| + floor * max|x|; cells far below
+            floor * max|x| are not resolved. 4e-5 is the long-standing value; a driver may ask for a tighter floor.
+        */
+        virtual double GetConvergenceFloorFactor() const {return 4e-5;}
 
         /*! \brief Number of implicit unknowns contributed by each mesh cell.
          *
@@ -2359,68 +2264,6 @@ namespace CG
          */
         virtual bool MatrixBuildRejected() const {return false;}
 
-        /*! \brief Whether this builder can assemble directly into flat CSR. */
-        virtual bool SupportsDirectCSR() const noexcept {return false;}
-
-        /*! \brief Build the matrix directly in flat CSR form.
-         *
-         * Builders must place the diagonal first in every row.  The default
-         * implementation is deliberately unavailable so existing builders
-         * continue through BuildMatrix unless they explicitly opt in.
-         */
-        virtual void BuildMatrixCSR(
-            Tessellation3D const&,
-            std::vector<size_t>&,
-            std::vector<size_t>&,
-            std::vector<double>&,
-            std::vector<ComputationalCell3D> const&,
-            double const,
-            std::vector<double>&,
-            std::vector<double>&,
-            double const) const
-        {
-            throw UniversalError(
-                "Direct CSR matrix assembly requested from an unsupported builder");
-        }
-
-        /*! \brief Whether this builder can assemble the fixed-16 stencil. */
-        virtual bool SupportsFixed16BlockStencil() const noexcept
-        {
-            return false;
-        }
-
-        /*! \brief Whether this mesh state may use native stencil assembly. */
-        virtual bool Fixed16BlockStencilEligible(
-            Tessellation3D const&) const noexcept
-        {
-            return true;
-        }
-
-        /*! \brief Build the fixed-16 stencil and, when requested, CSR shadow.
-         *
-         * A selected build may leave row_offsets, columns, and values empty.
-         * A shadow build must populate both representations.  The default
-         * keeps existing builders source compatible and produces CSR only.
-         */
-        virtual void BuildMatrixCSRFixed16BlockStencil(
-            Tessellation3D const& tess,
-            std::vector<size_t>& row_offsets,
-            std::vector<size_t>& columns,
-            std::vector<double>& values,
-            std::vector<ComputationalCell3D> const& cells,
-            double const dt,
-            std::vector<double>& b,
-            std::vector<double>& x0,
-            double const current_time,
-            bool const build_csr_shadow,
-            Fixed16BlockStencilMatrix& fixed16_block_stencil) const
-        {
-            (void)build_csr_shadow;
-            fixed16_block_stencil.Release();
-            BuildMatrixCSR(
-                tess, row_offsets, columns, values, cells, dt, b, x0,
-                current_time);
-        }
         /*!
         \brief This method does post processing after the CG has finished (e.g. update the thermal energy)
         \param tess The tesselation
@@ -2453,10 +2296,6 @@ namespace CG
  * @param time The current time of the simulation.
  * @param sub_x_solution Reference to a vector that will store the solution x.
  * @param good_end Reference to a boolean that will be set to true if the method successfully converged to the desired tolerance.
- * @note RICH_MG_FUSED_REDUCTIONS enables the default-off MPI reduction
- * batching path. Its setting is validated collectively before ranks enter
- * different collective schedules; solver algebra and diagnostic criteria are
- * unchanged.
  * 
  * @return A vector containing the solution x.
  */

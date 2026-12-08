@@ -58,572 +58,6 @@ namespace CG
                 *causal_rounds += rounds;
         }
 #endif
-
-        std::size_t constexpr Fixed16BlockSize = 16;
-
-        std::size_t Fixed16OrderedBlockColumn(
-            std::size_t const row_group,
-            std::size_t const slot)
-        {
-            return slot == 0 ? row_group :
-                (slot <= row_group ? slot - 1 : slot);
-        }
-
-        enum class Fixed16BlockMatvecFallback : unsigned int
-        {
-            None = 0,
-            GroupCount,
-            RowCount,
-            RowOffsets,
-            ShortRow,
-            BlockColumnOrder,
-            NeighborCoupling
-        };
-
-        char const* Fixed16BlockMatvecFallbackLabel(
-            Fixed16BlockMatvecFallback const fallback)
-        {
-            switch(fallback)
-            {
-            case Fixed16BlockMatvecFallback::None:
-                return "none";
-            case Fixed16BlockMatvecFallback::GroupCount:
-                return "group_count";
-            case Fixed16BlockMatvecFallback::RowCount:
-                return "row_count";
-            case Fixed16BlockMatvecFallback::RowOffsets:
-                return "row_offsets";
-            case Fixed16BlockMatvecFallback::ShortRow:
-                return "short_row";
-            case Fixed16BlockMatvecFallback::BlockColumnOrder:
-                return "block_column_order";
-            case Fixed16BlockMatvecFallback::NeighborCoupling:
-                return "neighbor_coupling";
-            }
-            return "unknown";
-        }
-
-        struct Fixed16BlockMatvecSchedule
-        {
-            std::vector<std::size_t> const* RowOffsets = nullptr;
-            std::vector<std::size_t> const* ColumnIndices = nullptr;
-            std::size_t RowCount = 0;
-            std::size_t CellCount = 0;
-            std::size_t NeighborCouplings = 0;
-            bool Ready = false;
-        };
-
-        Fixed16BlockMatvecFallback BuildFixed16BlockMatvecSchedule(
-            std::vector<std::size_t> const& row_offsets,
-            std::vector<std::size_t> const& column_indices,
-            std::size_t const row_count,
-            std::size_t const group_count,
-            Fixed16BlockMatvecSchedule& schedule)
-        {
-            schedule = Fixed16BlockMatvecSchedule{};
-            if(group_count != Fixed16BlockSize)
-                return Fixed16BlockMatvecFallback::GroupCount;
-            if(row_count % Fixed16BlockSize != 0)
-                return Fixed16BlockMatvecFallback::RowCount;
-            if(row_offsets.size() != row_count + 1 || row_offsets.empty() ||
-               row_offsets.front() != 0 ||
-               row_offsets.back() != column_indices.size())
-                return Fixed16BlockMatvecFallback::RowOffsets;
-
-            std::size_t neighbor_couplings = 0;
-            for(std::size_t row = 0; row < row_count; ++row)
-            {
-                std::size_t const begin = row_offsets[row];
-                std::size_t const end = row_offsets[row + 1];
-                if(begin > end || end > column_indices.size())
-                    return Fixed16BlockMatvecFallback::RowOffsets;
-                if(end - begin < Fixed16BlockSize)
-                    return Fixed16BlockMatvecFallback::ShortRow;
-
-                std::size_t const cell = row / Fixed16BlockSize;
-                std::size_t const row_group = row % Fixed16BlockSize;
-                std::size_t const cell_base = cell * Fixed16BlockSize;
-                for(std::size_t slot = 0; slot < Fixed16BlockSize; ++slot)
-                {
-                    std::size_t const expected_group =
-                        Fixed16OrderedBlockColumn(row_group, slot);
-                    if(column_indices[begin + slot] !=
-                       cell_base + expected_group)
-                        return Fixed16BlockMatvecFallback::BlockColumnOrder;
-                }
-                for(std::size_t entry = begin + Fixed16BlockSize;
-                    entry < end; ++entry)
-                {
-                    std::size_t const column = column_indices[entry];
-                    if(column / Fixed16BlockSize == cell ||
-                       column % Fixed16BlockSize != row_group)
-                        return Fixed16BlockMatvecFallback::NeighborCoupling;
-                    ++neighbor_couplings;
-                }
-            }
-
-            schedule.RowOffsets = &row_offsets;
-            schedule.ColumnIndices = &column_indices;
-            schedule.RowCount = row_count;
-            schedule.CellCount = row_count / Fixed16BlockSize;
-            schedule.NeighborCouplings = neighbor_couplings;
-            schedule.Ready = true;
-            return Fixed16BlockMatvecFallback::None;
-        }
-
-        unsigned int Fixed16BlockMatvecFallbackBit(
-            Fixed16BlockMatvecFallback const fallback)
-        {
-            if(fallback == Fixed16BlockMatvecFallback::None)
-                return 0u;
-            unsigned int const offset =
-                static_cast<unsigned int>(fallback) - 1u;
-            return 1u << offset;
-        }
-
-        char const* Fixed16BlockMatvecFallbackMaskLabel(
-            unsigned int const fallback_mask)
-        {
-            if(fallback_mask == 0u)
-                return "none";
-            if((fallback_mask & (fallback_mask - 1u)) != 0u)
-                return "multiple";
-            for(unsigned int value =
-                    static_cast<unsigned int>(
-                        Fixed16BlockMatvecFallback::GroupCount);
-                value <= static_cast<unsigned int>(
-                    Fixed16BlockMatvecFallback::NeighborCoupling);
-                ++value)
-            {
-                Fixed16BlockMatvecFallback const fallback =
-                    static_cast<Fixed16BlockMatvecFallback>(value);
-                if((fallback_mask &
-                    Fixed16BlockMatvecFallbackBit(fallback)) != 0u)
-                    return Fixed16BlockMatvecFallbackLabel(fallback);
-            }
-            return "unknown";
-        }
-
-        unsigned int Fixed16BlockStencilFallbackBit(
-            Fixed16BlockStencilFallback const fallback)
-        {
-            if(fallback == Fixed16BlockStencilFallback::None)
-                return 0u;
-            unsigned int const offset =
-                static_cast<unsigned int>(fallback) - 1u;
-            return 1u << offset;
-        }
-
-        char const* Fixed16BlockStencilFallbackMaskLabel(
-            unsigned int const fallback_mask)
-        {
-            if(fallback_mask == 0u)
-                return "none";
-            if((fallback_mask & (fallback_mask - 1u)) != 0u)
-                return "multiple";
-            for(unsigned int value = static_cast<unsigned int>(
-                    Fixed16BlockStencilFallback::BuilderUnsupported);
-                value <= static_cast<unsigned int>(
-                    Fixed16BlockStencilFallback::CSRValueMismatch); ++value)
-            {
-                Fixed16BlockStencilFallback const fallback =
-                    static_cast<Fixed16BlockStencilFallback>(value);
-                if((fallback_mask &
-                    Fixed16BlockStencilFallbackBit(fallback)) != 0u)
-                    return Fixed16BlockStencilFallbackLabel(fallback);
-            }
-            return "unknown";
-        }
-    }
-
-    char const* Fixed16BlockStencilFallbackLabel(
-        Fixed16BlockStencilFallback const fallback)
-    {
-        switch(fallback)
-        {
-        case Fixed16BlockStencilFallback::None:
-            return "none";
-        case Fixed16BlockStencilFallback::BuilderUnsupported:
-            return "builder_unsupported";
-        case Fixed16BlockStencilFallback::BuilderIneligible:
-            return "builder_ineligible";
-        case Fixed16BlockStencilFallback::GroupCount:
-            return "group_count";
-        case Fixed16BlockStencilFallback::DirectCSRUnavailable:
-            return "direct_csr_unavailable";
-        case Fixed16BlockStencilFallback::LocalCellCount:
-            return "local_cell_count";
-        case Fixed16BlockStencilFallback::VectorCellCount:
-            return "vector_cell_count";
-        case Fixed16BlockStencilFallback::LocalBlockValues:
-            return "local_block_values";
-        case Fixed16BlockStencilFallback::NeighborOffsets:
-            return "neighbor_offsets";
-        case Fixed16BlockStencilFallback::NeighborCells:
-            return "neighbor_cells";
-        case Fixed16BlockStencilFallback::NeighborValues:
-            return "neighbor_values";
-        case Fixed16BlockStencilFallback::NonFiniteValue:
-            return "non_finite_value";
-        case Fixed16BlockStencilFallback::InputSize:
-            return "input_size";
-        case Fixed16BlockStencilFallback::CSRRowOffsets:
-            return "csr_row_offsets";
-        case Fixed16BlockStencilFallback::CSRBlockColumnOrder:
-            return "csr_block_column_order";
-        case Fixed16BlockStencilFallback::CSRNeighborOrder:
-            return "csr_neighbor_order";
-        case Fixed16BlockStencilFallback::CSRValueMismatch:
-            return "csr_value_mismatch";
-        }
-        return "unknown";
-    }
-
-    Fixed16BlockStencilFallback ValidateFixed16BlockStencil(
-        Fixed16BlockStencilMatrix const& matrix)
-    {
-        std::size_t constexpr block_size =
-            Fixed16BlockStencilMatrix::BlockSize;
-        if(matrix.LocalCellCount > max_size_t / block_size ||
-           matrix.LocalCellCount * block_size > max_size_t / block_size)
-            return Fixed16BlockStencilFallback::LocalCellCount;
-        if(matrix.VectorCellCount < matrix.LocalCellCount ||
-           matrix.VectorCellCount > max_size_t / block_size)
-            return Fixed16BlockStencilFallback::VectorCellCount;
-        if(matrix.LocalBlockValues.size() !=
-           matrix.LocalCellCount * block_size * block_size)
-            return Fixed16BlockStencilFallback::LocalBlockValues;
-        if(matrix.LocalCellCount == max_size_t ||
-           matrix.NeighborOffsets.size() != matrix.LocalCellCount + 1 ||
-           matrix.NeighborOffsets.empty() ||
-           matrix.NeighborOffsets.front() != 0 ||
-           matrix.NeighborOffsets.back() != matrix.NeighborCells.size())
-            return Fixed16BlockStencilFallback::NeighborOffsets;
-        for(std::size_t cell = 0; cell < matrix.LocalCellCount; ++cell)
-        {
-            if(matrix.NeighborOffsets[cell] >
-               matrix.NeighborOffsets[cell + 1])
-                return Fixed16BlockStencilFallback::NeighborOffsets;
-            for(std::size_t entry = matrix.NeighborOffsets[cell];
-                entry < matrix.NeighborOffsets[cell + 1]; ++entry)
-                if(matrix.NeighborCells[entry] >= matrix.VectorCellCount ||
-                   matrix.NeighborCells[entry] == cell)
-                    return Fixed16BlockStencilFallback::NeighborCells;
-        }
-        if(matrix.NeighborCells.size() > max_size_t / block_size ||
-           matrix.NeighborValues.size() !=
-               matrix.NeighborCells.size() * block_size)
-            return Fixed16BlockStencilFallback::NeighborValues;
-        for(double const value : matrix.LocalBlockValues)
-            if(!std::isfinite(value))
-                return Fixed16BlockStencilFallback::NonFiniteValue;
-        for(double const value : matrix.NeighborValues)
-            if(!std::isfinite(value))
-                return Fixed16BlockStencilFallback::NonFiniteValue;
-        return Fixed16BlockStencilFallback::None;
-    }
-
-    Fixed16BlockStencilFallback BuildFixed16BlockStencilFromCSR(
-        std::vector<std::size_t> const& row_offsets,
-        std::vector<matrix_index_t> const& columns,
-        std::vector<double> const& values,
-        std::size_t const vector_row_count,
-        Fixed16BlockStencilMatrix& matrix)
-    {
-        matrix.Release();
-        std::size_t constexpr block_size =
-            Fixed16BlockStencilMatrix::BlockSize;
-        if(vector_row_count % block_size != 0)
-            return Fixed16BlockStencilFallback::VectorCellCount;
-        if(row_offsets.empty() || row_offsets.front() != 0 ||
-           row_offsets.back() != columns.size() ||
-           columns.size() != values.size())
-            return Fixed16BlockStencilFallback::CSRRowOffsets;
-        std::size_t const row_count = row_offsets.size() - 1;
-        if(row_count % block_size != 0)
-            return Fixed16BlockStencilFallback::LocalCellCount;
-        if(row_count > max_size_t / block_size)
-            return Fixed16BlockStencilFallback::LocalBlockValues;
-        if(vector_row_count < row_count)
-            return Fixed16BlockStencilFallback::VectorCellCount;
-
-        Fixed16BlockStencilMatrix candidate;
-        candidate.LocalCellCount = row_count / block_size;
-        candidate.VectorCellCount = vector_row_count / block_size;
-        candidate.LocalBlockValues.resize(row_count * block_size);
-        candidate.NeighborOffsets.reserve(candidate.LocalCellCount + 1);
-        candidate.NeighborOffsets.push_back(0);
-
-        for(std::size_t cell = 0; cell < candidate.LocalCellCount; ++cell)
-        {
-            std::size_t const first_row = cell * block_size;
-            std::size_t const first_begin = row_offsets[first_row];
-            std::size_t const first_end = row_offsets[first_row + 1];
-            if(first_begin > first_end || first_end > columns.size() ||
-               first_end - first_begin < block_size)
-                return Fixed16BlockStencilFallback::CSRRowOffsets;
-            std::size_t const neighbor_count =
-                first_end - first_begin - block_size;
-            if(candidate.NeighborCells.size() >
-               max_size_t - neighbor_count)
-                return Fixed16BlockStencilFallback::NeighborCells;
-
-            for(std::size_t neighbor = 0;
-                neighbor < neighbor_count; ++neighbor)
-            {
-                std::size_t const column =
-                    columns[first_begin + block_size + neighbor];
-                if(column >= vector_row_count || column % block_size != 0 ||
-                   column / block_size == cell)
-                    return Fixed16BlockStencilFallback::CSRNeighborOrder;
-                candidate.NeighborCells.push_back(column / block_size);
-            }
-            candidate.NeighborOffsets.push_back(
-                candidate.NeighborCells.size());
-
-            for(std::size_t row_group = 0;
-                row_group < block_size; ++row_group)
-            {
-                std::size_t const row = first_row + row_group;
-                std::size_t const begin = row_offsets[row];
-                std::size_t const end = row_offsets[row + 1];
-                if(begin > end || end > columns.size() ||
-                   end - begin != block_size + neighbor_count)
-                    return Fixed16BlockStencilFallback::CSRNeighborOrder;
-                for(std::size_t slot = 0; slot < block_size; ++slot)
-                {
-                    std::size_t const expected_column = first_row +
-                        Fixed16OrderedBlockColumn(row_group, slot);
-                    if(columns[begin + slot] != expected_column)
-                        return Fixed16BlockStencilFallback::
-                            CSRBlockColumnOrder;
-                    candidate.LocalBlockValues[
-                        row * block_size + slot] = values[begin + slot];
-                }
-                for(std::size_t neighbor = 0;
-                    neighbor < neighbor_count; ++neighbor)
-                {
-                    std::size_t const entry =
-                        begin + block_size + neighbor;
-                    std::size_t const expected_column =
-                        candidate.NeighborCells[
-                            candidate.NeighborOffsets[cell] + neighbor] *
-                            block_size + row_group;
-                    if(columns[entry] != expected_column)
-                        return Fixed16BlockStencilFallback::CSRNeighborOrder;
-                    candidate.NeighborValues.push_back(values[entry]);
-                }
-            }
-        }
-
-        // Values were appended group-major above.  Transpose each cell's
-        // spatial tail to the neighbor-major layout used by the hot kernel.
-        if(candidate.NeighborCells.size() > max_size_t / block_size)
-            return Fixed16BlockStencilFallback::NeighborValues;
-        std::vector<double> neighbor_major(candidate.NeighborCells.size() *
-                                           block_size);
-        std::size_t group_major_offset = 0;
-        for(std::size_t cell = 0; cell < candidate.LocalCellCount; ++cell)
-        {
-            std::size_t const begin = candidate.NeighborOffsets[cell];
-            std::size_t const count =
-                candidate.NeighborOffsets[cell + 1] - begin;
-            for(std::size_t group = 0; group < block_size; ++group)
-                for(std::size_t neighbor = 0; neighbor < count; ++neighbor)
-                    neighbor_major[(begin + neighbor) * block_size + group] =
-                        candidate.NeighborValues[
-                            group_major_offset + group * count + neighbor];
-            group_major_offset += count * block_size;
-        }
-        candidate.NeighborValues.swap(neighbor_major);
-
-        Fixed16BlockStencilFallback const fallback =
-            ValidateFixed16BlockStencil(candidate);
-        if(fallback != Fixed16BlockStencilFallback::None)
-            return fallback;
-        matrix = std::move(candidate);
-        return Fixed16BlockStencilFallback::None;
-    }
-
-    Fixed16BlockStencilFallback ValidateFixed16BlockStencilCSRShadow(
-        Fixed16BlockStencilMatrix const& matrix,
-        std::vector<std::size_t> const& row_offsets,
-        std::vector<matrix_index_t> const& columns,
-        std::vector<double> const& values)
-    {
-        Fixed16BlockStencilFallback const structural_fallback =
-            ValidateFixed16BlockStencil(matrix);
-        if(structural_fallback != Fixed16BlockStencilFallback::None)
-            return structural_fallback;
-        std::size_t constexpr block_size =
-            Fixed16BlockStencilMatrix::BlockSize;
-        std::size_t const row_count = matrix.LocalCellCount * block_size;
-        if(row_offsets.size() != row_count + 1 || row_offsets.empty() ||
-           row_offsets.front() != 0 || row_offsets.back() != columns.size() ||
-           columns.size() != values.size())
-            return Fixed16BlockStencilFallback::CSRRowOffsets;
-
-        auto const same_value = [](double const left, double const right)
-        {
-            return left == right &&
-                (left != 0.0 || std::signbit(left) == std::signbit(right));
-        };
-        for(std::size_t cell = 0; cell < matrix.LocalCellCount; ++cell)
-        {
-            std::size_t const neighbor_begin = matrix.NeighborOffsets[cell];
-            std::size_t const neighbor_count =
-                matrix.NeighborOffsets[cell + 1] - neighbor_begin;
-            for(std::size_t row_group = 0;
-                row_group < block_size; ++row_group)
-            {
-                std::size_t const row = cell * block_size + row_group;
-                std::size_t const begin = row_offsets[row];
-                std::size_t const end = row_offsets[row + 1];
-                if(begin > end || end > columns.size() ||
-                   end - begin != block_size + neighbor_count)
-                    return Fixed16BlockStencilFallback::CSRNeighborOrder;
-                for(std::size_t slot = 0; slot < block_size; ++slot)
-                {
-                    std::size_t const expected_column = cell * block_size +
-                        Fixed16OrderedBlockColumn(row_group, slot);
-                    if(columns[begin + slot] != expected_column)
-                        return Fixed16BlockStencilFallback::
-                            CSRBlockColumnOrder;
-                    if(!same_value(values[begin + slot],
-                                   matrix.LocalBlockValues[
-                                       row * block_size + slot]))
-                        return Fixed16BlockStencilFallback::CSRValueMismatch;
-                }
-                for(std::size_t neighbor = 0;
-                    neighbor < neighbor_count; ++neighbor)
-                {
-                    std::size_t const stencil_neighbor =
-                        neighbor_begin + neighbor;
-                    std::size_t const entry = begin + block_size + neighbor;
-                    std::size_t const expected_column =
-                        matrix.NeighborCells[stencil_neighbor] * block_size +
-                        row_group;
-                    if(columns[entry] != expected_column)
-                        return Fixed16BlockStencilFallback::CSRNeighborOrder;
-                    if(!same_value(values[entry], matrix.NeighborValues[
-                            stencil_neighbor * block_size + row_group]))
-                        return Fixed16BlockStencilFallback::CSRValueMismatch;
-                }
-            }
-        }
-        return Fixed16BlockStencilFallback::None;
-    }
-
-    void mat_times_vec_fixed16_block_stencil(
-        Fixed16BlockStencilMatrix const& matrix,
-        std::vector<double> const& input,
-        std::vector<double>& output,
-        bool const vectorize_neighbors)
-    {
-        std::size_t constexpr block_size =
-            Fixed16BlockStencilMatrix::BlockSize;
-        if(matrix.VectorCellCount > max_size_t / block_size ||
-           input.size() < matrix.VectorCellCount * block_size)
-        {
-            UniversalError eo(
-                "Fixed-16 block-stencil input vector is too short");
-            eo.addEntry("Input rows", static_cast<double>(input.size()));
-            eo.addEntry("Vector cells",
-                        static_cast<double>(matrix.VectorCellCount));
-            throw eo;
-        }
-        if(matrix.LocalCellCount == 0)
-        {
-            output.clear();
-            return;
-        }
-
-        std::vector<double> alias_copy;
-        std::vector<double> const* source = &input;
-        if(&input == &output)
-        {
-            alias_copy = input;
-            source = &alias_copy;
-        }
-        output.resize(matrix.LocalCellCount * block_size);
-        double const* const vector_values = source->data();
-        double* const result = output.data();
-        for(std::size_t cell = 0; cell < matrix.LocalCellCount; ++cell)
-        {
-            std::size_t const cell_base = cell * block_size;
-            if(vectorize_neighbors)
-            {
-                for(std::size_t row_group = 0;
-                    row_group < block_size; row_group += 4)
-                {
-                    Vec4d dot_products(0.0);
-                    for(std::size_t slot = 0; slot < block_size; ++slot)
-                    {
-                        Vec4d const coefficients(
-                            matrix.LocalBlockValues[
-                                (cell_base + row_group) * block_size + slot],
-                            matrix.LocalBlockValues[
-                                (cell_base + row_group + 1) * block_size + slot],
-                            matrix.LocalBlockValues[
-                                (cell_base + row_group + 2) * block_size + slot],
-                            matrix.LocalBlockValues[
-                                (cell_base + row_group + 3) * block_size + slot]);
-                        Vec4d const local_values(
-                            vector_values[cell_base + Fixed16OrderedBlockColumn(
-                                row_group, slot)],
-                            vector_values[cell_base + Fixed16OrderedBlockColumn(
-                                row_group + 1, slot)],
-                            vector_values[cell_base + Fixed16OrderedBlockColumn(
-                                row_group + 2, slot)],
-                            vector_values[cell_base + Fixed16OrderedBlockColumn(
-                                row_group + 3, slot)]);
-                        dot_products = mul_add(
-                            coefficients, local_values, dot_products);
-                    }
-                    dot_products.store(result + cell_base + row_group);
-                }
-            }
-            else
-                for(std::size_t row_group = 0;
-                    row_group < block_size; ++row_group)
-                {
-                    std::size_t const row = cell_base + row_group;
-                    std::size_t const block_begin = row * block_size;
-                    double dot_product = 0.0;
-                    for(std::size_t slot = 0; slot < block_size; ++slot)
-                        dot_product += matrix.LocalBlockValues[
-                            block_begin + slot] * vector_values[cell_base +
-                                Fixed16OrderedBlockColumn(row_group, slot)];
-                    for(std::size_t neighbor = matrix.NeighborOffsets[cell];
-                        neighbor < matrix.NeighborOffsets[cell + 1]; ++neighbor)
-                        dot_product += matrix.NeighborValues[
-                            neighbor * block_size + row_group] * vector_values[
-                                matrix.NeighborCells[neighbor] * block_size +
-                                row_group];
-                    result[row] = dot_product;
-                }
-            if(vectorize_neighbors)
-                for(std::size_t neighbor = matrix.NeighborOffsets[cell];
-                    neighbor < matrix.NeighborOffsets[cell + 1]; ++neighbor)
-                {
-                    double const* const neighbor_coefficients =
-                        matrix.NeighborValues.data() + neighbor * block_size;
-                    double const* const neighbor_input = vector_values +
-                        matrix.NeighborCells[neighbor] * block_size;
-                    for(std::size_t group = 0; group < block_size; group += 4)
-                    {
-                        Vec4d accumulated;
-                        Vec4d coefficients;
-                        Vec4d neighbor_values;
-                        accumulated.load(result + cell_base + group);
-                        coefficients.load(neighbor_coefficients + group);
-                        neighbor_values.load(neighbor_input + group);
-                        accumulated =
-                            mul_add(coefficients, neighbor_values, accumulated);
-                        accumulated.store(result + cell_base + group);
-                    }
-                }
-        }
     }
 
     char const* PreconditionerKindLabel(PreconditionerKind const kind)
@@ -693,211 +127,6 @@ namespace CG
         return "unknown";
     }
 
-#ifdef RICH_MPI
-    struct HistoricalMGPipelinePhaseA
-    {
-        HistoricalMGMetrics metrics;
-        int valid = 0;
-        double maximum_solution = 0;
-        double weighted[2] = {0, 0};
-    };
-
-    struct HistoricalMGPipelineDoubleRank
-    {
-        double value = 0;
-        int rank = 0;
-    };
-
-    struct HistoricalMGPipelinePhaseB
-    {
-        HistoricalMGPipelineDoubleRank maxima[2];
-        std::size_t local_max0 = max_size_t;
-        std::size_t local_max1 = max_size_t;
-        std::size_t local_negative = max_size_t;
-        int negative_rank = -1;
-    };
-
-    static HistoricalMGPipelinePhaseA BuildHistoricalMGPipelinePhaseA(
-        std::vector<double> const& physical_solution,
-        std::vector<double> const& previous_physical_solution,
-        std::vector<double> const& physical_residual,
-        std::vector<double> const& physical_rhs,
-        std::vector<double> const& diagonal,
-        std::size_t const runtime_group_count)
-    {
-        HistoricalMGPipelinePhaseA phase;
-        std::size_t const size = physical_solution.size();
-        phase.valid = runtime_group_count > 0 &&
-            previous_physical_solution.size() == size &&
-            physical_residual.size() == size && physical_rhs.size() == size &&
-            diagonal.size() == size ? 1 : 0;
-        if(phase.valid != 0)
-            for(std::size_t row = 0; row < size; ++row)
-            {
-                double const x = physical_solution[row];
-                double const old_x = previous_physical_solution[row];
-                double const residual = physical_residual[row];
-                double const rhs = physical_rhs[row];
-                double const row_diagonal = diagonal[row];
-                if(!std::isfinite(x) || !std::isfinite(old_x) ||
-                   !std::isfinite(residual) || !std::isfinite(rhs) ||
-                   !std::isfinite(row_diagonal) || row_diagonal <= 0)
-                {
-                    phase.valid = 0;
-                    continue;
-                }
-                phase.maximum_solution = std::max(
-                    phase.maximum_solution, std::abs(x));
-                phase.metrics.weighted_residual_squared +=
-                    residual * residual / row_diagonal;
-                phase.metrics.weighted_rhs_squared +=
-                    rhs * rhs / row_diagonal;
-                if(!std::isfinite(phase.metrics.weighted_residual_squared) ||
-                   !std::isfinite(phase.metrics.weighted_rhs_squared))
-                    phase.valid = 0;
-            }
-        phase.weighted[0] = phase.metrics.weighted_residual_squared;
-        phase.weighted[1] = phase.metrics.weighted_rhs_squared;
-        return phase;
-    }
-
-    static void CompleteHistoricalMGPipelinePhaseA(
-        HistoricalMGPipelinePhaseA& phase)
-    {
-        phase.metrics.weighted_residual_squared = phase.weighted[0];
-        phase.metrics.weighted_rhs_squared = phase.weighted[1];
-    }
-
-    static HistoricalMGPipelinePhaseB BuildHistoricalMGPipelinePhaseB(
-        std::vector<double> const& physical_solution,
-        std::vector<double> const& previous_physical_solution,
-        std::vector<double> const& physical_residual,
-        std::vector<double> const& diagonal,
-        std::size_t const runtime_group_count,
-        HistoricalMGPipelinePhaseA const& phase_a,
-        int const rank)
-    {
-        HistoricalMGPipelinePhaseB phase_b;
-        std::size_t const size = physical_solution.size();
-        phase_b.maxima[0].value = size > 0 ? 0.0 : -1.0;
-        phase_b.maxima[0].rank = rank;
-        phase_b.maxima[1].value = size > 0 ? 0.0 : -1.0;
-        phase_b.maxima[1].rank = rank;
-        double const max0_factor = historical_mg_max0_factor *
-            (runtime_group_count > 1 ? 3.0 : 1.0);
-        double const tiny = std::numeric_limits<double>::min() * 100;
-        if(phase_a.valid != 0)
-            for(std::size_t row = 0; row < size; ++row)
-            {
-                double const max0_denominator =
-                    std::abs(physical_solution[row]) + tiny +
-                    phase_a.maximum_solution * max0_factor;
-                double const max1_denominator = std::abs(diagonal[row] *
-                    (std::abs(physical_solution[row]) + tiny +
-                     phase_a.maximum_solution * max0_factor * 0.5));
-                double max0 = std::abs(physical_solution[row] -
-                    previous_physical_solution[row]) / max0_denominator;
-                double max1 = std::abs(physical_residual[row]) /
-                    max1_denominator;
-                if(!std::isfinite(max0))
-                    max0 = BoundedHistoricalRatio(
-                        std::abs(static_cast<long double>(
-                            physical_solution[row]) -
-                            static_cast<long double>(
-                                previous_physical_solution[row])),
-                        static_cast<long double>(max0_denominator));
-                if(!std::isfinite(max1))
-                    max1 = BoundedHistoricalRatio(
-                        std::abs(static_cast<long double>(
-                            physical_residual[row])),
-                        std::abs(static_cast<long double>(diagonal[row])) *
-                            (std::abs(static_cast<long double>(
-                                physical_solution[row])) +
-                             static_cast<long double>(tiny) +
-                             static_cast<long double>(
-                                 phase_a.maximum_solution) *
-                                 static_cast<long double>(max0_factor) * 0.5L));
-                if(max0 > phase_b.maxima[0].value ||
-                   phase_b.local_max0 == max_size_t)
-                {
-                    phase_b.maxima[0].value = max0;
-                    phase_b.local_max0 = row;
-                }
-                if(max1 > phase_b.maxima[1].value ||
-                   phase_b.local_max1 == max_size_t)
-                {
-                    phase_b.maxima[1].value = max1;
-                    phase_b.local_max1 = row;
-                }
-                if(phase_b.local_negative == max_size_t &&
-                   physical_solution[row] <
-                       -phase_a.maximum_solution * 1e-10)
-                    phase_b.local_negative = row;
-            }
-        phase_b.negative_rank = phase_b.local_negative == max_size_t ?
-            std::numeric_limits<int>::max() : rank;
-        return phase_b;
-    }
-
-    static HistoricalMGMetrics CompleteHistoricalMGPipelinePhaseB(
-        HistoricalMGPipelinePhaseA const& phase_a,
-        HistoricalMGPipelinePhaseB const& phase_b,
-        int const rank)
-    {
-        HistoricalMGMetrics result = phase_a.metrics;
-        result.max0 = std::max(0.0, phase_b.maxima[0].value);
-        result.max1 = std::max(0.0, phase_b.maxima[1].value);
-        result.max0_rank = phase_b.maxima[0].rank;
-        result.max1_rank = phase_b.maxima[1].rank;
-        result.negative = phase_b.negative_rank ==
-            std::numeric_limits<int>::max() ? 0 : 1;
-        result.negative_rank = result.negative ?
-            phase_b.negative_rank : -1;
-        if(rank == result.max0_rank)
-            result.max0_unknown = phase_b.local_max0;
-        if(rank == result.max1_rank)
-            result.max1_unknown = phase_b.local_max1;
-        if(result.negative && rank == phase_b.negative_rank)
-            result.negative_unknown = phase_b.local_negative;
-        result.finite = phase_a.valid != 0 &&
-            std::isfinite(result.weighted_residual_squared) &&
-            std::isfinite(result.weighted_rhs_squared) &&
-            result.weighted_rhs_squared > 0;
-        if(result.finite)
-        {
-            result.historical_error = result.weighted_residual_squared /
-                result.weighted_rhs_squared;
-            result.finite = std::isfinite(result.historical_error) &&
-                std::isfinite(result.max0) && std::isfinite(result.max1);
-        }
-        return result;
-    }
-
-    static bool HistoricalMGPipelineMetricsBitwiseEqual(
-        HistoricalMGMetrics const& left,
-        HistoricalMGMetrics const& right)
-    {
-        return std::memcmp(&left.weighted_residual_squared,
-                           &right.weighted_residual_squared,
-                           sizeof(double)) == 0 &&
-            std::memcmp(&left.weighted_rhs_squared,
-                        &right.weighted_rhs_squared,
-                        sizeof(double)) == 0 &&
-            std::memcmp(&left.historical_error, &right.historical_error,
-                        sizeof(double)) == 0 &&
-            std::memcmp(&left.max0, &right.max0, sizeof(double)) == 0 &&
-            std::memcmp(&left.max1, &right.max1, sizeof(double)) == 0 &&
-            left.negative == right.negative &&
-            left.max0_unknown == right.max0_unknown &&
-            left.max1_unknown == right.max1_unknown &&
-            left.negative_unknown == right.negative_unknown &&
-            left.max0_rank == right.max0_rank &&
-            left.max1_rank == right.max1_rank &&
-            left.negative_rank == right.negative_rank &&
-            left.finite == right.finite;
-    }
-#endif
-
     static HistoricalMGMetrics MeasureHistoricalMGImpl(
         std::vector<double> const& physical_solution,
         std::vector<double> const& previous_physical_solution,
@@ -906,14 +135,13 @@ namespace CG
         std::vector<double> const& diagonal,
         std::size_t const runtime_group_count,
         double* const reduction_seconds,
-        bool const concurrent_reductions,
         double* const concurrent_sum_values,
         std::size_t const concurrent_sum_count,
         unsigned long long* const collective_calls,
-        unsigned long long* const causal_rounds)
+        unsigned long long* const causal_rounds,
+        double const convergence_floor_factor = historical_mg_max0_factor)
     {
 #ifndef RICH_MPI
-        (void)concurrent_reductions;
         (void)concurrent_sum_values;
         (void)concurrent_sum_count;
         (void)collective_calls;
@@ -959,56 +187,37 @@ namespace CG
 #ifdef RICH_MPI
         double weighted[2] = {result.weighted_residual_squared,
                               result.weighted_rhs_squared};
-        if(concurrent_reductions)
-        {
-            MPI_Request requests[4];
-            int request_count = 0;
-            RequireCGMpiSuccess(
-                MPI_Iallreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN,
-                               MPI_COMM_WORLD, &requests[request_count++]),
-                "MPI_Iallreduce(historical MG initial validity)");
-            RequireCGMpiSuccess(
-                MPI_Iallreduce(MPI_IN_PLACE, &maximum_solution, 1,
-                               MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD,
-                               &requests[request_count++]),
-                "MPI_Iallreduce(historical MG maximum solution)");
-            RequireCGMpiSuccess(
-                MPI_Iallreduce(MPI_IN_PLACE, weighted, 2, MPI_DOUBLE,
-                               MPI_SUM, MPI_COMM_WORLD,
-                               &requests[request_count++]),
-                "MPI_Iallreduce(historical MG weighted norms)");
-            if(concurrent_sum_count > 0)
-            {
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(MPI_IN_PLACE, concurrent_sum_values,
-                                   static_cast<int>(concurrent_sum_count),
-                                   MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD,
-                                   &requests[request_count++]),
-                    "MPI_Iallreduce(historical MG companion sums)");
-            }
-            RequireCGMpiSuccess(
-                MPI_Waitall(request_count, requests, MPI_STATUSES_IGNORE),
-                "MPI_Waitall(historical MG initial reductions)");
-            RecordReductionBatch(collective_calls, causal_rounds,
-                                 static_cast<unsigned long long>(request_count),
-                                 1);
-        }
-        else
+        MPI_Request requests[4];
+        int request_count = 0;
+        RequireCGMpiSuccess(
+            MPI_Iallreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN,
+                           MPI_COMM_WORLD, &requests[request_count++]),
+            "MPI_Iallreduce(historical MG initial validity)");
+        RequireCGMpiSuccess(
+            MPI_Iallreduce(MPI_IN_PLACE, &maximum_solution, 1,
+                           MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD,
+                           &requests[request_count++]),
+            "MPI_Iallreduce(historical MG maximum solution)");
+        RequireCGMpiSuccess(
+            MPI_Iallreduce(MPI_IN_PLACE, weighted, 2, MPI_DOUBLE,
+                           MPI_SUM, MPI_COMM_WORLD,
+                           &requests[request_count++]),
+            "MPI_Iallreduce(historical MG weighted norms)");
+        if(concurrent_sum_count > 0)
         {
             RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN,
-                              MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG initial validity)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &maximum_solution, 1, MPI_DOUBLE,
-                              MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG maximum solution)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, weighted, 2, MPI_DOUBLE, MPI_SUM,
-                              MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG weighted norms)");
-            RecordReductionBatch(collective_calls, causal_rounds, 3, 3);
+                MPI_Iallreduce(MPI_IN_PLACE, concurrent_sum_values,
+                               static_cast<int>(concurrent_sum_count),
+                               MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD,
+                               &requests[request_count++]),
+                "MPI_Iallreduce(historical MG companion sums)");
         }
+        RequireCGMpiSuccess(
+            MPI_Waitall(request_count, requests, MPI_STATUSES_IGNORE),
+            "MPI_Waitall(historical MG initial reductions)");
+        RecordReductionBatch(collective_calls, causal_rounds,
+                             static_cast<unsigned long long>(request_count),
+                             1);
         result.weighted_residual_squared = weighted[0];
         result.weighted_rhs_squared = weighted[1];
 #endif
@@ -1016,7 +225,7 @@ namespace CG
             *reduction_seconds += std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - reduction_start).count();
 
-        double const max0_factor = historical_mg_max0_factor *
+        double const max0_factor = convergence_floor_factor *
             (runtime_group_count > 1 ? 3.0 : 1.0);
         double const tiny = std::numeric_limits<double>::min() * 100;
         struct DoubleRank
@@ -1082,41 +291,19 @@ namespace CG
 
         auto const maxima_reduction_start = std::chrono::steady_clock::now();
 #ifdef RICH_MPI
-        if(concurrent_reductions)
-        {
-            // valid was made global in phase A and is not modified while the
-            // per-row maxima are formed, so its historical second reduction
-            // is redundant on this opt-in path.
-            MPI_Request requests[2];
-            RequireCGMpiSuccess(
-                MPI_Iallreduce(MPI_IN_PLACE, maxima, 2, MPI_DOUBLE_INT,
-                               MPI_MAXLOC, MPI_COMM_WORLD, &requests[0]),
-                "MPI_Iallreduce(historical MG maxima)");
-            RequireCGMpiSuccess(
-                MPI_Iallreduce(MPI_IN_PLACE, &negative_rank, 1, MPI_INT,
-                               MPI_MIN, MPI_COMM_WORLD, &requests[1]),
-                "MPI_Iallreduce(historical MG negative rank)");
-            RequireCGMpiSuccess(
-                MPI_Waitall(2, requests, MPI_STATUSES_IGNORE),
-                "MPI_Waitall(historical MG final reductions)");
-            RecordReductionBatch(collective_calls, causal_rounds, 2, 1);
-        }
-        else
-        {
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN,
-                              MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG final validity)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, maxima, 2, MPI_DOUBLE_INT,
-                              MPI_MAXLOC, MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG maxima)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &negative_rank, 1, MPI_INT,
-                              MPI_MIN, MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG negative rank)");
-            RecordReductionBatch(collective_calls, causal_rounds, 3, 3);
-        }
+        MPI_Request maxima_requests[2];
+        RequireCGMpiSuccess(
+            MPI_Iallreduce(MPI_IN_PLACE, maxima, 2, MPI_DOUBLE_INT,
+                           MPI_MAXLOC, MPI_COMM_WORLD, &maxima_requests[0]),
+            "MPI_Iallreduce(historical MG maxima)");
+        RequireCGMpiSuccess(
+            MPI_Iallreduce(MPI_IN_PLACE, &negative_rank, 1, MPI_INT,
+                           MPI_MIN, MPI_COMM_WORLD, &maxima_requests[1]),
+            "MPI_Iallreduce(historical MG negative rank)");
+        RequireCGMpiSuccess(
+            MPI_Waitall(2, maxima_requests, MPI_STATUSES_IGNORE),
+            "MPI_Waitall(historical MG final reductions)");
+        RecordReductionBatch(collective_calls, causal_rounds, 2, 1);
 #endif
         if(reduction_seconds != nullptr)
             *reduction_seconds += std::chrono::duration<double>(
@@ -1157,23 +344,26 @@ namespace CG
         std::vector<double> const& physical_rhs,
         std::vector<double> const& diagonal,
         std::size_t const runtime_group_count,
-        double* const reduction_seconds)
+        double* const reduction_seconds,
+        double const convergence_floor_factor)
     {
         return MeasureHistoricalMGImpl(
             physical_solution, previous_physical_solution,
             physical_residual, physical_rhs, diagonal, runtime_group_count,
-            reduction_seconds, false, nullptr, 0, nullptr, nullptr);
+            reduction_seconds, nullptr, 0, nullptr, nullptr,
+            convergence_floor_factor);
     }
 
     HistoricalMGMetrics MeasureHistoricalMGCounted(std::vector<double> const& PhysicalSolution,
         std::vector<double> const& PreviousPhysicalSolution, std::vector<double> const& PhysicalResidual,
         std::vector<double> const& PhysicalRhs, std::vector<double> const& Diagonal,
-        std::size_t const RuntimeGroupCount, double* const ReductionSeconds, bool const ConcurrentReductions,
-        unsigned long long* const CollectiveCalls, unsigned long long* const CausalRounds)
+        std::size_t const RuntimeGroupCount, double* const ReductionSeconds,
+        unsigned long long* const CollectiveCalls, unsigned long long* const CausalRounds,
+        double const ConvergenceFloorFactor)
     {
         return MeasureHistoricalMGImpl(PhysicalSolution, PreviousPhysicalSolution, PhysicalResidual, PhysicalRhs,
-            Diagonal, RuntimeGroupCount, ReductionSeconds, ConcurrentReductions, nullptr, 0, CollectiveCalls,
-            CausalRounds);
+            Diagonal, RuntimeGroupCount, ReductionSeconds, nullptr, 0, CollectiveCalls,
+            CausalRounds, ConvergenceFloorFactor);
     }
 
     namespace {
@@ -1261,12 +451,11 @@ namespace CG
     HistoricalMGMetrics MeasureHistoricalMGFast(std::vector<double> const& PhysicalSolution,
         std::vector<double> const& PreviousPhysicalSolution, std::vector<double> const& RawResidual,
         std::vector<double> const& PhysicalRhs, std::vector<double> const& Diagonal,
-        std::size_t const RuntimeGroupCount, double* const ReductionSeconds, bool const ConcurrentReductions,
+        std::size_t const RuntimeGroupCount, double* const ReductionSeconds,
         unsigned long long* const CollectiveCalls, unsigned long long* const CausalRounds,
         HistoricalMGFastOptions& Options)
     {
 #ifndef RICH_MPI
-        (void)ConcurrentReductions;
         (void)CollectiveCalls;
         (void)CausalRounds;
 #endif
@@ -1328,28 +517,17 @@ namespace CG
             CompanionSlot = SumCount;
             Sums[SumCount++] = *Options.CompanionSum;
         }
-        if(ConcurrentReductions) {
-            double Maxima[2] = {MaximumSolution, Valid != 0 ? 0.0 : 1.0};
-            MPI_Request Requests[2];
-            RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, Maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD,
-                &Requests[0]), "MPI_Iallreduce(historical MG fast phase A maxima)");
-            RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, Sums, SumCount, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD,
-                &Requests[1]), "MPI_Iallreduce(historical MG fast phase A sums)");
-            RequireCGMpiSuccess(MPI_Waitall(2, Requests, MPI_STATUSES_IGNORE),
-                "MPI_Waitall(historical MG fast phase A)");
-            RecordReductionBatch(CollectiveCalls, CausalRounds, 2, 1);
-            MaximumSolution = Maxima[0];
-            Valid = Maxima[1] == 0.0 ? 1 : 0;
-        }
-        else {
-            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &Valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG fast validity)");
-            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &MaximumSolution, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG fast maximum solution)");
-            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, Sums, SumCount, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG fast sums)");
-            RecordReductionBatch(CollectiveCalls, CausalRounds, 3, 3);
-        }
+        double PhaseAMaxima[2] = {MaximumSolution, Valid != 0 ? 0.0 : 1.0};
+        MPI_Request PhaseARequests[2];
+        RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, PhaseAMaxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD,
+            &PhaseARequests[0]), "MPI_Iallreduce(historical MG fast phase A maxima)");
+        RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, Sums, SumCount, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD,
+            &PhaseARequests[1]), "MPI_Iallreduce(historical MG fast phase A sums)");
+        RequireCGMpiSuccess(MPI_Waitall(2, PhaseARequests, MPI_STATUSES_IGNORE),
+            "MPI_Waitall(historical MG fast phase A)");
+        RecordReductionBatch(CollectiveCalls, CausalRounds, 2, 1);
+        MaximumSolution = PhaseAMaxima[0];
+        Valid = PhaseAMaxima[1] == 0.0 ? 1 : 0;
         Result.weighted_residual_squared = Sums[0];
         if(RhsSlot >= 0)
             Result.weighted_rhs_squared = Sums[RhsSlot];
@@ -1376,7 +554,7 @@ namespace CG
             return Result;
         }
 
-        double const Max0Factor = historical_mg_max0_factor * (RuntimeGroupCount > 1 ? 3.0 : 1.0);
+        double const Max0Factor = Options.ConvergenceFloorFactor * (RuntimeGroupCount > 1 ? 3.0 : 1.0);
         double const Tiny = std::numeric_limits<double>::min() * 100;
         struct DoubleRank
         {
@@ -1405,25 +583,14 @@ namespace CG
 
         auto const MaximaReductionStart = std::chrono::steady_clock::now();
 #ifdef RICH_MPI
-        if(ConcurrentReductions) {
-            MPI_Request Requests[2];
-            RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, Maxima, 2, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD,
-                &Requests[0]), "MPI_Iallreduce(historical MG fast maxima)");
-            RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, &NegativeRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD,
-                &Requests[1]), "MPI_Iallreduce(historical MG fast negative rank)");
-            RequireCGMpiSuccess(MPI_Waitall(2, Requests, MPI_STATUSES_IGNORE),
-                "MPI_Waitall(historical MG fast final reductions)");
-            RecordReductionBatch(CollectiveCalls, CausalRounds, 2, 1);
-        }
-        else {
-            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &Valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG fast final validity)");
-            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, Maxima, 2, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG fast maxima)");
-            RequireCGMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &NegativeRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD),
-                "MPI_Allreduce(historical MG fast negative rank)");
-            RecordReductionBatch(CollectiveCalls, CausalRounds, 3, 3);
-        }
+        MPI_Request Requests[2];
+        RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, Maxima, 2, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD,
+            &Requests[0]), "MPI_Iallreduce(historical MG fast maxima)");
+        RequireCGMpiSuccess(MPI_Iallreduce(MPI_IN_PLACE, &NegativeRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD,
+            &Requests[1]), "MPI_Iallreduce(historical MG fast negative rank)");
+        RequireCGMpiSuccess(MPI_Waitall(2, Requests, MPI_STATUSES_IGNORE),
+            "MPI_Waitall(historical MG fast final reductions)");
+        RecordReductionBatch(CollectiveCalls, CausalRounds, 2, 1);
 #endif
         if(ReductionSeconds != nullptr)
             *ReductionSeconds += std::chrono::duration<double>(
@@ -1554,7 +721,7 @@ namespace CG
         std::vector<double> const& scalar_inverse_diagonal)
     {
         return SetupImpl(
-            &matrix, &columns, nullptr, nullptr, nullptr, nullptr, nullptr,
+            &matrix, &columns, nullptr, nullptr, nullptr, nullptr,
             matrix.size(),
             block_size, kind, scalar_inverse_diagonal);
     }
@@ -1571,7 +738,6 @@ namespace CG
             row_offsets.size() - 1;
         return SetupImpl(
             nullptr, nullptr, &row_offsets, &columns, nullptr, &values,
-            nullptr,
             row_count,
             block_size, kind, scalar_inverse_diagonal);
     }
@@ -1588,24 +754,8 @@ namespace CG
             row_offsets.size() - 1;
         return SetupImpl(
             nullptr, nullptr, &row_offsets, nullptr, &columns, &values,
-            nullptr,
             row_count,
             block_size, kind, scalar_inverse_diagonal);
-    }
-
-    bool CellBlockJacobiPreconditioner::SetupFixed16BlockStencil(
-        Fixed16BlockStencilMatrix const& matrix,
-        PreconditionerKind const kind,
-        std::vector<double> const& scalar_inverse_diagonal)
-    {
-        if(matrix.LocalCellCount >
-           max_size_t / Fixed16BlockStencilMatrix::BlockSize)
-            return false;
-        return SetupImpl(
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &matrix,
-            matrix.LocalCellCount * Fixed16BlockStencilMatrix::BlockSize,
-            Fixed16BlockStencilMatrix::BlockSize, kind,
-            scalar_inverse_diagonal);
     }
 
     bool CellBlockJacobiPreconditioner::SetupRankLocalILU0(
@@ -1731,7 +881,6 @@ namespace CG
         std::vector<matrix_index_t> const* const csr_columns,
         std::vector<std::uint32_t> const* const csr_columns32,
         std::vector<double> const* const csr_values,
-        Fixed16BlockStencilMatrix const* const fixed16_block_stencil,
         size_t const row_count,
         size_t const block_size,
         PreconditionerKind const kind,
@@ -1768,17 +917,12 @@ namespace CG
 
         bool const row_storage = matrix != nullptr && columns != nullptr &&
             row_offsets == nullptr && csr_columns == nullptr &&
-            csr_columns32 == nullptr && csr_values == nullptr &&
-            fixed16_block_stencil == nullptr;
+            csr_columns32 == nullptr && csr_values == nullptr;
         bool const csr_storage = matrix == nullptr && columns == nullptr &&
             row_offsets != nullptr &&
             ((csr_columns != nullptr) != (csr_columns32 != nullptr)) &&
-            csr_values != nullptr && fixed16_block_stencil == nullptr;
-        bool const fixed16_storage = matrix == nullptr && columns == nullptr &&
-            row_offsets == nullptr && csr_columns == nullptr &&
-            csr_columns32 == nullptr && csr_values == nullptr &&
-            fixed16_block_stencil != nullptr;
-        bool storage_valid = row_storage || csr_storage || fixed16_storage;
+            csr_values != nullptr;
+        bool storage_valid = row_storage || csr_storage;
         if(row_storage)
             storage_valid = matrix->size() == row_count &&
                 columns->size() == row_count;
@@ -1792,13 +936,6 @@ namespace CG
                 storage_valid = (*row_offsets)[row] <=
                     (*row_offsets)[row + 1];
         }
-        if(fixed16_storage)
-            storage_valid = block_size ==
-                Fixed16BlockStencilMatrix::BlockSize &&
-                row_count == fixed16_block_stencil->LocalCellCount *
-                    Fixed16BlockStencilMatrix::BlockSize &&
-                ValidateFixed16BlockStencil(*fixed16_block_stencil) ==
-                    Fixed16BlockStencilFallback::None;
 
         if((kind != PreconditionerKind::ScalarJacobi &&
             kind != PreconditionerKind::CellBlockJacobi &&
@@ -1815,29 +952,20 @@ namespace CG
         auto const rowEntryCount = [&](size_t const row)
         {
             return row_storage ? (*matrix)[row].size() :
-                (csr_storage ?
-                 (*row_offsets)[row + 1] - (*row_offsets)[row] :
-                 Fixed16BlockStencilMatrix::BlockSize);
+                (*row_offsets)[row + 1] - (*row_offsets)[row];
         };
         auto const columnAt = [&](size_t const row, size_t const entry)
         {
             return row_storage ? (*columns)[row][entry] :
-                (fixed16_storage ?
-                 (row / Fixed16BlockStencilMatrix::BlockSize) *
-                    Fixed16BlockStencilMatrix::BlockSize +
-                    Fixed16OrderedBlockColumn(
-                        row % Fixed16BlockStencilMatrix::BlockSize, entry) :
-                 (csr_columns != nullptr ?
+                (csr_columns != nullptr ?
                  (*csr_columns)[(*row_offsets)[row] + entry] :
                  static_cast<size_t>(
-                     (*csr_columns32)[(*row_offsets)[row] + entry])));
+                     (*csr_columns32)[(*row_offsets)[row] + entry]));
         };
         auto const valueAt = [&](size_t const row, size_t const entry)
         {
             return row_storage ? (*matrix)[row][entry] :
-                (fixed16_storage ? fixed16_block_stencil->LocalBlockValues[
-                    row * Fixed16BlockStencilMatrix::BlockSize + entry] :
-                 (*csr_values)[(*row_offsets)[row] + entry]);
+                (*csr_values)[(*row_offsets)[row] + entry];
         };
 
         scalar_inverse_diagonal_ = scalar_inverse_diagonal;
@@ -1862,7 +990,7 @@ namespace CG
 
         if(kind_ == PreconditionerKind::CellBlockGaussSeidel)
         {
-            requested_kind_supported_ = !row_storage && !fixed16_storage &&
+            requested_kind_supported_ = !row_storage &&
                 csr_columns != nullptr;
             for(size_t row = 0;
                 requested_kind_supported_ && row < row_count; ++row)
@@ -1898,7 +1026,7 @@ namespace CG
         }
         if(kind_ == PreconditionerKind::RankLocalILU0)
         {
-            requested_kind_supported_ = !row_storage && !fixed16_storage &&
+            requested_kind_supported_ = !row_storage &&
                 csr_columns != nullptr &&
                 SetupRankLocalILU0(
                     *row_offsets, *csr_columns, *csr_values);
@@ -2397,7 +1525,6 @@ namespace CG
         std::vector<size_t> const& row_ptr,
         std::vector<size_t> const& column_indices,
         std::vector<double> const& matrix_values,
-        Fixed16BlockStencilMatrix const* const fixed16_block_stencil,
         std::vector<double> const& solution,
         std::vector<double> const& rhs,
         size_t const local_rows,
@@ -2405,28 +1532,16 @@ namespace CG
         std::vector<double>& residual,
         GlobalTrueResidualAssessment& assessment,
         double* const reduction_seconds,
-        bool const concurrent_reductions,
         unsigned long long* const collective_calls,
         unsigned long long* const causal_rounds)
     {
 #ifndef RICH_MPI
-        (void)concurrent_reductions;
         (void)collective_calls;
         (void)causal_rounds;
 #endif
-        bool const use_fixed16_block_stencil =
-            fixed16_block_stencil != nullptr;
-        bool valid = runtime_group_count > 0 && rhs.size() >= local_rows;
-        if(use_fixed16_block_stencil)
-            valid = valid && runtime_group_count ==
-                    Fixed16BlockStencilMatrix::BlockSize &&
-                fixed16_block_stencil->LocalCellCount <=
-                    max_size_t / Fixed16BlockStencilMatrix::BlockSize &&
-                fixed16_block_stencil->LocalCellCount *
-                    Fixed16BlockStencilMatrix::BlockSize == local_rows;
-        else
-            valid = valid && row_ptr.size() == local_rows + 1 &&
-                column_indices.size() == matrix_values.size();
+        bool valid = runtime_group_count > 0 && rhs.size() >= local_rows &&
+            row_ptr.size() == local_rows + 1 &&
+            column_indices.size() == matrix_values.size();
         residual.assign(local_rows, 0);
         std::vector<double> row_scales(local_rows, 0);
         std::vector<double> maximum_group_scales(runtime_group_count, 0);
@@ -2435,10 +1550,9 @@ namespace CG
 
         for(size_t row = 0; row < local_rows; ++row)
         {
-            if(!use_fixed16_block_stencil &&
-               (row + 1 >= row_ptr.size() ||
-                row_ptr[row] > row_ptr[row + 1] ||
-                row_ptr[row + 1] > matrix_values.size()))
+            if(row + 1 >= row_ptr.size() ||
+               row_ptr[row] > row_ptr[row + 1] ||
+               row_ptr[row + 1] > matrix_values.size())
             {
                 valid = false;
                 assessment.finite = false;
@@ -2467,36 +1581,10 @@ namespace CG
                               std::abs(static_cast<long double>(x)));
                 ++row_nonzeros;
             };
-            if(use_fixed16_block_stencil)
-            {
-                std::size_t constexpr block_size =
-                    Fixed16BlockStencilMatrix::BlockSize;
-                std::size_t const cell = row / block_size;
-                std::size_t const row_group = row % block_size;
-                std::size_t const cell_base = cell * block_size;
-                std::size_t const block_begin = row * block_size;
-                for(std::size_t slot = 0; slot < block_size; ++slot)
-                    accumulate_entry(
-                        fixed16_block_stencil->LocalBlockValues[
-                            block_begin + slot],
-                        cell_base +
-                            Fixed16OrderedBlockColumn(row_group, slot));
-                for(std::size_t neighbor =
-                        fixed16_block_stencil->NeighborOffsets[cell];
-                    neighbor <
-                        fixed16_block_stencil->NeighborOffsets[cell + 1];
-                    ++neighbor)
-                    accumulate_entry(
-                        fixed16_block_stencil->NeighborValues[
-                            neighbor * block_size + row_group],
-                        fixed16_block_stencil->NeighborCells[neighbor] *
-                            block_size + row_group);
-            }
-            else
-                for(size_t entry = row_ptr[row];
-                    entry < row_ptr[row + 1]; ++entry)
-                    accumulate_entry(
-                        matrix_values[entry], column_indices[entry]);
+            for(size_t entry = row_ptr[row];
+                entry < row_ptr[row + 1]; ++entry)
+                accumulate_entry(
+                    matrix_values[entry], column_indices[entry]);
             long double const residual_value = row_residual.Value();
             long double const scale_value = row_scale.Value();
             residual[row] = static_cast<double>(residual_value);
@@ -2520,68 +1608,36 @@ namespace CG
             static_cast<unsigned long long>(local_rows);
         auto const reduction_start = std::chrono::steady_clock::now();
 #ifdef RICH_MPI
-        if(concurrent_reductions)
-        {
-            int validity[2] = {globally_valid, globally_finite};
-            MPI_Request requests[4];
-            RequireCGMpiSuccess(
-                MPI_Iallreduce(MPI_IN_PLACE, validity, 2, MPI_INT, MPI_MIN,
-                               MPI_COMM_WORLD, &requests[0]),
-                "MPI_Iallreduce(true residual validity)");
-            RequireCGMpiSuccess(
-                MPI_Iallreduce(MPI_IN_PLACE, &maximum_row_nonzeros, 1,
-                               MPI_UNSIGNED_LONG_LONG, MPI_MAX,
-                               MPI_COMM_WORLD, &requests[1]),
-                "MPI_Iallreduce(true residual row nonzeros)");
-            RequireCGMpiSuccess(
-                MPI_Iallreduce(MPI_IN_PLACE, &global_rows, 1,
-                               MPI_UNSIGNED_LONG_LONG, MPI_SUM,
-                               MPI_COMM_WORLD, &requests[2]),
-                "MPI_Iallreduce(true residual rows)");
-            RequireCGMpiSuccess(
-                MPI_Iallreduce(MPI_IN_PLACE, maximum_group_scales.data(),
-                               static_cast<int>(
-                                   maximum_group_scales.size()),
-                               MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD,
-                               &requests[3]),
-                "MPI_Iallreduce(true residual group scales)");
-            RequireCGMpiSuccess(
-                MPI_Waitall(4, requests, MPI_STATUSES_IGNORE),
-                "MPI_Waitall(true residual initial reductions)");
-            globally_valid = validity[0];
-            globally_finite = validity[1];
-            RecordReductionBatch(
-                collective_calls, causal_rounds, 4, 1);
-        }
-        else
-        {
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &globally_valid, 1, MPI_INT,
-                              MPI_MIN, MPI_COMM_WORLD),
-                "MPI_Allreduce(true residual validity)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &globally_finite, 1, MPI_INT,
-                              MPI_MIN, MPI_COMM_WORLD),
-                "MPI_Allreduce(true residual finiteness)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &maximum_row_nonzeros, 1,
-                              MPI_UNSIGNED_LONG_LONG, MPI_MAX,
-                              MPI_COMM_WORLD),
-                "MPI_Allreduce(true residual row nonzeros)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &global_rows, 1,
-                              MPI_UNSIGNED_LONG_LONG, MPI_SUM,
-                              MPI_COMM_WORLD),
-                "MPI_Allreduce(true residual rows)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, maximum_group_scales.data(),
-                              static_cast<int>(
-                                  maximum_group_scales.size()),
-                              MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(true residual group scales)");
-            RecordReductionBatch(
-                collective_calls, causal_rounds, 5, 5);
-        }
+        int validity[2] = {globally_valid, globally_finite};
+        MPI_Request requests[4];
+        RequireCGMpiSuccess(
+            MPI_Iallreduce(MPI_IN_PLACE, validity, 2, MPI_INT, MPI_MIN,
+                           MPI_COMM_WORLD, &requests[0]),
+            "MPI_Iallreduce(true residual validity)");
+        RequireCGMpiSuccess(
+            MPI_Iallreduce(MPI_IN_PLACE, &maximum_row_nonzeros, 1,
+                           MPI_UNSIGNED_LONG_LONG, MPI_MAX,
+                           MPI_COMM_WORLD, &requests[1]),
+            "MPI_Iallreduce(true residual row nonzeros)");
+        RequireCGMpiSuccess(
+            MPI_Iallreduce(MPI_IN_PLACE, &global_rows, 1,
+                           MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+                           MPI_COMM_WORLD, &requests[2]),
+            "MPI_Iallreduce(true residual rows)");
+        RequireCGMpiSuccess(
+            MPI_Iallreduce(MPI_IN_PLACE, maximum_group_scales.data(),
+                           static_cast<int>(
+                               maximum_group_scales.size()),
+                           MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD,
+                           &requests[3]),
+            "MPI_Iallreduce(true residual group scales)");
+        RequireCGMpiSuccess(
+            MPI_Waitall(4, requests, MPI_STATUSES_IGNORE),
+            "MPI_Waitall(true residual initial reductions)");
+        globally_valid = validity[0];
+        globally_finite = validity[1];
+        RecordReductionBatch(
+            collective_calls, causal_rounds, 4, 1);
 #endif
         assessment.maximum_row_nonzeros =
             static_cast<size_t>(maximum_row_nonzeros);
@@ -2646,39 +1702,22 @@ namespace CG
                 assessment.maximum_scale,
                 assessment.safe_minimum_scale};
 #ifdef RICH_MPI
-            if(concurrent_reductions)
-            {
-                MPI_Request requests[2];
-                RequireCGMpiSuccess(
-                    MPI_Ibcast(&representative_unknown, 1,
-                               MPI_UNSIGNED_LONG_LONG, maximum_eta.rank,
-                               MPI_COMM_WORLD, &requests[0]),
-                    "MPI_Ibcast(true residual representative unknown)");
-                RequireCGMpiSuccess(
-                    MPI_Ibcast(representative_values, 4, MPI_DOUBLE,
-                               maximum_eta.rank, MPI_COMM_WORLD,
-                               &requests[1]),
-                    "MPI_Ibcast(true residual representative values)");
-                RequireCGMpiSuccess(
-                    MPI_Waitall(2, requests, MPI_STATUSES_IGNORE),
-                    "MPI_Waitall(true residual representative)");
-                RecordReductionBatch(
-                    collective_calls, causal_rounds, 2, 1);
-            }
-            else
-            {
-                RequireCGMpiSuccess(
-                    MPI_Bcast(&representative_unknown, 1,
-                              MPI_UNSIGNED_LONG_LONG, maximum_eta.rank,
-                              MPI_COMM_WORLD),
-                    "MPI_Bcast(true residual representative unknown)");
-                RequireCGMpiSuccess(
-                    MPI_Bcast(representative_values, 4, MPI_DOUBLE,
-                              maximum_eta.rank, MPI_COMM_WORLD),
-                    "MPI_Bcast(true residual representative values)");
-                RecordReductionBatch(
-                    collective_calls, causal_rounds, 2, 2);
-            }
+            MPI_Request requests[2];
+            RequireCGMpiSuccess(
+                MPI_Ibcast(&representative_unknown, 1,
+                           MPI_UNSIGNED_LONG_LONG, maximum_eta.rank,
+                           MPI_COMM_WORLD, &requests[0]),
+                "MPI_Ibcast(true residual representative unknown)");
+            RequireCGMpiSuccess(
+                MPI_Ibcast(representative_values, 4, MPI_DOUBLE,
+                           maximum_eta.rank, MPI_COMM_WORLD,
+                           &requests[1]),
+                "MPI_Ibcast(true residual representative values)");
+            RequireCGMpiSuccess(
+                MPI_Waitall(2, requests, MPI_STATUSES_IGNORE),
+                "MPI_Waitall(true residual representative)");
+            RecordReductionBatch(
+                collective_calls, causal_rounds, 2, 1);
 #endif
             assessment.representative_unknown =
                 static_cast<size_t>(representative_unknown);
@@ -3168,68 +2207,6 @@ namespace CG
         }
     }
 
-    void mat_times_vec_fixed16_block(
-        Fixed16BlockMatvecSchedule const& schedule,
-        std::vector<double> const& values,
-        std::vector<double> const& v,
-        std::vector<double>& result)
-    {
-        if(schedule.RowCount == 0)
-            return;
-        result.resize(schedule.RowCount, 0);
-        std::size_t const* __restrict__ const row_offsets =
-            schedule.RowOffsets->data();
-        std::size_t const* __restrict__ const column_indices =
-            schedule.ColumnIndices->data();
-        double const* __restrict__ const matrix_values = values.data();
-        double const* __restrict__ const input = v.data();
-        double* __restrict__ const output = result.data();
-
-        for(std::size_t cell = 0; cell < schedule.CellCount; ++cell)
-        {
-            std::size_t const cell_base = cell * Fixed16BlockSize;
-            for(std::size_t row_group = 0;
-                row_group < Fixed16BlockSize; ++row_group)
-            {
-                std::size_t const row = cell_base + row_group;
-                std::size_t entry = row_offsets[row];
-                double dot_product = 0.0;
-
-                // The schedule validator proved the exact assembly order:
-                // diagonal first, then the other cell-local groups in ascending
-                // order.  Keep every multiply-add in that original CSR order.
-                dot_product += matrix_values[entry++] *
-                    input[cell_base + row_group];
-                for(std::size_t block_group = 0;
-                    block_group < row_group; ++block_group)
-                    dot_product += matrix_values[entry++] *
-                        input[cell_base + block_group];
-                for(std::size_t block_group = row_group + 1;
-                    block_group < Fixed16BlockSize; ++block_group)
-                    dot_product += matrix_values[entry++] *
-                        input[cell_base + block_group];
-                for(; entry < row_offsets[row + 1]; ++entry)
-                    dot_product += matrix_values[entry] *
-                        input[column_indices[entry]];
-                output[row] = dot_product;
-            }
-        }
-    }
-
-    std::size_t CountFixed16BlockMatvecShadowMismatches(
-        std::vector<double> const& candidate,
-        std::vector<double> const& generic)
-    {
-        if(candidate.size() != generic.size())
-            return std::max(candidate.size(), generic.size());
-        std::size_t mismatches = 0;
-        for(std::size_t row = 0; row < candidate.size(); ++row)
-            if(std::memcmp(&candidate[row], &generic[row],
-                           sizeof(candidate[row])) != 0)
-                ++mismatches;
-        return mismatches;
-    }
-
     std::vector<double> vector_rescale(std::vector<double> const& a, std::vector<double> const& b)
     {
         size_t const N = a.size(); 
@@ -3694,246 +2671,10 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
         std::vector<size_t> &A_row_ptr = workspace.A_row_ptr;
         std::vector<size_t> &A_col_idx = workspace.A_col_idx;
         std::vector<double> &A_values = workspace.A_values;
-        Fixed16BlockStencilMatrix &fixed16_block_stencil =
-            workspace.fixed16_block_stencil;
-        char const* const direct_csr_value =
-            std::getenv("RICH_MG_DIRECT_GLOBAL_CSR");
-        bool const direct_csr_requested = direct_csr_value != nullptr &&
-            direct_csr_value[0] != '\0' &&
-            std::strcmp(direct_csr_value, "0") != 0 &&
-            std::strcmp(direct_csr_value, "false") != 0 &&
-            std::strcmp(direct_csr_value, "off") != 0 &&
-            std::strcmp(direct_csr_value, "no") != 0;
-        bool const direct_csr_supported =
-            matrix_builder.SupportsDirectCSR();
-        char const* const fused_reductions_value =
-            std::getenv("RICH_MG_FUSED_REDUCTIONS");
-        bool const fused_reductions_requested =
-            fused_reductions_value != nullptr &&
-            fused_reductions_value[0] != '\0' &&
-            std::strcmp(fused_reductions_value, "0") != 0 &&
-            std::strcmp(fused_reductions_value, "false") != 0 &&
-            std::strcmp(fused_reductions_value, "off") != 0 &&
-            std::strcmp(fused_reductions_value, "no") != 0;
-        char const* const three_round_pipeline_value =
-            std::getenv("RICH_MG_THREE_ROUND_DIAGNOSTIC_PIPELINE");
-        bool const three_round_pipeline_requested =
-            three_round_pipeline_value != nullptr &&
-            three_round_pipeline_value[0] != '\0' &&
-            std::strcmp(three_round_pipeline_value, "0") != 0 &&
-            std::strcmp(three_round_pipeline_value, "false") != 0 &&
-            std::strcmp(three_round_pipeline_value, "off") != 0 &&
-            std::strcmp(three_round_pipeline_value, "no") != 0;
-        char const* const three_round_pipeline_shadow_value =
-            std::getenv("RICH_MG_THREE_ROUND_DIAGNOSTIC_PIPELINE_SHADOW");
-        bool const three_round_pipeline_shadow_requested =
-            three_round_pipeline_shadow_value != nullptr &&
-            three_round_pipeline_shadow_value[0] != '\0' &&
-            std::strcmp(three_round_pipeline_shadow_value, "0") != 0 &&
-            std::strcmp(three_round_pipeline_shadow_value, "false") != 0 &&
-            std::strcmp(three_round_pipeline_shadow_value, "off") != 0 &&
-            std::strcmp(three_round_pipeline_shadow_value, "no") != 0;
-        char const* const fixed16_block_matvec_value =
-            std::getenv("RICH_MG_FIXED16_BLOCK_MATVEC");
-        bool const fixed16_block_matvec_requested =
-            fixed16_block_matvec_value != nullptr &&
-            fixed16_block_matvec_value[0] != '\0' &&
-            std::strcmp(fixed16_block_matvec_value, "0") != 0 &&
-            std::strcmp(fixed16_block_matvec_value, "false") != 0 &&
-            std::strcmp(fixed16_block_matvec_value, "off") != 0 &&
-            std::strcmp(fixed16_block_matvec_value, "no") != 0;
-        char const* const fixed16_block_matvec_shadow_value =
-            std::getenv("RICH_MG_FIXED16_BLOCK_MATVEC_SHADOW");
-        bool const fixed16_block_matvec_shadow_requested =
-            fixed16_block_matvec_shadow_value != nullptr &&
-            fixed16_block_matvec_shadow_value[0] != '\0' &&
-            std::strcmp(fixed16_block_matvec_shadow_value, "0") != 0 &&
-            std::strcmp(fixed16_block_matvec_shadow_value, "false") != 0 &&
-            std::strcmp(fixed16_block_matvec_shadow_value, "off") != 0 &&
-            std::strcmp(fixed16_block_matvec_shadow_value, "no") != 0;
-        char const* const fixed16_block_stencil_value =
-            std::getenv("RICH_MG_FIXED16_BLOCK_STENCIL");
-        bool const fixed16_block_stencil_requested =
-            fixed16_block_stencil_value != nullptr &&
-            fixed16_block_stencil_value[0] != '\0' &&
-            std::strcmp(fixed16_block_stencil_value, "0") != 0 &&
-            std::strcmp(fixed16_block_stencil_value, "false") != 0 &&
-            std::strcmp(fixed16_block_stencil_value, "off") != 0 &&
-            std::strcmp(fixed16_block_stencil_value, "no") != 0;
-        char const* const fixed16_block_stencil_shadow_value =
-            std::getenv("RICH_MG_FIXED16_BLOCK_STENCIL_SHADOW");
-        bool const fixed16_block_stencil_shadow_requested =
-            fixed16_block_stencil_shadow_value != nullptr &&
-            fixed16_block_stencil_shadow_value[0] != '\0' &&
-            std::strcmp(fixed16_block_stencil_shadow_value, "0") != 0 &&
-            std::strcmp(fixed16_block_stencil_shadow_value, "false") != 0 &&
-            std::strcmp(fixed16_block_stencil_shadow_value, "off") != 0 &&
-            std::strcmp(fixed16_block_stencil_shadow_value, "no") != 0;
-        char const* const fixed16_avx2_neighbors_value =
-            std::getenv("RICH_MG_FIXED16_AVX2_NEIGHBORS");
-        bool const fixed16_avx2_neighbors_requested =
-            fixed16_avx2_neighbors_value != nullptr &&
-            fixed16_avx2_neighbors_value[0] != '\0' &&
-            std::strcmp(fixed16_avx2_neighbors_value, "0") != 0 &&
-            std::strcmp(fixed16_avx2_neighbors_value, "false") != 0 &&
-            std::strcmp(fixed16_avx2_neighbors_value, "off") != 0 &&
-            std::strcmp(fixed16_avx2_neighbors_value, "no") != 0;
-        bool const fixed16_block_stencil_builder_declared =
-            matrix_builder.SupportsFixed16BlockStencil();
-        bool const local_fixed16_block_stencil_eligible =
-            !(fixed16_block_stencil_requested ||
-              fixed16_block_stencil_shadow_requested) ||
-            (fixed16_block_stencil_builder_declared &&
-             matrix_builder.Fixed16BlockStencilEligible(tess));
-        int const local_direct_csr_state =
-            (direct_csr_requested ? 1 : 0) |
-            (direct_csr_supported ? 2 : 0);
-        int const local_pipeline_route_state =
-            (three_round_pipeline_requested ? 1 : 0) |
-            (three_round_pipeline_shadow_requested ? 2 : 0);
-        int const local_runtime_route_state = local_direct_csr_state |
-            (fused_reductions_requested ? 4 : 0) |
-            (fixed16_block_matvec_requested ? 8 : 0) |
-            (fixed16_block_matvec_shadow_requested ? 16 : 0) |
-            (three_round_pipeline_requested ? 32 : 0) |
-            (three_round_pipeline_shadow_requested ? 64 : 0) |
-            (fixed16_block_stencil_requested ? 128 : 0) |
-            (fixed16_block_stencil_shadow_requested ? 256 : 0) |
-            (fixed16_block_stencil_builder_declared ? 512 : 0);
-        unsigned long long runtime_route_state_mask[16] = {};
-        runtime_route_state_mask[
-            static_cast<unsigned int>(local_runtime_route_state) / 64] =
-            1ull <<
-            (static_cast<unsigned int>(local_runtime_route_state) % 64);
-#ifdef RICH_MPI
-        RequireCGMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, runtime_route_state_mask, 16,
-                          MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD),
-            "MPI_Allreduce(global BiCGSTAB runtime route state)");
-#endif
-        bool route_state_is_one_hot = false;
-        for(unsigned int word = 0; word < 16; ++word)
-            if(runtime_route_state_mask[word] != 0)
-            {
-                bool const this_word_is_one_hot =
-                    (runtime_route_state_mask[word] &
-                     (runtime_route_state_mask[word] - 1ull)) == 0;
-                route_state_is_one_hot = this_word_is_one_hot &&
-                    !route_state_is_one_hot;
-                if(!this_word_is_one_hot)
-                    break;
-                for(unsigned int other = word + 1; other < 16; ++other)
-                    if(runtime_route_state_mask[other] != 0)
-                        route_state_is_one_hot = false;
-                break;
-            }
-        if(!route_state_is_one_hot) {
-            UniversalError error(
-                "Inconsistent BiCGSTAB runtime route across MPI ranks");
-            error.addEntry(
-                "Route state mask lower",
-                static_cast<double>(runtime_route_state_mask[0]));
-            error.addEntry(
-                "Route state mask upper",
-                static_cast<double>(runtime_route_state_mask[1]));
-            throw error;
-        }
-        int fixed16_block_stencil_eligible_state =
-            local_fixed16_block_stencil_eligible ? 1 : 0;
-#ifdef RICH_MPI
-        if(fixed16_block_stencil_requested ||
-           fixed16_block_stencil_shadow_requested)
-            RequireCGMpiSuccess(
-                MPI_Allreduce(
-                    MPI_IN_PLACE, &fixed16_block_stencil_eligible_state, 1,
-                    MPI_INT, MPI_MIN, MPI_COMM_WORLD),
-                "MPI_Allreduce(global fixed16 block-stencil eligibility)");
-#endif
-        bool const fixed16_block_stencil_globally_eligible =
-            fixed16_block_stencil_eligible_state != 0;
-#ifdef RICH_MPI
-        bool const three_round_pipeline_supported =
-            fused_reductions_requested;
-#else
-        bool const three_round_pipeline_supported = false;
-#endif
-        if(three_round_pipeline_requested &&
-           !three_round_pipeline_supported)
-            throw UniversalError(
-                "RICH_MG_THREE_ROUND_DIAGNOSTIC_PIPELINE requires MPI and RICH_MG_FUSED_REDUCTIONS");
-        if(three_round_pipeline_shadow_requested &&
-           !three_round_pipeline_requested)
-            throw UniversalError(
-                "RICH_MG_THREE_ROUND_DIAGNOSTIC_PIPELINE_SHADOW requires RICH_MG_THREE_ROUND_DIAGNOSTIC_PIPELINE");
-        bool direct_global_csr = direct_csr_requested &&
-            direct_csr_supported;
-        bool const fused_reductions = fused_reductions_requested;
-        bool const three_round_pipeline =
-            three_round_pipeline_requested &&
-            three_round_pipeline_supported;
-        bool const three_round_pipeline_shadow =
-            three_round_pipeline && three_round_pipeline_shadow_requested;
         PreconditionerKind const requested_preconditioner_kind =
             matrix_builder.GetPreconditionerKind();
-        bool const fixed16_block_stencil_preconditioner_supported =
-            requested_preconditioner_kind ==
-                PreconditionerKind::ScalarJacobi ||
-            requested_preconditioner_kind ==
-                PreconditionerKind::CellBlockJacobi ||
-            UsesCellBlockNeighborCorrection(requested_preconditioner_kind);
-        bool const fixed16_block_stencil_route_requested =
-            fixed16_block_stencil_requested ||
-            fixed16_block_stencil_shadow_requested;
-        bool const fixed16_block_stencil_builder_supported =
-            fixed16_block_stencil_builder_declared &&
-            direct_csr_supported;
-        bool const fixed16_block_stencil_build_attempted =
-            fixed16_block_stencil_route_requested &&
-            fixed16_block_stencil_builder_supported &&
-            fixed16_block_stencil_globally_eligible &&
-            slice == Fixed16BlockStencilMatrix::BlockSize;
-        bool const fixed16_block_stencil_build_csr_shadow =
-            fixed16_block_stencil_shadow_requested ||
-            direct_csr_requested ||
-            !fixed16_block_stencil_preconditioner_supported;
-        if(fixed16_block_stencil_route_requested &&
-           fixed16_block_stencil_builder_supported &&
-           !fixed16_block_stencil_globally_eligible)
-            direct_global_csr = true;
-        char const* const reuse_rows_value =
-            std::getenv("RICH_MG_REUSE_MATRIX_ROW_CAPACITY");
-        bool const reuse_matrix_row_capacity = reuse_rows_value != nullptr &&
-            reuse_rows_value[0] != '\0' &&
-            std::strcmp(reuse_rows_value, "0") != 0 &&
-            std::strcmp(reuse_rows_value, "false") != 0 &&
-            std::strcmp(reuse_rows_value, "off") != 0 &&
-            std::strcmp(reuse_rows_value, "no") != 0;
-        if(direct_global_csr || fixed16_block_stencil_build_attempted) {
-            release_container_memory(A);
-            release_container_memory(A_indeces);
-        }
-        else if(!reuse_matrix_row_capacity) {
-            A.clear();
-            A_indeces.clear();
-        }
-        if(fixed16_block_stencil_build_attempted)
-        {
-            fixed16_block_stencil.PrepareForOverwrite();
-            if(fixed16_block_stencil_build_csr_shadow)
-            {
-                A_row_ptr.clear();
-                A_col_idx.clear();
-                A_values.clear();
-            }
-            else
-            {
-                release_container_memory(A_row_ptr);
-                release_container_memory(A_col_idx);
-                release_container_memory(A_values);
-            }
-        }
-        else
-            fixed16_block_stencil.Release();
+        A.clear();
+        A_indeces.clear();
         b.clear();
         sub_x.clear();
         char const* const trace_value =
@@ -3948,19 +2689,8 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
         auto const matrix_build_start = std::chrono::steady_clock::now();
         {
             MEMORY_PROFILE_SCOPE("diffusion matrix build");
-            if(fixed16_block_stencil_build_attempted)
-                matrix_builder.BuildMatrixCSRFixed16BlockStencil(
-                    tess, A_row_ptr, A_col_idx, A_values,
-                    cells, dt, b, sub_x, time,
-                    fixed16_block_stencil_build_csr_shadow,
-                    fixed16_block_stencil);
-            else if(direct_global_csr)
-                matrix_builder.BuildMatrixCSR(
-                    tess, A_row_ptr, A_col_idx, A_values,
-                    cells, dt, b, sub_x, time);
-            else
-                matrix_builder.BuildMatrix(
-                    tess, A, A_indeces, cells, dt, b, sub_x, time);
+            matrix_builder.BuildMatrix(
+                tess, A, A_indeces, cells, dt, b, sub_x, time);
         }
         // Collective: an uncertified matrix is rejected before any
         // preconditioner divides by its diagonal.
@@ -3976,154 +2706,15 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
 #endif
             return sub_x;
         }
-        unsigned int fixed16_block_stencil_fallback_mask = 0u;
-        double fixed16_block_stencil_setup_seconds = 0.0;
-        bool fixed16_block_stencil_fallback_rebuilt_csr = false;
-        if(fixed16_block_stencil_route_requested)
-        {
-            auto const setup_start = std::chrono::steady_clock::now();
-            Fixed16BlockStencilFallback local_fallback =
-                Fixed16BlockStencilFallback::None;
-            if(!fixed16_block_stencil_builder_declared)
-                local_fallback =
-                    Fixed16BlockStencilFallback::BuilderUnsupported;
-            else if(!fixed16_block_stencil_globally_eligible)
-                local_fallback =
-                    Fixed16BlockStencilFallback::BuilderIneligible;
-            else if(slice != Fixed16BlockStencilMatrix::BlockSize)
-                local_fallback = Fixed16BlockStencilFallback::GroupCount;
-            else if(!direct_csr_supported)
-                local_fallback =
-                    Fixed16BlockStencilFallback::DirectCSRUnavailable;
-            else
-            {
-                local_fallback =
-                    ValidateFixed16BlockStencil(fixed16_block_stencil);
-                if(local_fallback == Fixed16BlockStencilFallback::None &&
-                   fixed16_block_stencil.LocalCellCount !=
-                       tess.GetPointNo())
-                    local_fallback =
-                        Fixed16BlockStencilFallback::LocalCellCount;
-                if(local_fallback == Fixed16BlockStencilFallback::None &&
-                   fixed16_block_stencil_build_csr_shadow)
-                    local_fallback =
-                        ValidateFixed16BlockStencilCSRShadow(
-                            fixed16_block_stencil, A_row_ptr, A_col_idx,
-                            A_values);
-            }
-            fixed16_block_stencil_fallback_mask =
-                Fixed16BlockStencilFallbackBit(local_fallback);
-#ifdef RICH_MPI
-            RequireCGMpiSuccess(
-                MPI_Allreduce(
-                    MPI_IN_PLACE, &fixed16_block_stencil_fallback_mask, 1,
-                    MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD),
-                "MPI_Allreduce(global fixed16 block-stencil structure)");
-#endif
-            fixed16_block_stencil_setup_seconds =
-                std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - setup_start).count();
-
-            if(fixed16_block_stencil_build_attempted &&
-               fixed16_block_stencil_fallback_mask != 0u)
-            {
-                fixed16_block_stencil.Release();
-                direct_global_csr = true;
-                if(!fixed16_block_stencil_build_csr_shadow)
-                {
-                    A_row_ptr.clear();
-                    A_col_idx.clear();
-                    A_values.clear();
-                    b.clear();
-                    sub_x.clear();
-                    matrix_builder.BuildMatrixCSR(
-                        tess, A_row_ptr, A_col_idx, A_values,
-                        cells, dt, b, sub_x, time);
-                    fixed16_block_stencil_fallback_rebuilt_csr = true;
-                }
-            }
-            else if(fixed16_block_stencil_build_attempted)
-                direct_global_csr =
-                    fixed16_block_stencil_build_csr_shadow;
-        }
-        bool const fixed16_block_stencil_structure_supported =
-            fixed16_block_stencil_build_attempted &&
-            fixed16_block_stencil_fallback_mask == 0u;
-        bool const fixed16_block_stencil_enabled =
-            fixed16_block_stencil_requested &&
-            fixed16_block_stencil_structure_supported;
-        bool const fixed16_block_stencil_shadow_enabled =
-            fixed16_block_stencil_shadow_requested &&
-            fixed16_block_stencil_structure_supported &&
-            fixed16_block_stencil_build_csr_shadow;
         double matrix_build_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - matrix_build_start).count();
-        static unsigned int reported_direct_csr_states = 0;
-        unsigned int const direct_csr_state_bit =
-            1u << static_cast<unsigned int>(local_direct_csr_state);
-        if(trace_matrix_build && rank == 0 &&
-           (reported_direct_csr_states & direct_csr_state_bit) == 0u) {
-            RuntimeTraceStream() << "MG_DIRECT_GLOBAL_CSR requested="
-                      << (direct_csr_requested ? 1 : 0)
-                      << " supported=" << (direct_csr_supported ? 1 : 0)
-                      << " enabled="
-                      << (direct_csr_requested && direct_csr_supported ? 1 : 0)
-                      << std::endl;
-            reported_direct_csr_states |= direct_csr_state_bit;
-        }
-        static unsigned int reported_fused_reduction_states = 0;
-        unsigned int const fused_reduction_state_bit =
-            1u << static_cast<unsigned int>(fused_reductions ? 1 : 0);
-        if(trace_matrix_build && rank == 0 &&
-           (reported_fused_reduction_states &
-            fused_reduction_state_bit) == 0u) {
-            RuntimeTraceStream() << "MG_FUSED_REDUCTIONS requested="
-                      << (fused_reductions_requested ? 1 : 0)
-                      << " enabled=" << (fused_reductions ? 1 : 0)
-                      << std::endl;
-            reported_fused_reduction_states |= fused_reduction_state_bit;
-        }
-        static unsigned int reported_three_round_pipeline_states = 0;
-        unsigned int const three_round_pipeline_state_bit =
-            1u << static_cast<unsigned int>(local_pipeline_route_state);
-        if(trace_matrix_build && rank == 0 &&
-           (reported_three_round_pipeline_states &
-            three_round_pipeline_state_bit) == 0u) {
-            RuntimeTraceStream()
-                << "MG_THREE_ROUND_DIAGNOSTIC_PIPELINE requested="
-                << (three_round_pipeline_requested ? 1 : 0)
-                << " supported="
-                << (three_round_pipeline_supported ? 1 : 0)
-                << " enabled=" << (three_round_pipeline ? 1 : 0)
-                << " shadow=" << (three_round_pipeline_shadow ? 1 : 0)
-                << std::endl;
-            reported_three_round_pipeline_states |=
-                three_round_pipeline_state_bit;
-        }
-        static bool reported_matrix_row_reuse = false;
-        if(trace_matrix_build && rank == 0 && !reported_matrix_row_reuse) {
-            RuntimeTraceStream() << "MG_MATRIX_ROW_CAPACITY_REUSE enabled="
-                      << (reuse_matrix_row_capacity ? 1 : 0) << std::endl;
-            reported_matrix_row_reuse = true;
-        }
         if(trace_matrix_build) {
             unsigned long long local_rows = static_cast<unsigned long long>(
-                fixed16_block_stencil_enabled
-                    ? Nlocal
-                    : (direct_global_csr
-                    ? (A_row_ptr.empty() ? 0 : A_row_ptr.size() - 1)
-                    : A.size()));
-            unsigned long long local_nonzeros =
-                fixed16_block_stencil_enabled
-                    ? static_cast<unsigned long long>(
-                        fixed16_block_stencil.LocalBlockValues.size() +
-                        fixed16_block_stencil.NeighborValues.size())
-                    : (direct_global_csr
-                       ? static_cast<unsigned long long>(A_values.size()) : 0);
-            if(!fixed16_block_stencil_enabled && !direct_global_csr)
-                for(auto const& row : A)
-                    local_nonzeros +=
-                        static_cast<unsigned long long>(row.size());
+                A.size());
+            unsigned long long local_nonzeros = 0;
+            for(auto const& row : A)
+                local_nonzeros +=
+                    static_cast<unsigned long long>(row.size());
             unsigned long long total_rows = local_rows;
             unsigned long long maximum_rows = local_rows;
             unsigned long long total_nonzeros = local_nonzeros;
@@ -4166,135 +2757,42 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
         }
         bool const common_dimensions_valid =
             b.size() >= Nlocal && sub_x.size() >= Nlocal;
-        bool const matrix_dimensions_valid = fixed16_block_stencil_enabled
-            ? (fixed16_block_stencil.LocalCellCount == tess.GetPointNo() &&
-               fixed16_block_stencil.LocalBlockValues.size() ==
-                   Nlocal * Fixed16BlockStencilMatrix::BlockSize)
-            : (direct_global_csr
-               ? (A_row_ptr.size() == Nlocal + 1 &&
-               A_col_idx.size() == A_values.size() &&
-               !A_row_ptr.empty() && A_row_ptr.front() == 0 &&
-               A_row_ptr.back() == A_values.size())
-               : (A.size() == Nlocal && A_indeces.size() == Nlocal));
+        bool const matrix_dimensions_valid =
+            A.size() == Nlocal && A_indeces.size() == Nlocal;
         if(!common_dimensions_valid || !matrix_dimensions_valid) {
             UniversalError eo("Diffusion matrix dimensions do not match the declared unknown count");
             eo.addEntry("Mesh cells", static_cast<double>(tess.GetPointNo()));
             eo.addEntry("Unknowns per cell", static_cast<double>(slice));
             eo.addEntry("Expected local rows", static_cast<double>(Nlocal));
-            eo.addEntry("Matrix rows", static_cast<double>(
-                fixed16_block_stencil_enabled
-                    ? fixed16_block_stencil.LocalCellCount *
-                        Fixed16BlockStencilMatrix::BlockSize
-                    : (direct_global_csr
-                       ? (A_row_ptr.empty() ? 0 : A_row_ptr.size() - 1)
-                       : A.size())));
-            eo.addEntry("Index rows", static_cast<double>(
-                fixed16_block_stencil_enabled
-                    ? fixed16_block_stencil.LocalCellCount *
-                        Fixed16BlockStencilMatrix::BlockSize
-                    : (direct_global_csr
-                       ? (A_row_ptr.empty() ? 0 : A_row_ptr.size() - 1)
-                       : A_indeces.size())));
+            eo.addEntry("Matrix rows", static_cast<double>(A.size()));
+            eo.addEntry("Index rows", static_cast<double>(A_indeces.size()));
             eo.addEntry("RHS size", static_cast<double>(b.size()));
             eo.addEntry("Initial guess size", static_cast<double>(sub_x.size()));
             throw eo;
         }
-        if(direct_global_csr) {
-            for(size_t row = 0; row < Nlocal; ++row) {
-                std::size_t const begin = A_row_ptr[row];
-                std::size_t const end = A_row_ptr[row + 1];
-                if(begin >= end || end > A_values.size() ||
-                   A_col_idx[begin] != row) {
-                    UniversalError eo("Invalid direct CSR diffusion matrix row");
-                    eo.addEntry("Row", static_cast<double>(row));
-                    eo.addEntry("Row begin", static_cast<double>(begin));
-                    eo.addEntry("Row end", static_cast<double>(end));
-                    throw eo;
-                }
-                for(std::size_t entry = begin; entry < end; ++entry)
-                    if(A_col_idx[entry] == max_size_t) {
-                        UniversalError eo(
-                            "Invalid direct CSR diffusion matrix column");
-                        eo.addEntry("Row", static_cast<double>(row));
-                        eo.addEntry("Column", static_cast<double>(
-                            A_col_idx[entry]));
-                        throw eo;
-                    }
-            }
-        }
-        else if(!fixed16_block_stencil_enabled) {
-            for(size_t row = 0; row < Nlocal; ++row) {
-                if(A[row].empty() ||
-                   A[row].size() != A_indeces[row].size()) {
-                    UniversalError eo("Invalid diffusion matrix row");
-                    eo.addEntry("Row", static_cast<double>(row));
-                    eo.addEntry("Value count", static_cast<double>(
-                        A[row].size()));
-                    eo.addEntry("Index count", static_cast<double>(
-                        A_indeces[row].size()));
-                    throw eo;
-                }
+        for(size_t row = 0; row < Nlocal; ++row) {
+            if(A[row].empty() ||
+               A[row].size() != A_indeces[row].size()) {
+                UniversalError eo("Invalid diffusion matrix row");
+                eo.addEntry("Row", static_cast<double>(row));
+                eo.addEntry("Value count", static_cast<double>(
+                    A[row].size()));
+                eo.addEntry("Index count", static_cast<double>(
+                    A_indeces[row].size()));
+                throw eo;
             }
         }
         auto const csr_setup_start = std::chrono::steady_clock::now();
-        if(!direct_global_csr && !fixed16_block_stencil_enabled) {
-            A_row_ptr.clear();
-            A_col_idx.clear();
-            A_values.clear();
-            build_crs(A, A_indeces, A_row_ptr, A_col_idx, A_values);
-        }
+        A_row_ptr.clear();
+        A_col_idx.clear();
+        A_values.clear();
+        build_crs(A, A_indeces, A_row_ptr, A_col_idx, A_values);
         std::vector<double> &M = workspace.M; // The preconditioner
         M.clear();
-        if(fixed16_block_stencil_enabled)
-        {
-            M.resize(Nlocal);
-            for(std::size_t row = 0; row < Nlocal; ++row)
-                M[row] = 1.0 / fixed16_block_stencil.LocalBlockValues[
-                    row * Fixed16BlockStencilMatrix::BlockSize];
-        }
-        else if(use_crs_matvec)
+        if(use_crs_matvec)
             build_M_crs(A_row_ptr, A_col_idx, A_values, M);
-        else if(direct_global_csr)
-            throw UniversalError(
-                "Direct CSR assembly requires the CSR matrix-vector path");
         else
             build_M(A, A_indeces, M);
-        Fixed16BlockMatvecSchedule fixed16_block_matvec_schedule;
-        unsigned int fixed16_block_matvec_fallback_mask = 0u;
-        double fixed16_block_matvec_setup_seconds = 0.0;
-        if(fixed16_block_matvec_requested ||
-           fixed16_block_matvec_shadow_requested)
-        {
-            auto const fixed16_setup_start =
-                std::chrono::steady_clock::now();
-            Fixed16BlockMatvecFallback const local_fallback =
-                BuildFixed16BlockMatvecSchedule(
-                    A_row_ptr, A_col_idx, Nlocal, slice,
-                    fixed16_block_matvec_schedule);
-            fixed16_block_matvec_fallback_mask =
-                Fixed16BlockMatvecFallbackBit(local_fallback);
-#ifdef RICH_MPI
-            RequireCGMpiSuccess(
-                MPI_Allreduce(
-                    MPI_IN_PLACE, &fixed16_block_matvec_fallback_mask, 1,
-                    MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD),
-                "MPI_Allreduce(global fixed16 block matvec structure)");
-#endif
-            fixed16_block_matvec_setup_seconds =
-                std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() -
-                    fixed16_setup_start).count();
-        }
-        bool const fixed16_block_matvec_structure_supported =
-            fixed16_block_matvec_fallback_mask == 0u &&
-            (fixed16_block_matvec_requested ||
-             fixed16_block_matvec_shadow_requested);
-        bool const fixed16_block_matvec_enabled =
-            fixed16_block_matvec_requested &&
-            fixed16_block_matvec_structure_supported;
-        bool const fixed16_block_matvec_shadow_enabled =
-            fixed16_block_matvec_shadow_requested &&
-            fixed16_block_matvec_structure_supported;
         double csr_setup_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - csr_setup_start).count();
 
@@ -4305,36 +2803,10 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
         // scalar-diagonal semantics.
         auto const bicgstab_total_start = std::chrono::steady_clock::now();
         double matvec_seconds = 0;
-        double fixed16_block_matvec_kernel_seconds = 0;
-        double fixed16_block_matvec_shadow_seconds = 0;
-        unsigned long long fixed16_block_matvec_kernel_calls = 0;
-        unsigned long long fixed16_block_matvec_selected_calls = 0;
-        unsigned long long fixed16_block_matvec_generic_calls = 0;
-        unsigned long long fixed16_block_matvec_shadow_checks = 0;
-        unsigned long long fixed16_block_matvec_shadow_mismatch_calls = 0;
-        unsigned long long fixed16_block_matvec_shadow_mismatch_values = 0;
-        double fixed16_block_stencil_kernel_seconds = 0;
-        double fixed16_block_stencil_shadow_seconds = 0;
-        unsigned long long fixed16_block_stencil_kernel_calls = 0;
-        unsigned long long fixed16_block_stencil_selected_calls = 0;
-        unsigned long long fixed16_block_stencil_generic_calls = 0;
-        unsigned long long fixed16_block_stencil_shadow_checks = 0;
-        unsigned long long fixed16_block_stencil_shadow_mismatch_calls = 0;
-        unsigned long long fixed16_block_stencil_shadow_mismatch_values = 0;
         double exchange_seconds = 0;
         double reduction_seconds = 0;
         unsigned long long reduction_collective_calls = 0;
         unsigned long long reduction_causal_rounds = 0;
-        double three_round_pipeline_wait_seconds[3] = {0, 0, 0};
-        unsigned long long three_round_pipeline_round_counts[3] = {0, 0, 0};
-        unsigned long long three_round_pipeline_collective_calls = 0;
-        unsigned long long three_round_pipeline_drain_rounds = 0;
-        unsigned long long three_round_pipeline_speculative_matvec_calls = 0;
-        unsigned long long
-            three_round_pipeline_discarded_speculative_matvec_calls = 0;
-        unsigned long long three_round_pipeline_fail_closed_restarts = 0;
-        unsigned long long three_round_pipeline_shadow_checks = 0;
-        unsigned long long three_round_pipeline_shadow_mismatches = 0;
         auto timed_exchange = [&](std::vector<double>& values)
         {
 #ifdef RICH_MPI
@@ -4422,18 +2894,8 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
         };
         CellBlockJacobiPreconditioner direction_preconditioner;
         bool const local_preconditioner_setup_valid =
-            fixed16_block_stencil_enabled &&
-            fixed16_block_stencil_preconditioner_supported
-                ? direction_preconditioner.SetupFixed16BlockStencil(
-                    fixed16_block_stencil,
-                    requested_preconditioner_kind, M)
-                : (direct_global_csr
-                ? direction_preconditioner.SetupCSR(
-                    A_row_ptr, A_col_idx, A_values, slice,
-                    requested_preconditioner_kind, M)
-                : direction_preconditioner.Setup(
-                    A, A_indeces, slice,
-                    requested_preconditioner_kind, M));
+            direction_preconditioner.Setup(
+                A, A_indeces, slice, requested_preconditioner_kind, M);
         double const requested_preconditioner_setup_seconds =
             direction_preconditioner.SetupSeconds();
         int preconditioner_setup_state =
@@ -4456,11 +2918,8 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             if(requested_preconditioner_kind ==
                PreconditionerKind::RankLocalILU0)
             {
-                bool const fallback_setup_valid = direct_global_csr
-                    ? direction_preconditioner.SetupCSR(
-                        A_row_ptr, A_col_idx, A_values, slice,
-                        PreconditionerKind::CellBlockJacobi, M)
-                    : direction_preconditioner.Setup(
+                bool const fallback_setup_valid =
+                    direction_preconditioner.Setup(
                         A, A_indeces, slice,
                         PreconditionerKind::CellBlockJacobi, M);
                 if(!fallback_setup_valid)
@@ -4616,211 +3075,14 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
         std::vector<double> &A_diag = workspace.A_diag;
         A_diag.resize(Nlocal);
         for(size_t j = 0; j < Nlocal; ++j)
-            A_diag[j] = fixed16_block_stencil_enabled
-                ? fixed16_block_stencil.LocalBlockValues[
-                    j * Fixed16BlockStencilMatrix::BlockSize]
-                : (direct_global_csr
-                   ? A_values[A_row_ptr[j]] : A[j][0]);
-        if(!direct_global_csr) {
-            release_container_memory(A);
-            release_container_memory(A_indeces);
-        }
+            A_diag[j] = A[j][0];
+        release_container_memory(A);
+        release_container_memory(A_indeces);
 
-        // After releasing A/A_indeces, iterative products use either CSR or
-        // the validated exact-order fixed-16 stencil.  True-residual sampling
-        // traverses the selected representation in that same matrix order.
-        std::vector<double> fixed16_block_matvec_shadow_output;
-        bool fixed16_block_matvec_shadow_failed = false;
-        std::vector<double> fixed16_block_stencil_shadow_output;
-        bool fixed16_block_stencil_shadow_failed = false;
-        bool const fixed16_block_matvec_route_requested =
-            fixed16_block_matvec_requested ||
-            fixed16_block_matvec_shadow_requested;
         auto matvec = [&](const std::vector<double> &in, std::vector<double> &out)
         {
             auto const start = std::chrono::steady_clock::now();
-            if(fixed16_block_stencil_structure_supported)
-            {
-                bool const candidate_available =
-                    !fixed16_block_stencil_shadow_failed;
-                bool const select_candidate =
-                    fixed16_block_stencil_enabled && candidate_available;
-                bool const verify_candidate =
-                    fixed16_block_stencil_shadow_enabled &&
-                    candidate_available;
-                if(select_candidate)
-                {
-                    auto const kernel_start =
-                        std::chrono::steady_clock::now();
-                    mat_times_vec_fixed16_block_stencil(
-                        fixed16_block_stencil, in, out,
-                        fixed16_avx2_neighbors_requested);
-                    fixed16_block_stencil_kernel_seconds +=
-                        std::chrono::duration<double>(
-                            std::chrono::steady_clock::now() -
-                            kernel_start).count();
-                    ++fixed16_block_stencil_kernel_calls;
-                    if(verify_candidate)
-                    {
-                        auto const shadow_start =
-                            std::chrono::steady_clock::now();
-                        mat_times_vec_crs(
-                            A_row_ptr, A_col_idx, A_values, in,
-                            fixed16_block_stencil_shadow_output);
-                        std::size_t const mismatches =
-                            CountFixed16BlockMatvecShadowMismatches(
-                                out, fixed16_block_stencil_shadow_output);
-                        fixed16_block_stencil_shadow_seconds +=
-                            std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() -
-                                shadow_start).count();
-                        ++fixed16_block_stencil_shadow_checks;
-                        if(mismatches != 0)
-                        {
-                            out = fixed16_block_stencil_shadow_output;
-                            fixed16_block_stencil_shadow_failed = true;
-                            ++fixed16_block_stencil_shadow_mismatch_calls;
-                            fixed16_block_stencil_shadow_mismatch_values +=
-                                static_cast<unsigned long long>(mismatches);
-                            ++fixed16_block_stencil_generic_calls;
-                        }
-                        else
-                            ++fixed16_block_stencil_selected_calls;
-                    }
-                    else
-                        ++fixed16_block_stencil_selected_calls;
-                }
-                else
-                {
-                    mat_times_vec_crs(
-                        A_row_ptr, A_col_idx, A_values, in, out);
-                    ++fixed16_block_stencil_generic_calls;
-                    if(verify_candidate)
-                    {
-                        auto const shadow_start =
-                            std::chrono::steady_clock::now();
-                        auto const kernel_start = shadow_start;
-                        mat_times_vec_fixed16_block_stencil(
-                            fixed16_block_stencil, in,
-                            fixed16_block_stencil_shadow_output,
-                            fixed16_avx2_neighbors_requested);
-                        fixed16_block_stencil_kernel_seconds +=
-                            std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() -
-                                kernel_start).count();
-                        ++fixed16_block_stencil_kernel_calls;
-                        std::size_t const mismatches =
-                            CountFixed16BlockMatvecShadowMismatches(
-                                fixed16_block_stencil_shadow_output, out);
-                        fixed16_block_stencil_shadow_seconds +=
-                            std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() -
-                                shadow_start).count();
-                        ++fixed16_block_stencil_shadow_checks;
-                        if(mismatches != 0)
-                        {
-                            fixed16_block_stencil_shadow_failed = true;
-                            ++fixed16_block_stencil_shadow_mismatch_calls;
-                            fixed16_block_stencil_shadow_mismatch_values +=
-                                static_cast<unsigned long long>(mismatches);
-                        }
-                    }
-                }
-            }
-            else if(!fixed16_block_matvec_route_requested)
-                mat_times_vec_crs(
-                    A_row_ptr, A_col_idx, A_values, in, out);
-            else
-            {
-                bool const candidate_available =
-                    fixed16_block_matvec_structure_supported &&
-                    !fixed16_block_matvec_shadow_failed;
-                bool const select_candidate =
-                    fixed16_block_matvec_enabled && candidate_available;
-                bool const verify_candidate =
-                    fixed16_block_matvec_shadow_enabled &&
-                    candidate_available;
-
-                if(select_candidate)
-                {
-                    auto const kernel_start =
-                        std::chrono::steady_clock::now();
-                    mat_times_vec_fixed16_block(
-                        fixed16_block_matvec_schedule, A_values, in, out);
-                    fixed16_block_matvec_kernel_seconds +=
-                        std::chrono::duration<double>(
-                            std::chrono::steady_clock::now() -
-                            kernel_start).count();
-                    ++fixed16_block_matvec_kernel_calls;
-
-                    if(verify_candidate)
-                    {
-                        auto const shadow_start =
-                            std::chrono::steady_clock::now();
-                        mat_times_vec_crs(
-                            A_row_ptr, A_col_idx, A_values, in,
-                            fixed16_block_matvec_shadow_output);
-                        std::size_t const mismatches =
-                            fixed16_block_matvec_schedule.RowCount == 0 ? 0 :
-                            CountFixed16BlockMatvecShadowMismatches(
-                                out, fixed16_block_matvec_shadow_output);
-                        fixed16_block_matvec_shadow_seconds +=
-                            std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() -
-                                shadow_start).count();
-                        ++fixed16_block_matvec_shadow_checks;
-                        if(mismatches != 0)
-                        {
-                            out = fixed16_block_matvec_shadow_output;
-                            fixed16_block_matvec_shadow_failed = true;
-                            ++fixed16_block_matvec_shadow_mismatch_calls;
-                            fixed16_block_matvec_shadow_mismatch_values +=
-                                static_cast<unsigned long long>(mismatches);
-                            ++fixed16_block_matvec_generic_calls;
-                        }
-                        else
-                            ++fixed16_block_matvec_selected_calls;
-                    }
-                    else
-                        ++fixed16_block_matvec_selected_calls;
-                }
-                else
-                {
-                    mat_times_vec_crs(
-                        A_row_ptr, A_col_idx, A_values, in, out);
-                    ++fixed16_block_matvec_generic_calls;
-                    if(verify_candidate)
-                    {
-                        auto const shadow_start =
-                            std::chrono::steady_clock::now();
-                        auto const kernel_start = shadow_start;
-                        mat_times_vec_fixed16_block(
-                            fixed16_block_matvec_schedule, A_values, in,
-                            fixed16_block_matvec_shadow_output);
-                        fixed16_block_matvec_kernel_seconds +=
-                            std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() -
-                                kernel_start).count();
-                        ++fixed16_block_matvec_kernel_calls;
-                        std::size_t const mismatches =
-                            fixed16_block_matvec_schedule.RowCount == 0 ? 0 :
-                            CountFixed16BlockMatvecShadowMismatches(
-                                fixed16_block_matvec_shadow_output, out);
-                        fixed16_block_matvec_shadow_seconds +=
-                            std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() -
-                                shadow_start).count();
-                        ++fixed16_block_matvec_shadow_checks;
-                        if(mismatches != 0)
-                        {
-                            fixed16_block_matvec_shadow_failed = true;
-                            ++fixed16_block_matvec_shadow_mismatch_calls;
-                            fixed16_block_matvec_shadow_mismatch_values +=
-                                static_cast<unsigned long long>(mismatches);
-                        }
-                    }
-                }
-            }
+            mat_times_vec_crs(A_row_ptr, A_col_idx, A_values, in, out);
             matvec_seconds += std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - start).count();
         };
@@ -4850,9 +3112,6 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             std::chrono::steady_clock::now() - max_a_reduction_start).count();
 #endif
         vec_lin_combo(1.0, b, -1.0, sub_a_times_p, sub_r);  
-        double rho0 = 0;
-        if(!fused_reductions)
-            rho0 = timed_dot_product(sub_r, sub_r);
         std::vector<double> &sub_p = workspace.sub_p;
         std::vector<double> &sub_r0 = workspace.sub_r0;
         sub_p = sub_r;
@@ -4880,22 +3139,13 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
         scratch_rescale2.assign(Nlocal, 0);
         old_x = sub_x; 
         size_t Ntotal = Nlocal;
-        double sub_r_sqrd = 0;
-        if(!fused_reductions)
-            sub_r_sqrd = timed_dot_product(sub_r, sub_p);
         vector_rescale(b, M, scratch_rescale1);
-        double scale_b = 0;
-        if(fused_reductions)
-        {
-            std::array<double, 3> const initial_dots =
-                timed_dot_product_triple(
-                    sub_r0, sub_r, sub_r, sub_p, scratch_rescale1, b);
-            rho0 = initial_dots[0];
-            sub_r_sqrd = initial_dots[1];
-            scale_b = initial_dots[2];
-        }
-        else
-            scale_b = timed_dot_product(scratch_rescale1, b);
+        std::array<double, 3> const initial_dots =
+            timed_dot_product_triple(
+                sub_r0, sub_r, sub_r, sub_p, scratch_rescale1, b);
+        double rho0 = initial_dots[0];
+        double sub_r_sqrd = initial_dots[1];
+        double const scale_b = initial_dots[2];
         double const delta_init = sub_r_sqrd;
         unsigned long long preconditioner_applications = 0;
         unsigned long long neighbor_correction_matvec_calls = 0;
@@ -4942,6 +3192,7 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
         // this loop must be serial b/c CG is an iterative method
 
         sub_p = sub_r;
+        double const convergence_floor_factor = matrix_builder.GetConvergenceFloorFactor();
         double error = std::numeric_limits<double>::quiet_NaN();
         bool print = false;//rank == 0 && time >  136.97915 && time <  136.98;
         std::vector<double> sampled_true_residual;
@@ -4954,12 +3205,9 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             auto const start = std::chrono::steady_clock::now();
             bool const valid = compute_global_true_residual(
                 A_row_ptr, A_col_idx, A_values,
-                fixed16_block_stencil_enabled &&
-                !fixed16_block_stencil_shadow_failed ?
-                    &fixed16_block_stencil : nullptr,
                 sub_x, b, Nlocal, slice,
                 sampled_true_residual, true_residual_assessment,
-                &reduction_seconds, fused_reductions,
+                &reduction_seconds,
                 &reduction_collective_calls, &reduction_causal_rounds);
             double const elapsed = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - start).count();
@@ -4995,23 +3243,17 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             sub_r = sampled_true_residual;
             sub_r0 = sub_r;
             sub_p = sub_r;
-            if(!fused_reductions)
-                rho0 = timed_dot_product(sub_r0, sub_r);
             vector_rescale(sub_r, M, scratch_rescale1);
-            if(fused_reductions)
-            {
-                std::array<double, 2> const restart_dots =
-                    timed_dot_product_pair(
-                        sub_r0, sub_r, scratch_rescale1, sub_r);
-                rho0 = restart_dots[0];
-                sub_r_sqrd = restart_dots[1];
-            }
-            else
-                sub_r_sqrd = timed_dot_product(scratch_rescale1, sub_r);
+            std::array<double, 2> const restart_dots =
+                timed_dot_product_pair(
+                    sub_r0, sub_r, scratch_rescale1, sub_r);
+            rho0 = restart_dots[0];
+            sub_r_sqrd = restart_dots[1];
             last_metrics = MeasureHistoricalMGImpl(
                 sub_x, old_x, sub_r, b, A_diag, slice,
-                &reduction_seconds, fused_reductions, nullptr, 0,
-                &reduction_collective_calls, &reduction_causal_rounds);
+                &reduction_seconds, nullptr, 0,
+                &reduction_collective_calls, &reduction_causal_rounds,
+                convergence_floor_factor);
             update_legacy_metrics();
             initial_diagnostic_valid = last_metrics.finite;
         }
@@ -5119,9 +3361,9 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
                 HistoricalMGMetrics const post_floor_metrics =
                     MeasureHistoricalMGImpl(
                         sub_x, old_x, sampled_true_residual, b, A_diag, slice,
-                        &reduction_seconds, fused_reductions, nullptr, 0,
+                        &reduction_seconds, nullptr, 0,
                         &reduction_collective_calls,
-                        &reduction_causal_rounds);
+                        &reduction_causal_rounds, convergence_floor_factor);
                 workspace.historical_correction.
                     post_floor_true_residual_finite = post_floor_metrics.finite;
                 workspace.historical_correction.
@@ -5190,19 +3432,12 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             sub_r = sampled_true_residual;
             sub_r0 = sub_r;
             sub_p = sub_r;
-            if(!fused_reductions)
-                rho0 = timed_dot_product(sub_r0, sub_r);
             vector_rescale(sub_r, M, scratch_rescale1);
-            if(fused_reductions)
-            {
-                std::array<double, 2> const restart_dots =
-                    timed_dot_product_pair(
-                        sub_r0, sub_r, scratch_rescale1, sub_r);
-                rho0 = restart_dots[0];
-                sub_r_sqrd = restart_dots[1];
-            }
-            else
-                sub_r_sqrd = timed_dot_product(scratch_rescale1, sub_r);
+            std::array<double, 2> const restart_dots =
+                timed_dot_product_pair(
+                    sub_r0, sub_r, scratch_rescale1, sub_r);
+            rho0 = restart_dots[0];
+            sub_r_sqrd = restart_dots[1];
         };
         auto const finish_breakdown = [&](HistoricalMGBreakdown const breakdown,
                                           size_t const zero_based_iteration)
@@ -5216,8 +3451,9 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             }
             last_metrics = MeasureHistoricalMGImpl(
                 sub_x, old_x, sampled_true_residual, b, A_diag, slice,
-                &reduction_seconds, fused_reductions, nullptr, 0,
-                &reduction_collective_calls, &reduction_causal_rounds);
+                &reduction_seconds, nullptr, 0,
+                &reduction_collective_calls, &reduction_causal_rounds,
+                convergence_floor_factor);
             update_legacy_metrics();
             if(ShouldRestartHistoricalMGFiniteBreakdown(
                    breakdown, last_metrics, iterations)) {
@@ -5250,9 +3486,7 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             return HistoricalMGBreakdownResolution::Rejected;
         };
 
-        auto const run_legacy_iterations = [&](int const first_iteration)
-        {
-        for (int i = first_iteration; initial_diagnostic_valid &&
+        for (int i = 0; initial_diagnostic_valid &&
              (i < max_iter ||
               (positivity_continuation.Active &&
                static_cast<size_t>(i) <
@@ -5269,8 +3503,9 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
                 }
                 last_metrics = MeasureHistoricalMGImpl(
                     sub_x, old_x, sampled_true_residual, b, A_diag, slice,
-                    &reduction_seconds, fused_reductions, nullptr, 0,
-                    &reduction_collective_calls, &reduction_causal_rounds);
+                    &reduction_seconds, nullptr, 0,
+                    &reduction_collective_calls, &reduction_causal_rounds,
+                    convergence_floor_factor);
                 update_legacy_metrics();
                 HistoricalMGDecision const sampled_decision =
                     ClassifyHistoricalMGCorrectionCandidate(last_metrics,
@@ -5298,23 +3533,7 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
                         break;
                     }
                 }
-                sub_r = sampled_true_residual;
-                sub_r0 = sub_r;
-                sub_p = sub_r;
-                if(!fused_reductions)
-                    rho0 = timed_dot_product(sub_r0, sub_r);
-                vector_rescale(sub_r, M, scratch_rescale1);
-                if(fused_reductions)
-                {
-                    std::array<double, 2> const restart_dots =
-                        timed_dot_product_pair(
-                            sub_r0, sub_r, scratch_rescale1, sub_r);
-                    rho0 = restart_dots[0];
-                    sub_r_sqrd = restart_dots[1];
-                }
-                else
-                    sub_r_sqrd = timed_dot_product(
-                        scratch_rescale1, sub_r);
+                restart_from_true_residual();
             }
             if(!std::isfinite(rho0)) {
                 HistoricalMGBreakdownResolution const resolution =
@@ -5406,8 +3625,8 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             completed_iterations = static_cast<size_t>(i + 1);
             last_metrics = MeasureHistoricalMGImpl(
                 sub_x, old_x, s, b, A_diag, slice, &reduction_seconds,
-                fused_reductions, nullptr, 0, &reduction_collective_calls,
-                &reduction_causal_rounds);
+                nullptr, 0, &reduction_collective_calls,
+                &reduction_causal_rounds, convergence_floor_factor);
             update_legacy_metrics();
             HistoricalMGDecision intermediate_decision =
                 ClassifyHistoricalMGCorrectionCandidate(
@@ -5428,8 +3647,9 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
                 }
                 last_metrics = MeasureHistoricalMGImpl(
                     sub_x, old_x, sampled_true_residual, b, A_diag, slice,
-                    &reduction_seconds, fused_reductions, nullptr, 0,
-                    &reduction_collective_calls, &reduction_causal_rounds);
+                    &reduction_seconds, nullptr, 0,
+                    &reduction_collective_calls, &reduction_causal_rounds,
+                    convergence_floor_factor);
                 update_legacy_metrics();
                 intermediate_decision =
                     ClassifyHistoricalMGCorrectionCandidate(
@@ -5464,24 +3684,12 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             z.resize(Nlocal);
             vector_rescale(t, M, scratch_rescale1);
             vector_rescale(s, M, scratch_rescale2);
-            double up = 0;
-            double down = 0;
-            if(fused_reductions)
-            {
-                std::array<double, 2> const omega_dots =
-                    timed_dot_product_pair(
-                        scratch_rescale1, scratch_rescale2,
-                        scratch_rescale1, scratch_rescale1);
-                up = omega_dots[0];
-                down = omega_dots[1];
-            }
-            else
-            {
-                up = timed_dot_product(
-                    scratch_rescale1, scratch_rescale2);
-                down = timed_dot_product(
+            std::array<double, 2> const omega_dots =
+                timed_dot_product_pair(
+                    scratch_rescale1, scratch_rescale2,
                     scratch_rescale1, scratch_rescale1);
-            }
+            double const up = omega_dots[0];
+            double const down = omega_dots[1];
             if(!std::isfinite(up) || !std::isfinite(down))
             {
                 HistoricalMGBreakdownResolution const resolution =
@@ -5537,26 +3745,18 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             vec_lin_combo(1.0, s, -w, t, sub_r);
             completed_iterations = static_cast<size_t>(i + 1);
             vector_rescale(sub_r, M, scratch_rescale1);
-            std::array<double, 2> residual_dots = {{0, 0}};
-            double rho0_new = 0;
-            if(fused_reductions)
-                residual_dots = timed_local_dot_product_pair(
-                    scratch_rescale1, sub_r, sub_r0, sub_r);
-            else
-                sub_r_sqrd = timed_dot_product(scratch_rescale1, sub_r);
+            std::array<double, 2> residual_dots = timed_local_dot_product_pair(
+                scratch_rescale1, sub_r, sub_r0, sub_r);
             last_metrics = MeasureHistoricalMGImpl(
                 sub_x, old_x, sub_r, b, A_diag, slice,
-                &reduction_seconds, fused_reductions,
+                &reduction_seconds,
                 // Keep the two solver sums as an independent MPI_SUM request
                 // in the first diagnostic phase; no recurrence is changed.
-                fused_reductions ? residual_dots.data() : nullptr,
-                fused_reductions ? residual_dots.size() : 0,
-                &reduction_collective_calls, &reduction_causal_rounds);
-            if(fused_reductions)
-            {
-                sub_r_sqrd = residual_dots[0];
-                rho0_new = residual_dots[1];
-            }
+                residual_dots.data(), residual_dots.size(),
+                &reduction_collective_calls, &reduction_causal_rounds,
+                convergence_floor_factor);
+            sub_r_sqrd = residual_dots[0];
+            double const rho0_new = residual_dots[1];
             update_legacy_metrics();
             if(print)
                 std::clog<<"iter "<<i<<" error "<<error<<std::endl;
@@ -5586,8 +3786,9 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
                 }
                 last_metrics = MeasureHistoricalMGImpl(
                     sub_x, old_x, sampled_true_residual, b, A_diag, slice,
-                    &reduction_seconds, fused_reductions, nullptr, 0,
-                    &reduction_collective_calls, &reduction_causal_rounds);
+                    &reduction_seconds, nullptr, 0,
+                    &reduction_collective_calls, &reduction_causal_rounds,
+                    convergence_floor_factor);
                 update_legacy_metrics();
                 decision = ClassifyHistoricalMGCorrectionCandidate(
                     last_metrics, static_cast<size_t>(i), tolerance);
@@ -5631,8 +3832,6 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
                     }
                 }
             }
-            if(!fused_reductions)
-                rho0_new = timed_dot_product(sub_r0, sub_r);
             double const beta = rho0_new * alpha / (w * rho0);
             if(!std::isfinite(rho0_new) || !std::isfinite(beta))
             {
@@ -5652,815 +3851,6 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
             vec_lin_combo(1.0, sub_r, beta, t, sub_p); 
             rho0 = rho0_new;
         }
-        };
-
-        if(!three_round_pipeline)
-            run_legacy_iterations(0);
-#ifdef RICH_MPI
-        else
-        {
-            // Steady-state dependency schedule:
-            //   round 1: alpha and the previous full-step phase B;
-            //   round 2: omega and the current half-step phase A;
-            //   round 3: exact rho/r^T M r, current half-step phase B, and
-            //            current full-step phase A.
-            // The previous full-step decision is resolved before h/old_x are
-            // reused. Candidate, drain, and breakdown paths intentionally
-            // retain the legacy extra reductions.
-            enum class PipelineResolution
-            {
-                Continue,
-                Restart,
-                Stop,
-                FailClosed
-            };
-
-            auto const complete_pipeline_round = [&]
-                (MPI_Request* const requests, int const request_count,
-                 std::size_t const round_index, bool const drain,
-                 std::chrono::steady_clock::time_point const round_start)
-            {
-                auto const wait_start = std::chrono::steady_clock::now();
-                RequireCGMpiSuccess(
-                    MPI_Waitall(request_count, requests,
-                                MPI_STATUSES_IGNORE),
-                    "MPI_Waitall(three-round BiCGSTAB pipeline)");
-                double const wait_seconds = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - wait_start).count();
-                if(round_index < 3)
-                {
-                    three_round_pipeline_wait_seconds[round_index] +=
-                        wait_seconds;
-                    ++three_round_pipeline_round_counts[round_index];
-                }
-                if(drain)
-                    ++three_round_pipeline_drain_rounds;
-                three_round_pipeline_collective_calls +=
-                    static_cast<unsigned long long>(request_count);
-                RecordReductionBatch(
-                    &reduction_collective_calls, &reduction_causal_rounds,
-                    static_cast<unsigned long long>(request_count), 1);
-                reduction_seconds += std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - round_start).count();
-            };
-
-            auto const reduce_pipeline_phase_b = [&]
-                (HistoricalMGPipelinePhaseB& phase_b)
-            {
-                MPI_Request requests[2];
-                auto const round_start = std::chrono::steady_clock::now();
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, phase_b.maxima, 2, MPI_DOUBLE_INT,
-                        MPI_MAXLOC, MPI_COMM_WORLD, &requests[0]),
-                    "MPI_Iallreduce(three-round pipeline drain maxima)");
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, &phase_b.negative_rank, 1, MPI_INT,
-                        MPI_MIN, MPI_COMM_WORLD, &requests[1]),
-                    "MPI_Iallreduce(three-round pipeline drain negative rank)");
-                complete_pipeline_round(
-                    requests, 2, 3, true, round_start);
-            };
-
-            auto const validate_pipeline_metrics = [&]
-                (char const* const phase_label,
-                 std::size_t const iterations,
-                 std::vector<double> const& solution,
-                 std::vector<double> const& previous_solution,
-                 std::vector<double> const& residual,
-                 HistoricalMGMetrics& metrics)
-            {
-                if(!three_round_pipeline_shadow)
-                    return true;
-                ++three_round_pipeline_shadow_checks;
-                HistoricalMGMetrics const legacy_metrics =
-                    MeasureHistoricalMGImpl(
-                        solution, previous_solution, residual, b, A_diag,
-                        slice, &reduction_seconds, true, nullptr, 0,
-                        &reduction_collective_calls,
-                        &reduction_causal_rounds);
-                int mismatch =
-                    HistoricalMGPipelineMetricsBitwiseEqual(
-                        metrics, legacy_metrics) ? 0 : 1;
-                auto const reduction_start =
-                    std::chrono::steady_clock::now();
-                RequireCGMpiSuccess(
-                    MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT,
-                                  MPI_MAX, MPI_COMM_WORLD),
-                    "MPI_Allreduce(three-round pipeline shadow mismatch)");
-                RecordReductionBatch(
-                    &reduction_collective_calls, &reduction_causal_rounds,
-                    1, 1);
-                reduction_seconds += std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() -
-                    reduction_start).count();
-                metrics = legacy_metrics;
-                if(mismatch != 0)
-                {
-                    ++three_round_pipeline_shadow_mismatches;
-                    if(rank == 0)
-                        std::clog
-                            << "MG_THREE_ROUND_DIAGNOSTIC_PIPELINE_SHADOW"
-                            << " outcome=mismatch phase=" << phase_label
-                            << " iterations=" << iterations << std::endl;
-                }
-                return mismatch == 0;
-            };
-
-            auto const resolve_pipeline_full_candidate = [&]
-                (HistoricalMGMetrics const& pipeline_metrics,
-                 std::size_t const zero_based_iteration,
-                 bool const positivity_block_boundary,
-                 bool const positivity_budget_reached)
-            {
-                std::size_t const iterations = zero_based_iteration + 1;
-                completed_iterations = iterations;
-                last_metrics = pipeline_metrics;
-                update_legacy_metrics();
-                HistoricalMGDecision decision =
-                    ClassifyHistoricalMGCorrectionCandidate(
-                        last_metrics, zero_based_iteration, tolerance);
-                if(decision.reject)
-                {
-                    failure_reason = HistoricalMGBranchLabel(
-                        decision.branch);
-                    return PipelineResolution::Stop;
-                }
-                if(decision.accept || positivity_block_boundary)
-                {
-                    if(!sample_true_residual(iterations))
-                    {
-                        failure_reason = "diagnostic_eta_nonfinite";
-                        return PipelineResolution::Stop;
-                    }
-                    last_metrics = MeasureHistoricalMGImpl(
-                        sub_x, old_x, sampled_true_residual, b, A_diag,
-                        slice, &reduction_seconds, true, nullptr, 0,
-                        &reduction_collective_calls,
-                        &reduction_causal_rounds);
-                    update_legacy_metrics();
-                    decision = ClassifyHistoricalMGCorrectionCandidate(
-                        last_metrics, zero_based_iteration, tolerance);
-                    if(decision.reject)
-                    {
-                        failure_reason = HistoricalMGBranchLabel(
-                            decision.branch);
-                        return PipelineResolution::Stop;
-                    }
-                    if(ShouldRestartHistoricalMGPositivityContinuation(
-                           decision.accept, positivity_block_boundary,
-                           positivity_budget_reached))
-                    {
-                        positivity_continuation.AdditionalIterationsUsed =
-                            iterations -
-                            positivity_continuation.InitialIteration;
-                        positivity_continuation.BlocksCompleted = std::min(
-                            historical_mg_positivity_continuation_maximum_blocks,
-                            positivity_continuation.AdditionalIterationsUsed /
-                                historical_mg_positivity_continuation_block_iterations);
-                        positivity_continuation.BlocksStarted = std::min(
-                            historical_mg_positivity_continuation_maximum_blocks,
-                            positivity_continuation.BlocksCompleted + 1);
-                        restart_from_true_residual();
-                        return PipelineResolution::Restart;
-                    }
-                    if(ShouldAttemptHistoricalMGPositivityFinalization(
-                           decision.accept, positivity_block_boundary,
-                           positivity_budget_reached))
-                    {
-                        HistoricalMGCorrectionDisposition const disposition =
-                            attempt_finalize_success(decision, iterations);
-                        if(disposition ==
-                           HistoricalMGCorrectionDisposition::DeferPositivity)
-                        {
-                            restart_from_true_residual();
-                            return PipelineResolution::Restart;
-                        }
-                        if(disposition !=
-                           HistoricalMGCorrectionDisposition::
-                               ContinuePositivity)
-                        {
-                            good_end = disposition ==
-                                HistoricalMGCorrectionDisposition::Commit;
-                            return PipelineResolution::Stop;
-                        }
-                    }
-                }
-                return PipelineResolution::Continue;
-            };
-
-            auto const resolve_pipeline_half_candidate = [&]
-                (HistoricalMGMetrics const& pipeline_metrics,
-                 std::size_t const zero_based_iteration)
-            {
-                std::size_t const iterations = zero_based_iteration + 1;
-                completed_iterations = iterations;
-                last_metrics = pipeline_metrics;
-                update_legacy_metrics();
-                HistoricalMGDecision intermediate_decision =
-                    ClassifyHistoricalMGCorrectionCandidate(
-                        last_metrics, zero_based_iteration, tolerance);
-                if(intermediate_decision.reject)
-                {
-                    failure_reason = HistoricalMGBranchLabel(
-                        intermediate_decision.branch);
-                    sub_x = h;
-                    return PipelineResolution::Stop;
-                }
-                if(!intermediate_decision.accept)
-                    return PipelineResolution::Continue;
-
-                scratch_rescale2.swap(sub_x);
-                sub_x = h;
-                if(!sample_true_residual(iterations))
-                {
-                    failure_reason = "diagnostic_eta_nonfinite";
-                    return PipelineResolution::Stop;
-                }
-                last_metrics = MeasureHistoricalMGImpl(
-                    sub_x, old_x, sampled_true_residual, b, A_diag, slice,
-                    &reduction_seconds, true, nullptr, 0,
-                    &reduction_collective_calls,
-                    &reduction_causal_rounds);
-                update_legacy_metrics();
-                intermediate_decision =
-                    ClassifyHistoricalMGCorrectionCandidate(
-                        last_metrics, zero_based_iteration, tolerance);
-                if(intermediate_decision.reject)
-                {
-                    failure_reason = HistoricalMGBranchLabel(
-                        intermediate_decision.branch);
-                    return PipelineResolution::Stop;
-                }
-                if(intermediate_decision.accept)
-                {
-                    HistoricalMGCorrectionDisposition const disposition =
-                        attempt_finalize_success(
-                            intermediate_decision, iterations);
-                    if(disposition ==
-                       HistoricalMGCorrectionDisposition::DeferPositivity)
-                    {
-                        restart_from_true_residual();
-                        return PipelineResolution::Restart;
-                    }
-                    if(disposition !=
-                       HistoricalMGCorrectionDisposition::ContinuePositivity)
-                    {
-                        good_end = disposition ==
-                            HistoricalMGCorrectionDisposition::Commit;
-                        return PipelineResolution::Stop;
-                    }
-                }
-                sub_x.swap(scratch_rescale2);
-                return PipelineResolution::Continue;
-            };
-
-            bool pending_full = false;
-            HistoricalMGPipelinePhaseA pending_full_phase_a;
-            HistoricalMGPipelinePhaseB pending_full_phase_b;
-            std::size_t pending_full_zero_based_iteration = 0;
-            bool pending_full_positivity_block_boundary = false;
-            bool pending_full_positivity_budget_reached = false;
-            bool pipeline_finished = !initial_diagnostic_valid;
-            bool pipeline_fail_closed = false;
-            int pipeline_legacy_start = 0;
-            int i = 0;
-
-            auto const fail_closed_to_legacy = [&]
-                (int const restart_iteration,
-                 std::size_t const residual_iteration)
-            {
-                ++three_round_pipeline_fail_closed_restarts;
-                if(!sample_true_residual(residual_iteration))
-                {
-                    failure_reason =
-                        "three_round_pipeline_fail_closed_residual_nonfinite";
-                    pipeline_finished = true;
-                    return;
-                }
-                restart_from_true_residual();
-                pending_full = false;
-                pipeline_fail_closed = true;
-                pipeline_legacy_start = restart_iteration;
-                pipeline_finished = true;
-                if(rank == 0)
-                    std::clog
-                        << "MG_THREE_ROUND_DIAGNOSTIC_PIPELINE"
-                        << " outcome=fail_closed_restart"
-                        << " restart_iteration=" << restart_iteration
-                        << " residual_iteration=" << residual_iteration
-                        << std::endl;
-            };
-
-            auto const resolve_pending_full = [&]
-                (int const fail_closed_restart_iteration)
-            {
-                HistoricalMGMetrics metrics =
-                    CompleteHistoricalMGPipelinePhaseB(
-                        pending_full_phase_a, pending_full_phase_b, rank);
-                if(!validate_pipeline_metrics(
-                       "full", pending_full_zero_based_iteration + 1,
-                       sub_x, old_x, sub_r, metrics))
-                {
-                    fail_closed_to_legacy(
-                        fail_closed_restart_iteration,
-                        pending_full_zero_based_iteration + 1);
-                    return PipelineResolution::FailClosed;
-                }
-                PipelineResolution const resolution =
-                    resolve_pipeline_full_candidate(
-                        metrics, pending_full_zero_based_iteration,
-                        pending_full_positivity_block_boundary,
-                        pending_full_positivity_budget_reached);
-                pending_full = false;
-                return resolution;
-            };
-
-            auto const resolve_pipeline_start_breakdown = [&]
-                (int const iteration)
-            {
-                HistoricalMGBreakdown breakdown =
-                    HistoricalMGBreakdown::None;
-                if(!std::isfinite(rho0) ||
-                   !std::isfinite(sub_r_sqrd))
-                    breakdown = HistoricalMGBreakdown::NonFinite;
-                else if(std::abs(rho0) <
-                            std::numeric_limits<double>::min() * 1e100 ||
-                        std::min(sub_r_sqrd, std::abs(rho0)) <
-                            std::numeric_limits<double>::min() * 1e100)
-                    breakdown = HistoricalMGBreakdown::TinyRho;
-                if(breakdown == HistoricalMGBreakdown::None)
-                    return PipelineResolution::Continue;
-                HistoricalMGBreakdownResolution const resolution =
-                    finish_breakdown(
-                        breakdown, static_cast<size_t>(iteration));
-                if(resolution == HistoricalMGBreakdownResolution::Restart)
-                    return PipelineResolution::Restart;
-                good_end = resolution ==
-                    HistoricalMGBreakdownResolution::Converged;
-                return PipelineResolution::Stop;
-            };
-
-            while(!pipeline_finished)
-            {
-                bool iteration_allowed =
-                    i < max_iter ||
-                    (positivity_continuation.Active &&
-                     static_cast<size_t>(i) <
-                         positivity_continuation.InitialIteration +
-                             historical_mg_positivity_continuation_iteration_budget);
-                bool const periodic_true_residual = i > 1 && i % 50 == 0;
-                if(pending_full &&
-                   (!iteration_allowed || periodic_true_residual))
-                {
-                    reduce_pipeline_phase_b(pending_full_phase_b);
-                    PipelineResolution const resolution =
-                        resolve_pending_full(i);
-                    if(resolution == PipelineResolution::Stop ||
-                       resolution == PipelineResolution::FailClosed)
-                    {
-                        pipeline_finished = true;
-                        continue;
-                    }
-                    if(resolution == PipelineResolution::Restart)
-                        continue;
-                    iteration_allowed =
-                        i < max_iter ||
-                        (positivity_continuation.Active &&
-                         static_cast<size_t>(i) <
-                             positivity_continuation.InitialIteration +
-                                 historical_mg_positivity_continuation_iteration_budget);
-                }
-                if(!iteration_allowed)
-                    break;
-
-                if(periodic_true_residual)
-                {
-                    if(!sample_true_residual(static_cast<size_t>(i)))
-                    {
-                        failure_reason = "diagnostic_eta_nonfinite";
-                        break;
-                    }
-                    last_metrics = MeasureHistoricalMGImpl(
-                        sub_x, old_x, sampled_true_residual, b, A_diag,
-                        slice, &reduction_seconds, true, nullptr, 0,
-                        &reduction_collective_calls,
-                        &reduction_causal_rounds);
-                    update_legacy_metrics();
-                    HistoricalMGDecision const sampled_decision =
-                        ClassifyHistoricalMGCorrectionCandidate(
-                            last_metrics, static_cast<size_t>(i - 1),
-                            tolerance);
-                    if(sampled_decision.reject)
-                    {
-                        failure_reason = HistoricalMGBranchLabel(
-                            sampled_decision.branch);
-                        break;
-                    }
-                    if(sampled_decision.accept)
-                    {
-                        HistoricalMGCorrectionDisposition const disposition =
-                            attempt_finalize_success(
-                                sampled_decision, static_cast<size_t>(i));
-                        if(disposition ==
-                           HistoricalMGCorrectionDisposition::DeferPositivity)
-                        {
-                            restart_from_true_residual();
-                            ++i;
-                            continue;
-                        }
-                        if(disposition !=
-                           HistoricalMGCorrectionDisposition::
-                               ContinuePositivity)
-                        {
-                            good_end = disposition ==
-                                HistoricalMGCorrectionDisposition::Commit;
-                            break;
-                        }
-                    }
-                    restart_from_true_residual();
-                }
-
-                if(!pending_full)
-                {
-                    PipelineResolution const start_resolution =
-                        resolve_pipeline_start_breakdown(i);
-                    if(start_resolution == PipelineResolution::Restart)
-                    {
-                        ++i;
-                        continue;
-                    }
-                    if(start_resolution == PipelineResolution::Stop)
-                        break;
-                }
-
-                apply_direction_preconditioner(sub_p, y, v);
-                timed_exchange(y);
-                matvec(y, v);
-                y.resize(Nlocal);
-                if(pending_full)
-                    ++three_round_pipeline_speculative_matvec_calls;
-                double sub_r0_v = local_dot_product(sub_r0, v);
-                MPI_Request round_one_requests[3];
-                int round_one_request_count = 0;
-                auto const round_one_start =
-                    std::chrono::steady_clock::now();
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, &sub_r0_v, 1, MPI_DOUBLE, MPI_SUM,
-                        MPI_COMM_WORLD,
-                        &round_one_requests[round_one_request_count++]),
-                    "MPI_Iallreduce(three-round pipeline alpha)");
-                if(pending_full)
-                {
-                    RequireCGMpiSuccess(
-                        MPI_Iallreduce(
-                            MPI_IN_PLACE, pending_full_phase_b.maxima, 2,
-                            MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD,
-                            &round_one_requests[
-                                round_one_request_count++]),
-                        "MPI_Iallreduce(three-round pipeline prior full maxima)");
-                    RequireCGMpiSuccess(
-                        MPI_Iallreduce(
-                            MPI_IN_PLACE,
-                            &pending_full_phase_b.negative_rank, 1,
-                            MPI_INT, MPI_MIN, MPI_COMM_WORLD,
-                            &round_one_requests[
-                                round_one_request_count++]),
-                        "MPI_Iallreduce(three-round pipeline prior full negative rank)");
-                }
-                complete_pipeline_round(
-                    round_one_requests, round_one_request_count, 0, false,
-                    round_one_start);
-
-                if(pending_full)
-                {
-                    PipelineResolution const pending_resolution =
-                        resolve_pending_full(i);
-                    if(pending_resolution == PipelineResolution::Stop ||
-                       pending_resolution ==
-                           PipelineResolution::FailClosed)
-                    {
-                        ++three_round_pipeline_discarded_speculative_matvec_calls;
-                        pipeline_finished = true;
-                        continue;
-                    }
-                    if(pending_resolution == PipelineResolution::Restart)
-                    {
-                        ++three_round_pipeline_discarded_speculative_matvec_calls;
-                        continue;
-                    }
-                }
-
-                PipelineResolution const start_resolution =
-                    resolve_pipeline_start_breakdown(i);
-                if(start_resolution == PipelineResolution::Restart)
-                {
-                    ++three_round_pipeline_discarded_speculative_matvec_calls;
-                    ++i;
-                    continue;
-                }
-                if(start_resolution == PipelineResolution::Stop)
-                {
-                    ++three_round_pipeline_discarded_speculative_matvec_calls;
-                    break;
-                }
-
-                if(!std::isfinite(sub_r0_v))
-                {
-                    HistoricalMGBreakdownResolution const resolution =
-                        finish_breakdown(
-                            HistoricalMGBreakdown::NonFinite,
-                            static_cast<size_t>(i));
-                    if(resolution ==
-                       HistoricalMGBreakdownResolution::Restart)
-                    {
-                        ++i;
-                        continue;
-                    }
-                    good_end = resolution ==
-                        HistoricalMGBreakdownResolution::Converged;
-                    break;
-                }
-                double const alpha = std::abs(sub_r0_v) <
-                    std::numeric_limits<double>::min() * 1e100 ?
-                    0.0 : rho0 / sub_r0_v;
-                if(!std::isfinite(alpha))
-                {
-                    HistoricalMGBreakdownResolution const resolution =
-                        finish_breakdown(
-                            HistoricalMGBreakdown::NonFinite,
-                            static_cast<size_t>(i));
-                    if(resolution ==
-                       HistoricalMGBreakdownResolution::Restart)
-                    {
-                        ++i;
-                        continue;
-                    }
-                    good_end = resolution ==
-                        HistoricalMGBreakdownResolution::Converged;
-                    break;
-                }
-
-                old_x = sub_x;
-                vec_lin_combo(1.0, sub_x, alpha, y, h);
-                vec_lin_combo(1.0, sub_r, -alpha, v, s);
-                completed_iterations = static_cast<size_t>(i + 1);
-                HistoricalMGPipelinePhaseA half_phase_a =
-                    BuildHistoricalMGPipelinePhaseA(
-                        h, old_x, s, b, A_diag, slice);
-
-                apply_direction_preconditioner(s, z, t);
-                timed_exchange(z);
-                matvec(z, t);
-                z.resize(Nlocal);
-                ++three_round_pipeline_speculative_matvec_calls;
-                vector_rescale(t, M, scratch_rescale1);
-                vector_rescale(s, M, scratch_rescale2);
-                double omega_dots[2] = {
-                    local_dot_product(
-                        scratch_rescale1, scratch_rescale2),
-                    local_dot_product(
-                        scratch_rescale1, scratch_rescale1)};
-                MPI_Request round_two_requests[4];
-                auto const round_two_start =
-                    std::chrono::steady_clock::now();
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, omega_dots, 2, MPI_DOUBLE, MPI_SUM,
-                        MPI_COMM_WORLD, &round_two_requests[0]),
-                    "MPI_Iallreduce(three-round pipeline omega)");
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, &half_phase_a.valid, 1, MPI_INT,
-                        MPI_MIN, MPI_COMM_WORLD, &round_two_requests[1]),
-                    "MPI_Iallreduce(three-round pipeline half validity)");
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, &half_phase_a.maximum_solution, 1,
-                        MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD,
-                        &round_two_requests[2]),
-                    "MPI_Iallreduce(three-round pipeline half maximum)");
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, half_phase_a.weighted, 2,
-                        MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD,
-                        &round_two_requests[3]),
-                    "MPI_Iallreduce(three-round pipeline half weighted norms)");
-                complete_pipeline_round(
-                    round_two_requests, 4, 1, false, round_two_start);
-                CompleteHistoricalMGPipelinePhaseA(half_phase_a);
-
-                double const up = omega_dots[0];
-                double const down = omega_dots[1];
-                double const w =
-                    !std::isfinite(up) || !std::isfinite(down) ?
-                    std::numeric_limits<double>::quiet_NaN() :
-                    (std::abs(down) <
-                         std::numeric_limits<double>::min() * 1e100 ?
-                     0.0 : up / down);
-                HistoricalMGPipelinePhaseB half_phase_b =
-                    BuildHistoricalMGPipelinePhaseB(
-                        h, old_x, s, A_diag, slice, half_phase_a, rank);
-                HistoricalMGBreakdown omega_breakdown =
-                    HistoricalMGBreakdown::None;
-                if(!std::isfinite(up) || !std::isfinite(down) ||
-                   !std::isfinite(w))
-                    omega_breakdown = HistoricalMGBreakdown::NonFinite;
-                else if((std::abs(alpha) <
-                             std::numeric_limits<double>::min() * 1e100 &&
-                         std::abs(w) <
-                             std::numeric_limits<double>::min() * 1e100) ||
-                        std::abs(w) <=
-                            std::numeric_limits<double>::min())
-                    omega_breakdown =
-                        HistoricalMGBreakdown::TinyAlphaOmega;
-                if(omega_breakdown != HistoricalMGBreakdown::None)
-                {
-                    reduce_pipeline_phase_b(half_phase_b);
-                    HistoricalMGMetrics half_metrics =
-                        CompleteHistoricalMGPipelinePhaseB(
-                            half_phase_a, half_phase_b, rank);
-                    if(!validate_pipeline_metrics(
-                           "half_breakdown", static_cast<size_t>(i + 1),
-                           h, old_x, s, half_metrics))
-                    {
-                        ++three_round_pipeline_discarded_speculative_matvec_calls;
-                        sub_x = old_x;
-                        fail_closed_to_legacy(i, static_cast<size_t>(i));
-                        continue;
-                    }
-                    PipelineResolution const half_resolution =
-                        resolve_pipeline_half_candidate(
-                            half_metrics, static_cast<size_t>(i));
-                    if(half_resolution == PipelineResolution::Stop)
-                    {
-                        ++three_round_pipeline_discarded_speculative_matvec_calls;
-                        break;
-                    }
-                    if(half_resolution == PipelineResolution::Restart)
-                    {
-                        ++three_round_pipeline_discarded_speculative_matvec_calls;
-                        ++i;
-                        continue;
-                    }
-                    sub_x = h;
-                    HistoricalMGBreakdownResolution const resolution =
-                        finish_breakdown(
-                            omega_breakdown,
-                            static_cast<size_t>(i));
-                    if(resolution ==
-                       HistoricalMGBreakdownResolution::Restart)
-                    {
-                        ++i;
-                        continue;
-                    }
-                    good_end = resolution ==
-                        HistoricalMGBreakdownResolution::Converged;
-                    break;
-                }
-                vec_lin_combo(1.0, h, w, z, sub_x);
-                vec_lin_combo(1.0, s, -w, t, sub_r);
-                vector_rescale(sub_r, M, scratch_rescale1);
-                std::array<double, 2> residual_dots = {{
-                    local_dot_product(scratch_rescale1, sub_r),
-                    local_dot_product(sub_r0, sub_r)}};
-                HistoricalMGPipelinePhaseA full_phase_a =
-                    BuildHistoricalMGPipelinePhaseA(
-                        sub_x, old_x, sub_r, b, A_diag, slice);
-
-                MPI_Request round_three_requests[6];
-                auto const round_three_start =
-                    std::chrono::steady_clock::now();
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, residual_dots.data(), 2,
-                        MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD,
-                        &round_three_requests[0]),
-                    "MPI_Iallreduce(three-round pipeline residual dots)");
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, half_phase_b.maxima, 2,
-                        MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD,
-                        &round_three_requests[1]),
-                    "MPI_Iallreduce(three-round pipeline half maxima)");
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, &half_phase_b.negative_rank, 1,
-                        MPI_INT, MPI_MIN, MPI_COMM_WORLD,
-                        &round_three_requests[2]),
-                    "MPI_Iallreduce(three-round pipeline half negative rank)");
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, &full_phase_a.valid, 1, MPI_INT,
-                        MPI_MIN, MPI_COMM_WORLD,
-                        &round_three_requests[3]),
-                    "MPI_Iallreduce(three-round pipeline full validity)");
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, &full_phase_a.maximum_solution, 1,
-                        MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD,
-                        &round_three_requests[4]),
-                    "MPI_Iallreduce(three-round pipeline full maximum)");
-                RequireCGMpiSuccess(
-                    MPI_Iallreduce(
-                        MPI_IN_PLACE, full_phase_a.weighted, 2,
-                        MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD,
-                        &round_three_requests[5]),
-                    "MPI_Iallreduce(three-round pipeline full weighted norms)");
-                complete_pipeline_round(
-                    round_three_requests, 6, 2, false,
-                    round_three_start);
-                CompleteHistoricalMGPipelinePhaseA(full_phase_a);
-
-                double const rho0_new = residual_dots[1];
-                sub_r_sqrd = residual_dots[0];
-                HistoricalMGMetrics half_metrics =
-                    CompleteHistoricalMGPipelinePhaseB(
-                        half_phase_a, half_phase_b, rank);
-                if(!validate_pipeline_metrics(
-                       "half", static_cast<size_t>(i + 1), h, old_x, s,
-                       half_metrics))
-                {
-                    ++three_round_pipeline_discarded_speculative_matvec_calls;
-                    sub_x = old_x;
-                    fail_closed_to_legacy(i, static_cast<size_t>(i));
-                    continue;
-                }
-                PipelineResolution const half_resolution =
-                    resolve_pipeline_half_candidate(
-                        half_metrics, static_cast<size_t>(i));
-                if(half_resolution == PipelineResolution::Stop)
-                {
-                    ++three_round_pipeline_discarded_speculative_matvec_calls;
-                    break;
-                }
-                if(half_resolution == PipelineResolution::Restart)
-                {
-                    ++three_round_pipeline_discarded_speculative_matvec_calls;
-                    ++i;
-                    continue;
-                }
-
-                pending_full_phase_a = full_phase_a;
-                pending_full_phase_b = BuildHistoricalMGPipelinePhaseB(
-                    sub_x, old_x, sub_r, A_diag, slice,
-                    pending_full_phase_a, rank);
-                pending_full_zero_based_iteration =
-                    static_cast<size_t>(i);
-                pending_full_positivity_block_boundary =
-                    HistoricalMGPositivityContinuationBlockBoundaryReached(
-                        positivity_continuation,
-                        static_cast<size_t>(i + 1));
-                pending_full_positivity_budget_reached =
-                    HistoricalMGPositivityContinuationBudgetReached(
-                        positivity_continuation,
-                        static_cast<size_t>(i + 1));
-                pending_full = true;
-
-                double const beta = rho0_new * alpha / (w * rho0);
-                if(!std::isfinite(rho0_new) || !std::isfinite(beta))
-                {
-                    reduce_pipeline_phase_b(pending_full_phase_b);
-                    PipelineResolution const pending_resolution =
-                        resolve_pending_full(i + 1);
-                    if(pending_resolution == PipelineResolution::Stop ||
-                       pending_resolution ==
-                           PipelineResolution::FailClosed)
-                    {
-                        pipeline_finished = true;
-                        continue;
-                    }
-                    if(pending_resolution == PipelineResolution::Restart)
-                    {
-                        ++i;
-                        continue;
-                    }
-                    HistoricalMGBreakdownResolution const resolution =
-                        finish_breakdown(
-                            HistoricalMGBreakdown::NonFinite,
-                            static_cast<size_t>(i));
-                    if(resolution ==
-                       HistoricalMGBreakdownResolution::Restart)
-                    {
-                        ++i;
-                        continue;
-                    }
-                    good_end = resolution ==
-                        HistoricalMGBreakdownResolution::Converged;
-                    break;
-                }
-                vec_lin_combo(1.0, sub_p, -w, v, t);
-                vec_lin_combo(1.0, sub_r, beta, t, sub_p);
-                rho0 = rho0_new;
-                ++i;
-            }
-
-            if(pipeline_fail_closed && !good_end)
-                run_legacy_iterations(pipeline_legacy_start);
-        }
-#endif
         if(!good_end && positivity_continuation.Active &&
            workspace.historical_correction.failure_reason.empty()) {
             std::string const rescue_reason =
@@ -6531,79 +3921,16 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
         }
         if(trace_matrix_build)
         {
-        unsigned long long three_round_pipeline_stats[10] = {
-            three_round_pipeline_round_counts[0],
-            three_round_pipeline_round_counts[1],
-            three_round_pipeline_round_counts[2],
-            three_round_pipeline_collective_calls,
-            three_round_pipeline_drain_rounds,
-            three_round_pipeline_speculative_matvec_calls,
-            three_round_pipeline_discarded_speculative_matvec_calls,
-            three_round_pipeline_fail_closed_restarts,
-            three_round_pipeline_shadow_checks,
-            three_round_pipeline_shadow_mismatches};
-        double three_round_pipeline_wait_max[3] = {
-            three_round_pipeline_wait_seconds[0],
-            three_round_pipeline_wait_seconds[1],
-            three_round_pipeline_wait_seconds[2]};
-#ifdef RICH_MPI
-        if(three_round_pipeline)
-        {
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, three_round_pipeline_stats, 10,
-                              MPI_UNSIGNED_LONG_LONG, MPI_MAX,
-                              MPI_COMM_WORLD),
-                "MPI_Allreduce(global three-round pipeline counters)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, three_round_pipeline_wait_max, 3,
-                              MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(global three-round pipeline waits)");
-        }
-#endif
         if(rank == 0)
             RuntimeTraceStream() << "MG_BICGSTAB_REDUCTIONS scope=global"
-                      << " enabled=" << (fused_reductions ? 1 : 0)
-                      << " route=" << (three_round_pipeline ?
-                          "three_round_diagnostic_pipeline" : "legacy")
-                      << " shadow="
-                      << (three_round_pipeline_shadow ? 1 : 0)
                       << " tracked_scope=krylov_and_historical_diagnostics"
                       << " tracked_collective_calls="
                       << reduction_collective_calls
                       << " tracked_causal_rounds="
                       << reduction_causal_rounds
-                      << " normal_full_iteration_collective_calls="
-                      << (fused_reductions ? 13 : 17)
-                      << " normal_full_iteration_causal_rounds="
-                      << (three_round_pipeline ? 3 :
-                          (fused_reductions ? 6 : 17))
+                      << " normal_full_iteration_collective_calls=13"
+                      << " normal_full_iteration_causal_rounds=6"
                       << std::endl;
-        if(rank == 0 && three_round_pipeline)
-            RuntimeTraceStream()
-                << "MG_THREE_ROUND_DIAGNOSTIC_PIPELINE_RESULT"
-                << " round1_count_max=" << three_round_pipeline_stats[0]
-                << " round2_count_max=" << three_round_pipeline_stats[1]
-                << " round3_count_max=" << three_round_pipeline_stats[2]
-                << " pipeline_collective_calls_max="
-                << three_round_pipeline_stats[3]
-                << " drain_rounds_max=" << three_round_pipeline_stats[4]
-                << " speculative_matvec_calls_max="
-                << three_round_pipeline_stats[5]
-                << " discarded_speculative_matvec_calls_max="
-                << three_round_pipeline_stats[6]
-                << " fail_closed_restarts_max="
-                << three_round_pipeline_stats[7]
-                << " shadow_checks_max="
-                << three_round_pipeline_stats[8]
-                << " shadow_mismatches_max="
-                << three_round_pipeline_stats[9]
-                << " round1_wait_seconds_max="
-                << three_round_pipeline_wait_max[0]
-                << " round2_wait_seconds_max="
-                << three_round_pipeline_wait_max[1]
-                << " round3_wait_seconds_max="
-                << three_round_pipeline_wait_max[2]
-                << std::endl;
         unsigned long long preconditioner_apply_calls =
             static_cast<unsigned long long>(
                 direction_preconditioner.ApplyCalls());
@@ -6670,204 +3997,6 @@ std::vector<double> conj_grad_solver(const double tolerance, int &total_iters,
                       << preconditioner_apply_seconds
                       << " total_seconds_max=" << bicgstab_timing[3]
                       << std::endl;
-        }
-        if(fixed16_block_matvec_route_requested)
-        {
-            unsigned long long fixed16_totals[3] = {
-                static_cast<unsigned long long>(
-                    fixed16_block_matvec_schedule.Ready ?
-                        fixed16_block_matvec_schedule.RowCount : 0),
-                static_cast<unsigned long long>(
-                    fixed16_block_matvec_schedule.Ready ?
-                        fixed16_block_matvec_schedule.NeighborCouplings : 0),
-                fixed16_block_matvec_shadow_mismatch_values};
-            unsigned long long fixed16_call_maxima[5] = {
-                fixed16_block_matvec_kernel_calls,
-                fixed16_block_matvec_selected_calls,
-                fixed16_block_matvec_generic_calls,
-                fixed16_block_matvec_shadow_checks,
-                fixed16_block_matvec_shadow_mismatch_calls};
-            double fixed16_timing_maxima[3] = {
-                fixed16_block_matvec_setup_seconds,
-                fixed16_block_matvec_kernel_seconds,
-                fixed16_block_matvec_shadow_seconds};
-#ifdef RICH_MPI
-            RequireCGMpiSuccess(
-                MPI_Allreduce(
-                    MPI_IN_PLACE, fixed16_totals, 3,
-                    MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-                "MPI_Allreduce(global fixed16 block matvec totals)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(
-                    MPI_IN_PLACE, fixed16_call_maxima, 5,
-                    MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(global fixed16 block matvec calls)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(
-                    MPI_IN_PLACE, fixed16_timing_maxima, 3,
-                    MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(global fixed16 block matvec timing)");
-#endif
-            char const* const fixed16_outcome =
-                fixed16_block_matvec_enabled ? "selected" :
-                (fixed16_block_matvec_shadow_enabled ?
-                    "shadow_only" : "generic_fallback");
-            char const* const shadow_outcome =
-                !fixed16_block_matvec_shadow_requested ? "not_requested" :
-                (!fixed16_block_matvec_shadow_enabled ? "not_run" :
-                    (fixed16_call_maxima[4] == 0 ? "match" : "mismatch"));
-            if(rank == 0)
-                std::clog << std::setprecision(17)
-                          << "MG_FIXED16_BLOCK_MATVEC scope=global"
-                          << " requested="
-                          << (fixed16_block_matvec_requested ? 1 : 0)
-                          << " shadow_requested="
-                          << (fixed16_block_matvec_shadow_requested ? 1 : 0)
-                          << " structure_supported="
-                          << (fixed16_block_matvec_structure_supported ? 1 : 0)
-                          << " enabled="
-                          << (fixed16_block_matvec_enabled ? 1 : 0)
-                          << " shadow_enabled="
-                          << (fixed16_block_matvec_shadow_enabled ? 1 : 0)
-                          << " outcome=" << fixed16_outcome
-                          << " fallback_reason="
-                          << Fixed16BlockMatvecFallbackMaskLabel(
-                                 fixed16_block_matvec_fallback_mask)
-                          << " validated_rows_total=" << fixed16_totals[0]
-                          << " neighbor_couplings_total=" << fixed16_totals[1]
-                          << " candidate_calls_max=" << fixed16_call_maxima[0]
-                          << " selected_calls_max=" << fixed16_call_maxima[1]
-                          << " generic_calls_max=" << fixed16_call_maxima[2]
-                          << " shadow_checks_max=" << fixed16_call_maxima[3]
-                          << " shadow_mismatch_calls_max="
-                          << fixed16_call_maxima[4]
-                          << " shadow_mismatch_values_total="
-                          << fixed16_totals[2]
-                          << " shadow_outcome=" << shadow_outcome
-                          << " setup_seconds_max=" << fixed16_timing_maxima[0]
-                          << " candidate_seconds_max="
-                          << fixed16_timing_maxima[1]
-                          << " shadow_seconds_max="
-                          << fixed16_timing_maxima[2]
-                          << std::endl;
-        }
-        if(fixed16_block_stencil_route_requested)
-        {
-            unsigned long long fixed16_stencil_totals[4] = {
-                static_cast<unsigned long long>(
-                    fixed16_block_stencil_structure_supported ?
-                        fixed16_block_stencil.LocalCellCount : 0),
-                static_cast<unsigned long long>(
-                    fixed16_block_stencil_structure_supported ?
-                        fixed16_block_stencil.NeighborCells.size() : 0),
-                static_cast<unsigned long long>(
-                    fixed16_block_stencil_structure_supported ?
-                        fixed16_block_stencil.LocalBlockValues.size() +
-                        fixed16_block_stencil.NeighborValues.size() : 0),
-                fixed16_block_stencil_shadow_mismatch_values};
-            unsigned long long fixed16_stencil_call_maxima[5] = {
-                fixed16_block_stencil_kernel_calls,
-                fixed16_block_stencil_selected_calls,
-                fixed16_block_stencil_generic_calls,
-                fixed16_block_stencil_shadow_checks,
-                fixed16_block_stencil_shadow_mismatch_calls};
-            double fixed16_stencil_timing_maxima[3] = {
-                fixed16_block_stencil_setup_seconds,
-                fixed16_block_stencil_kernel_seconds,
-                fixed16_block_stencil_shadow_seconds};
-#ifdef RICH_MPI
-            RequireCGMpiSuccess(
-                MPI_Allreduce(
-                    MPI_IN_PLACE, fixed16_stencil_totals, 4,
-                    MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-                "MPI_Allreduce(global fixed16 block-stencil totals)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(
-                    MPI_IN_PLACE, fixed16_stencil_call_maxima, 5,
-                    MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(global fixed16 block-stencil calls)");
-            RequireCGMpiSuccess(
-                MPI_Allreduce(
-                    MPI_IN_PLACE, fixed16_stencil_timing_maxima, 3,
-                    MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(global fixed16 block-stencil timing)");
-#endif
-            char const* const fixed16_stencil_outcome =
-                fixed16_stencil_call_maxima[4] != 0 ?
-                    "shadow_mismatch_fallback" :
-                (fixed16_block_stencil_enabled ? "selected" :
-                 (fixed16_block_stencil_shadow_enabled ?
-                    "shadow_only" : "generic_fallback"));
-            char const* const fixed16_stencil_shadow_outcome =
-                !fixed16_block_stencil_shadow_requested ? "not_requested" :
-                (!fixed16_block_stencil_shadow_enabled ? "not_run" :
-                 (fixed16_stencil_call_maxima[4] == 0 ?
-                    "match" : "mismatch"));
-            if(rank == 0)
-                std::clog << std::setprecision(17)
-                          << "MG_FIXED16_BLOCK_STENCIL scope=global"
-                          << " requested="
-                          << (fixed16_block_stencil_requested ? 1 : 0)
-                          << " shadow_requested="
-                          << (fixed16_block_stencil_shadow_requested ? 1 : 0)
-                          << " avx2_neighbors_requested="
-                          << (fixed16_avx2_neighbors_requested ? 1 : 0)
-                          << " builder_declared="
-                          << (fixed16_block_stencil_builder_declared ? 1 : 0)
-                          << " builder_supported="
-                          << (fixed16_block_stencil_builder_supported ? 1 : 0)
-                          << " local_eligible="
-                          << (local_fixed16_block_stencil_eligible ? 1 : 0)
-                          << " globally_eligible="
-                          << (fixed16_block_stencil_globally_eligible ? 1 : 0)
-                          << " build_attempted="
-                          << (fixed16_block_stencil_build_attempted ? 1 : 0)
-                          << " csr_shadow_built="
-                          << (fixed16_block_stencil_build_attempted &&
-                              fixed16_block_stencil_build_csr_shadow ? 1 : 0)
-                          << " structure_supported="
-                          << (fixed16_block_stencil_structure_supported ? 1 : 0)
-                          << " enabled="
-                          << (fixed16_block_stencil_enabled ? 1 : 0)
-                          << " shadow_enabled="
-                          << (fixed16_block_stencil_shadow_enabled ? 1 : 0)
-                          << " fallback_rebuilt_csr="
-                          << (fixed16_block_stencil_fallback_rebuilt_csr ? 1 : 0)
-                          << " outcome=" << fixed16_stencil_outcome
-                          << " fallback_reason="
-                          << Fixed16BlockStencilFallbackMaskLabel(
-                                 fixed16_block_stencil_fallback_mask)
-                          << " validated_cells_total="
-                          << fixed16_stencil_totals[0]
-                          << " neighbor_cells_total="
-                          << fixed16_stencil_totals[1]
-                          << " stored_coefficients_total="
-                          << fixed16_stencil_totals[2]
-                          << " candidate_calls_max="
-                          << fixed16_stencil_call_maxima[0]
-                          << " selected_calls_max="
-                          << fixed16_stencil_call_maxima[1]
-                          << " generic_calls_max="
-                          << fixed16_stencil_call_maxima[2]
-                          << " shadow_checks_max="
-                          << fixed16_stencil_call_maxima[3]
-                          << " shadow_mismatch_calls_max="
-                          << fixed16_stencil_call_maxima[4]
-                          << " shadow_mismatch_values_total="
-                          << fixed16_stencil_totals[3]
-                          << " shadow_outcome="
-                          << fixed16_stencil_shadow_outcome
-                          << " exact_order=diagonal_other_groups_faces"
-                          << " true_residual="
-                          << (fixed16_block_stencil_enabled ?
-                              "stencil" : "csr")
-                          << " setup_seconds_max="
-                          << fixed16_stencil_timing_maxima[0]
-                          << " candidate_seconds_max="
-                          << fixed16_stencil_timing_maxima[1]
-                          << " shadow_seconds_max="
-                          << fixed16_stencil_timing_maxima[2]
-                          << std::endl;
         }
         direction_preconditioner.Release();
 #ifdef RICH_MPI

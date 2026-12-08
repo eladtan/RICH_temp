@@ -159,8 +159,7 @@ bool fmmTraceEnabled()
 
 // Print-only load-balance record for one solve (RICH_FMM_TRACE).  Collective:
 // every rank contributes one fixed row to a Gather; rank 0 returns the
-// aggregate line (and, behind RICH_FMM_TRACE_RANKS, one row per rank on a few
-// solves).  Other ranks return an empty string.
+// aggregate line.  Other ranks return an empty string.
 std::string traceFmmBalance(const FmmSolveStats& stats, std::uint64_t call)
 {
 #ifdef RICH_MPI
@@ -366,26 +365,6 @@ std::string traceFmmBalance(const FmmSolveStats& stats, std::uint64_t call)
              << value(r, cLocalM2L);
     }
     line << '\n';
-
-    // Detail behind a flag: one row per rank on the first solve, every tenth
-    // solve, every solve with a root change, and the solve after one.
-    static std::uint64_t lastRootChangeCall = 0;
-    const bool rootChange = stats.ranksWithRootGeometryChange != 0;
-    const bool dumpSolve = call == 1 || call % 10 == 0 || rootChange ||
-        (lastRootChangeCall != 0 && call == lastRootChangeCall + 1);
-    if(rootChange)
-        lastRootChangeCall = call;
-    const char* const detail = std::getenv("RICH_FMM_TRACE_RANKS");
-    if(dumpSolve && detail != nullptr && detail[0] != '\0' &&
-       !(detail[0] == '0' && detail[1] == '\0'))
-    {
-        for(int r = 0; r < size; ++r)
-        {
-            line << "fmm_rank_trace call=" << call;
-            describe(line, "r", r);
-            line << '\n';
-        }
-    }
     return line.str();
 #else
     (void) stats;
@@ -410,9 +389,10 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled,
 
     static std::uint64_t call = 0;
     ++call;
-    // The two redistribution parts come last, so the earlier fields keep their order.
-    constexpr int PhaseCount = 24;
-    const double localTimes[PhaseCount] = {
+    // The two redistribution parts and let_sub_* / let_fin_* subphases come
+    // after the original 22 phases so earlier field order is preserved.
+    constexpr int kTracePhaseCount = 33;
+    const double localTimes[kTracePhaseCount] = {
         stats.totalSeconds, stats.gravityRedistributionSeconds,
         stats.buildSeconds, stats.topologyRebuildSeconds,
         stats.rootDescriptorExchangeSeconds, stats.processTopologySeconds,
@@ -424,10 +404,18 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled,
         stats.processInteractionSeconds, stats.processDownwardSeconds,
         stats.letExchangeSeconds, stats.letM2LSeconds,
         stats.letP2PSeconds, stats.downwardSeconds,
-        stats.gravityRedistributionForwardSeconds, stats.gravityRedistributionReturnSeconds};
-    double minimumTimes[PhaseCount] = {};
-    double meanTimes[PhaseCount] = {};
-    double maximumTimes[PhaseCount] = {};
+        stats.gravityRedistributionForwardSeconds,
+        stats.gravityRedistributionReturnSeconds,
+        stats.letSubscriptionBuildSeconds,
+        stats.letSubscriptionWaveSyncSeconds,
+        stats.letSubscriptionPackSeconds,
+        stats.letSubscriptionExchangeSeconds,
+        stats.letSubscriptionReceiveSeconds,
+        stats.letFinalizeSortSeconds, stats.letFinalizeSourceSeconds,
+        stats.letFinalizeGeometrySeconds, stats.letFinalizeP2PSeconds};
+    double minimumTimes[kTracePhaseCount] = {};
+    double meanTimes[kTracePhaseCount] = {};
+    double maximumTimes[kTracePhaseCount] = {};
     unsigned long long reusedActiveRanks =
         stats.localInteractionPlanReused ? 1ull : 0ull;
     unsigned long long globalReusedActiveRanks = reusedActiveRanks;
@@ -548,18 +536,32 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled,
         stats.targetMaskSeconds, individualPrepareSeconds,
         individualFinishSeconds};
     double maximumIndividualTimes[3] = {};
+    const unsigned long long localReuseCounts[10] = {
+        static_cast<unsigned long long>(stats.letM2LSourceCount),
+        static_cast<unsigned long long>(stats.letP2PSourceCount),
+        stats.planningRadiusGrowthBeyond[0] ? 1ull : 0ull,
+        stats.planningRadiusGrowthBeyond[1] ? 1ull : 0ull,
+        stats.planningRadiusGrowthBeyond[2] ? 1ull : 0ull,
+        stats.planningRadiusGrowthBeyond[3] ? 1ull : 0ull,
+        static_cast<unsigned long long>(stats.letM2LOptimisticStaleCount),
+        static_cast<unsigned long long>(stats.letM2LBoundStaleCount),
+        static_cast<unsigned long long>(stats.letM2POptimisticStaleCount),
+        static_cast<unsigned long long>(stats.letM2PBoundStaleCount)};
+    unsigned long long globalReuseCounts[10] = {};
+    const double localRootGrowth = stats.rootRadiusGrowthRatio;
+    double maximumRootGrowth = localRootGrowth;
     int rank = 0;
     // Print-only load-balance record; collective, so gathered on every rank.
     const std::string balanceLine = stats.diagFilled ?
         traceFmmBalance(stats, call) : std::string();
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Reduce(localTimes, minimumTimes, PhaseCount, MPI_DOUBLE, MPI_MIN, 0,
-               MPI_COMM_WORLD);
-    MPI_Reduce(localTimes, meanTimes, PhaseCount, MPI_DOUBLE, MPI_SUM, 0,
-               MPI_COMM_WORLD);
-    MPI_Reduce(localTimes, maximumTimes, PhaseCount, MPI_DOUBLE, MPI_MAX, 0,
-               MPI_COMM_WORLD);
+    MPI_Reduce(localTimes, minimumTimes, kTracePhaseCount, MPI_DOUBLE,
+               MPI_MIN, 0, MPI_COMM_WORLD);
+    MPI_Reduce(localTimes, meanTimes, kTracePhaseCount, MPI_DOUBLE,
+               MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(localTimes, maximumTimes, kTracePhaseCount, MPI_DOUBLE,
+               MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(&reusedActiveRanks, &globalReusedActiveRanks, 1,
                MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(&localLetPlanBytes, &maximumLetPlanBytes, 1,
@@ -598,10 +600,14 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled,
                MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(localIndividualTimes, maximumIndividualTimes, 3, MPI_DOUBLE,
                MPI_MAX, 0, MPI_COMM_WORLD);
-    for(int i = 0; i < PhaseCount; ++i)
+    MPI_Reduce(localReuseCounts, globalReuseCounts, 10,
+               MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&localRootGrowth, &maximumRootGrowth, 1, MPI_DOUBLE, MPI_MAX,
+               0, MPI_COMM_WORLD);
+    for(int i = 0; i < kTracePhaseCount; ++i)
         meanTimes[i] /= static_cast<double>(stats.mpiRankCount);
 #else
-    for(int i = 0; i < PhaseCount; ++i) {
+    for(int i = 0; i < kTracePhaseCount; ++i) {
         minimumTimes[i] = localTimes[i];
         meanTimes[i] = localTimes[i];
         maximumTimes[i] = localTimes[i];
@@ -622,54 +628,28 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled,
         globalPruneCounts[i] = localPruneCounts[i];
     for(int i = 0; i < 3; ++i)
         maximumIndividualTimes[i] = localIndividualTimes[i];
+    for(int i = 0; i < 10; ++i)
+        globalReuseCounts[i] = localReuseCounts[i];
 #endif
-    // RICH_D2_TIMERS: forward-redistribution stages of this solve (rank maximum, mean, rank of the maximum); with
-    // RICH_FMM_FORWARD_DEDUP the solves with unordered destinations summed over ranks. Both flags are the same on every
-    // rank, so these reductions run on all ranks or on none.
-    constexpr int ForwardStageCount = 6;
-    const double LocalForwardStages[ForwardStageCount] = {stats.D2ForwardKeysSeconds, stats.D2ForwardSortSeconds,
-        stats.D2ForwardDecideSeconds, stats.D2ForwardPackSeconds, stats.D2ForwardWireSeconds,
-        stats.D2ForwardUnpackSeconds};
-    struct ForwardStageRank {
-        double Value;
-        int Rank;
-    };
-    ForwardStageRank LocalForwardMax[ForwardStageCount];
-    ForwardStageRank ForwardMax[ForwardStageCount];
-    double ForwardMean[ForwardStageCount] = {};
-    for(int Stage = 0; Stage < ForwardStageCount; ++Stage) {
-        LocalForwardMax[Stage] = {LocalForwardStages[Stage], rank};
-        ForwardMax[Stage] = LocalForwardMax[Stage];
-        ForwardMean[Stage] = LocalForwardStages[Stage];
-    }
-    unsigned long long ForwardUnordered = static_cast<unsigned long long>(stats.ForwardDedupUnorderedSolves);
-#ifdef RICH_MPI
-    if(stats.D2ForwardTimersActive) {
-        MPI_Reduce(LocalForwardMax, ForwardMax, ForwardStageCount, MPI_DOUBLE_INT, MPI_MAXLOC, 0, MPI_COMM_WORLD);
-        MPI_Reduce(LocalForwardStages, ForwardMean, ForwardStageCount, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    }
-    if(stats.ForwardDedupMode != 0) {
-        unsigned long long const LocalUnordered = ForwardUnordered;
-        MPI_Reduce(&LocalUnordered, &ForwardUnordered, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    }
-#endif
-    for(int Stage = 0; Stage < ForwardStageCount; ++Stage)
-        ForwardMean[Stage] /= static_cast<double>(stats.mpiRankCount);
     if(rank != 0)
         return;
 
     std::ostringstream line;
     line.setf(std::ios::scientific);
     line.precision(8);
-    const char* const phaseNames[PhaseCount] = {
+    const char* const phaseNames[kTracePhaseCount] = {
         "total", "redistribution", "build", "topology", "descriptor", "process_topology",
         "let_plan", "let_reset", "let_descriptor_traversal",
         "let_finalize", "let_subscription", "let_prune_compact",
         "local_traversal", "let_execute", "upward", "process_upward",
         "process_interaction", "process_downward", "let_exchange",
-        "let_m2l", "let_p2p", "downward", "redistribution_forward", "redistribution_return"};
+        "let_m2l", "let_p2p", "downward",
+        "redistribution_forward", "redistribution_return",
+        "let_sub_build", "let_sub_wave_sync", "let_sub_pack",
+        "let_sub_exchange", "let_sub_receive",
+        "let_fin_sort", "let_fin_sources", "let_fin_geometry", "let_fin_p2p"};
     line << "fmm_solve_trace call=" << call;
-    for(int i = 0; i < PhaseCount; ++i)
+    for(int i = 0; i < kTracePhaseCount; ++i)
         line << ' ' << phaseNames[i] << "_min=" << minimumTimes[i]
              << ' ' << phaseNames[i] << "_mean=" << meanTimes[i]
              << ' ' << phaseNames[i] << "_max=" << maximumTimes[i];
@@ -810,32 +790,30 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled,
          << " redistribution_returned_results_sum=" << globalPruneCounts[9]
          << " target_mask_max=" << maximumIndividualTimes[0]
          << " individual_prepare_max=" << maximumIndividualTimes[1]
-         << " individual_finish_max=" << maximumIndividualTimes[2];
-    if(stats.D2ForwardTimersActive) {
-        // Per call site (0 full solve, 1 individual target evaluation): solves and running sums of the stage maxima
-        // and means, so the summed pool of each site is read from its last line.
-        static std::uint64_t SiteSolves[2] = {0, 0};
-        static double SiteMaxSums[2][ForwardStageCount] = {};
-        static double SiteMeanSums[2][ForwardStageCount] = {};
-        const char* const ForwardStageNames[ForwardStageCount] = {"keys", "sort", "decide", "pack", "wire", "unpack"};
-        const int Site = individualPrepareSeconds >= 0.0 ? 1 : 0;
-        ++SiteSolves[Site];
-        line << " d2_fwd_site=" << (Site == 1 ? "individual" : "full");
-        for(int Stage = 0; Stage < ForwardStageCount; ++Stage) {
-            SiteMaxSums[Site][Stage] += ForwardMax[Stage].Value;
-            SiteMeanSums[Site][Stage] += ForwardMean[Stage];
-            line << " d2_fwd_" << ForwardStageNames[Stage] << "_max=" << ForwardMax[Stage].Value << " d2_fwd_"
-                 << ForwardStageNames[Stage] << "_mean=" << ForwardMean[Stage] << " d2_fwd_"
-                 << ForwardStageNames[Stage] << "_max_rank=" << ForwardMax[Stage].Rank;
-        }
-        line << " d2_fwd_site_solves=" << SiteSolves[Site];
-        for(int Stage = 0; Stage < ForwardStageCount; ++Stage)
-            line << " d2_fwd_site_" << ForwardStageNames[Stage] << "_max_sum=" << SiteMaxSums[Site][Stage]
-                 << " d2_fwd_site_" << ForwardStageNames[Stage] << "_mean_sum=" << SiteMeanSums[Site][Stage];
-    }
-    if(stats.ForwardDedupMode != 0)
-        line << " fwd_dedup=" << stats.ForwardDedupMode << " fwd_dedup_verified_solves="
-             << stats.ForwardDedupVerifiedSolves << " fwd_dedup_unordered_sum=" << ForwardUnordered;
+         << " individual_finish_max=" << maximumIndividualTimes[2]
+         << " domain_changed=" << (stats.gravityDomainChanged ? 1 : 0)
+         << " gravity_splitters_resampled="
+         << (stats.gravitySplittersResampled ? 1 : 0)
+         << " gravity_resamples=" << stats.gravityResampleCount
+         << " gravity_splitter_epoch=" << stats.gravitySplitterEpoch
+         << " gravity_particles=" << stats.gravityParticleTotal
+         << " gravity_owner_max=" << stats.gravityOwnerMaxCount
+         << " gravity_owner_max_before="
+         << stats.gravityOwnerMaxCountBeforeResample
+         << " gravity_owner_mean=" << stats.gravityOwnerMeanCount
+         << " let_plan_age_solves=" << stats.letPlanAgeSolves
+         << " process_plan_age_solves=" << stats.processPlanAgeSolves
+         << " let_m2l_sources_sum=" << globalReuseCounts[0]
+         << " let_p2p_sources_sum=" << globalReuseCounts[1]
+         << " g_growth_beyond_0_ranks=" << globalReuseCounts[2]
+         << " g_growth_beyond_0p1_ranks=" << globalReuseCounts[3]
+         << " g_growth_beyond_0p3_ranks=" << globalReuseCounts[4]
+         << " g_growth_beyond_0p6_ranks=" << globalReuseCounts[5]
+         << " root_radius_growth_ratio_max=" << maximumRootGrowth
+         << " let_m2l_optimistic_stale_active_sum=" << globalReuseCounts[6]
+         << " let_m2l_bound_stale_active_sum=" << globalReuseCounts[7]
+         << " let_m2p_optimistic_stale_active_sum=" << globalReuseCounts[8]
+         << " let_m2p_bound_stale_active_sum=" << globalReuseCounts[9];
     std::cout << line.str() << std::endl;
     if(!balanceLine.empty())
         std::cout << balanceLine << std::flush;

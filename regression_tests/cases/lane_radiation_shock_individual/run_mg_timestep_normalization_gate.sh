@@ -32,7 +32,7 @@ for lane in global full full-reduced full-variable partial; do
     RICH_TEST_ENABLE_GREY_DIFFUSION_FORCE RICH_TEST_SPARSE_MAX_ER_CELL \
     RICH_TEST_FORCE_REDUCED_ALL_ACTIVE \
     RICH_TEST_GRAVITY_PREDICTOR_SPEED \
-    RICH_MG_DISTRIBUTED_ACTIVE_PROFILE
+    RICH_RUNTIME_LOG
 
   case "${lane}" in
     global)
@@ -47,7 +47,7 @@ for lane in global full full-reduced full-variable partial; do
       ;;
     full-variable|partial)
       export RICH_INDIVIDUAL_MODE="${lane}"
-      export RICH_MG_DISTRIBUTED_ACTIVE_PROFILE=1
+      export RICH_RUNTIME_LOG=detailed
       export RICH_TEST_SPARSE_INITIAL_BIN=1
       export RICH_TEST_SPARSE_SINGLE_RANK=1
       export RICH_TEST_SPARSE_MAX_ER_CELL=1
@@ -90,7 +90,7 @@ export RICH_TEST_ENABLE_GREY_DIFFUSION_FORCE=1
 export RICH_INDIVIDUAL_MODE=full
 export OMP_NUM_THREADS=1
 unset RICH_QUIET RICH_TEST_SPARSE_INITIAL_BIN \
-  RICH_TEST_SPARSE_SINGLE_RANK RICH_MG_DISTRIBUTED_ACTIVE_PROFILE
+  RICH_TEST_SPARSE_SINGLE_RANK RICH_RUNTIME_LOG
 set +e
 if [[ "${RICH_MG_TIMESTEP_GATE_DIRECT:-0}" == 1 ]]; then
   "${rich_bin}" > "${lane_dir}/run.log" 2>&1

@@ -48,12 +48,6 @@ static_assert(sizeof(FmmLetP2PInteraction) == 8,
 static_assert(sizeof(FmmLetM2PInteraction) == 8,
               "LET M2P interaction must remain compact");
 
-struct FmmLetExecutionModes {
-    int LetM2LFast = 0;      // RICH_FMM_LET_M2L_FAST (0/1/2)
-    int Order2DirectM2L = 0; // RICH_FMM_ORDER2_DIRECT_M2L (0/1/2)
-    int SimdP2P = 0;         // RICH_FMM_SIMD_P2P (0/1/2)
-};
-
 class FmmLetPlan
 {
 public:
@@ -68,12 +62,12 @@ public:
                const MPI_Comm& comm,
                bool reuseBuildStorage,
                bool enableLeafM2P,
+               bool stalenessDiagnostics,
                bool compactParticlePayload,
                bool quantizedParticlePayload,
                bool compactMultipolePayload,
                std::size_t maxLetWaveBytes,
                std::size_t multipoleCoefficientCount,
-               bool geometryLog,
                FmmSolveStats& stats,
                bool allowEmptyInternalNodes = false);
 
@@ -81,6 +75,9 @@ public:
     // build(), so all ranks call the neighborhood collective the same number of
     // times even when only a few of them need more than one wave.
     std::size_t waveCount() const { return waveCount_; }
+    std::size_t m2lSourceCount() const { return m2lSources_.size(); }
+    std::size_t p2pSourceCount() const { return p2pSources_.size(); }
+
 
     void beginExecute(std::size_t wave,
                       const FmmTree& localTree,
@@ -111,10 +108,6 @@ public:
         particleTargetMask_ = mask;
     }
 
-    void setExecutionModes(const FmmLetExecutionModes& modes) {
-        execModes_ = modes;
-    }
-
     void finishExecute(std::size_t wave,
                        const FmmTree& localTree,
                        const std::vector<Vector3D>& positions,
@@ -125,13 +118,7 @@ public:
                        FmmM2LOperatorCache& operatorCache,
                        std::size_t maxRemoteBytes,
                        std::size_t maxOperatorCacheBytes,
-                       FmmSolveStats& stats,
-                       std::vector<Vector3D>* verifyAcceleration = nullptr,
-                       std::vector<double>* verifyPotential = nullptr,
-                       std::vector<double>* verifyDirectM2LLocals = nullptr,
-                       std::vector<Vector3D>* verifySimdP2PAcc = nullptr,
-                       std::vector<double>* verifySimdP2PPot = nullptr,
-                       std::uint64_t* verifyLetM2LFastMismatches = nullptr);
+                       FmmSolveStats& stats);
 
     void execute(const FmmTree& localTree,
                  const std::vector<Vector3D>& positions,
@@ -241,6 +228,10 @@ private:
         FmmPatchKeyHash> remoteDescriptors_;
     std::vector<FmmLetM2LInteraction> m2lInteractions_;
     std::vector<M2LSource> m2lSources_;
+    // Each multipole source's descriptor radius when the plan was built (zero
+    // for a source that was empty then).  Filled only with
+    // letStalenessDiagnostics, which is its only reader.
+    std::vector<double> m2lSourceBuildRadius_;
     std::vector<FmmM2LOperatorCache::PreparedGeometry>
         m2lOperatorGeometries_;
     std::vector<std::uint64_t> m2lOperatorGeometryUseCounts_;
@@ -285,12 +276,19 @@ private:
     bool compactParticlePayload_;
     bool quantizedParticlePayload_;
     bool compactMultipolePayload_;
+    // letStalenessDiagnostics: the opening criterion of the last build and
+    // whether finishExecute counts stale retained interactions.
+    double thetaCritical_;
+    bool stalenessDiagnostics_;
     const std::vector<unsigned char>* targetNodeMask_ = nullptr;
     const std::vector<unsigned char>* particleTargetMask_ = nullptr;
-    FmmLetExecutionModes execModes_;
     std::vector<std::uint64_t> sparseGeometryUseCounts_;
     std::vector<std::uint32_t> sparseTouchedGeometries_;
     std::vector<const std::vector<double>*> sparseResolvedOperators_;
+    // Bracket on a multipole source's current radius: its descriptor radius
+    // at build (zero when it was empty then) and its cube radius.
+    double optimisticSourceRadius(std::uint32_t sourceIndex) const;
+    double boundSourceRadius(std::uint32_t sourceIndex) const;
 };
 
 #endif // RICH_MPI

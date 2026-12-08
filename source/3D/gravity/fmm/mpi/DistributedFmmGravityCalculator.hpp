@@ -36,8 +36,8 @@ public:
     ~DistributedFmmGravityCalculator();
 
     // With a targetMask only the target entries of acceleration (and of
-    // positiveKernelPotential) are meaningful: the redistributed solve leaves
-    // the others zero, the owned solve (RICH_FMM_TARGET_OWNED) may fill some.
+    // positiveKernelPotential) are meaningful: non-target entries are left at
+    // zero.
     void solve(const std::vector<Vector3D>& positions,
                const std::vector<double>& masses,
                const std::vector<std::uint64_t>& cellIds,
@@ -63,31 +63,17 @@ private:
     // process-wide static couples calculators on different communicators.
     struct RuntimeSettings
     {
-        bool balanceTrace = false;               // RICH_FMM_TRACE
-        bool gravityResplit = true;              // RICH_FMM_GRAVITY_RESPLIT
+        bool balanceTrace = false;                // RICH_FMM_TRACE
+        bool gravityResplit = true;               // RICH_FMM_GRAVITY_RESPLIT
         std::uint64_t structuralChangeWindow = 0; // RICH_FMM_STRUCTURAL_INTERVAL
-        std::uint64_t directErrorSamples = 0;    // RICH_FMM_DIRECT_ERROR_SAMPLES
-        std::uint64_t directErrorEvery = 0;      // RICH_FMM_DIRECT_ERROR_EVERY
-        bool geometryLog = false;                // RICH_FMM_GEOM_LOG
-        bool targetPrune = true;                 // RICH_FMM_TARGET_PRUNE
-        bool maskedOwned = false;                // RICH_FMM_TARGET_OWNED
-        bool D2Timers = false;                   // RICH_D2_TIMERS
-        int ForwardDedup = 0;                    // RICH_FMM_FORWARD_DEDUP
-        bool StructuralAllActiveOnly = false;    // RICH_FMM_STRUCTURAL_ALL_ACTIVE_ONLY
-        bool LocalPlanSlack = false;             // RICH_FMM_LOCAL_PLAN_SLACK
-        int ParticleTargetMask = 0;              // RICH_FMM_PARTICLE_TARGET_MASK
-        int CompactReturn = 0;                   // RICH_FMM_COMPACT_RETURN
-        int PartialDirectTraversal = 0;          // RICH_FMM_PARTIAL_DIRECT_TRAVERSAL
-        int LetM2LFast = 0;                      // RICH_FMM_LET_M2L_FAST
-        int Order2DirectM2L = 0;                 // RICH_FMM_ORDER2_DIRECT_M2L
-        int ForwardFast = 0;                     // RICH_FMM_FORWARD_FAST
-        int SimdP2P = 0;                         // RICH_FMM_SIMD_P2P
+        std::uint64_t directErrorSamples = 0;     // RICH_FMM_DIRECT_ERROR_SAMPLES
+        std::uint64_t directErrorEvery = 0;       // RICH_FMM_DIRECT_ERROR_EVERY
     };
     void readRuntimeSettings();
 
-    // Forward-redistribution storage kept across solves for RICH_FMM_FORWARD_DEDUP (defined in the .cpp file).
+    // Persistent forward-redistribution scratch buffers (defined in the .cpp file).
     struct ForwardBuffers;
-    // Return-redistribution storage kept across solves for RICH_FMM_COMPACT_RETURN (defined in the .cpp file).
+    // Persistent return-redistribution scratch buffers (defined in the .cpp file).
     struct ReturnBuffers;
 
     struct LocalTopologyChange
@@ -135,12 +121,9 @@ private:
     void rebuildTopology(const std::vector<Vector3D>& positions,
                          bool rebuildProcessTopology);
     FmmPatchRootDescriptor localRootDescriptor() const;
+    void updateLetReuseDiagnostics(bool letRebuilt, bool processRebuilt);
     double effectiveMaxLeafHalfSize(const Vector3D& domainLower,
                                     const Vector3D& domainUpper) const;
-    // Collective on comm_.
-    void logPatchCountSurvey(const std::vector<Vector3D>& positions,
-                             const Vector3D& domainLower,
-                             const Vector3D& domainUpper) const;
 
     FmmGravityOptions options_;
     FmmDistributedOptions distributedOptions_;
@@ -160,11 +143,28 @@ private:
     std::uint64_t processTopologyRebuildCount_;
     std::uint64_t letTopologyRebuildCount_;
     std::uint64_t solveCount_;
-    // Solve index of the last topology rebuild on a solve whose structural
-    // window was open (rebuilds forced while it is closed do not restart it);
-    // capacity-driven structural leaf changes are deferred until a window has
-    // elapsed since then.
-    std::uint64_t lastStructuralChangeSolve_;
+    // Domain and global dyadic lattice of the previous solve, identical on
+    // every rank. A domain change marks the gravity-owner splitters stale; a
+    // lattice change forces every local root onto the new dyadic lattice.
+    double lastSolveDomain_[6];
+    std::uint64_t lastSolveLatticeId_;
+    bool domainInitialized_;
+    bool pendingSplitterResample_;
+    // Worst owner over mean right after the latest sampling: the imbalance
+    // the trigger compares against, as a ratio so it follows the particle count.
+    double gravityOwnerImbalanceAtSample_;
+    std::uint64_t gravityResampleCount_;
+    std::uint64_t gravitySplitterEpoch_;
+    // Solves since the LET plan and the process plan were last rebuilt.
+    std::uint64_t letPlanAgeSolves_;
+    std::uint64_t processPlanAgeSolves_;
+    // letStalenessDiagnostics: each local node's planning radius at the last
+    // LET rebuild, and the local root's at the last process rebuild.
+    std::vector<double> letBuildPlanningRadius_;
+    double processBuildRootRadius_;
+    // All-active solve counter and the all-active solve index of the last
+    // topology rebuild on a solve whose structural window was open (rebuilds
+    // forced while closed do not restart it).
     std::uint64_t allActiveSolveCount_ = 0;
     std::uint64_t lastAllActiveStructuralChangeSolve_ = 0;
     bool currentSolveFullTargets_ = false;
@@ -182,32 +182,14 @@ private:
     double gravityBaselineExcessSeconds_ = 0.0;
     bool gravityBaselinePending_ = true;
     double gravityRebuildCostSeconds_ = 0.0;
-    std::uint64_t gravityResampleCount_ = 0;
     // Set for the solve right after a re-sampling: ownership changed, so the
     // retained root and leaf structure are no template for the new particle
     // set (retained leaves would absorb the incoming particles up to the
     // persistent split capacity): every local tree is built afresh and the
     // local, process and LET plans are rebuilt.
     bool forceFreshLocalTree_ = false;
-    // Particle population of the last solve: 0 redistributed to gravity
-    // owners, 1 the callers' own (RICH_FMM_TARGET_OWNED), -1 none yet.  A
-    // change rebuilds every plan: retained radii and admissibility decisions
-    // describe the previous population.
-    int lastOwnershipMode_ = -1;
-    bool ownershipModeChanged_ = false;
-    // RICH_FMM_FORWARD_DEDUP: allocated on the first solve that uses it; counters for FmmSolveStats.
     std::unique_ptr<ForwardBuffers> ForwardBuffers_;
-    std::uint64_t ForwardDedupVerifiedSolves_ = 0;
-    std::uint64_t ForwardDedupUnorderedSolves_ = 0;
-    // RICH_FMM_COMPACT_RETURN and verify-mode counters.
     std::unique_ptr<ReturnBuffers> ReturnBuffers_;
-    std::uint64_t ParticleTargetMaskVerifyChecks_ = 0;
-    std::uint64_t CompactReturnVerifyChecks_ = 0;
-    std::uint64_t PartialDirectTraversalVerifyChecks_ = 0;
-    std::uint64_t LetM2LFastVerifyChecks_ = 0;
-    std::uint64_t Order2DirectM2LVerifyChecks_ = 0;
-    std::uint64_t ForwardFastVerifyChecks_ = 0;
-    std::uint64_t SimdP2PVerifyChecks_ = 0;
 
     FmmTree localTree_;
     FmmM2LOperatorCache operatorCache_;

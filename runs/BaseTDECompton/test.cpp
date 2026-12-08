@@ -507,10 +507,15 @@ namespace
 			return CG::speed_of_light / (3 * sig);
 		}
 
-		double CalcAbsorptionOpacity(ComputationalCell3D const& cell, double energy) const override
+		double CalcAbsorptionOpacity(const ComputationalCell3D &cell, double energy) const override
+		{
+		    return CalcAbsorptionOpacityAtTemperature(cell, energy, cell.temperature);
+		}
+
+		double CalcAbsorptionOpacityAtTemperature(const ComputationalCell3D &cell, double energy, double temperature) const override
 		{
 			std::size_t const group = findGroup(energy);
-			double T = std::log(cell.temperature);
+			double T = std::log(temperature);
 			double d = std::log(cell.density);
 			double d_ratio = 1;
 			double d_slope = 2;
@@ -535,17 +540,22 @@ namespace
 				T = T_[0];
 			if(T > T_.back())
 			{
-				T_ratio = std::pow(cell.temperature / std::exp(T_.back()), -1.5);
+				T_ratio = std::pow(temperature / std::exp(T_.back()), -1.5);
 			    T = T_.back();
 			}
 			double const sig = std::exp(BiLinearInterpolation(rho_, T_, planck_[group], d, T)) * d_ratio * T_ratio;
 			return sig;
 		}
 
-		double CalcScatteringOpacity(ComputationalCell3D const& cell, double energy) const override
+		double CalcScatteringOpacity(const ComputationalCell3D &cell, double energy) const override
+		{
+		    return CalcScatteringOpacityAtTemperature(cell, energy, cell.temperature);
+		}
+
+		double CalcScatteringOpacityAtTemperature(const ComputationalCell3D &cell, double energy, double temperature) const override
 		{
 			std::size_t const group = findGroup(energy);
-			double T = std::log(cell.temperature);
+			double T = std::log(temperature);
 			double d = std::log(cell.density);
 			double d_ratio = 1;
 			if(d < rho_[0])
@@ -565,6 +575,8 @@ namespace
 			double const sig = std::exp(BiLinearInterpolation(rho_, T_, scatter_[group], d, T)) * d_ratio;
 			return sig;
 		}
+
+		bool ComptonIncludedInTransport() const override { return true; }
 	};
 
 	class MassRefine : public CellsToRefine3D
@@ -1240,6 +1252,9 @@ int main(void)
 	matrix_builder.length_scale_ = lscale;
 	matrix_builder.time_scale_ = tscale;
 	matrix_builder.mass_scale_ = mscale;
+    // The STA Rosseland tables (sigma_rossland_*) are absorption + scattering, so Compton must not add electron
+    // scattering to the diffusion coefficient again.
+    matrix_builder.SetScatteringInRosseland(true);
 
 	// std::shared_ptr<MultigroupDiffusionForce> rad_force = std::make_shared<MultigroupDiffusionForce>(matrix_builder, eos);
 	DefaultCellUpdater cu(false, 0, true, 2000, &matrix_builder);

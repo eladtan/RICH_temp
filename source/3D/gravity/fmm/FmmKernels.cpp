@@ -1031,117 +1031,76 @@ void FmmKernels::accumulateP2P(const std::vector<Vector3D>& targetPositions,
                                std::vector<Vector3D>& acceleration,
                                std::vector<double>* positiveKernelPotential,
                                std::uint64_t& evaluatedPairs,
-                               const std::vector<unsigned char>* particleTargetMask,
-                               bool useSimd)
+                               const std::vector<unsigned char>* particleTargetMask)
 {
-    if(useSimd) {
-        if(targetBegin >= targetEnd || sourceBegin >= sourceEnd)
-            return;
-        const std::size_t TargetCount = targetEnd - targetBegin;
-        const std::size_t SourceCount = sourceEnd - sourceBegin;
-        constexpr std::size_t StackCap = 128;
-        std::size_t ActiveStack[StackCap];
-        std::vector<std::size_t> ActiveHeap;
-        std::size_t* ActivePtr = ActiveStack;
-        if(TargetCount > StackCap) {
-            ActiveHeap.resize(TargetCount);
-            ActivePtr = ActiveHeap.data();
-        }
-        std::size_t ActiveCount = 0;
-        for(std::size_t ti = targetBegin; ti < targetEnd; ++ti) {
-            const std::size_t target = targetOrder[ti];
-            if(particleTargetMask != nullptr && (*particleTargetMask)[target] == 0)
-                continue;
-            ActivePtr[ActiveCount++] = target;
-        }
-        if(ActiveCount == 0)
-            return;
-
-        double SrcXStack[StackCap];
-        double SrcYStack[StackCap];
-        double SrcZStack[StackCap];
-        double SrcMStack[StackCap];
-        std::size_t SrcIdStack[StackCap];
-        std::vector<double> SrcXHeap;
-        std::vector<double> SrcYHeap;
-        std::vector<double> SrcZHeap;
-        std::vector<double> SrcMHeap;
-        std::vector<std::size_t> SrcIdHeap;
-        double* SrcX = SrcXStack;
-        double* SrcY = SrcYStack;
-        double* SrcZ = SrcZStack;
-        double* SrcM = SrcMStack;
-        std::size_t* SrcId = SrcIdStack;
-        if(SourceCount > StackCap) {
-            SrcXHeap.resize(SourceCount);
-            SrcYHeap.resize(SourceCount);
-            SrcZHeap.resize(SourceCount);
-            SrcMHeap.resize(SourceCount);
-            SrcIdHeap.resize(SourceCount);
-            SrcX = SrcXHeap.data();
-            SrcY = SrcYHeap.data();
-            SrcZ = SrcZHeap.data();
-            SrcM = SrcMHeap.data();
-            SrcId = SrcIdHeap.data();
-        }
-        for(std::size_t k = 0; k < SourceCount; ++k) {
-            const std::size_t source = sourceOrder[sourceBegin + k];
-            SrcX[k] = sourcePositions[source].x;
-            SrcY[k] = sourcePositions[source].y;
-            SrcZ[k] = sourcePositions[source].z;
-            SrcM[k] = sourceMasses[source];
-            SrcId[k] = source;
-        }
-        std::size_t CoincidentTarget = 0;
-        std::size_t CoincidentSource = 0;
-        if(!accumulateP2PSimdSoA(targetPositions, ActivePtr, ActiveCount,
-                                 Vector3D(0.0, 0.0, 0.0), SrcX, SrcY, SrcZ, SrcM,
-                                 SrcId, SourceCount, sameParticleSet,
-                                 acceleration, positiveKernelPotential,
-                                 evaluatedPairs, CoincidentTarget,
-                                 CoincidentSource)) {
-            UniversalError eo("FmmKernels::accumulateP2P: coincident source and target positions");
-            eo.addEntry("target_index", CoincidentTarget);
-            eo.addEntry("source_index", CoincidentSource);
-            throw eo;
-        }
+    if(targetBegin >= targetEnd || sourceBegin >= sourceEnd)
         return;
+    const std::size_t TargetCount = targetEnd - targetBegin;
+    const std::size_t SourceCount = sourceEnd - sourceBegin;
+    constexpr std::size_t StackCap = 128;
+    std::size_t ActiveStack[StackCap];
+    std::vector<std::size_t> ActiveHeap;
+    std::size_t* ActivePtr = ActiveStack;
+    if(TargetCount > StackCap) {
+        ActiveHeap.resize(TargetCount);
+        ActivePtr = ActiveHeap.data();
     }
-
-    for(std::size_t ti = targetBegin; ti < targetEnd; ++ti)
-    {
+    std::size_t ActiveCount = 0;
+    for(std::size_t ti = targetBegin; ti < targetEnd; ++ti) {
         const std::size_t target = targetOrder[ti];
         if(particleTargetMask != nullptr && (*particleTargetMask)[target] == 0)
             continue;
-        const Vector3D targetPosition = targetPositions[target];
-        Vector3D targetAcceleration = acceleration[target];
-        double targetPotential = positiveKernelPotential == nullptr ? 0.0 :
-            (*positiveKernelPotential)[target];
-        for(std::size_t sj = sourceBegin; sj < sourceEnd; ++sj)
-        {
-            const std::size_t source = sourceOrder[sj];
-            if(sameParticleSet && target == source)
-                continue;
+        ActivePtr[ActiveCount++] = target;
+    }
+    if(ActiveCount == 0)
+        return;
 
-            const Vector3D delta = targetPosition - sourcePositions[source];
-            const double r2 = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
-            if(r2 == 0.0)
-            {
-                UniversalError eo("FmmKernels::accumulateP2P: coincident source and target positions");
-                eo.addEntry("target_index", target);
-                eo.addEntry("source_index", source);
-                throw eo;
-            }
-
-            const double invR = 1.0 / std::sqrt(r2);
-            const double invR3 = invR * invR * invR;
-            targetAcceleration -= sourceMasses[source] * delta * invR3;
-            if(positiveKernelPotential != nullptr)
-                targetPotential += sourceMasses[source] * invR;
-            ++evaluatedPairs;
-        }
-        acceleration[target] = targetAcceleration;
-        if(positiveKernelPotential != nullptr)
-            (*positiveKernelPotential)[target] = targetPotential;
+    double SrcXStack[StackCap];
+    double SrcYStack[StackCap];
+    double SrcZStack[StackCap];
+    double SrcMStack[StackCap];
+    std::size_t SrcIdStack[StackCap];
+    std::vector<double> SrcXHeap;
+    std::vector<double> SrcYHeap;
+    std::vector<double> SrcZHeap;
+    std::vector<double> SrcMHeap;
+    std::vector<std::size_t> SrcIdHeap;
+    double* SrcX = SrcXStack;
+    double* SrcY = SrcYStack;
+    double* SrcZ = SrcZStack;
+    double* SrcM = SrcMStack;
+    std::size_t* SrcId = SrcIdStack;
+    if(SourceCount > StackCap) {
+        SrcXHeap.resize(SourceCount);
+        SrcYHeap.resize(SourceCount);
+        SrcZHeap.resize(SourceCount);
+        SrcMHeap.resize(SourceCount);
+        SrcIdHeap.resize(SourceCount);
+        SrcX = SrcXHeap.data();
+        SrcY = SrcYHeap.data();
+        SrcZ = SrcZHeap.data();
+        SrcM = SrcMHeap.data();
+        SrcId = SrcIdHeap.data();
+    }
+    for(std::size_t k = 0; k < SourceCount; ++k) {
+        const std::size_t source = sourceOrder[sourceBegin + k];
+        SrcX[k] = sourcePositions[source].x;
+        SrcY[k] = sourcePositions[source].y;
+        SrcZ[k] = sourcePositions[source].z;
+        SrcM[k] = sourceMasses[source];
+        SrcId[k] = source;
+    }
+    std::size_t CoincidentTarget = 0;
+    std::size_t CoincidentSource = 0;
+    if(!accumulateP2PSimdSoA(targetPositions, ActivePtr, ActiveCount,
+                             Vector3D(0.0, 0.0, 0.0), SrcX, SrcY, SrcZ, SrcM,
+                             SrcId, SourceCount, sameParticleSet,
+                             acceleration, positiveKernelPotential,
+                             evaluatedPairs, CoincidentTarget,
+                             CoincidentSource)) {
+        UniversalError eo("FmmKernels::accumulateP2P: coincident source and target positions");
+        eo.addEntry("target_index", CoincidentTarget);
+        eo.addEntry("source_index", CoincidentSource);
+        throw eo;
     }
 }

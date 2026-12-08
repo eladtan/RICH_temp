@@ -476,6 +476,66 @@ check_amr_random_individual_case() {
     return 0
 }
 
+check_amr_neighbor_remove_high_coordinate_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/amr_neighbor_remove_high_coordinate_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale amr_neighbor_remove_high_coordinate_metrics.txt"
+        return 1
+    fi
+
+    local hull_pass hull_area_error removed_count adjacent_pairs mass_error energy_error momentum_error
+    local max_growth growth_limit origin pass_flag
+    hull_pass=$(awk '$1 == "convex_hull_pass" { print $2 }' "$metrics_file")
+    hull_area_error=$(awk '$1 == "convex_hull_area_error" { print $2 }' "$metrics_file")
+    removed_count=$(awk '$1 == "removed_count" { print $2 }' "$metrics_file")
+    adjacent_pairs=$(awk '$1 == "adjacent_removed_pairs" { print $2 }' "$metrics_file")
+    mass_error=$(awk '$1 == "mass_error" { print $2 }' "$metrics_file")
+    energy_error=$(awk '$1 == "energy_error" { print $2 }' "$metrics_file")
+    momentum_error=$(awk '$1 == "momentum_error" { print $2 }' "$metrics_file")
+    max_growth=$(awk '$1 == "max_volume_growth" { print $2 }' "$metrics_file")
+    growth_limit=$(awk '$1 == "volume_growth_limit" { print $2 }' "$metrics_file")
+    origin=$(awk '$1 == "coordinate_origin" { print $2 }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+
+    if [[ "$pass_flag" != "1" ]] || [[ "$hull_pass" != "1" ]] || \
+        ! awk -v n="$removed_count" -v p="$adjacent_pairs" \
+        'BEGIN { exit !(n >= 2 && p >= 1) }'; then
+        set_check_msg "high-coordinate convex clipping or adjacent simultaneous removal failed"
+        return 1
+    fi
+    for value in "$hull_pass" "$hull_area_error" "$removed_count" "$adjacent_pairs" "$mass_error" \
+        "$energy_error" "$momentum_error" \
+        "$max_growth" "$growth_limit" "$origin"; do
+        if ! is_finite_number "$value"; then
+            set_check_msg "non-finite high-coordinate neighboring-removal metric"
+            return 1
+        fi
+    done
+    if ! awk -v e="$hull_area_error" 'BEGIN { exit !(e <= 1e-10) }'; then
+        set_check_msg "high-coordinate convex-face reconstruction is inaccurate (${hull_area_error})"
+        return 1
+    fi
+    if ! awk -v o="$origin" 'BEGIN { exit !(o >= 1e3) }'; then
+        set_check_msg "neighbor-removal test did not exercise high-coordinate geometry"
+        return 1
+    fi
+    if ! awk -v g="$max_growth" -v l="$growth_limit" 'BEGIN { exit !(g <= l * (1 + 1e-8)) }'; then
+        set_check_msg "AMR volume growth exceeded limit (${max_growth} > ${growth_limit})"
+        return 1
+    fi
+
+    set_check_msg "High-coordinate adjacent-pair AMR passed (removed=${removed_count}, pairs=${adjacent_pairs})"
+    return 0
+}
+
 check_voronoi_volume_case() {
     local run_dir="$1"
     local run_start_epoch="$2"
@@ -1310,22 +1370,22 @@ check_gresho_case() {
     return 0
 }
 
-check_desmore2012_mc_case() {
+check_densmore2012_mc_case() {
     local run_dir="$1"
     local run_start_epoch="$2"
     local stdout_log="$3"
     local stderr_log="$4"
-    local profile_file="${run_dir}/desmore2012_mc_profile.txt"
-    local reference_file="${REGRESSION_ROOT}/cases/desmore2012_mc/data/densmore2012_fig4_mc.csv"
-    local checker_stdout="${run_dir}/desmore2012_mc_check.stdout.log"
-    local checker_stderr="${run_dir}/desmore2012_mc_check.stderr.log"
+    local profile_file="${run_dir}/densmore2012_mc_profile.txt"
+    local reference_file="${REGRESSION_ROOT}/cases/densmore2012_mc/data/densmore2012_fig4_mc.csv"
+    local checker_stdout="${run_dir}/densmore2012_mc_check.stdout.log"
+    local checker_stderr="${run_dir}/densmore2012_mc_check.stderr.log"
 
     if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
         return 1
     fi
 
     if ! is_nonempty_and_newer "$profile_file" "$run_start_epoch"; then
-        set_check_msg "missing or stale desmore2012_mc_profile.txt"
+        set_check_msg "missing or stale densmore2012_mc_profile.txt"
         return 1
     fi
 
@@ -1334,10 +1394,10 @@ check_desmore2012_mc_case() {
         return 1
     fi
 
-    "${PYTHON_BIN}" "${REGRESSION_ROOT}/lib/check_desmore2012_mc.py" \
+    "${PYTHON_BIN}" "${REGRESSION_ROOT}/lib/check_densmore2012_mc.py" \
         --profile "$profile_file" \
         --reference "$reference_file" \
-        --max-tgas-l1 "${DESMORE2012_MC_MAX_TGAS_L1:-0.05}" \
+        --max-tgas-l1 "${DENSMORE2012_MC_MAX_TGAS_L1:-0.05}" \
         >"$checker_stdout" 2>"$checker_stderr"
     if [[ $? -ne 0 ]]; then
         set_check_msg "Densmore 2012 MC gas temperature comparison failed"
@@ -1348,22 +1408,22 @@ check_desmore2012_mc_case() {
     return 0
 }
 
-check_desmore2012_mc_ddmc_case() {
+check_densmore2012_mc_ddmc_case() {
     local run_dir="$1"
     local run_start_epoch="$2"
     local stdout_log="$3"
     local stderr_log="$4"
-    local profile_file="${run_dir}/desmore2012_mc_ddmc_profile.txt"
-    local reference_file="${REGRESSION_ROOT}/cases/desmore2012_mc/data/densmore2012_fig4_mc.csv"
-    local checker_stdout="${run_dir}/desmore2012_mc_ddmc_check.stdout.log"
-    local checker_stderr="${run_dir}/desmore2012_mc_ddmc_check.stderr.log"
+    local profile_file="${run_dir}/densmore2012_mc_ddmc_profile.txt"
+    local reference_file="${REGRESSION_ROOT}/cases/densmore2012_mc/data/densmore2012_fig4_mc.csv"
+    local checker_stdout="${run_dir}/densmore2012_mc_ddmc_check.stdout.log"
+    local checker_stderr="${run_dir}/densmore2012_mc_ddmc_check.stderr.log"
 
     if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
         return 1
     fi
 
     if ! is_nonempty_and_newer "$profile_file" "$run_start_epoch"; then
-        set_check_msg "missing or stale desmore2012_mc_ddmc_profile.txt"
+        set_check_msg "missing or stale densmore2012_mc_ddmc_profile.txt"
         return 1
     fi
 
@@ -1375,10 +1435,10 @@ check_desmore2012_mc_ddmc_case() {
     # DDMC has a small additional interface/statistical error relative to the
     # pure-MC variant.  Keep its independently configurable envelope above the
     # two reproducible ~0.0534-keV L1 results while retaining a narrow bound.
-    "${PYTHON_BIN}" "${REGRESSION_ROOT}/lib/check_desmore2012_mc.py" \
+    "${PYTHON_BIN}" "${REGRESSION_ROOT}/lib/check_densmore2012_mc.py" \
         --profile "$profile_file" \
         --reference "$reference_file" \
-        --max-tgas-l1 "${DESMORE2012_MC_DDMC_MAX_TGAS_L1:-0.06}" \
+        --max-tgas-l1 "${DENSMORE2012_MC_DDMC_MAX_TGAS_L1:-0.06}" \
         >"$checker_stdout" 2>"$checker_stderr"
     if [[ $? -ne 0 ]]; then
         set_check_msg "Densmore 2012 MC+DDMC gas temperature comparison failed"
@@ -1389,22 +1449,22 @@ check_desmore2012_mc_ddmc_case() {
     return 0
 }
 
-check_desmore2012_mc_serial_case() {
+check_densmore2012_mc_serial_case() {
     local run_dir="$1"
     local run_start_epoch="$2"
     local stdout_log="$3"
     local stderr_log="$4"
-    local profile_file="${run_dir}/desmore2012_mc_serial_profile.txt"
-    local reference_file="${REGRESSION_ROOT}/cases/desmore2012_mc/data/densmore2012_fig4_mc.csv"
-    local checker_stdout="${run_dir}/desmore2012_mc_serial_check.stdout.log"
-    local checker_stderr="${run_dir}/desmore2012_mc_serial_check.stderr.log"
+    local profile_file="${run_dir}/densmore2012_mc_serial_profile.txt"
+    local reference_file="${REGRESSION_ROOT}/cases/densmore2012_mc/data/densmore2012_fig4_mc.csv"
+    local checker_stdout="${run_dir}/densmore2012_mc_serial_check.stdout.log"
+    local checker_stderr="${run_dir}/densmore2012_mc_serial_check.stderr.log"
 
     if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
         return 1
     fi
 
     if ! is_nonempty_and_newer "$profile_file" "$run_start_epoch"; then
-        set_check_msg "missing or stale desmore2012_mc_serial_profile.txt"
+        set_check_msg "missing or stale densmore2012_mc_serial_profile.txt"
         return 1
     fi
 
@@ -1413,10 +1473,10 @@ check_desmore2012_mc_serial_case() {
         return 1
     fi
 
-    "${PYTHON_BIN}" "${REGRESSION_ROOT}/lib/check_desmore2012_mc.py" \
+    "${PYTHON_BIN}" "${REGRESSION_ROOT}/lib/check_densmore2012_mc.py" \
         --profile "$profile_file" \
         --reference "$reference_file" \
-        --max-tgas-l1 "${DESMORE2012_MC_SERIAL_MAX_TGAS_L1:-0.05}" \
+        --max-tgas-l1 "${DENSMORE2012_MC_SERIAL_MAX_TGAS_L1:-0.05}" \
         >"$checker_stdout" 2>"$checker_stderr"
     if [[ $? -ne 0 ]]; then
         set_check_msg "Densmore 2012 serial MC+RW gas temperature comparison failed"
@@ -1678,6 +1738,55 @@ check_cartesian_gauss_linear_case() {
     return 0
 }
 
+check_linear_gauss_periodic_mpi_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/linear_gauss_periodic_mpi_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale linear_gauss_periodic_mpi_metrics.txt"
+        return 1
+    fi
+
+    local pass failures centroid_failures resolution_failures extended_faces mpi_ghost_faces periodic_alias_faces centroid_checks
+    pass=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    failures=$(awk '$1 == "failures" { print $2 }' "$metrics_file")
+    centroid_failures=$(awk '$1 == "centroid_failures" { print $2 }' "$metrics_file")
+    resolution_failures=$(awk '$1 == "resolution_failures" { print $2 }' "$metrics_file")
+    extended_faces=$(awk '$1 == "extended_faces" { print $2 }' "$metrics_file")
+    mpi_ghost_faces=$(awk '$1 == "mpi_ghost_faces" { print $2 }' "$metrics_file")
+    periodic_alias_faces=$(awk '$1 == "periodic_alias_faces" { print $2 }' "$metrics_file")
+    centroid_checks=$(awk '$1 == "centroid_checks" { print $2 }' "$metrics_file")
+
+    if [[ "$pass" != "1" || "$failures" != "0" ]]; then
+        set_check_msg "periodic LinearGauss state ownership failed (${failures:-unknown} mismatches)"
+        return 1
+    fi
+    if [[ "$centroid_failures" != "0" ]]; then
+        set_check_msg "periodic image centroids are inconsistent with their pre-images (${centroid_failures:-unknown} cells)"
+        return 1
+    fi
+    if [[ "$resolution_failures" != "0" ]]; then
+        set_check_msg "periodic images resolved to the wrong pre-image cell (${resolution_failures:-unknown} cells)"
+        return 1
+    fi
+    if ! awk -v n="$extended_faces" 'BEGIN { exit !(n > 0) }' ||
+       ! awk -v n="$mpi_ghost_faces" 'BEGIN { exit !(n > 0) }' ||
+       ! awk -v n="$periodic_alias_faces" 'BEGIN { exit !(n > 0) }' ||
+       ! awk -v n="$centroid_checks" 'BEGIN { exit !(n > 0) }'; then
+        set_check_msg "periodic LinearGauss test did not exercise all extended-cell categories"
+        return 1
+    fi
+
+    set_check_msg "Periodic LinearGauss ownership passed (extended=${extended_faces}, MPI ghosts=${mpi_ghost_faces}, local aliases=${periodic_alias_faces}, centroids=${centroid_checks})"
+    return 0
+}
+
 check_radiation_pressure_gradient_3d_case() {
     local run_dir="$1"
     local run_start_epoch="$2"
@@ -1797,45 +1906,6 @@ check_moving_slab_mc_case() {
     fi
 
     set_check_msg "Moving slab MC spectrum comparison passed"
-    return 0
-}
-
-check_moving_slab_mc_32_case() {
-    local run_dir="$1"
-    local run_start_epoch="$2"
-    local stdout_log="$3"
-    local stderr_log="$4"
-    local spectrum_file="${run_dir}/moving_slab_mc_32_spectrum.txt"
-    local checker_stdout="${run_dir}/moving_slab_mc_32_check.stdout.log"
-    local checker_stderr="${run_dir}/moving_slab_mc_32_check.stderr.log"
-
-    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
-        return 1
-    fi
-
-    if ! grep -Eq \
-        'MC particle counts:.*active_after_prestep_max=.*\(rank [0-9]+\).*active_after_prestep_avg=.*max/avg=' \
-        "$stdout_log"; then
-        set_check_msg "missing per-rank particle distribution diagnostic"
-        return 1
-    fi
-
-    if ! is_nonempty_and_newer "$spectrum_file" "$run_start_epoch"; then
-        set_check_msg "missing or stale moving_slab_mc_32_spectrum.txt"
-        return 1
-    fi
-
-    "${PYTHON_BIN}" "${REGRESSION_ROOT}/lib/check_moving_slab_mc_32.py" \
-        --spectrum "$spectrum_file" \
-        --max-ferror "${MOVING_SLAB_MC_32_MAX_FERROR:-0.30}" \
-        --plot-dir "$run_dir" \
-        >"$checker_stdout" 2>"$checker_stderr"
-    if [[ $? -ne 0 ]]; then
-        set_check_msg "Moving slab MC 32-group spectrum comparison failed"
-        return 1
-    fi
-
-    set_check_msg "Moving slab MC 32-group spectrum comparison passed"
     return 0
 }
 
@@ -2020,6 +2090,196 @@ check_fmm_gravity_mpi_guard_case() {
     fi
 
     set_check_msg "FMM MPI guard check passed (constructor accepted, potential option rejected)"
+    return 0
+}
+
+check_fmm_gravity_mpi_redistribute_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/fmm_gravity_mpi_redistribute_metrics.txt"
+    local ok_count
+    local failed
+    local pass_flag
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale fmm_gravity_mpi_redistribute_metrics.txt"
+        return 1
+    fi
+
+    # Every assertion is written as "<name>_ok 0|1"; a scenario that throws
+    # early omits its dependent assertions, so require the full set.
+    ok_count=$(awk '$1 ~ /_ok$/ { n++ } END { print n + 0 }' "$metrics_file")
+    failed=$(awk '$1 ~ /_ok$/ && $2 != 1 { printf "%s%s", sep, $1; sep = "," }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse FMM redistribution metrics"
+        return 1
+    fi
+    if [[ -n "$failed" ]]; then
+        set_check_msg "FMM redistribution assertions failed: ${failed}"
+        return 1
+    fi
+    if [[ "$ok_count" -ne 29 ]]; then
+        set_check_msg "FMM redistribution metrics hold ${ok_count} assertions, expected 29"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "FMM redistribution test reported pass=0"
+        return 1
+    fi
+
+    set_check_msg "FMM redistribution check passed (${ok_count} assertions)"
+    return 0
+}
+
+check_fmm_trace_smoke_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/fmm_trace_smoke_metrics.txt"
+    local trace_log="${run_dir}/fmm_trace_smoke_rank0.log"
+    local steps
+    local final_time
+    local pass_flag
+    local verdict
+    local records
+    local rebuilds
+    # The let_sub_*/let_fin_* phases, the rebuild flag and the LET reuse
+    # fields; the last one is also the last field of a record.
+    local required_keys="let_sub_build_max let_sub_wave_sync_max let_sub_pack_max let_sub_exchange_max let_sub_receive_max let_fin_sort_max let_fin_sources_max let_fin_geometry_max let_fin_p2p_max let_rebuilt let_plan_age_solves process_plan_age_solves let_m2l_sources_sum let_p2p_sources_sum g_growth_beyond_0_ranks g_growth_beyond_0p1_ranks g_growth_beyond_0p3_ranks g_growth_beyond_0p6_ranks root_radius_growth_ratio_max let_m2l_optimistic_stale_active_sum let_m2l_bound_stale_active_sum let_m2p_optimistic_stale_active_sum let_m2p_bound_stale_active_sum"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale fmm_trace_smoke_metrics.txt"
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$trace_log" "$run_start_epoch"; then
+        set_check_msg "missing or stale fmm_trace_smoke_rank0.log"
+        return 1
+    fi
+    steps=$(awk '$1 == "steps" { print $2 }' "$metrics_file")
+    final_time=$(awk '$1 == "time" { print $2 }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    if [[ "$pass_flag" != "1" || ! "$steps" =~ ^[1-9][0-9]*$ ]]; then
+        set_check_msg "FMM trace smoke run did not complete its steps"
+        return 1
+    fi
+    if ! awk -v t="$final_time" 'BEGIN { exit !(t ~ /^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?$/ && t + 0 > 0) }'; then
+        set_check_msg "FMM trace smoke: simulation time did not advance (time=${final_time})"
+        return 1
+    fi
+
+    # Rank 0 writes the trace to a log no other rank writes to.  Each hydro
+    # step solves gravity twice, so the log must hold exactly one complete
+    # record for every call 1..2*steps and no partial record.  The
+    # diagnostics option must have run on every solve (the root growth ratio
+    # is 0 without it), at least one solve must have rebuilt the LET, the
+    # optimistic stale counts must be zero on rebuild solves, and the LET must
+    # have had remote sources at least once.  Every field of a record is
+    # key=number, with each key once.
+    if ! verdict=$(awk -v steps="$steps" -v required="$required_keys" '
+        BEGIN {
+            n = split(required, keys, " "); expected = 2 * steps
+            number = "^-?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][-+]?[0-9]+)?$"
+        }
+        /fmm_solve_trace/ {
+            if($1 != "fmm_solve_trace" || $2 !~ /^call=[1-9][0-9]*$/) {
+                bad = "malformed trace record at log line " NR; exit
+            }
+            delete f
+            for(i = 2; i <= NF; ++i) {
+                if(split($i, kv, "=") != 2 || kv[1] == "" || kv[2] !~ number) {
+                    bad = "malformed field " $i " at log line " NR; exit
+                }
+                if(kv[1] in f) {
+                    bad = "repeated field " kv[1] " at log line " NR; exit
+                }
+                f[kv[1]] = kv[2]
+            }
+            for(k = 1; k <= n; ++k)
+                if(!(keys[k] in f)) {
+                    bad = "call " f["call"] " lacks " keys[k]; exit
+                }
+            if($NF !~ "^" keys[n] "=") {
+                bad = "call " f["call"] " has trailing fields"; exit
+            }
+            c = f["call"] + 0
+            if(c in seen) { bad = "duplicate record for call " c; exit }
+            seen[c] = 1
+            ++records
+            if(f["root_radius_growth_ratio_max"] + 0 == 0) {
+                bad = "call " c " ran without the staleness diagnostics"; exit
+            }
+            if(f["let_rebuilt"] == 1) {
+                ++rebuilds
+                if(f["let_m2l_optimistic_stale_active_sum"] + 0 != 0 ||
+                   f["let_m2p_optimistic_stale_active_sum"] + 0 != 0) {
+                    bad = "optimistic stale count nonzero on rebuild call " c; exit
+                }
+            }
+            if(f["let_m2l_sources_sum"] + 0 > 0)
+                sources = 1
+        }
+        END {
+            if(bad != "") { print bad; exit }
+            for(c = 1; c <= expected; ++c)
+                if(!(c in seen)) { print "no record for call " c; exit }
+            if(records != expected) print records + 0 " records for " expected " expected calls"
+            else if(rebuilds + 0 == 0) print "no solve rebuilt the LET"
+            else if(!sources) print "no remote LET sources in any solve"
+            else print "ok " records " " rebuilds
+        }' "$trace_log"); then
+        set_check_msg "FMM trace smoke: awk failed on ${trace_log}"
+        return 1
+    fi
+    if [[ "$verdict" != ok* ]]; then
+        set_check_msg "FMM trace smoke: ${verdict}"
+        return 1
+    fi
+    read -r _ records rebuilds <<< "$verdict"
+    set_check_msg "FMM trace smoke passed (${records} complete records for ${steps} steps, ${rebuilds} LET rebuilds, time ${final_time})"
+    return 0
+}
+
+check_fmm_let_staleness_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/fmm_let_staleness_metrics.txt"
+    local failures
+    local pass_flag
+    local rows
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale fmm_let_staleness_metrics.txt"
+        return 1
+    fi
+    failures=$(awk '$1 == "failures" { print $2 }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    # Two wave settings x four solves x two ranks.
+    rows=$(grep -c '^staleness ' "$stdout_log" || true)
+    if [[ "$pass_flag" != "1" || "$failures" != "0" ]]; then
+        set_check_msg "LET staleness counters: $(grep -m3 '^mismatch' "$metrics_file" | tr '\n' ';')"
+        return 1
+    fi
+    if [[ "$rows" != "16" ]]; then
+        set_check_msg "LET staleness counters: ${rows} result rows, expected 16"
+        return 1
+    fi
+    set_check_msg "LET staleness counters match the geometry (16 rank-solve rows, one and eight waves)"
     return 0
 }
 
@@ -3084,5 +3344,299 @@ check_individual_box_growth_case() {
     fi
 
     set_check_msg "Individual box growth passed (${mode}, growths=${growths}, events_after_first_growth=${events_after}, mass_residual=${mass_residual})"
+    return 0
+}
+
+check_opacity_temperature_case() {
+    local run_dir="$1" run_start_epoch="$2" stdout_log="$3" stderr_log="$4"
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    if ! grep -qx 'OPACITY_TEMPERATURE_PASS' "$stdout_log"; then
+        set_check_msg "missing successful explicit-temperature opacity checks"
+        return 1
+    fi
+    set_check_msg "explicit-temperature opacity formulas, tables, callbacks and cell preservation passed"
+    return 0
+}
+
+check_imc_ddmc_review_fixes_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_ddmc_review_fixes_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_ddmc_review_fixes_metrics.txt"
+        return 1
+    fi
+
+    local estimator kept expected deviation internal invariant pass_flag
+    estimator=$(awk '$1 == "estimator_max_rel" { print $2 }' "$metrics_file")
+    kept=$(awk '$1 == "admission_kept_fraction" { print $2 }' "$metrics_file")
+    expected=$(awk '$1 == "admission_expected" { print $2 }' "$metrics_file")
+    deviation=$(awk '$1 == "admission_deviation_sigma" { print $2 }' "$metrics_file")
+    internal=$(awk '$1 == "force_internal_rel_change" { print $2 }' "$metrics_file")
+    invariant=$(awk '$1 == "force_invariant_rel_error" { print $2 }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+
+    if [[ -z "$estimator" || -z "$kept" || -z "$expected" || -z "$deviation" ||
+          -z "$internal" || -z "$invariant" || -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_ddmc_review_fixes metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "imc_ddmc_review_fixes reported pass=0 (estimator=${estimator}, kept=${kept} vs ${expected}, ${deviation} sigma, internal=${internal}, invariant=${invariant})"
+        return 1
+    fi
+
+    set_check_msg "Doppler path-length estimator, DDMC thermal admission and DDMC force invariant hold (estimator=${estimator}, kept=${kept} vs ${expected}, internal=${internal}, invariant=${invariant})"
+    return 0
+}
+
+check_imc_postprocess_restart_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_restart_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_restart_metrics.txt"
+        return 1
+    fi
+
+    local round_trip chain segments pass_flag
+    round_trip=$(awk '$1 == "round_trip_max_rel" { print $2 }' "$metrics_file")
+    chain=$(awk '$1 == "chain_max_rel" { print $2 }' "$metrics_file")
+    segments=$(awk '$1 == "segments" { print $2 "/" $3 "/" $4 }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_postprocess_restart metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "imc_postprocess_restart reported pass=0 (round_trip_max_rel=${round_trip:-?}, chain_max_rel=${chain:-?}, segments=${segments:-?}); see the FAIL lines in stdout"
+        return 1
+    fi
+
+    if [[ -n "$chain" ]]; then
+        set_check_msg "restart round trip exact, restart chain reproduces one restart (max rel ${chain}), refusals hold"
+    else
+        set_check_msg "restart round trip exact under MPI (chain check needs one rank), refusals hold"
+    fi
+    return 0
+}
+
+check_imc_postprocess_cooling_limit_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_cooling_limit_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_cooling_limit_metrics.txt"
+        return 1
+    fi
+
+    local pass_flag hot_rel grey_l
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    hot_rel=$(awk '$1 == "single_hot_cap_rel" { print $2 }' "$metrics_file")
+    grey_l=$(awk '$1 == "grey_L" { print "E0=" $3 " H0=" $5 " H1=" $7 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_postprocess_cooling_limit metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "imc_postprocess_cooling_limit reported pass=0; see the FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "cooling limit exact on single cells (hot cap rel ${hot_rel:-?}), planted cells limited, grey L ${grey_l:-?}"
+    return 0
+}
+
+check_imc_postprocess_weight_split_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_weight_split_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_weight_split_metrics.txt"
+        return 1
+    fi
+
+    local pass_flag grey mg
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    grey=$(awk '$1 == "grey_L" { print "z=" $11 " copies=" $13 }' "$metrics_file")
+    mg=$(awk '$1 == "MG_L" { print "z=" $11 " copies=" $13 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_postprocess_weight_split metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "imc_postprocess_weight_split reported pass=0; see the FAIL lines in stdout"
+        return 1
+    fi
+    # Run Bb must really have been generated in several batches.
+    local batches
+    batches=$(awk -F'batches=' '/^SOURCE_GENERATION_BATCHES/ { split($2, f, " "); if (f[1] + 0 > max) max = f[1] + 0 } END { print max + 0 }' "$stdout_log")
+    if [[ "${batches:-0}" -lt 2 ]]; then
+        set_check_msg "run Bb printed no SOURCE_GENERATION_BATCHES line with more than one batch"
+        return 1
+    fi
+    local cap_grey cap_mg batched_grey batched_mg
+    cap_grey=$(awk '$1 == "grey_cap" { print "z=" $11 }' "$metrics_file")
+    cap_mg=$(awk '$1 == "MG_cap" { print "z=" $11 }' "$metrics_file")
+    batched_grey=$(awk '$1 == "grey_batched" { print "z=" $11 }' "$metrics_file")
+    batched_mg=$(awk '$1 == "MG_batched" { print "z=" $11 }' "$metrics_file")
+    set_check_msg "weight window unbiased: grey ${grey:-?}, MG ${mg:-?}; learned cap unbiased: grey ${cap_grey:-?}, MG ${cap_mg:-?}; generation batches (up to ${batches}) unbiased: grey ${batched_grey:-?}, MG ${batched_mg:-?}"
+    return 0
+}
+
+check_imc_postprocess_band_window_unit_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_band_window_unit_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_band_window_unit_metrics.txt"
+        return 1
+    fi
+    local pass_flag failures
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    failures=$(awk '$1 == "failures" { print $2 }' "$metrics_file")
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "imc_postprocess_band_window_unit: ${failures:-?} failed checks; see the FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "per-group window, provenance and seed-offset unit checks passed"
+    return 0
+}
+
+check_imc_postprocess_group_adaptation_case() {
+    local metrics_file="$1/imc_postprocess_group_adaptation_metrics.txt"
+    if ! check_no_fatal_markers "$3" "$4"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$2"; then
+        set_check_msg "missing or stale group-adaptation metrics"
+        return 1
+    fi
+    if [[ $(awk '$1 == "pass" { print $2 }' "$metrics_file") != 1 ]]; then
+        set_check_msg "group-adaptation checks failed; see FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "group source scoring, energy-unit invariance and overflow checks passed"
+    return 0
+}
+
+check_multigroup_thermal_sampling_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/multigroup_thermal_sampling_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale multigroup_thermal_sampling_metrics.txt"
+        return 1
+    fi
+
+    local pass_flag scale_diff
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    scale_diff=$(awk '$1 == "scale_independence_max_relative" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse multigroup_thermal_sampling metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "thermal frequency sampling lands outside its group, on a boundary, off the group pdf, or depends on the opacity scale (scale difference ${scale_diff}); see the FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "thermal frequency samples stay inside their groups, follow the group pdf and do not depend on the opacity scale (max relative difference ${scale_diff})"
+    return 0
+}
+
+check_imc_postprocess_moving_frame_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_moving_frame_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_moving_frame_metrics.txt"
+        return 1
+    fi
+
+    local pass_flag gains
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    gains=$(awk '$1 ~ /_(outflow|inflow)$/ { printf "%s=%s ", $1, $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_postprocess_moving_frame metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "moving-envelope energy gains have the wrong sign, a static envelope does not conserve energy, or DDMC differs from IMC (${gains}); see the FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "static envelope conserves energy; outflow loses and inflow gains energy in IMC and DDMC; DDMC matches IMC (${gains})"
+    return 0
+}
+
+check_imc_postprocess_nearest_cell_mpi_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_nearest_cell_mpi_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_nearest_cell_mpi_metrics.txt"
+        return 1
+    fi
+
+    local pass_flag mismatch old_wrong
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    mismatch=$(awk '$1 == "nearest_mismatch" { print $2 }' "$metrics_file")
+    old_wrong=$(awk '$1 == "old_lookup_wrong" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_postprocess_nearest_cell_mpi metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "nearest-cell assignment failed (nearest_mismatch=${mismatch:-?}, old_lookup_wrong=${old_wrong:-?}); see the FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "every point taken once, by the cell of its global nearest generator (the old lookup misses ${old_wrong:-?} points here)"
     return 0
 }

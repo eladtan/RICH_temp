@@ -22,10 +22,13 @@
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/3D/radiation/RadiationIMC.hpp"
-#include "source/monte/radiation/ddmc/DDMCGhostExchange.hpp"
+#include "source/monte/utils/MpiExchangeGrid.hpp"
 #include "source/monte/boundary/RigidBoundary.hpp"
 #include "source/monte/population/CombPopulationControl.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationMCStep.hpp"
+#ifdef STORM_WITH_GPU
+#include "source/monte/gpu/KokkosRuntime.hpp"
+#endif
 
 namespace fs = std::filesystem;
 
@@ -34,17 +37,32 @@ namespace
 class ScatteringOpacity final : public OpacityCalculator
 {
 public:
-    double CalcPlanckOpacity(const ComputationalCell3D &) const override
+    double CalcPlanckOpacity(const ComputationalCell3D &cell) const override
+    {
+        return CalcPlanckOpacityAtTemperature(cell, cell.temperature);
+    }
+
+    double CalcPlanckOpacityAtTemperature(const ComputationalCell3D &cell, double /*temperature*/) const override
     {
         return 0.0;
     }
 
-    double CalcScatteringOpacity(const ComputationalCell3D &) const override
+    double CalcScatteringOpacity(const ComputationalCell3D &cell) const override
+    {
+        return CalcScatteringOpacityAtTemperature(cell, cell.temperature);
+    }
+
+    double CalcScatteringOpacityAtTemperature(const ComputationalCell3D &cell, double /*temperature*/) const override
     {
         return 100.0;
     }
 
-    double CalcAbsorptionOpacity(const ComputationalCell3D &, double) const override
+    double CalcAbsorptionOpacity(const ComputationalCell3D &cell, double energy) const override
+    {
+        return CalcAbsorptionOpacityAtTemperature(cell, energy, cell.temperature);
+    }
+
+    double CalcAbsorptionOpacityAtTemperature(const ComputationalCell3D &cell, double energy, double /*temperature*/) const override
     {
         return 0.0;
     }
@@ -151,7 +169,7 @@ bool CheckAsymmetricDDMCReduction(int rank)
     std::vector<double> localOnly = rank == 1
         ? std::vector<double>{20.0, 30.0}
         : std::vector<double>{10.0 + rank};
-    STORM::ddmc::ReducePointContributions(grid, localOnly);
+    STORM::MPI_reduce_ghost_data(grid, localOnly);
 
     bool localPass = localOnly.size() == grid.GetTotalPointNumber();
     if(rank == 0)
@@ -170,7 +188,7 @@ bool CheckAsymmetricDDMCReduction(int rank)
         contributions = {20.0, 30.0, 4.0};
     else
         contributions = {10.0 + rank};
-    STORM::ddmc::ReducePointContributions(grid, contributions);
+    STORM::MPI_reduce_ghost_data(grid, contributions);
 
     if(rank == 0)
         localPass = localPass && contributions.size() == 3 &&
@@ -324,6 +342,7 @@ int main(int argc, char **argv)
         parameters.withMultigroupOpacity = false;
         parameters.withRandomWalk = false;
         parameters.withDDMC = true;
+        parameters.ddmcGpuEnable = true;
         parameters.ddmcMinCellOpticalDepth = 15.0;
         parameters.ddmcUseMovingInterfaceCorrection = false;
         parameters.noHydroFeedback = true;
@@ -341,7 +360,7 @@ int main(int argc, char **argv)
         auto mcStep = std::make_shared<RadiationMCStep>(
             tess, cells, extensives, physics, population, boundary,
             initialParticles, initialParticlesPerCell, false,
-            RadiationMCStep::ManagerType::P2P);
+            RadiationMCStep::ManagerType::RDMA);
 
         double localInitialWeight = SumParticleWeights(mcStep->getParticles());
         double initialWeight = 0.0;
@@ -524,6 +543,10 @@ int main(int argc, char **argv)
 
     int globalExitCode = 0;
     MPI_Allreduce(&exitCode, &globalExitCode, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    RMAFactory::Finalize(RDMA_Type::AUTO_RDMA);
+#ifdef STORM_WITH_GPU
+    STORM::gpu::KokkosRuntime::Finalize();
+#endif
     MPI_Finalize();
     return globalExitCode;
 }

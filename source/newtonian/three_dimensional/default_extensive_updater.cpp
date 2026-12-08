@@ -52,122 +52,6 @@ struct PendingIndividualHydroDelta
 	Conserved3D delta;
 };
 
-bool SameDoubleBits(double First, double Second)
-{
-    return std::memcmp(&First, &Second, sizeof(double)) == 0;
-}
-
-bool SameConservedBits(Conserved3D const& First, Conserved3D const& Second)
-{
-    bool Same = SameDoubleBits(First.mass, Second.mass) &&
-        SameDoubleBits(First.momentum.x, Second.momentum.x) &&
-        SameDoubleBits(First.momentum.y, Second.momentum.y) &&
-        SameDoubleBits(First.momentum.z, Second.momentum.z) &&
-        SameDoubleBits(First.energy, Second.energy) &&
-        SameDoubleBits(First.internal_energy, Second.internal_energy) &&
-        SameDoubleBits(First.Erad, Second.Erad) &&
-        SameDoubleBits(First.Erad_dt, Second.Erad_dt) &&
-        SameDoubleBits(First.Erad_dt_dt, Second.Erad_dt_dt) &&
-        First.Eg.size() == Second.Eg.size();
-    for(std::size_t Group = 0; Same && Group < First.Eg.size(); ++Group)
-        Same = SameDoubleBits(First.Eg[Group], Second.Eg[Group]);
-    for(std::size_t Tracer = 0; Same && Tracer < First.tracers.size(); ++Tracer)
-        Same = SameDoubleBits(First.tracers[Tracer], Second.tracers[Tracer]);
-    return Same;
-}
-
-void VerifyExtensiveFast(
-    std::vector<Conserved3D> const& FastWork,
-    std::vector<Conserved3D> const& RefWork,
-    std::vector<Conserved3D> const* FastCanonical,
-    std::vector<Conserved3D> const* RefCanonical,
-    std::vector<IndividualCanonicalWrite> const& FastWrites,
-    bool FastWritesComplete,
-    std::vector<IndividualCanonicalWrite> const& RefWrites,
-    bool RefWritesComplete,
-    std::uint64_t EventTick)
-{
-    unsigned long long LocalMismatches = 0;
-    std::ostringstream Example;
-    Example << std::setprecision(17);
-    auto const CompareArray = [&](char const* Kind, std::vector<Conserved3D> const& Fast,
-        std::vector<Conserved3D> const& Ref)
-    {
-        if(Fast.size() != Ref.size()) {
-            if(LocalMismatches++ == 0)
-                Example << " kind=" << Kind << "_size fast=" << Fast.size() << " ref=" << Ref.size();
-            return;
-        }
-        for(std::size_t Index = 0; Index < Fast.size(); ++Index)
-            if(!SameConservedBits(Fast[Index], Ref[Index]) && LocalMismatches++ == 0)
-                Example << " kind=" << Kind << " index=" << Index
-                    << " fast_mass=" << Fast[Index].mass << " ref_mass=" << Ref[Index].mass
-                    << " fast_energy=" << Fast[Index].energy << " ref_energy=" << Ref[Index].energy;
-    };
-    CompareArray("work", FastWork, RefWork);
-    if(RefCanonical != nullptr && FastCanonical != nullptr)
-        CompareArray("canonical", *FastCanonical, *RefCanonical);
-    if(FastWritesComplete != RefWritesComplete && LocalMismatches++ == 0)
-        Example << " kind=writes_complete fast=" << (FastWritesComplete ? 1 : 0)
-            << " ref=" << (RefWritesComplete ? 1 : 0);
-    if(FastWrites.size() != RefWrites.size()) {
-        if(LocalMismatches++ == 0)
-            Example << " kind=writes_size fast=" << FastWrites.size() << " ref=" << RefWrites.size();
-    }
-    else if(RefCanonical != nullptr) {
-        std::size_t const CanonicalCount = RefCanonical->size();
-        std::vector<std::size_t> RefPos(CanonicalCount, std::numeric_limits<std::size_t>::max());
-        for(std::size_t i = 0; i < RefWrites.size(); ++i)
-            if(RefWrites[i].CanonicalIndex < CanonicalCount)
-                RefPos[RefWrites[i].CanonicalIndex] = i;
-        std::vector<unsigned char> Seen(CanonicalCount, 0);
-        for(IndividualCanonicalWrite const& Entry : FastWrites) {
-            std::size_t const Idx = Entry.CanonicalIndex;
-            if(Idx >= CanonicalCount || Seen[Idx] != 0 ||
-               RefPos[Idx] == std::numeric_limits<std::size_t>::max()) {
-                if(LocalMismatches++ == 0)
-                    Example << " kind=writes_entry canonical_index=" << Idx;
-                continue;
-            }
-            Seen[Idx] = 1;
-            IndividualCanonicalWrite const& RefEntry = RefWrites[RefPos[Idx]];
-            if(!SameDoubleBits(Entry.Mass, RefEntry.Mass) ||
-               !SameDoubleBits(Entry.Energy, RefEntry.Energy) ||
-               !SameDoubleBits(Entry.InternalEnergy, RefEntry.InternalEnergy)) {
-                if(LocalMismatches++ == 0)
-                    Example << " kind=writes_value canonical_index=" << Idx;
-            }
-        }
-    }
-    unsigned long long GlobalMismatches = LocalMismatches;
-    int Rank = 0;
-    int RankCount = 1;
-#ifdef RICH_MPI
-    MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &RankCount);
-    MPI_Allreduce(MPI_IN_PLACE, &GlobalMismatches, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
-        MPI_COMM_WORLD);
-#endif
-    static unsigned long long VerifyChecks = 0;
-    ++VerifyChecks;
-    if(Rank == 0 && (VerifyChecks == 1 || VerifyChecks % 100 == 0 || GlobalMismatches != 0))
-        std::cout << "RICH_HYDRO_VERIFY switch=RICH_INDIVIDUAL_EXTENSIVE_FAST checks="
-            << VerifyChecks << " mismatches=" << GlobalMismatches << std::endl;
-    if(GlobalMismatches == 0)
-        return;
-    int FirstRank = LocalMismatches != 0 ? Rank : RankCount;
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-#endif
-    if(Rank == FirstRank)
-        std::cerr << "RICH_HYDRO_VERIFY_MISMATCH switch=RICH_INDIVIDUAL_EXTENSIVE_FAST"
-            << " event_tick=" << EventTick << " rank=" << Rank
-            << " local=" << LocalMismatches << Example.str() << std::endl;
-    throw std::runtime_error(
-        "RICH_INDIVIDUAL_EXTENSIVE_FAST=2: fast extensive update differs from reference (" +
-        std::to_string(GlobalMismatches) + " mismatches)");
-}
-
 #ifdef RICH_MPI
 struct IndividualHydroDelta : public Serializable
 {
@@ -304,101 +188,6 @@ std::vector<std::vector<T> > ExchangeWithDuplicatedPeersAndSelf(
         if(static_cast<std::size_t>(Peers[Index]) < Incoming.size())
             Incoming[static_cast<std::size_t>(Peers[Index])] = std::move(Received[Index]);
     return Incoming;
-}
-
-// True when every conserved component of Own is the exact negation of Other's (thermal energy excluded: each side
-// splits it with its own cell velocity).
-bool OppositeConserved(Conserved3D const& Own, Conserved3D const& Other)
-{
-    bool Opposite = SameDoubleBits(Own.mass, -Other.mass) && SameDoubleBits(Own.energy, -Other.energy) &&
-        SameDoubleBits(Own.momentum.x, -Other.momentum.x) && SameDoubleBits(Own.momentum.y, -Other.momentum.y) &&
-        SameDoubleBits(Own.momentum.z, -Other.momentum.z) && SameDoubleBits(Own.Erad, -Other.Erad) &&
-        SameDoubleBits(Own.Erad_dt, -Other.Erad_dt) && SameDoubleBits(Own.Erad_dt_dt, -Other.Erad_dt_dt) &&
-        Own.Eg.size() == Other.Eg.size();
-    for(std::size_t Group = 0; Opposite && Group < Own.Eg.size(); ++Group)
-        Opposite = SameDoubleBits(Own.Eg[Group], -Other.Eg[Group]);
-    for(std::size_t Tracer = 0; Opposite && Tracer < Own.tracers.size(); ++Tracer)
-        Opposite = SameDoubleBits(Own.tracers[Tracer], -Other.tracers[Tracer]);
-    return Opposite;
-}
-
-// B9 mode 2: cross-rank face conservation at 0 ULP.  After the radiation scales are applied, each rank sends every
-// delta whose counterpart cell lives on another rank to that rank, which finds its own delta of the same face (stable
-// endpoint IDs) and requires exactly opposite conserved components.  Missing or repeated partners count as
-// mismatches.  One peer exchange and one reduction; rank 0 prints RICH_B9_CONSERVATION; on a mismatch the lowest
-// rank that found one prints an example and every rank throws.
-void VerifyCrossRankFaceConservation(std::vector<PendingIndividualHydroDelta> const& Deltas,
-    std::vector<std::size_t> const& WorkCellIds, int Rank, int RankCount, std::vector<int> const& Peers,
-    std::uint64_t EventTick)
-{
-    std::vector<std::vector<IndividualHydroDelta> > Outgoing(static_cast<std::size_t>(RankCount));
-    std::unordered_map<StableFaceEndpoint, std::size_t, StableFaceEndpointHash> OwnByEndpoint;
-    unsigned long long Counts[2] = {0, 0};
-    std::ostringstream Example;
-    Example << std::setprecision(17);
-    auto const NoteMismatch = [&](char const* Kind, std::size_t CellId, std::size_t CounterpartId)
-    {
-        if(Counts[1]++ == 0)
-            Example << " kind=" << Kind << " cell_id=" << CellId << " counterpart_id=" << CounterpartId;
-    };
-    for(std::size_t Index = 0; Index < Deltas.size(); ++Index) {
-        PendingIndividualHydroDelta const& Delta = Deltas[Index];
-        if(Delta.counterpart_owner < 0 || Delta.counterpart_owner == Rank)
-            continue;
-        std::size_t const CellId = WorkCellIds[Delta.cell_index];
-        if(Delta.counterpart_owner >= RankCount) {
-            NoteMismatch("bad_owner", CellId, Delta.counterpart_cell_id);
-            continue;
-        }
-        if(!OwnByEndpoint.emplace(StableFaceEndpoint{CellId, Delta.counterpart_cell_id}, Index).second)
-            NoteMismatch("repeated_face", CellId, Delta.counterpart_cell_id);
-        IndividualHydroDelta Packet;
-        Packet.cell_id = Delta.counterpart_cell_id;
-        Packet.counterpart_cell_id = CellId;
-        Packet.counterpart_owner = Rank;
-        Packet.delta = Delta.delta;
-        Outgoing[static_cast<std::size_t>(Delta.counterpart_owner)].push_back(Packet);
-    }
-    bool Lost = false;
-    std::vector<std::vector<IndividualHydroDelta> > const Incoming = ExchangeWithDuplicatedPeers(Outgoing, Peers, Lost);
-    if(Lost)
-        NoteMismatch("lost_packet", 0, 0);
-    std::size_t Matched = 0;
-    for(std::size_t Source = 0; Source < Incoming.size(); ++Source)
-        for(IndividualHydroDelta const& Packet : Incoming[Source]) {
-            ++Counts[0];
-            auto const Found = OwnByEndpoint.find(StableFaceEndpoint{Packet.cell_id, Packet.counterpart_cell_id});
-            if(Found == OwnByEndpoint.end() ||
-                Deltas[Found->second].counterpart_owner != static_cast<int>(Source)) {
-                NoteMismatch("unmatched", Packet.cell_id, Packet.counterpart_cell_id);
-                continue;
-            }
-            ++Matched;
-            if(!OppositeConserved(Deltas[Found->second].delta, Packet.delta)) {
-                if(Counts[1] == 0)
-                    Example << " own_mass=" << Deltas[Found->second].delta.mass << " other_mass="
-                        << Packet.delta.mass;
-                NoteMismatch("not_opposite", Packet.cell_id, Packet.counterpart_cell_id);
-            }
-        }
-    if(Matched < OwnByEndpoint.size()) {
-        NoteMismatch("unanswered", 0, 0);
-        Counts[1] += OwnByEndpoint.size() - Matched - 1;
-    }
-    unsigned long long const LocalMismatches = Counts[1];
-    MPI_Allreduce(MPI_IN_PLACE, Counts, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(Rank == 0)
-        std::cout << "RICH_B9_CONSERVATION event_tick=" << EventTick << " checked=" << Counts[0] << " mismatches="
-            << Counts[1] << std::endl;
-    if(Counts[1] == 0)
-        return;
-    int FirstRank = LocalMismatches != 0 ? Rank : RankCount;
-    MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(Rank == FirstRank)
-        std::cerr << "RICH_B9_CONSERVATION_MISMATCH event_tick=" << EventTick << " rank=" << Rank << " local="
-            << LocalMismatches << Example.str() << std::endl;
-    throw std::runtime_error("RICH_INDIVIDUAL_ALL_ACTIVE_IDENTITY=2: cross-rank face deltas are not exactly opposite (" +
-        std::to_string(Counts[1]) + " mismatches)");
 }
 
 #endif
@@ -567,65 +356,6 @@ void report_applied_individual_hydro_deltas(
 }
 }
 
-namespace
-{
-	bool IndividualDualEnergyTraceEnabled()
-	{
-		static bool const enabled = []()
-		{
-			char const* const value = std::getenv("RICH_INDIVIDUAL_DUAL_ENERGY_TRACE");
-			return value != nullptr && value[0] == '1';
-		}();
-		return enabled;
-	}
-
-    // A strict switch: unset or empty is 0, otherwise exactly one digit from 0 to Highest.  Agreed in one reduction;
-    // every rank throws when any rank holds another value or the ranks differ.
-    int AgreedHydroStrictSwitch(char const* Name, int Highest)
-    {
-        char const* const Value = std::getenv(Name);
-        std::string const Text = Value == nullptr ? "" : Value;
-        int Local = -1;
-        if(Text.empty())
-            Local = 0;
-        else if(Text.size() == 1 && Text[0] >= '0' && Text[0] <= static_cast<char>('0' + Highest))
-            Local = Text[0] - '0';
-        int Extrema[2] = {Local, -Local};
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, Extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-#endif
-        if(Extrema[0] != -Extrema[1])
-            throw std::invalid_argument(std::string(Name) + " differs across MPI ranks or is invalid on some rank");
-        if(Extrema[0] < 0)
-            throw std::invalid_argument(std::string(Name) + " must be one of 0.." + std::to_string(Highest));
-        return Extrema[0];
-    }
-}
-
-int IndividualExtensiveLogForwardMode(void)
-{
-    static int const Mode = AgreedHydroStrictSwitch("RICH_INDIVIDUAL_EXTENSIVE_LOG_FORWARD", 2);
-    return Mode;
-}
-
-bool HydroD2TimersEnabled(void)
-{
-    static bool const Enabled = AgreedHydroStrictSwitch("RICH_D2_TIMERS", 1) == 1;
-    return Enabled;
-}
-
-int IndividualAllActiveIdentityMode(void)
-{
-    static int const Mode = AgreedHydroStrictSwitch("RICH_INDIVIDUAL_ALL_ACTIVE_IDENTITY", 2);
-    return Mode;
-}
-
-int IndividualExtensiveFastMode(void)
-{
-    static int const Mode = AgreedHydroStrictSwitch("RICH_INDIVIDUAL_EXTENSIVE_FAST", 2);
-    return Mode;
-}
-
 std::uint64_t IndividualHydroInvalidComponentMask(Conserved3D const& state)
 {
 	std::uint64_t mask = 0;
@@ -691,52 +421,12 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	const IndividualStepContext& context,
 	const vector<ComputationalCell3D>& cells,
 	vector<Conserved3D>& extensives,
-	double time,
-	const vector<Vector3D>& edge_velocities,
-	const vector<Vector3D>& point_velocities,
-	const std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> >& interp_values,
-	const vector<ComputationalCell3D>* canonical_cells,
-	vector<Conserved3D>* canonical_extensives) const
-{
-	int const FastMode = IndividualExtensiveFastMode();
-	if(FastMode != 2)
-	{
-		UpdateIndividualImpl(fluxes, tess, context, cells, extensives, time,
-			edge_velocities, point_velocities, interp_values,
-			canonical_cells, canonical_extensives, FastMode == 1);
-		return;
-	}
-	vector<Conserved3D> RefExtensives = extensives;
-	vector<Conserved3D> RefCanonical;
-	if(canonical_extensives != nullptr)
-		RefCanonical = *canonical_extensives;
-	UpdateIndividualImpl(fluxes, tess, context, cells, extensives, time,
-		edge_velocities, point_velocities, interp_values,
-		canonical_cells, canonical_extensives, true);
-	std::vector<CanonicalWrite> const FastWrites = LastCanonicalWrites_;
-	bool const FastWritesComplete = LastCanonicalWritesComplete_;
-	UpdateIndividualImpl(fluxes, tess, context, cells, RefExtensives, time,
-		edge_velocities, point_velocities, interp_values,
-		canonical_cells, canonical_extensives != nullptr ? &RefCanonical : nullptr, false);
-	VerifyExtensiveFast(extensives, RefExtensives, canonical_extensives,
-		canonical_extensives != nullptr ? &RefCanonical : nullptr,
-		FastWrites, FastWritesComplete, LastCanonicalWrites_,
-		LastCanonicalWritesComplete_, context.event_tick);
-}
-
-void DefaultExtensiveUpdater::UpdateIndividualImpl(
-	const vector<Conserved3D>& fluxes,
-	const Tessellation3D& tess,
-	const IndividualStepContext& context,
-	const vector<ComputationalCell3D>& cells,
-	vector<Conserved3D>& extensives,
 	double /*time*/,
 	const vector<Vector3D>& edge_velocities,
 	const vector<Vector3D>& point_velocities,
 	const std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> >& interp_values,
 	const vector<ComputationalCell3D>* canonical_cells,
-	vector<Conserved3D>* canonical_extensives,
-	bool FastPath) const
+	vector<Conserved3D>* canonical_extensives) const
 {
 	LastCanonicalWrites_.clear();
 	LastCanonicalWritesComplete_ = false;
@@ -757,11 +447,10 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 		canonical_extensives->size() != canonical_count)
 		throw std::invalid_argument(
 			"Individual hydro canonical cell and extent counts differ");
-    // B9 (RICH_INDIVIDUAL_ALL_ACTIVE_IDENTITY): every canonical cell is a target at its own index, so the persistent
+    // All-active identity: every canonical cell is a target at its own index, so the persistent
     // canonical index answers every lookup the per-event target map would, and no cell is appended.
-    int const IdentityMode = AllActiveIdentity_;
-    bool const Identity = IdentityMode != 0;
-    bool const UseDirectCanonicalMap = FastPath && !Identity && canonical_cells != nullptr;
+    bool const Identity = AllActiveIdentity_;
+    bool const UseDirectCanonicalMap = !Identity && canonical_cells != nullptr;
     constexpr std::size_t NoWorkIndex = std::numeric_limits<std::size_t>::max();
     std::vector<std::pair<std::size_t, std::size_t> > canonical_work_indices;
     std::unordered_map<std::size_t, std::size_t> const* canonical_index_by_id = nullptr;
@@ -929,7 +618,7 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 		local_mapping_issues |= 4u;
     // Duplicated-point peer exchange requires each peer to appear once and differ from rank.
     unsigned LocalPeersInvalid = 0u;
-    if(Identity || FastPath) {
+    {
         std::vector<int> SortedPeers(duplicated_procs);
         std::sort(SortedPeers.begin(), SortedPeers.end());
         if(std::adjacent_find(SortedPeers.begin(), SortedPeers.end()) != SortedPeers.end() ||
@@ -990,7 +679,7 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 	}
 	unsigned mapping_issues = local_mapping_issues;
 	bool UsePeerExchange = Identity;
-	if(FastPath && !Identity)
+	if(!Identity)
 	{
 		unsigned Issues[2] = {local_mapping_issues, LocalPeersInvalid};
 		MPI_Allreduce(MPI_IN_PLACE, Issues, 2, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
@@ -1198,18 +887,9 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 	// The transaction is complete: owned targets, mesh slots, then the
 	// appended recipients.
 	const std::size_t work_count = extensives.size();
-	if(FastPath)
-	{
-		oldEk_.resize(work_count);
-		oldEtherm_.resize(work_count);
-		oldE_.resize(work_count);
-	}
-	else
-	{
-		oldEk_.assign(work_count, 0);
-		oldEtherm_.assign(work_count, 0);
-		oldE_.assign(work_count, 0);
-	}
+	oldEk_.resize(work_count);
+	oldEtherm_.resize(work_count);
+	oldE_.resize(work_count);
 	std::vector<unsigned char> touched(work_count, 0);
 	std::vector<std::size_t> TouchedIndices;
 	std::vector<std::size_t> work_cell_ids(work_count, 0);
@@ -1236,18 +916,10 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 	std::vector<double> erad_loss(work_count, 0);
 	std::vector<double> group_loss(radiation_value_count, 0);
 	std::vector<double> radiation_scale(work_count, 1);
-	std::vector<std::vector<std::size_t> > radiation_outflow_delta_indices;
-	std::vector<std::size_t> OutflowHead;
-	std::vector<std::size_t> OutflowTail;
+	std::vector<std::size_t> OutflowHead(work_count, NoWorkIndex);
+	std::vector<std::size_t> OutflowTail(work_count, NoWorkIndex);
 	std::vector<std::size_t> OutflowDeltaIndex;
 	std::vector<std::size_t> OutflowNext;
-	if(FastPath)
-	{
-		OutflowHead.assign(work_count, NoWorkIndex);
-		OutflowTail.assign(work_count, NoWorkIndex);
-	}
-	else
-		radiation_outflow_delta_indices.resize(work_count);
 	constexpr std::uint64_t nonfinite_delta_issue = 1;
 	constexpr std::uint64_t mixed_direction_issue = 2;
 	constexpr std::uint64_t invalid_erad_issue = 4;
@@ -1330,19 +1002,14 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 			record_radiation_issue(cell, mixed_direction_issue);
 		if(has_negative_radiation)
 		{
-			if(FastPath)
-			{
-				std::size_t const Node = OutflowDeltaIndex.size();
-				OutflowDeltaIndex.push_back(pending_index);
-				OutflowNext.push_back(NoWorkIndex);
-				if(OutflowHead[cell] == NoWorkIndex)
-					OutflowHead[cell] = Node;
-				else
-					OutflowNext[OutflowTail[cell]] = Node;
-				OutflowTail[cell] = Node;
-			}
+			std::size_t const Node = OutflowDeltaIndex.size();
+			OutflowDeltaIndex.push_back(pending_index);
+			OutflowNext.push_back(NoWorkIndex);
+			if(OutflowHead[cell] == NoWorkIndex)
+				OutflowHead[cell] = Node;
 			else
-				radiation_outflow_delta_indices[cell].push_back(pending_index);
+				OutflowNext[OutflowTail[cell]] = Node;
+			OutflowTail[cell] = Node;
 		}
 	}
 	auto const RecordStateIssues = [&](Conserved3D const& State, std::uint64_t CellId)
@@ -1466,41 +1133,23 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 	constexpr double radiation_reserve_fraction = 1e-12;
 	std::vector<double> predicted_groups(radiation_group_count, 0);
 	auto donor_application_is_safe =
-		[&extensives, &local_deltas, &radiation_outflow_delta_indices,
-			&OutflowHead, &OutflowDeltaIndex, &OutflowNext,
-			&predicted_groups, radiation_group_count, FastPath, NoWorkIndex](
+		[&extensives, &local_deltas, &OutflowHead, &OutflowDeltaIndex, &OutflowNext,
+			&predicted_groups, radiation_group_count, NoWorkIndex](
 			std::size_t cell, double scale)
 	{
 		double predicted_erad = extensives[cell].Erad;
 		for(std::size_t group = 0; group < radiation_group_count; ++group)
 			predicted_groups[group] = extensives[cell].Eg[group];
-		if(FastPath)
+		for(std::size_t Node = OutflowHead[cell]; Node != NoWorkIndex;
+			Node = OutflowNext[Node])
 		{
-			for(std::size_t Node = OutflowHead[cell]; Node != NoWorkIndex;
-				Node = OutflowNext[Node])
-			{
-				const PendingIndividualHydroDelta& pending =
-					local_deltas[OutflowDeltaIndex[Node]];
-				predicted_erad += pending.delta.Erad * scale;
-				for(std::size_t group = 0;
-					group < radiation_group_count; ++group)
-					predicted_groups[group] +=
-						pending.delta.Eg[group] * scale;
-			}
-		}
-		else
-		{
-			for(const std::size_t pending_index :
-				radiation_outflow_delta_indices[cell])
-			{
-				const PendingIndividualHydroDelta& pending =
-					local_deltas[pending_index];
-				predicted_erad += pending.delta.Erad * scale;
-				for(std::size_t group = 0;
-					group < radiation_group_count; ++group)
-					predicted_groups[group] +=
-						pending.delta.Eg[group] * scale;
-			}
+			const PendingIndividualHydroDelta& pending =
+				local_deltas[OutflowDeltaIndex[Node]];
+			predicted_erad += pending.delta.Erad * scale;
+			for(std::size_t group = 0;
+				group < radiation_group_count; ++group)
+				predicted_groups[group] +=
+					pending.delta.Eg[group] * scale;
 		}
 		if(predicted_erad < 0 || !std::isfinite(predicted_erad))
 			return false;
@@ -1511,75 +1160,10 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 		return true;
 	};
 	int LocalAnyRadiationLimited = 0;
-	if(FastPath)
+	auto const ComputeCellRadiationScale = [&](std::size_t cell)
 	{
-		auto const ComputeCellRadiationScale = [&](std::size_t cell)
-		{
-			if(OutflowHead[cell] == NoWorkIndex)
-				return;
-			const double safe_erad =
-				std::nextafter(extensives[cell].Erad *
-					(1 - radiation_reserve_fraction), 0.0);
-			if(erad_loss[cell] > safe_erad)
-			{
-				const double ratio =
-					safe_erad > 0 ? safe_erad / erad_loss[cell] : 0;
-				radiation_scale[cell] = ratio > 0 ?
-					std::nextafter(std::min(1.0, ratio), 0.0) : 0;
-			}
-			for(std::size_t group = 0; group < radiation_group_count; ++group)
-			{
-				const std::size_t key = cell * radiation_group_count + group;
-				const double safe_group =
-					std::nextafter(extensives[cell].Eg[group] *
-						(1 - radiation_reserve_fraction), 0.0);
-				if(group_loss[key] > safe_group)
-				{
-					const double ratio =
-						safe_group > 0 ? safe_group / group_loss[key] : 0;
-					const double group_scale = ratio > 0 ?
-						std::nextafter(std::min(1.0, ratio), 0.0) : 0;
-					radiation_scale[cell] =
-						std::min(radiation_scale[cell], group_scale);
-				}
-			}
-			if(!donor_application_is_safe(cell, radiation_scale[cell]))
-			{
-				radiation_scale[cell] =
-					std::nextafter(radiation_scale[cell], 0.0);
-				if(!donor_application_is_safe(cell, radiation_scale[cell]))
-					radiation_scale[cell] = 0;
-				if(!donor_application_is_safe(cell, radiation_scale[cell]))
-					throw std::logic_error(
-						"Individual hydro radiation limiter could not preserve "
-						"the pre-event radiation state");
-			}
-			if(radiation_scale[cell] < 1.0)
-				LocalAnyRadiationLimited = 1;
-		};
-		if(Identity)
-		{
-			for(std::size_t Owned = 0; Owned < norg; ++Owned)
-				ComputeCellRadiationScale(Owned);
-		}
-		else if(UseDirectCanonicalMap)
-		{
-			for(auto const& Mapping : canonical_work_indices)
-				ComputeCellRadiationScale(Mapping.first);
-		}
-		else
-		{
-			for(auto const& owned : owned_index_by_id)
-				ComputeCellRadiationScale(owned.second);
-		}
-	}
-	else
-	{
-    // Identity visits the targets in index order; otherwise the map's own order, as before.
-    auto OwnedIterator = owned_index_by_id.begin();
-    for(std::size_t OwnedStep = 0; Identity ? OwnedStep < norg : OwnedIterator != owned_index_by_id.end(); ++OwnedStep)
-	{
-        const std::size_t cell = Identity ? OwnedStep : (OwnedIterator++)->second;
+		if(OutflowHead[cell] == NoWorkIndex)
+			return;
 		const double safe_erad =
 			std::nextafter(extensives[cell].Erad *
 				(1 - radiation_reserve_fraction), 0.0);
@@ -1606,35 +1190,42 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 					std::min(radiation_scale[cell], group_scale);
 			}
 		}
-	}
-    OwnedIterator = owned_index_by_id.begin();
-    for(std::size_t OwnedStep = 0; Identity ? OwnedStep < norg : OwnedIterator != owned_index_by_id.end(); ++OwnedStep)
+		if(!donor_application_is_safe(cell, radiation_scale[cell]))
+		{
+			radiation_scale[cell] =
+				std::nextafter(radiation_scale[cell], 0.0);
+			if(!donor_application_is_safe(cell, radiation_scale[cell]))
+				radiation_scale[cell] = 0;
+			if(!donor_application_is_safe(cell, radiation_scale[cell]))
+				throw std::logic_error(
+					"Individual hydro radiation limiter could not preserve "
+					"the pre-event radiation state");
+		}
+		if(radiation_scale[cell] < 1.0)
+			LocalAnyRadiationLimited = 1;
+	};
+	if(Identity)
 	{
-        const std::size_t cell = Identity ? OwnedStep : (OwnedIterator++)->second;
-		if(donor_application_is_safe(cell, radiation_scale[cell]))
-			continue;
-		radiation_scale[cell] =
-			std::nextafter(radiation_scale[cell], 0.0);
-		if(!donor_application_is_safe(cell, radiation_scale[cell]))
-			radiation_scale[cell] = 0;
-		if(!donor_application_is_safe(cell, radiation_scale[cell]))
-			throw std::logic_error(
-				"Individual hydro radiation limiter could not preserve "
-				"the pre-event radiation state");
+		for(std::size_t Owned = 0; Owned < norg; ++Owned)
+			ComputeCellRadiationScale(Owned);
 	}
+	else if(UseDirectCanonicalMap)
+	{
+		for(auto const& Mapping : canonical_work_indices)
+			ComputeCellRadiationScale(Mapping.first);
+	}
+	else
+	{
+		for(auto const& owned : owned_index_by_id)
+			ComputeCellRadiationScale(owned.second);
 	}
 
-	bool RunRadiationScaleExchange = true;
-	if(FastPath)
-	{
-		int AnyRadiationLimited = LocalAnyRadiationLimited;
+	int AnyRadiationLimited = LocalAnyRadiationLimited;
 #ifdef RICH_MPI
-		MPI_Allreduce(MPI_IN_PLACE, &AnyRadiationLimited, 1, MPI_INT, MPI_MAX,
-			MPI_COMM_WORLD);
+	MPI_Allreduce(MPI_IN_PLACE, &AnyRadiationLimited, 1, MPI_INT, MPI_MAX,
+		MPI_COMM_WORLD);
 #endif
-		RunRadiationScaleExchange = AnyRadiationLimited != 0;
-	}
-	if(RunRadiationScaleExchange)
+	if(AnyRadiationLimited != 0)
 	{
 	std::vector<double> radiation_counterpart_scale(local_deltas.size(), 1);
 #ifdef RICH_MPI
@@ -1776,12 +1367,6 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 		pending.delta.Erad_dt_dt *= face_scale;
 	}
 	}
-#ifdef RICH_MPI
-    // B9 mode 2: both sides of every cross-rank face must hold exactly opposite conserved deltas.
-    if(IdentityMode == 2)
-        VerifyCrossRankFaceConservation(local_deltas, work_cell_ids, rank, rank_count, duplicated_procs,
-            context.event_tick);
-#endif
 
 	for(const PendingIndividualHydroDelta& indexed_delta : local_deltas)
 	{
@@ -1789,8 +1374,7 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 		if(!touched[index])
 		{
 			touched[index] = 1;
-			if(FastPath)
-				TouchedIndices.push_back(index);
+			TouchedIndices.push_back(index);
 			oldEk_[index] = 0.5 * ScalarProd(extensives[index].momentum,
 				extensives[index].momentum) / extensives[index].mass;
 			oldEtherm_[index] = extensives[index].internal_energy;
@@ -1800,10 +1384,10 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 	}
 
 	auto require_valid_updated_state =
-		[&extensives, &touched, &TouchedIndices, &work_cell_ids, &local_deltas,
+		[&extensives, &TouchedIndices, &work_cell_ids, &local_deltas,
 			locally_constructed_delta_count, &fluxes, &tess, &context, &cells,
 			&edge_velocities, &point_velocities, &interp_values,
-			radiation_group_count, rank, FastPath](char const* phase)
+			radiation_group_count, rank](char const* phase)
 	{
 		std::uint64_t invalid_cell_id =
 			std::numeric_limits<std::uint64_t>::max();
@@ -1852,17 +1436,8 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 				}
 			}
 		};
-		if(FastPath)
-		{
-			for(std::size_t const i : TouchedIndices)
-				CheckCell(i);
-		}
-		else
-		{
-			for(std::size_t i = 0; i < touched.size(); ++i)
-				if(touched[i])
-					CheckCell(i);
-		}
+		for(std::size_t const i : TouchedIndices)
+			CheckCell(i);
 		const std::uint64_t local_invalid_mass_cell_id =
 			invalid_mass_cell_id;
 #ifdef RICH_MPI
@@ -1913,18 +1488,9 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 					PersistIndividualHydroDiagnosticRecord(record_id, record.str());
 					return true;
 				};
-				if(FastPath)
-				{
-					for(std::size_t const i : TouchedIndices)
-						if(PersistInvalid(i))
-							break;
-				}
-				else
-				{
-					for(std::size_t i = 0; i < work_cell_ids.size(); ++i)
-						if(touched[i] && PersistInvalid(i))
-							break;
-				}
+				for(std::size_t const i : TouchedIndices)
+					if(PersistInvalid(i))
+						break;
 			}
 #ifdef RICH_MPI
 			MPI_Barrier(MPI_COMM_WORLD);
@@ -1942,14 +1508,8 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 	};
 	require_valid_updated_state("before_dual_energy_synchronization");
 
-	// Dual-energy trace (RICH_INDIVIDUAL_DUAL_ENERGY_TRACE=1): how often the
-	// thermal energy is overwritten by total minus kinetic, how often the two
-	// estimates disagree so the overwrite is skipped, and how often the
-	// synchronized value would have been non-positive.
-	unsigned long long dual_energy_counts[4] = {0, 0, 0, 0};
 	auto const SyncDualEnergyCell = [&](std::size_t i)
 	{
-		++dual_energy_counts[0];
 		const double dEtherm = extensives[i].internal_energy - oldEtherm_[i];
 		const double Eknew = 0.5 * ScalarProd(extensives[i].momentum,
 			extensives[i].momentum) / extensives[i].mass;
@@ -1966,83 +1526,40 @@ void DefaultExtensiveUpdater::UpdateIndividualImpl(
 			{
 				extensives[i].internal_energy =
 					synchronized_internal_energy;
-				++dual_energy_counts[1];
 			}
-			else
-				++dual_energy_counts[3];
 		}
-		else
-			++dual_energy_counts[2];
 	};
-	if(FastPath)
-	{
-		for(std::size_t const i : TouchedIndices)
-			SyncDualEnergyCell(i);
-	}
-	else
-	{
-		for(std::size_t i = 0; i < touched.size(); ++i)
-			if(touched[i])
-				SyncDualEnergyCell(i);
-	}
-	if(IndividualDualEnergyTraceEnabled())
-	{
-		int trace_rank = 0;
-#ifdef RICH_MPI
-		MPI_Comm_rank(MPI_COMM_WORLD, &trace_rank);
-		MPI_Allreduce(MPI_IN_PLACE, dual_energy_counts, 4,
-			MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-#endif
-		if(trace_rank == 0)
-			std::cout << "INDIVIDUAL_DUAL_ENERGY event_tick=" << context.event_tick
-				<< " touched=" << dual_energy_counts[0]
-				<< " synchronized=" << dual_energy_counts[1]
-				<< " disagreed=" << dual_energy_counts[2]
-				<< " nonpositive_sync=" << dual_energy_counts[3] << std::endl;
-	}
+	for(std::size_t const i : TouchedIndices)
+		SyncDualEnergyCell(i);
 	require_valid_updated_state("after_dual_energy_synchronization");
 	if(canonical_extensives != nullptr)
 	{
-		if(FastPath && (Identity || UseDirectCanonicalMap))
+		LastCanonicalWrites_.reserve(TouchedIndices.size());
+		if(Identity)
 		{
-			LastCanonicalWrites_.reserve(TouchedIndices.size());
-			if(Identity)
-			{
-				for(std::size_t const WorkIndex : TouchedIndices)
-					if(WorkIndex < canonical_count)
-					{
-						Conserved3D& Canonical = (*canonical_extensives)[WorkIndex];
-						LastCanonicalWrites_.push_back({WorkIndex, Canonical.mass,
-							Canonical.energy, Canonical.internal_energy});
-						Canonical = extensives[WorkIndex];
-					}
-			}
-			else
-			{
-				for(std::size_t const WorkIndex : TouchedIndices)
+			for(std::size_t const WorkIndex : TouchedIndices)
+				if(WorkIndex < canonical_count)
 				{
-					if(WorkIndex >= WorkToCanonical.size())
-						continue;
-					std::size_t const CanonicalIndex = WorkToCanonical[WorkIndex];
-					if(CanonicalIndex == NoWorkIndex)
-						continue;
-					Conserved3D& Canonical = (*canonical_extensives)[CanonicalIndex];
-					LastCanonicalWrites_.push_back({CanonicalIndex, Canonical.mass,
+					Conserved3D& Canonical = (*canonical_extensives)[WorkIndex];
+					LastCanonicalWrites_.push_back({WorkIndex, Canonical.mass,
 						Canonical.energy, Canonical.internal_energy});
 					Canonical = extensives[WorkIndex];
 				}
-			}
 		}
 		else
 		{
-			for(auto const& mapping : canonical_work_indices)
-				if(touched[mapping.first])
-				{
-					Conserved3D& Canonical = (*canonical_extensives)[mapping.second];
-					LastCanonicalWrites_.push_back({mapping.second, Canonical.mass, Canonical.energy,
-						Canonical.internal_energy});
-					Canonical = extensives[mapping.first];
-				}
+			for(std::size_t const WorkIndex : TouchedIndices)
+			{
+				if(WorkIndex >= WorkToCanonical.size())
+					continue;
+				std::size_t const CanonicalIndex = WorkToCanonical[WorkIndex];
+				if(CanonicalIndex == NoWorkIndex)
+					continue;
+				Conserved3D& Canonical = (*canonical_extensives)[CanonicalIndex];
+				LastCanonicalWrites_.push_back({CanonicalIndex, Canonical.mass,
+					Canonical.energy, Canonical.internal_energy});
+				Canonical = extensives[WorkIndex];
+			}
 		}
 		LastCanonicalWritesComplete_ = true;
 	}

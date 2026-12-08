@@ -199,19 +199,9 @@ private:
 	AMRCellUpdater3D* cu_;
 	AMRExtensiveUpdater3D* eu_;
 	bool distribute_clips_;
+	bool absolute_refine_positions_;
+	double removal_partition_limit_;
 	IndividualAMRChangeSet last_change_set_;
-    // RICH_D2_TIMERS=1: per-rank stage seconds and cell counts of the passes since the last ReportD2Pass, and the
-    // replicated pass facts (number of passes and of rebuilding passes, the last pass's kind, cycle and time).
-    std::vector<double> D2StageSeconds;
-    std::vector<double> D2Counts;
-    // Removal-selection sub-stage seconds and the number of volume-limit rounds (replicated) since the last report.
-    std::vector<double> D2SelectSeconds;
-    int D2SelectRounds = 0;
-    int D2Passes = 0;
-    int D2Rebuilds = 0;
-    bool D2LastIndividual = false;
-    size_t D2LastCycle = 0;
-    double D2LastTime = 0;
 	AMR3D(AMR3D const& amr);
 	AMR3D& operator=(AMR3D const&);
 	
@@ -241,27 +231,22 @@ public:
 	\param eos Equation of state
 	\param interp Interpolation scheme
 	\param distribute_clips Whether to distribute clip work across idle MPI ranks
+	\param absolute_refine_positions When true, the vectors returned by CellsToRefine3D::ToRefine are the
+	positions of the new mesh points themselves instead of split directions. Use this for strongly
+	anisotropic cells (e.g. 1D slabs), where the default offset of a quarter of the cell radius is
+	unrelated to the cell extent along the split direction.
 	*/
 	AMR3D(EquationOfState const& eos, CellsToRefine3D const& refine, CellsToRemove3D const& remove,SpatialReconstruction3D &interp, AMRCellUpdater3D* cu = nullptr,
-		AMRExtensiveUpdater3D* eu = nullptr, bool distribute_clips = true);
+		AMRExtensiveUpdater3D* eu = nullptr, bool distribute_clips = true, bool absolute_refine_positions = false);
 
 	//! \brief Enable or disable distributed clip offloading
 	void SetDistributeClips(bool v) { distribute_clips_ = v; }
 
-    /*! \brief RICH_D2_TIMERS (unset, 0 or 1): AMR pass stage timers.  Parsed once and agreed over MPI_COMM_WORLD on
-     * the first call, which must be one every rank makes together (every AMR pass calls it on entry).
-     */
-    static bool D2TimersEnabled(void);
-
-    //! True when RICH_D2_TIMERS=1 and an AMR pass ran since the last ReportD2Pass; the same on every rank.
-    bool D2PassPending(void) const { return D2Passes > 0; }
-
-    /*! \brief Prints one RICH_D2_AMR line on rank 0 for the passes since the last call (normally one), with the
-     * rank maximum, mean and rank of the maximum of every stage and the summed cell counts, then resets the
-     * accumulators.  ExtraStages adds per-rank seconds the caller measured around the pass (the same names in the
-     * same order on every rank).  Collective: call it on every rank, and only when D2PassPending() is true.
-     */
-    void ReportD2Pass(std::vector<std::pair<std::string, double> > const& ExtraStages);
+	/*! \brief Largest relative mismatch between a removed cell's volume and the overlaps that receive it before the removal
+	remap throws (default 1e-5); below it the overlaps are rescaled to conserve exactly. Thin cells next to the axis of a
+	wedge miss by ~1e-5 from clipping tolerances.
+	*/
+	void SetRemovalPartitionLimit(double limit) { removal_partition_limit_ = limit; }
 
 	//! Class destructor
 	~AMR3D();
@@ -270,16 +255,6 @@ private:
 	IndividualAMRChangeSet Apply(Simulation &sim,
 		vector<size_t> const* active_indices,
 		vector<Vector3D> const* canonical_points);
-
-    //! Sizes the RICH_D2_TIMERS accumulators on first use.
-    void D2PrepareAccumulators(void);
-
-    //! Adds one finished pass (its cell counts, kind and whether it rebuilt the mesh) to the accumulators.
-    void D2FinishPass(Simulation const& Sim, std::vector<double> const& PassCounts, bool Individual, bool Rebuilt);
-
-    //! Adds the removal-selection sub-stage seconds, local counts and round count of one pass to the accumulators.
-    void D2AddSelectTiming(double Anchors, double Partners, double Targets, double Rounds, double Final,
-        double FastTotal, double AnchorCount, double ProposedCount, double FirstRoundClaims, int RoundCount);
 };
 
 #endif // AMR3D_HPP

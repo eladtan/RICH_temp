@@ -1263,7 +1263,7 @@ Energy conservation (rel.) & 0.000000e+00 & $ < 10^{-8}$ & {\color{green!60!blac
 \label{sec:densmore}
 
 \subsection{Densmore 2012 Heterogeneous Step-Opacity (Monte Carlo IMC)}
-\label{sec:desmore2012_mc}
+\label{sec:densmore2012_mc}
 
 \subsubsection*{Description}
 The first heterogeneous test problem from Densmore et al.\ \cite{densmore2012} exercises the Monte Carlo Implicit Monte Carlo (IMC) radiation transport solver with frequency-dependent opacities in a two-material slab geometry. The domain contains an optically thin region ($x < 2$~cm, $\sigma_0 = 10$~keV$^{7/2}$/cm) and an optically thick region ($x \ge 2$~cm, $\sigma_0 = 1000$~keV$^{7/2}$/cm), with a Planck source at 1~keV driving radiation from the left boundary.
@@ -1316,18 +1316,18 @@ $T_{\mathrm{gas}}$ $L_1$ [keV] & 1.59830242e-02 & 0.05 & {\color{green!60!black}
 \subsubsection*{Plots}
 \begin{figure}[htbp]
   \centering
-  \includegraphics[width=0.95\textwidth]{plots/desmore2012_mc.pdf}
+  \includegraphics[width=0.95\textwidth]{plots/densmore2012_mc.pdf}
   \caption{Densmore 2012 heterogeneous step-opacity at $t = 1$~ns: RICH MPI MC without random walk (black circles), RICH serial MC with random walk (red crosses), and digitized reference from Figure~4 of Densmore et al.\ (2012) (blue line).}
-  \label{fig:desmore2012_mc}
+  \label{fig:densmore2012_mc}
 \end{figure}
 
 \newpage
 
 \subsection{Densmore 2012 Heterogeneous Step-Opacity (Serial MC, Random Walk)}
-\label{sec:desmore2012_mc_serial}
+\label{sec:densmore2012_mc_serial}
 
 \subsubsection*{Description}
-The same heterogeneous problem as \texttt{desmore2012\_mc} but run serially with the random walk acceleration enabled. This exercises the serial (non-MPI) execution path and RW acceleration of the Monte Carlo IMC solver.
+The same heterogeneous problem as \texttt{densmore2012\_mc} but run serially with the random walk acceleration enabled. This exercises the serial (non-MPI) execution path and RW acceleration of the Monte Carlo IMC solver.
 
 \textbf{Code and physics aspects verified:}
 \begin{itemize}
@@ -1336,7 +1336,7 @@ The same heterogeneous problem as \texttt{desmore2012\_mc} but run serially with
 \end{itemize}
 
 \subsubsection*{Initial Conditions}
-Identical to \texttt{desmore2012\_mc}: 256 cells, $x \in [0,\,3]$~cm, $\sigma_0 = 10 / 1000$~keV$^{7/2}$/cm, $T_0 = 1$~eV, $t_{\mathrm{end}} = 1$~ns, $\Delta t = 5 \times 10^{-12}$~s.
+Identical to \texttt{densmore2012\_mc}: 256 cells, $x \in [0,\,3]$~cm, $\sigma_0 = 10 / 1000$~keV$^{7/2}$/cm, $T_0 = 1$~eV, $t_{\mathrm{end}} = 1$~ns, $\Delta t = 5 \times 10^{-12}$~s.
 
 \subsubsection*{Boundary Conditions}
 Left boundary: isotropic Planck source at $T = 1$~keV. Right boundary: reflective.
@@ -1348,7 +1348,7 @@ Eulerian (fixed mesh), no hydrodynamics.
 Serial (single core).
 
 \subsubsection*{Pass Criteria}
-Same as \texttt{desmore2012\_mc}: $L_1 = \mathrm{mean}(|T_{\mathrm{sim}} - T_{\mathrm{ref}}|) \le 0.05$~keV.
+Same as \texttt{densmore2012\_mc}: $L_1 = \mathrm{mean}(|T_{\mathrm{sim}} - T_{\mathrm{ref}}|) \le 0.05$~keV.
 
 \subsubsection*{Achieved Results}
 \begin{table}[htbp]
@@ -1366,62 +1366,6 @@ $T_{\mathrm{gas}}$ $L_1$ [keV] & 1.62079351e-02 & 0.05 & {\color{green!60!black}
 \textit{This test does not produce comparison plots.}
 
 \newpage
-
-\section{Moving Slab MC Benchmark}
-\label{sec:moving_slab}
-
-\subsection{Moving Slab MC Benchmark (32-Group Collapsed, Original Vacuum)}
-\label{sec:moving_slab_mc_32}
-
-\subsubsection*{Description}
-32-group variant of the frequency-dependent moving slab benchmark from McClarren \& Gentile (2021), original vacuum variant. The 124-group aluminum opacity table is collapsed to 32 log-spaced groups over [1~eV, 30~keV] using Planck weighting at $T = 1$~keV. A slab of aluminum ($\rho = 0.1$~g/cm$^3$, $L = 0.4$~cm, $T = 1$~keV) moves at $v = 0.5994$~cm/ns ($\approx 2\%$ of $c$) toward a stationary observer at $z_O = 12$~cm. At $t_O = 10$~ns the per-group radiation energy density spectrum at the observer is compared to the semi-analytic solution computed with the same collapsed opacity.
-
-\textbf{Code and physics aspects verified:}
-\begin{itemize}
-  \item \textbf{Multigroup collapse:} Planck-weighted 124$\to$32 group opacity collapse.
-  \item \textbf{Material motion corrections:} Doppler shift and relativistic path-length modification.
-  \item \textbf{Lagrangian mesh rebuild:} Manual mesh point translation and Voronoi rebuild each time step.
-  \item \textbf{Transparent boundary tally:} Tallying escaping photons at the observer plane.
-\end{itemize}
-
-\subsubsection*{Initial Conditions}
-80 mesh points (20 slab + 60 vacuum), $x \in [0,\,12.1]$~cm, $\rho_{\mathrm{slab}} = 0.1$~g/cm$^3$, $T_{\mathrm{slab}} = 1$~keV, $v_{\mathrm{slab}} = 0.5994$~cm/ns, 32 energy groups (collapsed from 124) from 1~eV to 30~keV, $t_O = 10$~ns, adaptive $\Delta t$ from $10^{-3}$ to $0.1$~ns.
-
-\subsubsection*{Boundary Conditions}
-Left: rigid (reflective). Right: transparent (photon tally at $x = z_O$). Transverse (y,z): rigid.
-
-\subsubsection*{Mesh Movement}
-Manual Lagrangian rebuild: slab mesh points translate at $v_{\mathrm{slab}}$ each step, vacuum points fixed, Voronoi rebuilt, cell properties re-prescribed analytically.
-
-\subsubsection*{Execution}
-Serial (local).
-
-\subsubsection*{Pass Criteria}
-Energy-weighted fractional error (Eq.~20 of the 2026 paper) must be $\le 0.30$.
-
-\subsubsection*{Achieved Results}
-\begin{table}[htbp]
-\centering
-\begin{tabular}{l r r c}
-\toprule
-\textbf{Metric} & \textbf{Achieved} & \textbf{Threshold} & \textbf{Status} \\
-\midrule
-Energy-weighted $f$-error & 1.56880122e-02 & 0.30 & {\color{green!60!black}PASS} \\
-Rel. $L_1$ & 1.55061622e-02 & -- & {\color{green!60!black}PASS} \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\subsubsection*{Plots}
-\begin{figure}[htbp]
-  \centering
-  \includegraphics[width=0.95\textwidth]{cases/moving_slab_mc_32/moving_slab_mc_32_comparison.pdf}
-  \caption{Moving slab MC 32-group benchmark: MC simulation (circles) vs.\ semi-analytic solution (solid line). Log-log plot of per-group radiation energy density using collapsed 32-group opacity.}
-  \label{fig:moving_slab_mc_32}
-\end{figure}
-
-\newpage
-
 
 \part{Self-Gravity}
 \setcounter{section}{0}

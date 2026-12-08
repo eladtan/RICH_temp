@@ -2,11 +2,9 @@
 #include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include "misc/universal_error.hpp"
 #include "misc/memory_debug.hpp"
-#include "misc/mpi_wait_profiler.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -36,300 +34,9 @@
 
 namespace
 {
-// RICH_INDIVIDUAL_BIN_ANCHOR_MARGIN = m in [0, 1].  Bins are powers of two of
-// their anchor and a cell takes the coarsest bin within its limit.  Anchored
-// at the global step of the switch (m = 0, the behaviour before 2026-09-27),
-// the grid inherits that step's ramp after a restart or a switch, so the
-// finest cells step at the ramped step for the whole period.  m > 0 anchors
-// bin initial_bin at m times the uncapped CFL/source suggestion of the last
-// global step instead (m < 1 leaves room for dips of that limit); the first
-// interval still takes at most the global step.  Default 0.8: on the TDE it
-// took the 83-event window from 126 s to 99-103 s and the adaptive span to
-// t = 21 from 309 s to 280 s, closer to the global run (jobs 10222173,
-// 10222175, 10222210, 10222217); 0.9 brought back finest-bin dips (bin-29
-// events).  Collective on first use; must agree on every rank.
-double IndividualBinAnchorMargin()
-{
-    static double const margin = []()
-    {
-        char const* const value = std::getenv("RICH_INDIVIDUAL_BIN_ANCHOR_MARGIN");
-        double parsed = 0.8;
-        if(value != nullptr && value[0] != '\0')
-        {
-            char* end = nullptr;
-            parsed = std::strtod(value, &end);
-            if(end == value || *end != '\0' || !std::isfinite(parsed) || parsed < 0 || parsed > 1)
-                parsed = -1;
-        }
-        double extrema[2] = {parsed, -parsed};
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, extrema, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-#endif
-        if(extrema[0] < 0 || extrema[0] != -extrema[1])
-            throw std::invalid_argument(
-                "RICH_INDIVIDUAL_BIN_ANCHOR_MARGIN must be one number in [0, 1] on every rank");
-        return parsed;
-    }();
-    return margin;
-}
-
-// Switches of the s49 scheduler stream.  All default to 0, the s48 path; unset or empty means 0, any other value
-// than the listed ones aborts.
-//   RICH_D2_TIMERS                          0/1    rank 0 prints one RICH_D2_SCH timer line per individual event
-//   RICH_INDIVIDUAL_LAZY_GENERATORS         0/1/2  1: no generator copy before the AMR callback (AMR3D builds it when
-//                                                  it runs a pass); 2: eager copy, AMR3D recomputes and compares
-//   RICH_INDIVIDUAL_SKIP_UNREAD_REDUCTIONS  0/1    skip reductions whose results nothing reads
-//   RICH_STEP_REPORT_FUSED                  0/1/2  step-report maxima and trace gathers fused (2: both, compared)
-//   RICH_INDIVIDUAL_WAKE_SUMMARY_VECTOR     0/1/2  wake node summaries in a pre-order vector (2: both, compared)
-//   RICH_INDIVIDUAL_REANCHOR                0/2    re-anchor shadow (1 is reserved for the acting rule)
-//   RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK_AUTO  0/1  the segmented-ownership ledger chooses the segment work
-//                                                  weight of each new plan from measured wall time (s50)
-//   RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN  0/1/2  1: count each owned cell's final event-mesh target memberships
-//                                                  and score a target-weighted interleave beside every segmented
-//                                                  plan (RICH_TARGET_PLAN_SHADOW); 2: the ledger installs it (s53)
-//   RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE  0/1  1: signed CUSUM aging debt and defer non-safety segmented-aging
-//                                                  replans to a canonical mesh (s55)
-//   RICH_INDIVIDUAL_WAKE_FAST               0/1/2  1: flat leaf-32 BVH + compact per-rank multi-box routing + dp2c
-//                                                  cache + fused wake reductions; 2: both, compared bit-for-bit (s56)
-//   RICH_INDIVIDUAL_COMMIT_FAST             0/1/2  1: fast single-pass commit propagation + peer-only request exchange
-//                                                  + fused min-bin refresh + shared closure mesh cache; 2: verify (s56)
-//   RICH_ADAPTIVE_DWELL_FAST                0/1    1: median global-dwell CFL anchor reference and adaptive early
-//                                                  global-dwell exit on stable throughput (s56)
-// One MPI_Allreduce on first use, which must be collective (stepIndividual and adaptiveAfterStep call it collectively).
-struct SchSwitches
-{
-    int D2Timers = 0;
-    int LazyGenerators = 0;
-    int SkipUnreadReductions = 0;
-    int StepReportFused = 0;
-    int WakeSummaryVector = 0;
-    int Reanchor = 0;
-    int SegmentWorkAuto = 0;
-    int TargetPlan = 0;
-    int ActiveHilbertAgingMode = 0;
-    int WakeFast = 0;
-    int CommitFast = 0;
-    int AdaptiveDwellFast = 0;
-};
-
-// -1: not an allowed value; -2: a reserved value.
-int ParseSchSwitch(char const* Name, std::vector<int> const& Allowed, int Reserved)
-{
-    char const* const Value = std::getenv(Name);
-    if(Value == nullptr || Value[0] == '\0')
-        return 0;
-    if(Reserved >= 0 && std::to_string(Reserved) == Value)
-        return -2;
-    for(int const Candidate : Allowed)
-        if(std::to_string(Candidate) == Value)
-            return Candidate;
-    return -1;
-}
-
-SchSwitches const& AgreedSchSwitches(void)
-{
-    static SchSwitches const Switches = []()
-    {
-        struct Entry
-        {
-            char const* Name;
-            std::vector<int> Allowed;
-            int Reserved;
-            char const* Values;
-        };
-        std::array<Entry, 12> const Entries{{
-            {"RICH_D2_TIMERS", {0, 1}, -1, "0 or 1"},
-            {"RICH_INDIVIDUAL_LAZY_GENERATORS", {0, 1, 2}, -1, "0, 1 or 2"},
-            {"RICH_INDIVIDUAL_SKIP_UNREAD_REDUCTIONS", {0, 1}, -1, "0 or 1"},
-            {"RICH_STEP_REPORT_FUSED", {0, 1, 2}, -1, "0, 1 or 2"},
-            {"RICH_INDIVIDUAL_WAKE_SUMMARY_VECTOR", {0, 1, 2}, -1, "0, 1 or 2"},
-            {"RICH_INDIVIDUAL_REANCHOR", {0, 2}, 1, "0 or 2 (1 is reserved)"},
-            {"RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK_AUTO", {0, 1}, -1, "0 or 1"},
-            {"RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN", {0, 1, 2}, -1, "0, 1 or 2"},
-            {"RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE", {0, 1}, -1, "0 or 1"},
-            {"RICH_INDIVIDUAL_WAKE_FAST", {0, 1, 2}, -1, "0, 1 or 2"},
-            {"RICH_INDIVIDUAL_COMMIT_FAST", {0, 1, 2}, -1, "0, 1 or 2"},
-            {"RICH_ADAPTIVE_DWELL_FAST", {0, 1}, -1, "0 or 1"}}};
-        std::array<int, 2 * Entries.size()> Extrema{};
-        for(std::size_t Index = 0; Index < Entries.size(); ++Index)
-        {
-            int const Local = ParseSchSwitch(Entries[Index].Name, Entries[Index].Allowed, Entries[Index].Reserved);
-            Extrema[2 * Index] = Local;
-            Extrema[2 * Index + 1] = -Local;
-        }
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, Extrema.data(), static_cast<int>(Extrema.size()), MPI_INT, MPI_MAX,
-                      MPI_COMM_WORLD);
-#endif
-        std::array<int, Entries.size()> Values{};
-        for(std::size_t Index = 0; Index < Entries.size(); ++Index)
-        {
-            if(Extrema[2 * Index] != -Extrema[2 * Index + 1])
-                throw std::invalid_argument(std::string(Entries[Index].Name) + " differs across MPI ranks");
-            if(Extrema[2 * Index] < 0)
-                throw std::invalid_argument(std::string(Entries[Index].Name) + " must be " + Entries[Index].Values);
-            Values[Index] = Extrema[2 * Index];
-        }
-        SchSwitches Result;
-        Result.D2Timers = Values[0];
-        Result.LazyGenerators = Values[1];
-        Result.SkipUnreadReductions = Values[2];
-        Result.StepReportFused = Values[3];
-        Result.WakeSummaryVector = Values[4];
-        Result.Reanchor = Values[5];
-        Result.SegmentWorkAuto = Values[6];
-        Result.TargetPlan = Values[7];
-        Result.ActiveHilbertAgingMode = Values[8];
-        Result.WakeFast = Values[9];
-        Result.CommitFast = Values[10];
-        Result.AdaptiveDwellFast = Values[11];
-        return Result;
-    }();
-    return Switches;
-}
-
-// Clock of the s49 diagnostics (MPI_Wtime under MPI).
-double D2Now(void)
-{
-#ifdef RICH_MPI
-    return MPI_Wtime();
-#else
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-#endif
-}
-
-int D2Rank(void)
-{
-    int Rank = 0;
-#ifdef RICH_MPI
-    MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
-#endif
-    return Rank;
-}
-
 bool SameBits(double const Left, double const Right)
 {
     return std::memcmp(&Left, &Right, sizeof(double)) == 0;
-}
-
-// Verify mode (value 2) of an s49 switch: total mismatches and comparisons over all ranks; the lowest rank with a
-// mismatch prints its example and every rank throws.  Rank 0 prints a coverage line every 128 verified calls.
-// Collective (two reductions).
-void RequireNoS49Mismatch(char const* const Switch, unsigned long long const LocalMismatches,
-                          unsigned long long const LocalCompared, std::string const& LocalExample)
-{
-    static std::map<std::string, std::pair<unsigned long long, unsigned long long>> Coverage;
-    unsigned long long Totals[2] = {LocalMismatches, LocalCompared};
-    int FirstRank = LocalMismatches > 0 ? D2Rank() : std::numeric_limits<int>::max();
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, Totals, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-#endif
-    if(Totals[0] > 0)
-    {
-        if(D2Rank() == FirstRank)
-            std::cerr << "RICH_S49_VERIFY_MISMATCH switch=" << Switch << " mismatches=" << Totals[0]
-                      << " compared=" << Totals[1] << " rank=" << FirstRank << " example: " << LocalExample
-                      << std::endl;
-        throw std::runtime_error(std::string(Switch) + "=2: the new path differs from the old one");
-    }
-    std::pair<unsigned long long, unsigned long long>& Entry = Coverage[Switch];
-    ++Entry.first;
-    Entry.second += Totals[1];
-    if(D2Rank() == 0 && Entry.first % 128 == 1)
-        std::cout << "RICH_S49_VERIFY switch=" << Switch << " calls=" << Entry.first << " compared=" << Entry.second
-                  << " mismatches=0" << std::endl;
-}
-
-// Verify mode (value 2) for Wave 2A scheduler switches: collectively aggregates mismatches and compared entries across
-// all MPI ranks, aborts/throws on any mismatch, and logs RICH_SCH_VERIFY on check 1 and every 100th check on rank 0.
-void RequireNoSchVerifyMismatch(char const* const Switch, unsigned long long const LocalMismatches,
-                                unsigned long long const LocalCompared, std::string const& LocalExample)
-{
-    static std::map<std::string, unsigned long long> CheckCounts;
-    unsigned long long Totals[2] = {LocalMismatches, LocalCompared};
-    int FirstRank = LocalMismatches > 0 ? D2Rank() : std::numeric_limits<int>::max();
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, Totals, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, &FirstRank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-#endif
-    if(Totals[0] > 0)
-    {
-        if(D2Rank() == FirstRank)
-            std::cerr << "RICH_SCH_VERIFY_MISMATCH switch=" << Switch << " mismatches=" << Totals[0]
-                      << " compared=" << Totals[1] << " rank=" << FirstRank << " example: " << LocalExample
-                      << std::endl;
-        throw std::runtime_error(std::string(Switch) + "=2: fast path differs from reference");
-    }
-    unsigned long long& Checks = CheckCounts[Switch];
-    ++Checks;
-    if(D2Rank() == 0 && (Checks == 1 || Checks % 100 == 0))
-        std::cout << "RICH_SCH_VERIFY switch=" << Switch << " checks=" << Checks << " mismatches=0" << std::endl;
-}
-
-// Parts of an individual event timed under RICH_D2_TIMERS=1.  The AMR block (individual-amr): the generator copy,
-// the driver's AMR callback, the neighbour-bin closure or applyAMRChangeSet, the rest of the block, and the block.
-// The wake limiter: its whole call, then its sub-phases; wake_tree_insert and wake_summaries split
-// individual-wake-tree-local, and wake_tree_other is the tree phase less its timed parts (extent and count
-// reductions).  apply_change_set (s50) is applyAMRChangeSet alone, 0 when no rank changed anything (closure keeps
-// covering applyAMRChangeSet or enforceNeighborBinClosure, as in s49).
-enum D2SchPart : std::size_t
-{
-    D2GeneratorCopy, D2AmrCallback, D2Closure, D2AmrRest, D2AmrTotal, D2WakeTotal, D2WakePrepare, D2WakeSources,
-    D2WakeTreeInsert, D2WakeSummaries, D2WakeRoutingTree, D2WakeReuseCheck, D2WakeReuseReduce, D2WakeTreeOther,
-    D2WakeLocalEval, D2WakeRoute, D2WakeExchange, D2WakeRemote, D2ApplyChangeSet, D2SchPartCount
-};
-
-char const* const D2SchPartNames[D2SchPartCount] = {"gen_copy", "amr_callback", "closure", "amr_rest", "amr_total",
-    "wake_total", "wake_prepare", "wake_sources", "wake_tree_insert", "wake_summaries", "wake_routing_tree",
-    "wake_reuse_check", "wake_reuse_reduce", "wake_tree_other", "wake_local_eval", "wake_route", "wake_exchange",
-    "wake_remote", "apply_change_set"};
-
-// One RICH_D2_SCH line per event on rank 0: rank maximum, mean and the rank of the maximum of every part.
-// Collective (one MPI_Gather).
-void ReportD2SchEvent(std::size_t const Cycle, std::uint64_t const EventTick, double const Time,
-    std::uint64_t const Active, std::uint64_t const Total, bool const AmrApplied, int const LazyGenerators,
-    std::array<double, D2SchPartCount> const& Seconds)
-{
-    int const Rank = D2Rank();
-    int RankCount = 1;
-#ifdef RICH_MPI
-    MPI_Comm_size(MPI_COMM_WORLD, &RankCount);
-#endif
-    std::size_t const Parts = Seconds.size();
-    std::vector<double> Gathered(Rank == 0 ? Parts * static_cast<std::size_t>(RankCount) : 0);
-#ifdef RICH_MPI
-    MPI_Gather(Seconds.data(), static_cast<int>(Parts), MPI_DOUBLE, Rank == 0 ? Gathered.data() : nullptr,
-               static_cast<int>(Parts), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-#else
-    std::copy(Seconds.begin(), Seconds.end(), Gathered.begin());
-#endif
-    if(Rank != 0)
-        return;
-    std::ostringstream Line;
-    Line << std::setprecision(12) << "RICH_D2_SCH cycle=" << Cycle << " event_tick=" << EventTick << " time=" << Time
-         << std::setprecision(6) << " active=" << Active << " total=" << Total << " partial="
-         << (Active < Total ? 1 : 0) << " amr_applied=" << (AmrApplied ? 1 : 0) << " lazy_generators="
-         << LazyGenerators;
-    for(std::size_t Part = 0; Part < Parts; ++Part)
-    {
-        double Maximum = -std::numeric_limits<double>::infinity();
-        double Sum = 0;
-        int MaximumRank = 0;
-        for(int Source = 0; Source < RankCount; ++Source)
-        {
-            double const Value = Gathered[static_cast<std::size_t>(Source) * Parts + Part];
-            Sum += Value;
-            if(Value > Maximum)
-            {
-                Maximum = Value;
-                MaximumRank = Source;
-            }
-        }
-        Line << ' ' << D2SchPartNames[Part] << "_max=" << Maximum << ' ' << D2SchPartNames[Part] << "_mean="
-             << Sum / RankCount << ' ' << D2SchPartNames[Part] << "_rank=" << MaximumRank;
-    }
-    std::cout << Line.str() << std::endl;
 }
 
 void requireIndividualTimeStepSupport(PhysicsStep const& physics_step)
@@ -495,10 +202,6 @@ struct IndividualWakeNodeSummary
     double maximum_remaining_sleep = 0;
 };
 
-using IndividualWakeNodeSummaries =
-    std::unordered_map<IndividualSignalTreeNode const*,
-                       IndividualWakeNodeSummary>;
-
 void mergeIndividualWakeNodeSummary(
     IndividualWakeNodeSummary& destination,
     IndividualWakeNodeSummary const& source)
@@ -508,40 +211,6 @@ void mergeIndividualWakeNodeSummary(
     destination.maximum_remaining_sleep = std::max(
         destination.maximum_remaining_sleep,
         source.maximum_remaining_sleep);
-}
-
-IndividualWakeNodeSummary buildIndividualWakeNodeSummaries(
-    IndividualSignalTreeNode const* const node,
-    std::vector<IndividualSignalSource> const& sources,
-    std::vector<double> const& remaining_sleep,
-    IndividualWakeNodeSummaries& summaries)
-{
-    IndividualWakeNodeSummary result;
-    if(node == nullptr)
-        return result;
-
-    if(node->isLeaf) {
-        std::size_t const target_index = node->value.source_index;
-        if(target_index >= sources.size() ||
-           target_index >= remaining_sleep.size())
-            throw std::out_of_range(
-                "invalid target index in individual wake tree");
-        if(remaining_sleep[target_index] > 0) {
-            result.target_bounds =
-                individualSignalLeafSummary(sources[target_index]);
-            result.maximum_remaining_sleep =
-                remaining_sleep[target_index];
-        }
-    }
-    else
-        for(IndividualSignalTreeNode const* const child : node->children)
-            mergeIndividualWakeNodeSummary(
-                result,
-                buildIndividualWakeNodeSummaries(
-                    child, sources, remaining_sleep, summaries));
-
-    summaries.emplace(node, result);
-    return result;
 }
 
 struct IndividualSignalQuery
@@ -589,15 +258,6 @@ struct IndividualFullSourceSweepReport
     // and the distributed routing tree when it is rebuilt.
     double tree_local_seconds = 0;
     double tree_distributed_seconds = 0;
-    // Part of tree_local_seconds spent on the node summaries (RICH_D2_TIMERS=1 only, else 0).
-    double TreeSummarySeconds = 0;
-    // The reuse test (every own source against the cached regions) and the
-    // MPI_MAX of its escape, which also absorbs waiting for the slowest rank.
-    double tree_reuse_check_seconds = 0;
-    double tree_reuse_reduce_seconds = 0;
-    // Wake routing tree built afresh / reused this call.
-    std::uint64_t routing_rebuilds = 0;
-    std::uint64_t routing_reuses = 0;
     double local_route_seconds = 0;
     double exchange_seconds = 0;
     double remote_seconds = 0;
@@ -775,78 +435,7 @@ bool individualWakeNodeCanBeReached(
     return minimum_arrival_time < summary.maximum_remaining_sleep;
 }
 
-void evaluateIndividualWakeNode(
-    IndividualWakeSource const& source,
-    IndividualSignalSource const& source_state,
-    IndividualSignalTreeNode const* const node,
-    IndividualWakeNodeSummaries const& summaries,
-    std::vector<IndividualSignalSource> const& targets,
-    std::vector<double> const& remaining_sleep,
-    double const minimum_wake_time,
-    std::vector<double>& signal_wake_deadlines)
-{
-    if(node == nullptr)
-        return;
-    auto const summary_iterator = summaries.find(node);
-    if(summary_iterator == summaries.end())
-        throw std::logic_error(
-            "missing node summary in individual wake tree");
-    if(!individualWakeNodeCanBeReached(
-           source, *node, summary_iterator->second))
-        return;
-
-    if(node->isLeaf)
-    {
-        std::size_t const target_index = node->value.source_index;
-        if(target_index >= targets.size() ||
-           target_index >= remaining_sleep.size() ||
-           target_index >= signal_wake_deadlines.size())
-            throw std::out_of_range(
-                "invalid target index in individual wake tree");
-        if(remaining_sleep[target_index] <= 0)
-            return;
-        if(targets[target_index].cell_id == source.cell_id)
-            return;
-
-        double target_deadline = remaining_sleep[target_index];
-        if(std::isfinite(signal_wake_deadlines[target_index]))
-            target_deadline = std::min(
-                target_deadline,
-                signal_wake_deadlines[target_index]);
-        IndividualSignalQuery const target =
-            makeIndividualSignalQuery(
-                targets[target_index], target_deadline);
-        double const arrival_time = individualPairSignalTimeStep(
-            target, source_state, minimum_wake_time);
-        if(arrival_time < target_deadline)
-            signal_wake_deadlines[target_index] = std::min(
-                signal_wake_deadlines[target_index], arrival_time);
-        return;
-    }
-
-    for(IndividualSignalTreeNode const* const child : node->children)
-        evaluateIndividualWakeNode(
-            source, source_state, child, summaries, targets,
-            remaining_sleep, minimum_wake_time, signal_wake_deadlines);
-}
-
-void evaluateIndividualWakeSource(
-    IndividualWakeSource const& source,
-    IndividualSignalTree const& tree,
-    IndividualWakeNodeSummaries const& summaries,
-    std::vector<IndividualSignalSource> const& targets,
-    std::vector<double> const& remaining_sleep,
-    double const minimum_wake_time,
-    std::vector<double>& signal_wake_deadlines)
-{
-    IndividualSignalSource const source_state =
-        individualWakeSourceState(source);
-    evaluateIndividualWakeNode(
-        source, source_state, tree.getRoot(), summaries, targets,
-        remaining_sleep, minimum_wake_time, signal_wake_deadlines);
-}
-
-// Wake node summaries indexed by a wake-local pre-order slot (RICH_INDIVIDUAL_WAKE_SUMMARY_VECTOR): slot k belongs
+// Wake node summaries indexed by a wake-local pre-order slot: slot k belongs
 // to the k-th non-null node of a pre-order walk over node->children, and SubtreeSlots[k] counts the slots of its
 // subtree, so a pruned subtree is skipped whole.  OctTree node IDs are left alone (GravityTree reads them).
 struct IndividualWakeSlotSummaries
@@ -939,54 +528,6 @@ void EvaluateIndividualWakeSourceSlots(IndividualWakeSource const& Source, Indiv
                                MinimumWakeTime, SignalWakeDeadlines);
 }
 
-bool SameIndividualWakeNodeSummary(IndividualWakeNodeSummary const& Left, IndividualWakeNodeSummary const& Right)
-{
-    if(Left.target_bounds.has_source != Right.target_bounds.has_source ||
-       !SameBits(Left.target_bounds.maximum_sound_speed, Right.target_bounds.maximum_sound_speed) ||
-       !SameBits(Left.maximum_remaining_sleep, Right.maximum_remaining_sleep))
-        return false;
-    for(std::size_t Dimension = 0; Dimension < 3; ++Dimension)
-        if(!SameBits(Left.target_bounds.minimum_velocity[Dimension], Right.target_bounds.minimum_velocity[Dimension]) ||
-           !SameBits(Left.target_bounds.maximum_velocity[Dimension], Right.target_bounds.maximum_velocity[Dimension]))
-            return false;
-    return true;
-}
-
-// Walks the tree in slot order and compares every slot summary with the map's, and each subtree's slot count with
-// the slots its children used.  Returns the next free slot; counts compared nodes and mismatches.
-std::size_t CompareIndividualWakeSlotSummaries(IndividualSignalTreeNode const* const Node, std::size_t const Slot,
-    IndividualWakeNodeSummaries const& Map, IndividualWakeSlotSummaries const& Slots,
-    unsigned long long& Compared, unsigned long long& Mismatches, std::string& Example)
-{
-    if(Node == nullptr)
-        return Slot;
-    ++Compared;
-    auto const Found = Map.find(Node);
-    if(Slot >= Slots.Summaries.size() || Found == Map.end())
-    {
-        if(Mismatches++ == 0)
-            Example = "node without a summary at slot " + std::to_string(Slot);
-        return Slot + 1;
-    }
-    if(!SameIndividualWakeNodeSummary(Found->second, Slots.Summaries[Slot]) && Mismatches++ == 0)
-    {
-        std::ostringstream Text;
-        Text << std::setprecision(17) << "slot " << Slot << " leaf=" << (Node->isLeaf ? 1 : 0) << " map(sleep="
-             << Found->second.maximum_remaining_sleep << ",cs=" << Found->second.target_bounds.maximum_sound_speed
-             << ") vector(sleep=" << Slots.Summaries[Slot].maximum_remaining_sleep << ",cs="
-             << Slots.Summaries[Slot].target_bounds.maximum_sound_speed << ")";
-        Example = Text.str();
-    }
-    std::size_t Next = Slot + 1;
-    if(!Node->isLeaf)
-        for(IndividualSignalTreeNode const* const Child : Node->children)
-            Next = CompareIndividualWakeSlotSummaries(Child, Next, Map, Slots, Compared, Mismatches, Example);
-    if(Next - Slot != Slots.SubtreeSlots[Slot] && Mismatches++ == 0)
-        Example = "slot " + std::to_string(Slot) + " subtree count " + std::to_string(Slots.SubtreeSlots[Slot]) +
-            " against " + std::to_string(Next - Slot) + " visited";
-    return Next;
-}
-
 #ifdef RICH_MPI
 double individualWakeQueryRadius(
     IndividualWakeSource const& source,
@@ -1009,31 +550,6 @@ double individualWakeQueryRadius(
 }
 #endif
 
-// Adaptive wake routing (RICH_INDIVIDUAL_WAKE_ROUTING_REUSE=2; default 0):
-// reusing the cached routing tree with widened queries and rebuilding it give
-// the same wakes (a widened query only adds candidate ranks; the receiving
-// rank tests the true distance), so the choice is cost only.  Each mode keeps
-// a running mean of the slowest rank's wake time; the cheaper one is used and
-// the other is sampled again after 64 calls.  The previous call's time
-// travels in the escape reduction, so every rank decides identically.
-struct WakeRoutingAdaptiveState
-{
-    double PendingLocalSeconds = -1;
-    int PendingMode = -1;
-    int ModeThisCall = -1;
-    bool RoutedThisCall = false;
-    double MeanSeconds[2] = {-1, -1};
-    std::uint64_t Calls = 0;
-    std::uint64_t LastSampleCall[2] = {0, 0};
-    std::uint64_t Uses[2] = {0, 0};
-};
-
-WakeRoutingAdaptiveState& WakeRoutingAdaptive()
-{
-    static WakeRoutingAdaptiveState State;
-    return State;
-}
-
 IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
     IndividualStepContext const& context,
     Tessellation3D const& tess,
@@ -1047,20 +563,6 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
     std::uint64_t const full_source_sweep_interval_minimum_steps)
 {
     auto const wake_start = std::chrono::steady_clock::now();
-    bool const OverdueNominal = IndividualOverdueActivationNominal();
-#ifdef RICH_MPI
-    // Every rank enters this function at every event: check once that the
-    // overdue-activation switch is one value on every rank.
-    static bool const OverdueAgreementChecked = [OverdueNominal]()
-    {
-        int Extrema[2] = {OverdueNominal ? 1 : 0, OverdueNominal ? -1 : 0};
-        MPI_Allreduce(MPI_IN_PLACE, Extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(Extrema[0] != -Extrema[1])
-            throw std::invalid_argument("RICH_INDIVIDUAL_OVERDUE_ACTIVATION_NOMINAL differs between ranks");
-        return true;
-    }();
-    (void)OverdueAgreementChecked;
-#endif
     IndividualFullSourceSweepReport report;
     bool hydrodynamic_signal = false;
     std::vector<Vector3D> cell_centroids;
@@ -1112,7 +614,7 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
             std::uint64_t const physical_ticks =
                 std::uint64_t(1) << source_state.time_bin;
             if(source_state.end_tick == context.event_tick &&
-               (OverdueNominal ? completed_ticks >= physical_ticks : completed_ticks == physical_ticks))
+               completed_ticks >= physical_ticks)
                 signal_source_indices.push_back(source_index);
         }
 
@@ -1465,45 +967,15 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
         source_index < sources.size(); ++source_index)
         local_tree.insert(IndividualSignalTreePoint(
             sources[source_index].position, source_index));
-    // Mode 0 builds the map only, mode 1 the slot vector only, mode 2 both (the map is used, the vector compared).
-    // The switch is agreed at every event entry, so every rank takes the same branch.
-    int const SummaryVectorMode = AgreedSchSwitches().WakeSummaryVector;
-    bool const D2Timers = AgreedSchSwitches().D2Timers != 0;
-    double const SummaryStart = D2Timers ? D2Now() : 0;
-    IndividualWakeNodeSummaries local_wake_node_summaries;
-    if(SummaryVectorMode != 1)
-        buildIndividualWakeNodeSummaries(local_tree.getRoot(), sources, remaining_sleep, local_wake_node_summaries);
     IndividualWakeSlotSummaries LocalWakeSlots;
-    if(SummaryVectorMode != 0)
-    {
-        // A hint only: an octree over N points usually has fewer than 2N nodes.
-        LocalWakeSlots.Summaries.reserve(2 * sources.size() + 1);
-        LocalWakeSlots.SubtreeSlots.reserve(2 * sources.size() + 1);
-        BuildIndividualWakeSlotSummaries(local_tree.getRoot(), sources, remaining_sleep, LocalWakeSlots);
-    }
-    if(D2Timers)
-        report.TreeSummarySeconds = D2Now() - SummaryStart;
-    if(SummaryVectorMode == 2)
-    {
-        unsigned long long Compared = 0;
-        unsigned long long Mismatches = 0;
-        std::string Example;
-        std::size_t const Used = CompareIndividualWakeSlotSummaries(local_tree.getRoot(), 0,
-            local_wake_node_summaries, LocalWakeSlots, Compared, Mismatches, Example);
-        if((Used != LocalWakeSlots.Summaries.size() || Used != local_wake_node_summaries.size()) &&
-           Mismatches++ == 0)
-            Example = "slot count " + std::to_string(LocalWakeSlots.Summaries.size()) + ", map size " +
-                std::to_string(local_wake_node_summaries.size()) + ", visited " + std::to_string(Used);
-        RequireNoS49Mismatch("RICH_INDIVIDUAL_WAKE_SUMMARY_VECTOR", Mismatches, Compared, Example);
-    }
-    // Mode 2 also evaluates every source with the slot summaries into a copy of the deadlines, compared at the end.
-    std::vector<double> SlotWakeDeadlines;
-    if(SummaryVectorMode == 2)
-        SlotWakeDeadlines = signal_wake_deadlines;
+    // A hint only: an octree over N points usually has fewer than 2N nodes.
+    LocalWakeSlots.Summaries.reserve(2 * sources.size() + 1);
+    LocalWakeSlots.SubtreeSlots.reserve(2 * sources.size() + 1);
+    BuildIndividualWakeSlotSummaries(local_tree.getRoot(), sources, remaining_sleep, LocalWakeSlots);
     auto EvaluateWithSlots = [&](IndividualWakeSource const& WakeSource)
     {
         EvaluateIndividualWakeSourceSlots(WakeSource, local_tree, LocalWakeSlots, sources, remaining_sleep,
-            context.time_quantum, SummaryVectorMode == 1 ? signal_wake_deadlines : SlotWakeDeadlines);
+            context.time_quantum, signal_wake_deadlines);
     };
     report.tree_local_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - wake_phase_start).count();
@@ -1513,161 +985,11 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
     int local_rank = 0;
     MPI_Comm_size(MPI_COMM_WORLD, &rank_count);
     MPI_Comm_rank(MPI_COMM_WORLD, &local_rank);
-    // The routing tree (which ranks hold sources near a point) costs one
-    // MPI_Allgather per tree node.  It is reused while every rank's sources
-    // lie within a distance delta of the regions the cached tree attributes
-    // to that rank, and every query then widens its radius by delta: a target
-    // within the query radius R of a source is within R + delta of its rank's
-    // cached regions, so the widened query still reaches its rank.  delta is
-    // the largest such escape over all ranks (MPI_MAX); the tree is rebuilt
-    // when it exceeds a quarter of the smallest query radius of this call
-    // (every query is at least maximum_remaining_sleep times the largest
-    // sound speed plus velocity, or the domain diagonal), which bounds the
-    // widening.  RICH_INDIVIDUAL_WAKE_ROUTING_REUSE=0 rebuilds every call.
-    static int const routing_reuse_enabled = []()
-    {
-        char const* const value = std::getenv("RICH_INDIVIDUAL_WAKE_ROUTING_REUSE");
-        // Default 0 (rebuild every call): result-identical to reuse and 36%
-        // cheaper in wake time on the late TDE (jobs 10522538/10522539).
-        int enabled = 0;
-        if(value != nullptr && value[0] != '\0')
-        {
-            if(std::strcmp(value, "0") == 0)
-                enabled = 0;
-            else if(std::strcmp(value, "1") == 0)
-                enabled = 1;
-            else if(std::strcmp(value, "2") == 0)
-                enabled = 2;
-            else
-                enabled = -1;
-        }
-        int extrema[2] = {enabled, -enabled};
-        MPI_Allreduce(MPI_IN_PLACE, extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(extrema[0] != -extrema[1] || extrema[0] < 0)
-            throw std::invalid_argument(
-                "RICH_INDIVIDUAL_WAKE_ROUTING_REUSE must be 0, 1 or 2 on every rank");
-        return extrema[0];
-    }();
-    // Heap-held and never destroyed: a static tree's destructor would run
-    // after MPI_Finalize, in static destruction order.
-    static DistributedOctTree<IndividualSignalTreePoint>* routing_tree = nullptr;
-    static std::vector<BoundingBox<IndividualSignalTreePoint>>* routing_regions_store =
-        new std::vector<BoundingBox<IndividualSignalTreePoint>>();
-    std::vector<BoundingBox<IndividualSignalTreePoint>>& routing_regions =
-        *routing_regions_store;
-    double const minimum_query_radius = std::min(domain_diagonal,
-        maximum_remaining_sleep * (maximum_sound_speed + maximum_velocity));
-    double const escape_limit = 0.25 * minimum_query_radius;
-    // Local escape: the largest distance of an own source from the own
-    // cached regions (infinite without a tree or with reuse off).
-    auto const reuse_check_start = std::chrono::steady_clock::now();
-    double escape = routing_reuse_enabled != 0 && routing_tree != nullptr &&
-        !routing_regions.empty() ? 0.0 : std::numeric_limits<double>::infinity();
-    if(std::isfinite(escape))
-    {
-        auto box_distance = [](BoundingBox<IndividualSignalTreePoint> const& box,
-                               Vector3D const& point)
-        {
-            IndividualSignalTreePoint const& ll = box.getLL();
-            IndividualSignalTreePoint const& ur = box.getUR();
-            double const coordinates[3] = {point.x, point.y, point.z};
-            double squared = 0;
-            for(std::size_t d = 0; d < 3; ++d)
-            {
-                double const outside = std::max({0.0, ll[d] - coordinates[d],
-                    coordinates[d] - ur[d]});
-                squared += outside * outside;
-            }
-            return squared;
-        };
-        std::size_t last_box = 0;
-        for(IndividualSignalSource const& source : sources)
-        {
-            std::size_t const box_count = routing_regions.size();
-            double nearest = std::numeric_limits<double>::infinity();
-            for(std::size_t offset = 0; offset < box_count && nearest > 0; ++offset)
-            {
-                std::size_t const index = (last_box + offset) % box_count;
-                double const distance = box_distance(routing_regions[index],
-                    source.position);
-                if(distance < nearest)
-                {
-                    nearest = distance;
-                    if(distance == 0)
-                        last_box = index;
-                }
-            }
-            escape = std::max(escape, nearest);
-            if(!(escape <= escape_limit * escape_limit))
-            {
-                // Later sources were not checked, so the rounded square root
-                // of this partial maximum must not allow reuse.
-                escape = std::numeric_limits<double>::infinity();
-                break;
-            }
-        }
-    }
-    // Squared distances above; the margin is a distance.
-    escape = std::sqrt(escape);
-    auto const reuse_reduce_start = std::chrono::steady_clock::now();
-    report.tree_reuse_check_seconds = std::chrono::duration<double>(
-        reuse_reduce_start - reuse_check_start).count();
-    WakeRoutingAdaptiveState& Adaptive = WakeRoutingAdaptive();
-    ++Adaptive.Calls;
-    // RICH_INDIVIDUAL_SKIP_UNREAD_REDUCTIONS=1 with reuse off (both agreed on every rank): escape is +infinity on
-    // every rank, so the reduced escape forbids reuse anyway, and the reduced wake time only feeds the adaptive
-    // means, which reuse 2 reads (the trace line then shows adaptive_rebuild_mean_s=-1).
-    bool const SkipReuseReduce = AgreedSchSwitches().SkipUnreadReductions != 0 && routing_reuse_enabled == 0;
-    if(!SkipReuseReduce)
-    {
-        double Packed[2] = {escape, Adaptive.PendingMode >= 0 ? Adaptive.PendingLocalSeconds : -1.0};
-        MPI_Allreduce(MPI_IN_PLACE, Packed, 2, MPI_DOUBLE, MPI_MAX,
-                      MPI_COMM_WORLD);
-        escape = Packed[0];
-        report.tree_reuse_reduce_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - reuse_reduce_start).count();
-        if(Adaptive.PendingMode >= 0 && Packed[1] >= 0)
-        {
-            double& Mean = Adaptive.MeanSeconds[Adaptive.PendingMode];
-            Mean = Mean < 0 ? Packed[1] : 0.875 * Mean + 0.125 * Packed[1];
-            Adaptive.LastSampleCall[Adaptive.PendingMode] = Adaptive.Calls;
-        }
-    }
-    Adaptive.PendingMode = -1;
-    bool UseReuse = escape <= escape_limit;
-    if(UseReuse && routing_reuse_enabled == 2)
-    {
-        if(Adaptive.MeanSeconds[0] < 0)
-            UseReuse = false;
-        else if(Adaptive.MeanSeconds[1] >= 0)
-        {
-            bool const PreferReuse = Adaptive.MeanSeconds[1] <= Adaptive.MeanSeconds[0];
-            bool const OtherStale = Adaptive.Calls - Adaptive.LastSampleCall[PreferReuse ? 0 : 1] > 64;
-            UseReuse = OtherStale ? !PreferReuse : PreferReuse;
-        }
-    }
-    Adaptive.ModeThisCall = UseReuse ? 1 : 0;
-    Adaptive.RoutedThisCall = true;
-    ++Adaptive.Uses[Adaptive.ModeThisCall];
-    double routing_margin = 0;
-    if(UseReuse)
-    {
-        routing_margin = escape;
-        ++report.routing_reuses;
-    }
-    else
-    {
-        auto const distributed_start = std::chrono::steady_clock::now();
-        delete routing_tree;
-        routing_tree = new DistributedOctTree<IndividualSignalTreePoint>(
-            &local_tree, false, MPI_COMM_WORLD);
-        routing_regions = routing_tree->getMyBoundingBoxes();
-        report.tree_distributed_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - distributed_start).count();
-        ++report.routing_rebuilds;
-    }
-    DistributedOctTree<IndividualSignalTreePoint> const& distributed_tree =
-        *routing_tree;
+    auto const distributed_start = std::chrono::steady_clock::now();
+    DistributedOctTree<IndividualSignalTreePoint> distributed_tree(
+        &local_tree, false, MPI_COMM_WORLD);
+    report.tree_distributed_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - distributed_start).count();
     std::uint64_t const local_source_count = full_source_sweep ?
         static_cast<std::uint64_t>(sources.size()) :
         static_cast<std::uint64_t>(signal_source_indices.size());
@@ -1716,13 +1038,7 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
             IndividualWakeSource const wake_source =
                 makeIndividualWakeSource(sources[source_index]);
             auto const eval_start = std::chrono::steady_clock::now();
-            if(SummaryVectorMode != 1)
-                evaluateIndividualWakeSource(
-                    wake_source, local_tree, local_wake_node_summaries,
-                    sources, remaining_sleep, context.time_quantum,
-                    signal_wake_deadlines);
-            if(SummaryVectorMode != 0)
-                EvaluateWithSlots(wake_source);
+            EvaluateWithSlots(wake_source);
             auto const route_start = std::chrono::steady_clock::now();
             report.local_eval_seconds +=
                 std::chrono::duration<double>(route_start - eval_start).count();
@@ -1734,7 +1050,7 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
             for(int const destination :
                 distributed_tree.getIntersectingRanks(
                     individualWakeSourcePoint(wake_source),
-                    query_radius + routing_margin))
+                    query_radius))
                 if(destination != local_rank)
                 {
                     outgoing_wake_sources.at(
@@ -1761,15 +1077,7 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
         {
             incoming_record_count += rank_sources.size();
             for(IndividualWakeSource const& wake_source : rank_sources)
-            {
-                if(SummaryVectorMode != 1)
-                    evaluateIndividualWakeSource(
-                        wake_source, local_tree, local_wake_node_summaries,
-                        sources, remaining_sleep, context.time_quantum,
-                        signal_wake_deadlines);
-                if(SummaryVectorMode != 0)
-                    EvaluateWithSlots(wake_source);
-            }
+                EvaluateWithSlots(wake_source);
         }
         report.remote_seconds += std::chrono::duration<double>(
             std::chrono::steady_clock::now() - round_phase_start).count();
@@ -1797,47 +1105,11 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
 #else
     if(full_source_sweep)
         for(IndividualSignalSource const& source : sources)
-        {
-            if(SummaryVectorMode != 1)
-                evaluateIndividualWakeSource(
-                    makeIndividualWakeSource(source), local_tree,
-                    local_wake_node_summaries, sources, remaining_sleep,
-                    context.time_quantum, signal_wake_deadlines);
-            if(SummaryVectorMode != 0)
-                EvaluateWithSlots(makeIndividualWakeSource(source));
-        }
+            EvaluateWithSlots(makeIndividualWakeSource(source));
     else
         for(std::size_t const source_index : signal_source_indices)
-        {
-            if(SummaryVectorMode != 1)
-                evaluateIndividualWakeSource(
-                    makeIndividualWakeSource(sources[source_index]),
-                    local_tree, local_wake_node_summaries, sources,
-                    remaining_sleep, context.time_quantum,
-                    signal_wake_deadlines);
-            if(SummaryVectorMode != 0)
-                EvaluateWithSlots(makeIndividualWakeSource(sources[source_index]));
-        }
+            EvaluateWithSlots(makeIndividualWakeSource(sources[source_index]));
 #endif
-
-    if(SummaryVectorMode == 2)
-    {
-        unsigned long long Mismatches = 0;
-        std::string Example;
-        std::size_t const Count = std::min(signal_wake_deadlines.size(), SlotWakeDeadlines.size());
-        for(std::size_t Index = 0; Index < Count; ++Index)
-            if(!SameBits(signal_wake_deadlines[Index], SlotWakeDeadlines[Index]) && Mismatches++ == 0)
-            {
-                std::ostringstream Text;
-                Text << std::setprecision(17) << "wake deadline of cell " << (Index < cells.size() ?
-                    cells[Index].ID : Index) << ": map " << signal_wake_deadlines[Index] << ", vector "
-                    << SlotWakeDeadlines[Index];
-                Example = Text.str();
-            }
-        if(signal_wake_deadlines.size() != SlotWakeDeadlines.size() && Mismatches++ == 0)
-            Example = "deadline vector sizes differ";
-        RequireNoS49Mismatch("RICH_INDIVIDUAL_WAKE_SUMMARY_VECTOR", Mismatches, Count, Example);
-    }
 
     if(report.performed)
     {
@@ -2271,9 +1543,9 @@ WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastC
 }
 #endif
 
-// RICH_INDIVIDUAL_WAKE_FAST (1, 2): bit-identical wake deadlines using fused prepare reductions, self-verifying
+// Fast individual wake limiter using fused prepare reductions, self-verifying
 // sound-speed caching, a persistent leaf-32 passive-target BVH with O(N) refit, and a single MPI_Allgather of
-// per-rank multi-box routing summaries replacing DistributedOctTree.
+// per-rank multi-box routing summaries (falling back to DistributedOctTree on periodic full-source sweeps).
 IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     IndividualStepContext const& context,
     Tessellation3D const& tess,
@@ -2289,18 +1561,6 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     std::uint64_t const OwnershipEpoch)
 {
     auto const wake_start = std::chrono::steady_clock::now();
-    bool const OverdueNominal = IndividualOverdueActivationNominal();
-#ifdef RICH_MPI
-    static bool const OverdueAgreementChecked = [OverdueNominal]()
-    {
-        int Extrema[2] = {OverdueNominal ? 1 : 0, OverdueNominal ? -1 : 0};
-        MPI_Allreduce(MPI_IN_PLACE, Extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(Extrema[0] != -Extrema[1])
-            throw std::invalid_argument("RICH_INDIVIDUAL_OVERDUE_ACTIVATION_NOMINAL differs between ranks");
-        return true;
-    }();
-    (void)OverdueAgreementChecked;
-#endif
     IndividualFullSourceSweepReport report;
     bool hydrodynamic_signal = false;
     std::vector<Vector3D> cell_centroids;
@@ -2340,7 +1600,7 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
             std::uint64_t const completed_ticks = context.event_tick - source_state.begin_tick;
             std::uint64_t const physical_ticks = std::uint64_t(1) << source_state.time_bin;
             if(source_state.end_tick == context.event_tick &&
-               (OverdueNominal ? completed_ticks >= physical_ticks : completed_ticks == physical_ticks))
+               completed_ticks >= physical_ticks)
                 signal_source_indices.push_back(source_index);
         }
 
@@ -2578,7 +1838,6 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         std::chrono::steady_clock::now() - wake_phase_start).count();
     wake_phase_start = std::chrono::steady_clock::now();
 
-    bool const D2Timers = AgreedSchSwitches().D2Timers != 0;
     if(local_failure.empty())
     {
         std::size_t const CellCount = cells.size();
@@ -2596,10 +1855,7 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
             ++Cache.BvhEventsSinceRebuild;
         else
             BuildWakeBvh(sources, cells, Cache, OwnershipEpoch);
-        double const RefitStart = D2Timers ? D2Now() : 0.0;
         RefitWakeBvh(sources, remaining_sleep, Cache);
-        if(D2Timers)
-            report.TreeSummarySeconds = D2Now() - RefitStart;
     }
     report.tree_local_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - wake_phase_start).count();
@@ -2622,7 +1878,6 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
                   MPI_COMM_WORLD);
     report.tree_distributed_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - distributed_start).count();
-    ++report.routing_rebuilds;
 
     bool CollectiveValid = true;
     for(int r = 0; r < rank_count; ++r)
@@ -2833,67 +2088,22 @@ std::uint64_t CellStateHash(ComputationalCell3D const& cell, Conserved3D const* 
     return hash;
 }
 
-// Numeric environment parsers, shared by the MPI runtime options and the
-// adaptive integration options (which serial builds also compile).
-double parseEnvironmentDouble(char const* const name, double const fallback,
-                               double const minimum, bool& valid)
-{
-    char const* const value = std::getenv(name);
-    if(value == nullptr || value[0] == '\0')
-        return fallback;
-    errno = 0;
-    char* end = nullptr;
-    double const parsed = std::strtod(value, &end);
-    if(errno != 0 || end == value || *end != '\0' ||
-       !std::isfinite(parsed) || parsed < minimum)
-    {
-        valid = false;
-        return fallback;
-    }
-    return parsed;
-}
-
-std::size_t parseEnvironmentSize(char const* const name,
-                                 std::size_t const fallback, bool& valid)
-{
-    char const* const value = std::getenv(name);
-    if(value == nullptr || value[0] == '\0')
-        return fallback;
-    errno = 0;
-    char* end = nullptr;
-    unsigned long long const parsed = std::strtoull(value, &end, 10);
-    if(value[0] == '-' || errno != 0 || end == value || *end != '\0' ||
-       parsed == 0 ||
-       parsed > static_cast<unsigned long long>(
-           std::numeric_limits<std::size_t>::max()))
-    {
-        valid = false;
-        return fallback;
-    }
-    return static_cast<std::size_t>(parsed);
-}
-
-#ifndef RICH_MPI
-void requireSerialIndividualActiveHilbertCompatibility()
-{
-    char const* const configured = std::getenv(
-        "RICH_INDIVIDUAL_ACTIVE_HILBERT_CACHE");
-    if(configured == nullptr || configured[0] == '\0')
-        return;
-
-    bool valid = true;
-    bool const enabled = parseEnvironmentToggle(
-        "RICH_INDIVIDUAL_ACTIVE_HILBERT_CACHE", true, valid);
-    if(!valid)
-        throw std::invalid_argument(
-            "Invalid individual active Hilbert environment option");
-    if(enabled)
-        throw std::logic_error(
-            "Active Hilbert balancing requires an MPI build");
-}
-#endif
-
 #ifdef RICH_MPI
+bool individualPerfTraceEnabled()
+{
+    static bool const enabled = []()
+    {
+        bool valid = true;
+        int const value = parseEnvironmentToggle("RICH_INDIVIDUAL_PERF_TRACE", false, valid) ? 1 : 0;
+        int agreement[3] = {value, -value, valid ? 0 : 1};
+        MPI_Allreduce(MPI_IN_PLACE, agreement, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(agreement[2] != 0 || agreement[0] != -agreement[1])
+            throw std::invalid_argument("RICH_INDIVIDUAL_PERF_TRACE must be one boolean on every rank");
+        return agreement[0] != 0;
+    }();
+    return enabled;
+}
+
 struct IndividualRebalanceRuntimeOptions
 {
     bool enabled = false;
@@ -2910,300 +2120,59 @@ struct IndividualActiveHilbertRuntimeOptions
     bool enabled = true;
     bool explicitly_configured = false;
     bool trace = false;
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_BOUND_CHECK=1: still build the active-only
-    // cut the bound predicts to be rejected, and fail if it is accepted
-    // (validation of the skip; costs what the skip saves).
     bool bound_check = false;
     double active_threshold = 1.25;
     // Active-only cuts must not concentrate so many passive cells that the
     // canonical state becomes a memory hazard.
     double maximum_owned_cell_skew = 2;
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENTS=S (default 4; 1 = one range per
-    // rank, the active-only single-range cut): spread the cells over
-    // S * ranks equal-count curve pieces dealt out in turn
-    // (HilbertLoadBalancer::rebalanceInterleaved), adopted and kept or
-    // reverted by the measured-probe ledger.  TDE, 256 ranks, 83 events:
-    // S=1 170 s, S=4 126 s.
     int segments_per_rank = 4;
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_BINS (default off): bin-balanced
-    // pieces and assignment (buildIndividualBinBalancedSegments), re-planned
-    // on accumulated mesh excess.  Off (measured better on the TDE: the bins
-    // the plan balances change within ~10 events) deals equal-count pieces
-    // out in turn, which spreads every region over S ranks whatever is
-    // active, and re-plans only when the owned-cell skew drifts.
     bool segment_bins = false;
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK = beta >= 0 (default 0):
-    // interleaved pieces of equal weight 1 + beta * work, work being a
-    // cell's update frequency 2^(coarsest bin - bin) normalized to one per
-    // cell on average (AREPO's doubling weight), so busy regions are cut
-    // into finer pieces that the round-robin spreads.
     double segment_work = 0;
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_REVERT (default on): the probe
-    // ledger may revert segmented ownership to positional.  The ledger judges
-    // measured wall time, so the revert is the one ownership decision that
-    // differs between otherwise identical runs; off makes ownership a function
-    // of the state alone, for bitwise replay of A/B comparisons.
     bool segment_revert = true;
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_REFERENCE_AGE (default 64 events; 0 keeps
-    // nothing): a measuring revert seeds each class's positional reference
-    // with that class's most recent positional sample when it is at most this
-    // many events old.  Domain changes reset the whole decision state, so a
-    // kept sample always belongs to the current domain.
     std::size_t ReferenceAge = 64;
 };
 
-struct IndividualForceAllActiveRuntimeOptions
+IndividualRebalanceRuntimeOptions individualRebalanceOptions(
+    IndividualTimeStepOptions const& opts)
 {
-    bool enabled = false;
-    bool latch_enabled = false;
-    std::size_t minimum_bin = 63;
-};
-
-#endif
-
-std::uint64_t individualFullSourceSweepRuntimeInterval(
-    std::uint64_t const fallback)
-{
-    bool locally_valid = fallback > 0;
-    std::uint64_t interval = fallback;
-    char const* const value = std::getenv(
-        "RICH_INDIVIDUAL_FULL_SOURCE_SWEEP_INTERVAL");
-    if(value != nullptr && value[0] != '\0')
-    {
-        errno = 0;
-        char* end = nullptr;
-        unsigned long long const parsed = std::strtoull(value, &end, 10);
-        if(value[0] < '0' || value[0] > '9' || errno != 0 || end == value ||
-           *end != '\0' || parsed == 0)
-            locally_valid = false;
-        else
-        {
-            locally_valid = true;
-            interval = static_cast<std::uint64_t>(parsed);
-        }
-    }
-
-#ifdef RICH_MPI
-    int collective_valid = locally_valid ? 1 : 0;
-    MPI_Allreduce(MPI_IN_PLACE, &collective_valid, 1, MPI_INT,
-                  MPI_MIN, MPI_COMM_WORLD);
-    unsigned long long minimum_interval = interval;
-    unsigned long long maximum_interval = interval;
-    MPI_Allreduce(MPI_IN_PLACE, &minimum_interval, 1,
-                  MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, &maximum_interval, 1,
-                  MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-    if(collective_valid == 0 || minimum_interval != maximum_interval)
-        throw std::invalid_argument(
-            "Invalid or MPI-inconsistent "
-            "RICH_INDIVIDUAL_FULL_SOURCE_SWEEP_INTERVAL");
-    interval = static_cast<std::uint64_t>(minimum_interval);
-#else
-    if(!locally_valid)
-        throw std::invalid_argument(
-            "RICH_INDIVIDUAL_FULL_SOURCE_SWEEP_INTERVAL must be a "
-            "positive integer");
-#endif
-    return interval;
+    if(!std::isfinite(opts.rebalance_threshold) || opts.rebalance_threshold < 1.0 ||
+       !std::isfinite(opts.rebalance_amr_threshold) || opts.rebalance_amr_threshold < opts.rebalance_threshold ||
+       !std::isfinite(opts.rebalance_amortization_factor) || opts.rebalance_amortization_factor < 0.0 ||
+       opts.rebalance_cooldown_events == 0)
+        throw std::invalid_argument("Invalid individual rebalance options");
+    IndividualRebalanceRuntimeOptions result;
+    result.enabled = opts.auto_rebalance;
+    result.trace = individualPerfTraceEnabled();
+    result.before_first_event = opts.rebalance_before_first_event;
+    result.threshold = opts.rebalance_threshold;
+    result.immediate_amr_threshold = opts.rebalance_amr_threshold;
+    result.cooldown_events = opts.rebalance_cooldown_events;
+    result.amortization_factor = opts.rebalance_amortization_factor;
+    return result;
 }
 
-#ifdef RICH_MPI
-IndividualRebalanceRuntimeOptions const& individualRebalanceRuntimeOptions()
+IndividualActiveHilbertRuntimeOptions individualActiveHilbertOptions(
+    IndividualTimeStepOptions const& opts)
 {
-    static IndividualRebalanceRuntimeOptions const options = []()
-    {
-        IndividualRebalanceRuntimeOptions result;
-        bool locally_valid = true;
-        result.enabled = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_AUTO_REBALANCE", false, locally_valid);
-        result.trace = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_PERF_TRACE", false, locally_valid);
-        result.before_first_event = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_REBALANCE_BEFORE_FIRST_EVENT", false,
-            locally_valid);
-        result.threshold = parseEnvironmentDouble(
-            "RICH_INDIVIDUAL_REBALANCE_THRESHOLD", 1.25, 1.0,
-            locally_valid);
-        result.immediate_amr_threshold = parseEnvironmentDouble(
-            "RICH_INDIVIDUAL_REBALANCE_AMR_THRESHOLD", 1.5,
-            result.threshold, locally_valid);
-        result.cooldown_events = parseEnvironmentSize(
-            "RICH_INDIVIDUAL_REBALANCE_COOLDOWN", 8, locally_valid);
-        result.amortization_factor = parseEnvironmentDouble(
-            "RICH_INDIVIDUAL_REBALANCE_AMORTIZATION", 2.0, 0.0,
-            locally_valid);
-
-        int local_mask = (result.enabled ? 1 : 0) |
-            (result.trace ? 2 : 0) |
-            (result.before_first_event ? 4 : 0);
-        int minimum_mask = local_mask;
-        int maximum_mask = local_mask;
-        double minimum_values[3] = {result.threshold,
-                                    result.immediate_amr_threshold,
-                                    result.amortization_factor};
-        double maximum_values[3] = {result.threshold,
-                                    result.immediate_amr_threshold,
-                                    result.amortization_factor};
-        unsigned long long minimum_cooldown = result.cooldown_events;
-        unsigned long long maximum_cooldown = result.cooldown_events;
-        int collective_valid = locally_valid ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &collective_valid, 1, MPI_INT, MPI_MIN,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &minimum_mask, 1, MPI_INT, MPI_MIN,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &maximum_mask, 1, MPI_INT, MPI_MAX,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, minimum_values, 3, MPI_DOUBLE, MPI_MIN,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, maximum_values, 3, MPI_DOUBLE, MPI_MAX,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &minimum_cooldown, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &maximum_cooldown, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-        if(collective_valid == 0 || minimum_mask != maximum_mask ||
-           !std::equal(std::begin(minimum_values), std::end(minimum_values),
-                       std::begin(maximum_values)) ||
-           minimum_cooldown != maximum_cooldown)
-            throw std::invalid_argument(
-                "Invalid or inconsistent individual rebalance environment options");
-        return result;
-    }();
-    return options;
-}
-
-IndividualActiveHilbertRuntimeOptions const&
-individualActiveHilbertRuntimeOptions()
-{
-    static IndividualActiveHilbertRuntimeOptions const options = []()
-    {
-        IndividualActiveHilbertRuntimeOptions result;
-        bool locally_valid = true;
-        char const* const configured_cache = std::getenv(
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_CACHE");
-        result.explicitly_configured = configured_cache != nullptr &&
-            configured_cache[0] != '\0';
-        result.enabled = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_CACHE", true,
-            locally_valid);
-        result.trace = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_PERF_TRACE", false, locally_valid);
-        result.bound_check = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_BOUND_CHECK", false, locally_valid);
-        result.active_threshold = parseEnvironmentDouble(
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_THRESHOLD", 1.25, 1.0,
-            locally_valid);
-        result.maximum_owned_cell_skew = parseEnvironmentDouble(
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_MAX_OWNED_SKEW", 2.0, 1.0,
-            locally_valid);
-        std::size_t const segments = parseEnvironmentSize(
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENTS", 4, locally_valid);
-        if(segments < 1 || segments > 64)
-            locally_valid = false;
-        result.segments_per_rank = static_cast<int>(
-            std::min<std::size_t>(std::max<std::size_t>(segments, 1), 64));
-        result.segment_bins = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_BINS", false, locally_valid);
-        result.segment_revert = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_REVERT", true, locally_valid);
-        result.segment_work = parseEnvironmentDouble(
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK", 0.0, 0.0,
-            locally_valid);
-        // Zero is valid (it switches retention off), so this is not parseEnvironmentSize.
-        double const ReferenceAge = parseEnvironmentDouble("RICH_INDIVIDUAL_ACTIVE_HILBERT_REFERENCE_AGE", 64.0, 0.0,
-                                                           locally_valid);
-        if(!(ReferenceAge <= 100000.0) || ReferenceAge != std::floor(ReferenceAge))
-            locally_valid = false;
-        else
-            result.ReferenceAge = static_cast<std::size_t>(ReferenceAge);
-        // Weights stay finite: each is at most 1 + beta * cells.
-        if(result.segment_work > 1e6)
-            locally_valid = false;
-
-        int const local_mask = (result.enabled ? 1 : 0) |
-            (result.trace ? 2 : 0) |
-            (result.explicitly_configured ? 4 : 0) |
-            (result.bound_check ? 8 : 0) |
-            (result.segment_bins ? 16 : 0) |
-            (result.segment_revert ? 32 : 0);
-        int minimum_mask = local_mask;
-        int maximum_mask = local_mask;
-        double minimum_values[5] = {result.active_threshold,
-                                    result.maximum_owned_cell_skew,
-                                    static_cast<double>(result.segments_per_rank),
-                                    result.segment_work,
-                                    static_cast<double>(result.ReferenceAge)};
-        double maximum_values[5] = {result.active_threshold,
-                                    result.maximum_owned_cell_skew,
-                                    static_cast<double>(result.segments_per_rank),
-                                    result.segment_work,
-                                    static_cast<double>(result.ReferenceAge)};
-        int collective_valid = locally_valid ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &collective_valid, 1, MPI_INT, MPI_MIN,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &minimum_mask, 1, MPI_INT, MPI_MIN,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &maximum_mask, 1, MPI_INT, MPI_MAX,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, minimum_values, 5, MPI_DOUBLE, MPI_MIN,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, maximum_values, 5, MPI_DOUBLE, MPI_MAX,
-                      MPI_COMM_WORLD);
-        if(collective_valid == 0 || minimum_mask != maximum_mask ||
-           !std::equal(std::begin(minimum_values), std::end(minimum_values),
-                       std::begin(maximum_values)))
-            throw std::invalid_argument(
-                "Invalid or inconsistent active Hilbert cache options");
-        return result;
-    }();
-    return options;
-}
-
-IndividualForceAllActiveRuntimeOptions const&
-individualForceAllActiveRuntimeOptions()
-{
-    static IndividualForceAllActiveRuntimeOptions const options = []()
-    {
-        IndividualForceAllActiveRuntimeOptions result;
-        bool locally_valid = true;
-        char const* const raw = std::getenv(
-            "RICH_INDIVIDUAL_FORCE_ALL_ACTIVE_MIN_BIN");
-        result.enabled = raw != nullptr && raw[0] != '\0';
-        result.latch_enabled = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_FORCE_ALL_ACTIVE_LATCH", false,
-            locally_valid);
-        result.minimum_bin = parseEnvironmentSize(
-            "RICH_INDIVIDUAL_FORCE_ALL_ACTIVE_MIN_BIN", 63,
-            locally_valid);
-        if(result.minimum_bin >= 64)
-            locally_valid = false;
-        if(result.latch_enabled && !result.enabled)
-            locally_valid = false;
-
-        int const local_mask = (result.enabled ? 1 : 0) |
-            (result.latch_enabled ? 2 : 0);
-        int minimum_mask = local_mask;
-        int maximum_mask = local_mask;
-        unsigned long long minimum_bin = result.minimum_bin;
-        unsigned long long maximum_bin = result.minimum_bin;
-        int collective_valid = locally_valid ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &collective_valid, 1, MPI_INT, MPI_MIN,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &minimum_mask, 1, MPI_INT, MPI_MIN,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &maximum_mask, 1, MPI_INT, MPI_MAX,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &minimum_bin, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &maximum_bin, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-        if(collective_valid == 0 || minimum_mask != maximum_mask ||
-           minimum_bin != maximum_bin)
-            throw std::invalid_argument(
-                "Invalid or inconsistent forced-active event environment option");
-        return result;
-    }();
-    return options;
+    if(!std::isfinite(opts.active_hilbert_threshold) || opts.active_hilbert_threshold < 1.0 ||
+       !std::isfinite(opts.active_hilbert_max_owned_skew) || opts.active_hilbert_max_owned_skew < 1.0 ||
+       opts.active_hilbert_segments_per_rank < 1 || opts.active_hilbert_segments_per_rank > 64 ||
+       !std::isfinite(opts.active_hilbert_segment_work) || opts.active_hilbert_segment_work < 0.0 ||
+       opts.active_hilbert_segment_work > 1e6 || opts.active_hilbert_reference_age > 100000)
+        throw std::invalid_argument("Invalid active Hilbert balance options");
+    IndividualActiveHilbertRuntimeOptions result;
+    result.enabled = opts.active_hilbert_cache;
+    result.explicitly_configured = opts.active_hilbert_require;
+    result.trace = individualPerfTraceEnabled();
+    result.bound_check = opts.active_hilbert_bound_check;
+    result.active_threshold = opts.active_hilbert_threshold;
+    result.maximum_owned_cell_skew = opts.active_hilbert_max_owned_skew;
+    result.segments_per_rank = opts.active_hilbert_segments_per_rank;
+    result.segment_bins = opts.active_hilbert_segment_bins;
+    result.segment_revert = opts.active_hilbert_segment_revert;
+    result.segment_work = opts.active_hilbert_segment_work;
+    result.ReferenceAge = opts.active_hilbert_reference_age;
+    return result;
 }
 
 struct IndividualHilbertPartitionLoad
@@ -3339,112 +2308,13 @@ IndividualHilbertPartitionLoad measureIndividualHilbertPartition(
         load_balance, points, active_mask, ranks), ranks);
 }
 
-// RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN needs a segmented interleaved plan to score and install beside.  Every
-// input is agreed, so every rank throws together.
-void RequireIndividualTargetPlanSupport(int const TargetPlan, int const SegmentWorkAuto, bool const ActiveHilbertOn)
+std::shared_ptr<HilbertLoadBalancer<Vector3D>> CloneHilbertBalancer(
+    HilbertLoadBalancer<Vector3D> const& Current)
 {
-    IndividualActiveHilbertRuntimeOptions const& Options = individualActiveHilbertRuntimeOptions();
-    if(!ActiveHilbertOn || Options.segments_per_rank <= 1 || Options.segment_bins)
-        throw std::invalid_argument("RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN=" + std::to_string(TargetPlan) +
-            " needs interleaved segmented Hilbert ownership: active Hilbert balancing, "
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENTS > 1 and RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_BINS=0");
-    if(TargetPlan == 2 && SegmentWorkAuto != 0)
-        throw std::invalid_argument("RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN=2 needs "
-            "RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK_AUTO=0 (one plan selector at a time)");
-}
-
-// A target-weighted interleave scored beside a segmented plan, the control.  Owned cell i weighs 1 + beta u_i / <u>,
-// u_i = Counts[i] / Events (its final event-mesh target memberships since the last migration per partial event),
-// <u> the global mean over cells; the pieces and their deal are the control's (rebalanceInterleaved).  The predicted
-// target load of a cut on a rank is the sum of u_i over the cells the cut gives to that rank.
-struct IndividualTargetPlanScore
-{
-    // Null when the candidate's weights would be the control's (nothing counted, or beta 0).
-    std::shared_ptr<HilbertLoadBalancer<Vector3D>> Candidate;
-    IndividualHilbertPartitionLoad CandidateLoad;
-    // The candidate owns every rank within the owned-cell cap: only then may it be installed.
-    bool CandidateAcceptable = false;
-    unsigned long long CountedTargets = 0;
-    double ControlTargetMax = 0;
-    double ControlTargetMean = 0;
-    double CandidateTargetMax = 0;
-    double CandidateTargetMean = 0;
-};
-
-// Collective: one reduction of the counted targets; when they are nonzero, the candidate's interleave and measurement
-// (beta > 0 only) and one reduction of both cuts' target loads.  Every branch reads reduced or agreed values.  The
-// current balancer and the control are only read.
-IndividualTargetPlanScore ScoreIndividualTargetPlan(HilbertLoadBalancer<Vector3D> const& Current,
-    HilbertLoadBalancer<Vector3D> const& Control, IndividualHilbertPartitionLoad const& ControlLoad,
-    std::vector<Vector3D> const& Points, std::vector<unsigned char> const& ActiveMask,
-    std::vector<std::uint32_t> const& Counts, std::uint64_t const Events, double const Beta, int const Segments,
-    double const OwnedCap, int const Ranks)
-{
-    IndividualTargetPlanScore Score;
-    unsigned long long Totals[2] = {0, Counts.size() == Points.size() ? 0ULL : 1ULL};
-    for(std::uint32_t const Count : Counts)
-        Totals[0] += Count;
-    MPI_Allreduce(MPI_IN_PLACE, Totals, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(Totals[1] != 0)
-        throw std::logic_error("Target-weighted Hilbert plan requires target counts aligned with the owned cells");
-    Score.CountedTargets = Totals[0];
-    // Nothing counted: every target load is zero and the candidate's weights are today's.
-    if(Score.CountedTargets == 0 || Events == 0)
-        return Score;
-    if(Beta > 0)
-    {
-        // u_i / <u> = Counts[i] * cells / counted targets.
-        double const Scale = Beta * static_cast<double>(ControlLoad.owned_cells) /
-            static_cast<double>(Score.CountedTargets);
-        std::vector<double> Weights(Points.size());
-        for(std::size_t i = 0; i < Points.size(); ++i)
-            Weights[i] = 1 + Scale * static_cast<double>(Counts[i]);
-        Score.Candidate = Current.clone();
-        Score.Candidate->rebalanceInterleaved(Points, Weights, Segments);
-        Score.CandidateLoad = measureIndividualHilbertPartition(*Score.Candidate, Points, ActiveMask, Ranks);
-        Score.CandidateAcceptable = Score.CandidateLoad.ownsEveryRank() &&
-            Score.CandidateLoad.ownedMaxMean() <= OwnedCap;
-    }
-    // Both cuts were measured (owners validated), so the lookups below name valid ranks.
-    std::size_t const RankCount = static_cast<std::size_t>(Ranks);
-    std::vector<double> Loads(2 * RankCount, 0.0);
-    double const PerEvent = 1.0 / static_cast<double>(Events);
-    for(std::size_t i = 0; i < Points.size(); ++i)
-    {
-        if(Counts[i] == 0)
-            continue;
-        double const Usage = PerEvent * static_cast<double>(Counts[i]);
-        int const ControlOwner = Control.getOwner(Points[i]);
-        if(ControlOwner >= 0 && ControlOwner < Ranks)
-            Loads[static_cast<std::size_t>(ControlOwner)] += Usage;
-        if(Score.Candidate)
-        {
-            int const CandidateOwner = Score.Candidate->getOwner(Points[i]);
-            if(CandidateOwner >= 0 && CandidateOwner < Ranks)
-                Loads[RankCount + static_cast<std::size_t>(CandidateOwner)] += Usage;
-        }
-    }
-    MPI_Allreduce(MPI_IN_PLACE, Loads.data(), static_cast<int>(Loads.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    auto const MaxMean = [&](std::size_t const Offset, double& Max, double& Mean)
-    {
-        double Sum = 0;
-        Max = 0;
-        for(std::size_t Rank = 0; Rank < RankCount; ++Rank)
-        {
-            Sum += Loads[Offset + Rank];
-            Max = std::max(Max, Loads[Offset + Rank]);
-        }
-        Mean = Sum / static_cast<double>(RankCount);
-    };
-    MaxMean(0, Score.ControlTargetMax, Score.ControlTargetMean);
-    if(Score.Candidate)
-        MaxMean(RankCount, Score.CandidateTargetMax, Score.CandidateTargetMean);
-    else
-    {
-        Score.CandidateTargetMax = Score.ControlTargetMax;
-        Score.CandidateTargetMean = Score.ControlTargetMean;
-    }
-    return Score;
+    auto Cloned = std::dynamic_pointer_cast<HilbertLoadBalancer<Vector3D>>(Current.clone());
+    if(!Cloned)
+        throw std::logic_error("HilbertLoadBalancer::clone() did not return a HilbertLoadBalancer");
+    return Cloned;
 }
 
 // Per-bin occupancy of a partition: for each time bin, the global cell count
@@ -3489,115 +2359,6 @@ int IndividualSegmentEventClass(std::uint64_t const active, std::uint64_t const 
         static_cast<double>(active) / static_cast<double>(owned) : 1;
     return fraction < 1e-3 ? 0 : fraction < 1e-2 ? 1 : fraction < 1e-1 ? 2 :
         fraction < 0.5 ? 3 : 4;
-}
-
-// Candidate segment work weights of RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK_AUTO: 0, 1 and the configured beta,
-// ascending and distinct (two or three; RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK=4 gives {0, 1, 4}).
-std::vector<double> SegmentWorkCandidates(double const Configured)
-{
-    std::vector<double> Candidates{0.0, 1.0};
-    if(Configured != 0 && Configured != 1)
-        Candidates.push_back(Configured);
-    std::sort(Candidates.begin(), Candidates.end());
-    return Candidates;
-}
-
-struct SegmentWorkChoice
-{
-    int Candidate = -1;
-    char const* Basis = "configured";
-    // Cost per candidate (seconds per event, see ChooseSegmentWork); -1 where it cannot be compared.
-    std::vector<double> Cost;
-};
-
-// The work weight of a new segmented plan.  Every input is replicated (reduced ledger seconds, reduced migration
-// and planning seconds, event counters), so every rank chooses alike.  In order:
-//   explore   a candidate without a measured plan on this domain (the configured beta first, then ascending);
-//   measured  the lowest cost: per class, the candidate's mean ledger seconds, weighted by the class's share of
-//             every candidate's measured events, over the classes every candidate has measured, plus the
-//             candidate's migration and planning seconds per measured event (ties go to the configured beta);
-//   resample  instead of the cheapest, another candidate whose latest plan started more than ResampleEvents
-//             events ago (the oldest), so a stale measurement is renewed; also when no class is shared.
-template<typename DecisionState>
-SegmentWorkChoice ChooseSegmentWork(DecisionState const& Decision, std::vector<double> const& Candidates,
-    int const Configured, std::uint64_t const ResampleEvents)
-{
-    SegmentWorkChoice Choice;
-    int const Count = static_cast<int>(Candidates.size());
-    int constexpr Classes = DecisionState::classes;
-    Choice.Cost.assign(Candidates.size(), -1.0);
-    std::array<double, Classes> Weight{};
-    double TotalWeight = 0;
-    for(int Class = 0; Class < Classes; ++Class)
-    {
-        bool Shared = true;
-        double Events = 0;
-        for(int Candidate = 0; Candidate < Count; ++Candidate)
-        {
-            double const Measured =
-                Decision.WorkCount[static_cast<std::size_t>(Candidate)][static_cast<std::size_t>(Class)];
-            Shared = Shared && Measured > 0;
-            Events += Measured;
-        }
-        Weight[static_cast<std::size_t>(Class)] = Shared ? Events : 0;
-        TotalWeight += Weight[static_cast<std::size_t>(Class)];
-    }
-    for(int Candidate = 0; Candidate < Count; ++Candidate)
-    {
-        std::size_t const K = static_cast<std::size_t>(Candidate);
-        if(!(TotalWeight > 0) || !(Decision.WorkEvents[K] > 0))
-            continue;
-        double Cost = Decision.WorkCharges[K] / Decision.WorkEvents[K];
-        for(int Class = 0; Class < Classes; ++Class)
-        {
-            std::size_t const C = static_cast<std::size_t>(Class);
-            if(Weight[C] > 0)
-                Cost += Weight[C] / TotalWeight * Decision.WorkSum[K][C] / Decision.WorkCount[K][C];
-        }
-        Choice.Cost[K] = Cost;
-    }
-    std::vector<int> Order{Configured};
-    for(int Candidate = 0; Candidate < Count; ++Candidate)
-        if(Candidate != Configured)
-            Order.push_back(Candidate);
-    for(int const Candidate : Order)
-    {
-        std::size_t const K = static_cast<std::size_t>(Candidate);
-        if(Decision.WorkPlans[K] == 0 || !(Decision.WorkEvents[K] > 0))
-        {
-            Choice.Candidate = Candidate;
-            Choice.Basis = "explore";
-            return Choice;
-        }
-    }
-    int Best = -1;
-    for(int const Candidate : Order)
-    {
-        double const Cost = Choice.Cost[static_cast<std::size_t>(Candidate)];
-        if(Cost >= 0 && (Best < 0 || Cost < Choice.Cost[static_cast<std::size_t>(Best)]))
-            Best = Candidate;
-    }
-    int Oldest = -1;
-    std::uint64_t OldestAge = 0;
-    for(int const Candidate : Order)
-    {
-        std::uint64_t const Age =
-            Decision.event_counter - Decision.WorkLastPlanEvent[static_cast<std::size_t>(Candidate)];
-        if(Candidate != Best && (Best < 0 || Age > ResampleEvents) && (Oldest < 0 || Age > OldestAge))
-        {
-            Oldest = Candidate;
-            OldestAge = Age;
-        }
-    }
-    if(Oldest >= 0)
-    {
-        Choice.Candidate = Oldest;
-        Choice.Basis = "resample";
-        return Choice;
-    }
-    Choice.Candidate = Best;
-    Choice.Basis = "measured";
-    return Choice;
 }
 
 template<typename StateVector>
@@ -3764,7 +2525,7 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
         }
     }
     stats.segments = static_cast<int>(merged_borders.size());
-    std::shared_ptr<HilbertLoadBalancer<Vector3D>> proposal = current.clone();
+    std::shared_ptr<HilbertLoadBalancer<Vector3D>> proposal = CloneHilbertBalancer(current);
     proposal->setSegments(merged_borders, merged_owners);
     return proposal;
 }
@@ -3814,17 +2575,8 @@ IndividualActiveCutBound individualActiveCutOwnedLowerBound(
     return best;
 }
 
-// Every rank's value on rank 0 (rank order); empty elsewhere.  Collective.
-std::vector<double> GatherIndividualRankValues(int const Rank, int const RankCount, double const LocalValue)
-{
-    std::vector<double> Values(Rank == 0 ? RankCount : 0);
-    MPI_Gather(&LocalValue, 1, MPI_DOUBLE, Rank == 0 ? Values.data() : nullptr, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    return Values;
-}
-
-// RICH_STEP_REPORT_FUSED: every value of the event's RICH_STEP_DETAIL lines in one MPI_Gather (rank-major on rank
-// 0).  One reduction first checks that the entry count and names agree on every rank, as the separate gathers
-// assume.  Collective.
+// Every value of the event's RICH_STEP_DETAIL lines in one MPI_Gather (rank-major on rank 0).
+// One reduction first checks that the entry count and names agree on every rank.  Collective.
 std::vector<double> GatherIndividualRankValuesFused(int const Rank, int const RankCount,
     std::vector<std::string> const& Names, std::vector<double> const& Values)
 {
@@ -3840,28 +2592,11 @@ std::vector<double> GatherIndividualRankValuesFused(int const Rank, int const Ra
         ~static_cast<unsigned long long>(NameHash)};
     MPI_Allreduce(MPI_IN_PLACE, Check, 4, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     if(Check[0] != ~Check[1] || Check[2] != ~Check[3] || Names.size() != Values.size())
-        throw std::logic_error("RICH_STEP_REPORT_FUSED: the step-detail entries differ across MPI ranks");
+        throw std::logic_error("Individual step-detail entries differ across MPI ranks");
     std::vector<double> Gathered(Rank == 0 ? Values.size() * static_cast<std::size_t>(RankCount) : 0);
     MPI_Gather(Values.data(), static_cast<int>(Values.size()), MPI_DOUBLE, Rank == 0 ? Gathered.data() : nullptr,
                static_cast<int>(Values.size()), MPI_DOUBLE, 0, MPI_COMM_WORLD);
     return Gathered;
-}
-
-void printIndividualRankDistribution(std::size_t const cycle,
-                                     std::string const& phase,
-                                     std::vector<double> values,
-                                     char const* const unit);
-
-void reportIndividualRankDistribution(int const rank, int const rank_count,
-                                      std::size_t const cycle,
-                                      std::string const& phase,
-                                      double const local_value,
-                                      char const* const unit)
-{
-    std::vector<double> values = GatherIndividualRankValues(rank, rank_count, local_value);
-    if(rank != 0)
-        return;
-    printIndividualRankDistribution(cycle, phase, std::move(values), unit);
 }
 
 // Rank 0: one RICH_STEP_DETAIL line from every rank's value (rank order).
@@ -4336,9 +3071,11 @@ void Simulation::EnableIndividualTimeSteps(IndividualTimeStepOptions options)
 	this->cells.resize(this->tess.GetPointNo());
 	this->extensives.resize(this->tess.GetPointNo());
 #endif
-	options.full_source_sweep_interval_minimum_steps =
-		individualFullSourceSweepRuntimeInterval(
-			options.full_source_sweep_interval_minimum_steps);
+	if(options.full_source_sweep_interval_minimum_steps == 0)
+		throw std::invalid_argument("full_source_sweep_interval_minimum_steps must be positive");
+	if(!std::isfinite(options.bin_anchor_margin) ||
+	   options.bin_anchor_margin < 0.0 || options.bin_anchor_margin > 1.0)
+		throw std::invalid_argument("bin_anchor_margin must lie in [0, 1]");
 	this->individualScheduler = std::make_unique<IndividualTimeStepScheduler>(options);
     this->timeIntegrationMode = TimeIntegrationMode::Individual;
 }
@@ -4439,86 +3176,6 @@ std::vector<Vector3D> Simulation::CommittedGeneratorPoints(void) const
     return points;
 }
 
-// RICH_INDIVIDUAL_REANCHOR=2.  At a synchronized individual boundary (every cell opens an interval at the current
-// tick: the scheduler's start, or the boundary after an all-active event, with any box growth applied), the limit
-// L_min the entry anchor was taken from -- the collective minimum of every cell's pre-drift wave-speed and source
-// limit -- comes from the driver's probe, with the committed point velocities and cached accelerations (no gravity
-// solve, no state change).  Rule (h = 0.08, n = 2): up when margin x L_min >= (1 + h) x anchor at n consecutive
-// boundaries, down when L_min < anchor at n consecutive boundaries; the new anchor is margin x the smallest L_min
-// of the streak.  Nothing acts on it.  Collective.
-void Simulation::ReportIndividualReanchorShadow(void)
-{
-    IndividualReanchorShadowState& Shadow = this->IndividualReanchorShadow;
-    IndividualTimeStepScheduler const& Scheduler = *this->individualScheduler;
-    double const Margin = IndividualBinAnchorMargin();
-    // An explicit quantum fixes the grid, and margin 0 anchors none (both agreed on every rank).
-    if(Scheduler.options().time_quantum > 0 || !(Margin > 0) || !Shadow.PreviousEventAllActive)
-        return;
-    if(!this->IndividualStateSynchronized())
-        return;
-    RequireOnAllRanks(static_cast<bool>(this->IndividualReanchorProbe),
-        "RICH_INDIVIDUAL_REANCHOR=2 needs a limit probe (Simulation::SetIndividualReanchorLimitProbe)");
-    double const Start = D2Now();
-    std::vector<CellTimeState> const& States = Scheduler.states();
-    std::vector<Vector3D> PointVelocities(States.size());
-    std::vector<Vector3D> Accelerations(States.size());
-    for(std::size_t Index = 0; Index < States.size(); ++Index)
-    {
-        PointVelocities[Index] = States[Index].point_velocity;
-        Accelerations[Index] = States[Index].cached_acceleration;
-    }
-    std::vector<double> Limits;
-    bool const Available = this->IndividualReanchorProbe(PointVelocities, Accelerations, Limits);
-    double LocalMinimum = std::numeric_limits<double>::infinity();
-    if(Available)
-        for(std::size_t Index = 0; Index < std::min(Limits.size(), States.size()); ++Index)
-            if(std::isfinite(Limits[Index]) && Limits[Index] > 0)
-                LocalMinimum = std::min(LocalMinimum, Limits[Index]);
-    // Minimum limit, maximum evaluation time (negated) and availability on every rank, in one reduction.
-    double Packed[3] = {LocalMinimum, -(D2Now() - Start), Available ? 1.0 : 0.0};
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, Packed, 3, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-#endif
-    double const LMin = Packed[0];
-    double const Anchor = std::ldexp(Scheduler.timeQuantum(), static_cast<int>(Scheduler.options().initial_bin));
-    double constexpr Hysteresis = 0.08;
-    int constexpr Consecutive = 2;
-    bool const Valid = Packed[2] > 0 && std::isfinite(LMin) && LMin > 0;
-    bool const Up = Valid && Margin * LMin >= (1 + Hysteresis) * Anchor;
-    bool const Down = Valid && LMin < Anchor;
-    Shadow.UpStreakMinimum = Up ? (Shadow.UpStreak > 0 ? std::min(Shadow.UpStreakMinimum, LMin) : LMin) : 0;
-    Shadow.DownStreakMinimum = Down ? (Shadow.DownStreak > 0 ? std::min(Shadow.DownStreakMinimum, LMin) : LMin) : 0;
-    Shadow.UpStreak = Up ? Shadow.UpStreak + 1 : 0;
-    Shadow.DownStreak = Down ? Shadow.DownStreak + 1 : 0;
-    ++Shadow.Boundaries;
-    char const* Decision = "none";
-    double NewAnchor = Anchor;
-    if(Shadow.UpStreak >= Consecutive)
-    {
-        Decision = "up";
-        NewAnchor = Margin * Shadow.UpStreakMinimum;
-    }
-    else if(Shadow.DownStreak >= Consecutive)
-    {
-        Decision = "down";
-        NewAnchor = Margin * Shadow.DownStreakMinimum;
-    }
-    if(this->rank == 0)
-    {
-        std::ostringstream Line;
-        Line << std::setprecision(12) << "RICH_D2_REANCHOR time=" << this->tracker.getTime() << " cycle="
-             << this->tracker.getCycle() << " boundary=" << Shadow.Boundaries << " anchor=" << Anchor << " lmin=";
-        if(Valid)
-            Line << LMin;
-        else
-            Line << "unavailable";
-        Line << " margin=" << Margin << " ratio=" << (Valid ? Margin * LMin / Anchor : 0.0) << " up_streak="
-             << Shadow.UpStreak << " down_streak=" << Shadow.DownStreak << " would_reanchor=" << Decision
-             << " new_anchor=" << NewAnchor << std::setprecision(6) << " eval_max_s=" << -Packed[1];
-        std::cout << Line.str() << std::endl;
-    }
-}
-
 void Simulation::NotifyDomainChanged(void)
 {
     AdaptiveModeState& a = this->adaptiveMode;
@@ -4536,13 +3193,6 @@ void Simulation::NotifyDomainChanged(void)
     // A saved stale-baseline probe compares against the domain it was
     // measured in only.
     a.StaleProbeValid = false;
-    a.GlobalDwellCflSteps.clear();
-    a.EarlyGlobalBlocks = 0;
-    a.EarlyGlobalBlockTau[0] = 0;
-    a.EarlyGlobalBlockTau[1] = 0;
-    a.EarlyGlobalBlockWall = 0;
-    a.EarlyGlobalBlockSim = 0;
-    a.EarlyGlobalBlockSteps = 0;
     if(a.enabled && this->rank == 0)
         std::cout << std::setprecision(12)
                   << "RICH_MODE_DOMAIN_CHANGE cycle=" << this->tracker.getCycle()
@@ -4897,7 +3547,6 @@ Simulation::GrowDomainAtSynchronizedIndividualState(
     // The new domain returns to positional ownership: segmented-ownership
     // references measured on the old domain do not apply.
     this->individualSegmentDecision = IndividualSegmentDecisionState();
-    this->IndividualTargetObservation = IndividualTargetObservationState();
     this->lastIndividualEventLedgerLocalSeconds = 0;
     balanceStep->afterLB();
 #endif
@@ -4933,137 +3582,43 @@ Simulation::GrowDomainAtSynchronizedIndividualState(
 // collectively reduced value, so all ranks take the same decision.
 namespace
 {
-struct AdaptiveIntegrationRuntimeOptions
+struct AdaptiveModeEnvironmentOverride
 {
     bool configured = false;
     bool enabled = false;
-    std::size_t dwell_min_steps = 64;
-    std::size_t minimum_samples = 6;
-    std::size_t ramp_individual_events = 12;
-    std::size_t ramp_global_steps = 2;
-    std::size_t gate_interval_steps = 16;
-    std::size_t dwell_backoff_cap = 16;
-    double probe_fraction = 0.1;
-    double margin = 1.15;
-    double gain_minimum = 1.5;
-    double dwell_wall_max_seconds = 1800;
 };
 
-bool adaptiveStayIndividual()
+AdaptiveModeEnvironmentOverride const& adaptiveModeEnvironmentOverride()
 {
-    static bool const enabled = []()
+    static AdaptiveModeEnvironmentOverride const override_state = []()
     {
-        bool valid = true;
-        int const value = parseEnvironmentToggle("RICH_ADAPTIVE_STAY_INDIVIDUAL", false, valid) ? 1 : 0;
-        int agreement[3] = {value, -value, valid ? 0 : 1};
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, agreement, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-#endif
-        if(agreement[2] != 0 || agreement[0] != -agreement[1])
-            throw std::invalid_argument("RICH_ADAPTIVE_STAY_INDIVIDUAL must be one boolean on every rank");
-        return agreement[0] != 0;
-    }();
-    return enabled;
-}
-
-// RICH_ADAPTIVE_STALE_RECHECK (default on): an individual probe abandoned
-// because a domain change made the global baseline stale is kept, and global
-// is re-measured in two short blocks instead of a full dwell.
-bool adaptiveStaleRecheck()
-{
-    static bool const enabled = []()
-    {
-        bool valid = true;
-        int const value = parseEnvironmentToggle("RICH_ADAPTIVE_STALE_RECHECK", true, valid) ? 1 : 0;
-        int agreement[3] = {value, -value, valid ? 0 : 1};
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, agreement, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-#endif
-        if(agreement[2] != 0 || agreement[0] != -agreement[1])
-            throw std::invalid_argument("RICH_ADAPTIVE_STALE_RECHECK must be one boolean on every rank");
-        return agreement[0] != 0;
-    }();
-    return enabled;
-}
-
-AdaptiveIntegrationRuntimeOptions const& adaptiveIntegrationRuntimeOptions()
-{
-    static AdaptiveIntegrationRuntimeOptions const options = []()
-    {
-        AdaptiveIntegrationRuntimeOptions result;
+        AdaptiveModeEnvironmentOverride result;
         bool locally_valid = true;
         char const* const configured =
             std::getenv("RICH_INDIVIDUAL_ADAPTIVE_MODE");
         result.configured = configured != nullptr && configured[0] != '\0';
         result.enabled = parseEnvironmentToggle(
             "RICH_INDIVIDUAL_ADAPTIVE_MODE", false, locally_valid);
-        result.dwell_min_steps = parseEnvironmentSize(
-            "RICH_ADAPTIVE_DWELL_MIN_STEPS", 64, locally_valid);
-        result.minimum_samples = parseEnvironmentSize(
-            "RICH_ADAPTIVE_MIN_SAMPLES", 6, locally_valid);
-        result.ramp_individual_events = parseEnvironmentSize(
-            "RICH_ADAPTIVE_RAMP_EVENTS", 12, locally_valid);
-        result.ramp_global_steps = parseEnvironmentSize(
-            "RICH_ADAPTIVE_RAMP_STEPS", 2, locally_valid);
-        result.gate_interval_steps = parseEnvironmentSize(
-            "RICH_ADAPTIVE_GATE_INTERVAL", 16, locally_valid);
-        result.dwell_backoff_cap = parseEnvironmentSize(
-            "RICH_ADAPTIVE_DWELL_BACKOFF_CAP", 16, locally_valid);
-        result.probe_fraction = parseEnvironmentDouble(
-            "RICH_ADAPTIVE_PROBE_FRACTION", 0.1, 0.0, locally_valid);
-        result.margin = parseEnvironmentDouble(
-            "RICH_ADAPTIVE_MARGIN", 1.15, 1.0, locally_valid);
-        result.gain_minimum = parseEnvironmentDouble(
-            "RICH_ADAPTIVE_GAIN_MIN", 1.5, 1.0, locally_valid);
-        result.dwell_wall_max_seconds = parseEnvironmentDouble(
-            "RICH_ADAPTIVE_DWELL_WALL_MAX", 1800, 0.0, locally_valid);
         int mask = (result.configured ? 1 : 0) | (result.enabled ? 2 : 0) |
             (locally_valid ? 0 : 4);
-        unsigned long long sizes[6] = {
-            result.dwell_min_steps, result.minimum_samples,
-            result.ramp_individual_events, result.ramp_global_steps,
-            result.gate_interval_steps, result.dwell_backoff_cap};
-        double values[4] = {result.probe_fraction, result.margin,
-                            result.gain_minimum, result.dwell_wall_max_seconds};
 #ifdef RICH_MPI
         int minimum_mask = mask;
         int maximum_mask = mask;
-        unsigned long long minimum_sizes[6];
-        unsigned long long maximum_sizes[6];
-        double minimum_values[4];
-        double maximum_values[4];
-        std::copy(std::begin(sizes), std::end(sizes), minimum_sizes);
-        std::copy(std::begin(sizes), std::end(sizes), maximum_sizes);
-        std::copy(std::begin(values), std::end(values), minimum_values);
-        std::copy(std::begin(values), std::end(values), maximum_values);
         MPI_Allreduce(MPI_IN_PLACE, &minimum_mask, 1, MPI_INT, MPI_MIN,
                       MPI_COMM_WORLD);
         MPI_Allreduce(MPI_IN_PLACE, &maximum_mask, 1, MPI_INT, MPI_MAX,
                       MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, minimum_sizes, 6, MPI_UNSIGNED_LONG_LONG,
-                      MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, maximum_sizes, 6, MPI_UNSIGNED_LONG_LONG,
-                      MPI_MAX, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, minimum_values, 4, MPI_DOUBLE, MPI_MIN,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, maximum_values, 4, MPI_DOUBLE, MPI_MAX,
-                      MPI_COMM_WORLD);
-        bool const consistent = minimum_mask == maximum_mask &&
-            std::equal(std::begin(minimum_sizes), std::end(minimum_sizes),
-                       std::begin(maximum_sizes)) &&
-            std::equal(std::begin(minimum_values), std::end(minimum_values),
-                       std::begin(maximum_values));
-        if((maximum_mask & 4) != 0 || !consistent)
+        if((maximum_mask & 4) != 0 || minimum_mask != maximum_mask)
             throw std::invalid_argument(
-                "Invalid or inconsistent adaptive integration mode environment options");
+                "Invalid or inconsistent RICH_INDIVIDUAL_ADAPTIVE_MODE");
 #else
         if((mask & 4) != 0)
             throw std::invalid_argument(
-                "Invalid adaptive integration mode environment options");
+                "Invalid RICH_INDIVIDUAL_ADAPTIVE_MODE");
 #endif
         return result;
     }();
-    return options;
+    return override_state;
 }
 
 char const* IntegrationModeName(TimeIntegrationMode mode)
@@ -5074,43 +3629,60 @@ char const* IntegrationModeName(TimeIntegrationMode mode)
 
 bool Simulation::AdaptiveIntegrationModeWillEnable(bool requested)
 {
-    AdaptiveIntegrationRuntimeOptions const& runtime =
-        adaptiveIntegrationRuntimeOptions();
+    AdaptiveModeEnvironmentOverride const& runtime =
+        adaptiveModeEnvironmentOverride();
     return runtime.configured ? runtime.enabled : requested;
 }
 
 void Simulation::SetAdaptiveIntegrationMode(bool enabled,
                                             IndividualTimeStepOptions options)
 {
-    AdaptiveIntegrationRuntimeOptions const& runtime =
-        adaptiveIntegrationRuntimeOptions();
+    AdaptiveModeEnvironmentOverride const& runtime =
+        adaptiveModeEnvironmentOverride();
     if(runtime.configured)
         enabled = runtime.enabled;
     if(enabled)
         for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
             requireIndividualTimeStepSupport(*physicsStep);
-    options.full_source_sweep_interval_minimum_steps =
-        individualFullSourceSweepRuntimeInterval(
-            options.full_source_sweep_interval_minimum_steps);
+    if(options.full_source_sweep_interval_minimum_steps == 0 ||
+       !std::isfinite(options.bin_anchor_margin) ||
+       options.bin_anchor_margin < 0.0 || options.bin_anchor_margin > 1.0 ||
+       options.adaptive_dwell_min_steps == 0 ||
+       options.adaptive_minimum_samples == 0 ||
+       options.adaptive_ramp_individual_events == 0 ||
+       options.adaptive_ramp_global_steps == 0 ||
+       options.adaptive_gate_interval_steps == 0 ||
+       options.adaptive_dwell_backoff_cap == 0 ||
+       !std::isfinite(options.adaptive_probe_fraction) ||
+       options.adaptive_probe_fraction < 0.0 ||
+       !std::isfinite(options.adaptive_margin) ||
+       options.adaptive_margin < 1.0 ||
+       !std::isfinite(options.adaptive_gain_minimum) ||
+       options.adaptive_gain_minimum < 1.0 ||
+       !std::isfinite(options.adaptive_dwell_wall_max_seconds) ||
+       options.adaptive_dwell_wall_max_seconds < 0.0)
+        throw std::invalid_argument("Invalid adaptive integration options");
     // Individual mode is entered with a fresh scheduler whose quantum is
     // derived from the global step of that moment.
     options.time_quantum = 0;
     this->adaptiveMode = AdaptiveModeState();
     this->adaptiveMode.enabled = enabled;
     this->adaptiveMode.individualOptions = options;
+    if(this->individualScheduler)
+        this->individualScheduler->applyRuntimePolicyOptions(options);
     if(enabled && this->rank == 0)
         std::cout << std::setprecision(6)
                   << "RICH_MODE_CONTROLLER enabled=1"
                   << " start_mode=" << IntegrationModeName(this->timeIntegrationMode)
-                  << " dwell_min_steps=" << runtime.dwell_min_steps
-                  << " minimum_samples=" << runtime.minimum_samples
-                  << " ramp_events=" << runtime.ramp_individual_events
-                  << " ramp_steps=" << runtime.ramp_global_steps
-                  << " probe_fraction=" << runtime.probe_fraction
-                  << " margin=" << runtime.margin
-                  << " gain_min=" << runtime.gain_minimum
-                  << " gate_interval=" << runtime.gate_interval_steps
-                  << " dwell_backoff_cap=" << runtime.dwell_backoff_cap
+                  << " dwell_min_steps=" << options.adaptive_dwell_min_steps
+                  << " minimum_samples=" << options.adaptive_minimum_samples
+                  << " ramp_events=" << options.adaptive_ramp_individual_events
+                  << " ramp_steps=" << options.adaptive_ramp_global_steps
+                  << " probe_fraction=" << options.adaptive_probe_fraction
+                  << " margin=" << options.adaptive_margin
+                  << " gain_min=" << options.adaptive_gain_minimum
+                  << " gate_interval=" << options.adaptive_gate_interval_steps
+                  << " dwell_backoff_cap=" << options.adaptive_dwell_backoff_cap
                   << std::endl;
 }
 
@@ -5120,12 +3692,6 @@ void Simulation::adaptiveResetWindow(void)
     this->adaptiveMode.wallTotalInMode = 0;
     this->adaptiveMode.wallMeasured = 0;
     this->adaptiveMode.simMeasured = 0;
-    this->adaptiveMode.EarlyGlobalBlocks = 0;
-    this->adaptiveMode.EarlyGlobalBlockTau[0] = 0;
-    this->adaptiveMode.EarlyGlobalBlockTau[1] = 0;
-    this->adaptiveMode.EarlyGlobalBlockWall = 0;
-    this->adaptiveMode.EarlyGlobalBlockSim = 0;
-    this->adaptiveMode.EarlyGlobalBlockSteps = 0;
 }
 
 void Simulation::adaptiveLogDecision(TimeIntegrationMode mode,
@@ -5278,7 +3844,6 @@ void Simulation::adaptiveEnterGlobal(std::string const& reason)
         // The next individual period measures afresh: its positional
         // reference, ledger and previous-event sample belong to it.
         this->individualSegmentDecision = IndividualSegmentDecisionState();
-        this->IndividualTargetObservation = IndividualTargetObservationState();
         this->lastIndividualEventLedgerLocalSeconds = 0;
     }
 #endif
@@ -5313,7 +3878,6 @@ void Simulation::adaptiveEnterGlobal(std::string const& reason)
                   << " gain_bound=" << this->adaptiveMode.gainBound
                   << " first_global_dt=" << next_dt
                   << " switches=" << this->adaptiveMode.switches << std::endl;
-    this->adaptiveMode.GlobalDwellCflSteps.clear();
     this->adaptiveResetWindow();
 }
 
@@ -5339,7 +3903,6 @@ void Simulation::adaptiveEnterIndividual(std::string const& reason)
     this->extensives.resize(this->tess.GetPointNo());
     this->individualActiveHilbertBoundaries.clear();
     this->individualSegmentDecision = IndividualSegmentDecisionState();
-    this->IndividualTargetObservation = IndividualTargetObservationState();
     this->lastIndividualEventLedgerLocalSeconds = 0;
 #endif
     double dt = this->tsc->GetTimeStep();
@@ -5539,15 +4102,15 @@ double Simulation::adaptiveGainBound(void)
            std::isfinite(smallest[2 + index]) && smallest[2 + index] > 0)
             hydro_reference = hydro_reference > 0 ?
                 std::min(hydro_reference, smallest[2 + index]) : smallest[2 + index];
-    double const anchor_suggestion = this->adaptiveGlobalAnchorSuggestion();
+    double const anchor_suggestion = this->adaptiveMode.anchorReferenceStep;
     double const anchor_reference = anchor_suggestion > 0 && hydro_reference > 0 ?
         std::min(anchor_suggestion, hydro_reference) :
         (anchor_suggestion > 0 ? anchor_suggestion : hydro_reference);
-    double const dt_grid = IndividualBinAnchorMargin() > 0 && anchor_reference > 0 ?
-        IndividualBinAnchorMargin() * anchor_reference : dt_global;
-    double const anchor_scale = dt_grid / dt_global;
     IndividualTimeStepOptions const& options =
         this->adaptiveMode.individualOptions;
+    double const dt_grid = options.bin_anchor_margin > 0 && anchor_reference > 0 ?
+        options.bin_anchor_margin * anchor_reference : dt_global;
+    double const anchor_scale = dt_grid / dt_global;
     int const bin_span = options.maximum_bin > options.initial_bin ?
         static_cast<int>(options.maximum_bin - options.initial_bin) : 0;
     // Ideal individual cell-updates per global step: each cell steps at the
@@ -5641,11 +4204,10 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
     AdaptiveModeState& a = this->adaptiveMode;
     if(!a.enabled)
         return;
-    AdaptiveIntegrationRuntimeOptions const& o =
-        adaptiveIntegrationRuntimeOptions();
+    IndividualTimeStepOptions const& o = a.individualOptions;
     bool const individual = mode == TimeIntegrationMode::Individual;
     std::size_t const ramp = individual ?
-        o.ramp_individual_events : o.ramp_global_steps;
+        o.adaptive_ramp_individual_events : o.adaptive_ramp_global_steps;
     ++a.stepsInMode;
     a.wallTotalInMode += this->lastStepSecondsMax;
     if(a.stepsInMode > ramp)
@@ -5654,7 +4216,7 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
         a.simMeasured += this->lastStepAdvance;
     }
     if(!individual && (a.stepsInMode == 1 ||
-                       a.stepsInMode % o.gate_interval_steps == 0 ||
+                       a.stepsInMode % o.adaptive_gate_interval_steps == 0 ||
                        a.gainRetry))
         a.gainBound = this->adaptiveGainBound();
     // Return after a probe that a domain change made stale: re-measure global
@@ -5664,7 +4226,7 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
     // with the samples already collected.
     if(!individual && a.StaleProbeValid && a.StaleProbeEpoch == a.domainEpoch && a.stepsInMode > ramp)
     {
-        std::size_t const BlockSteps = std::max<std::size_t>(8, o.minimum_samples);
+        std::size_t const BlockSteps = std::max<std::size_t>(8, o.adaptive_minimum_samples);
         if(a.StaleBlocks < 2)
         {
             a.StaleBlockWall += this->lastStepSecondsMax;
@@ -5686,14 +4248,14 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
             return;
         {
             double const BestGlobal = std::max(a.StaleBlockTau[0], a.StaleBlockTau[1]);
-            bool const Adopt = BestGlobal > 0 && a.StaleProbeTau >= o.margin * BestGlobal;
+            bool const Adopt = BestGlobal > 0 && a.StaleProbeTau >= o.adaptive_margin * BestGlobal;
             a.StaleProbeValid = false;
             if(this->rank == 0)
                 std::cout << std::setprecision(12) << "RICH_MODE_STALE_RECHECK cycle=" << this->tracker.getCycle()
                           << " time=" << this->tracker.getTime() << " epoch=" << a.domainEpoch
                           << " individual_tau=" << a.StaleProbeTau << " global_block_tau=" << a.StaleBlockTau[0]
                           << "," << a.StaleBlockTau[1] << " block_steps=" << BlockSteps << " ramp=" << ramp
-                          << " margin=" << o.margin << " action=" << (Adopt ? "adopt_individual" : "continue_global")
+                          << " margin=" << o.adaptive_margin << " action=" << (Adopt ? "adopt_individual" : "continue_global")
                           << std::endl;
             if(Adopt)
             {
@@ -5712,45 +4274,13 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
         }
     }
 
-    // RICH_ADAPTIVE_DWELL_FAST=1: track rolling consecutive global throughput
-    // blocks (after the ramp and outside stale-probe recheck) so a fresh global
-    // dwell with strong gain_bound can probe individual early once tau_global
-    // has stabilized across two consecutive blocks.
-    if(!individual && !a.probing && a.stepsInMode > ramp && a.dwellMultiplier == 1 &&
-       AgreedSchSwitches().AdaptiveDwellFast != 0)
-    {
-        std::size_t const BlockSteps = std::max<std::size_t>(8, o.minimum_samples);
-        a.EarlyGlobalBlockWall += this->lastStepSecondsMax;
-        a.EarlyGlobalBlockSim += this->lastStepAdvance;
-        ++a.EarlyGlobalBlockSteps;
-        if(a.EarlyGlobalBlockSteps >= BlockSteps)
-        {
-            double const SafeBlockWall = a.EarlyGlobalBlockWall > 0.0 ? a.EarlyGlobalBlockWall : 1.0;
-            double const SafeBlockSim = a.EarlyGlobalBlockWall > 0.0 ? a.EarlyGlobalBlockSim : 0.0;
-            double const BlockTau = SafeBlockSim / SafeBlockWall;
-            if(a.EarlyGlobalBlocks < 2)
-            {
-                a.EarlyGlobalBlockTau[a.EarlyGlobalBlocks] = BlockTau;
-                ++a.EarlyGlobalBlocks;
-            }
-            else
-            {
-                a.EarlyGlobalBlockTau[0] = a.EarlyGlobalBlockTau[1];
-                a.EarlyGlobalBlockTau[1] = BlockTau;
-            }
-            a.EarlyGlobalBlockWall = 0.0;
-            a.EarlyGlobalBlockSim = 0.0;
-            a.EarlyGlobalBlockSteps = 0;
-        }
-    }
-
     if(individual && a.switchToGlobalRequested)
     {
         if(this->IndividualStateSynchronized())
             this->adaptiveEnterGlobal(a.pendingReason);
         return;
     }
-    if(a.stepsInMode < ramp + o.minimum_samples || !(a.wallMeasured > 0))
+    if(a.stepsInMode < ramp + o.adaptive_minimum_samples || !(a.wallMeasured > 0))
         return;
     // A driver target pending on the global path postpones every decision to
     // the first global step after it (SetAdaptiveDecisionsDeferred).
@@ -5800,7 +4330,7 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
                 // was not yet eligible to decide (before the ramp and sample
                 // gate, or before the wall budget).
                 bool const previous_eligible =
-                    a.stepsInMode > ramp + o.minimum_samples &&
+                    a.stepsInMode > ramp + o.adaptive_minimum_samples &&
                     a.wallTotalInMode - this->lastStepSecondsMax >= a.probeWallBudget;
                 if(this->rank == 0 && !previous_eligible)
                     std::cout << std::setprecision(12)
@@ -5834,7 +4364,7 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
             // re-measurement of global, when it passed the sample minimum and
             // covered the coarsest occupied interval.
             a.StaleProbeValid = false;
-            if(individual && adaptiveStaleRecheck() && this->individualScheduler &&
+            if(individual && o.adaptive_stale_recheck && this->individualScheduler &&
                this->individualScheduler->initialized())
             {
                 int CoarsestBin = -1;
@@ -5872,7 +4402,7 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
                 " predates a domain change");
             return;
         }
-        if(!(tau_other > 0) || tau >= tau_other * o.margin)
+        if(!(tau_other > 0) || tau >= tau_other * o.adaptive_margin)
         {
             a.dwellMultiplier = 1;
             if(individual)
@@ -5880,13 +4410,11 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
             this->adaptiveLogDecision(mode,
                 (std::string("adopt_") + IntegrationModeName(mode)).c_str(),
                 tau);
-            if(!individual)
-                a.GlobalDwellCflSteps.clear();
             this->adaptiveResetWindow();
             return;
         }
         a.dwellMultiplier = std::min(2 * a.dwellMultiplier,
-                                     o.dwell_backoff_cap);
+                                     o.adaptive_dwell_backoff_cap);
         this->adaptiveLogDecision(mode,
             (std::string("revert_to_") + IntegrationModeName(other)).c_str(),
             tau);
@@ -5896,59 +4424,39 @@ void Simulation::adaptiveAfterStep(TimeIntegrationMode mode)
         return;
     }
 
-    // The dwell also ends after RICH_ADAPTIVE_DWELL_WALL_MAX seconds in the
-    // mode (0 disables), once the ramp and the minimum samples are behind it,
+    // The dwell also ends after adaptive_dwell_wall_max_seconds in the mode
+    // (0 disables), once the ramp and the minimum samples are behind it,
     // so a backed-off dwell cannot hold a mode that became slow.
-    bool const dwell_wall_elapsed = o.dwell_wall_max_seconds > 0 &&
-        a.wallTotalInMode >= o.dwell_wall_max_seconds &&
-        a.stepsInMode > ramp + o.minimum_samples;
-    bool EarlyDwellComplete = false;
-    if(!individual && a.dwellMultiplier == 1 && a.EarlyGlobalBlocks >= 2 &&
-       AgreedSchSwitches().AdaptiveDwellFast != 0 &&
-       std::isfinite(a.gainBound) && a.gainBound >= 2.0 * o.gain_minimum)
-    {
-        double const Tau0 = a.EarlyGlobalBlockTau[0];
-        double const Tau1 = a.EarlyGlobalBlockTau[1];
-        double const MaxTau = std::max(Tau0, Tau1);
-        if(Tau0 > 0.0 && Tau1 > 0.0 && MaxTau > 0.0 &&
-           std::abs(Tau1 - Tau0) < 0.15 * MaxTau)
-            EarlyDwellComplete = true;
-    }
-    bool const NormalDwellPending =
-        a.stepsInMode < ramp + o.dwell_min_steps * a.dwellMultiplier && !dwell_wall_elapsed;
-    if(NormalDwellPending && !EarlyDwellComplete)
+    bool const dwell_wall_elapsed = o.adaptive_dwell_wall_max_seconds > 0 &&
+        a.wallTotalInMode >= o.adaptive_dwell_wall_max_seconds &&
+        a.stepsInMode > ramp + o.adaptive_minimum_samples;
+    if(a.stepsInMode < ramp + o.adaptive_dwell_min_steps * a.dwellMultiplier &&
+       !dwell_wall_elapsed)
         return;
-    if(NormalDwellPending && EarlyDwellComplete && this->rank == 0)
-        std::cout << std::setprecision(12) << "RICH_MODE_EARLY_DWELL cycle=" << this->tracker.getCycle()
-                  << " time=" << this->tracker.getTime() << " steps=" << a.stepsInMode
-                  << " global_block_tau=" << a.EarlyGlobalBlockTau[0] << "," << a.EarlyGlobalBlockTau[1]
-                  << " gain_bound=" << a.gainBound << " gain_min=" << o.gain_minimum
-                  << " anchor_reference=" << this->adaptiveGlobalAnchorSuggestion() << std::endl;
     tau_here = tau;
     tau_here_epoch = a.domainEpoch;
     ++a.decisions;
-    // RICH_ADAPTIVE_STAY_INDIVIDUAL=1: after an individual probe was adopted,
+    // adaptive_stay_individual: after an individual probe was adopted,
     // completed dwells in individual mode start no performance probe of the
     // global mode (their wall time counts against the individual run); the
     // stale-baseline and synchronization paths above are unchanged.
-    if(individual && a.individualAdopted && adaptiveStayIndividual())
+    if(individual && a.individualAdopted && o.adaptive_stay_individual)
     {
         this->adaptiveLogDecision(mode, "stay_individual", tau);
         this->adaptiveResetWindow();
         return;
     }
     if(!individual && std::isfinite(a.gainBound) &&
-       a.gainBound < o.gain_minimum)
+       a.gainBound < o.adaptive_gain_minimum)
     {
         a.dwellMultiplier = std::min(2 * a.dwellMultiplier,
-                                     o.dwell_backoff_cap);
+                                     o.adaptive_dwell_backoff_cap);
         this->adaptiveLogDecision(mode, "stay_global_little_to_gain", tau);
-        a.GlobalDwellCflSteps.clear();
         this->adaptiveResetWindow();
         return;
     }
     a.probing = true;
-    a.probeWallBudget = o.probe_fraction * a.wallTotalInMode;
+    a.probeWallBudget = o.adaptive_probe_fraction * a.wallTotalInMode;
     this->adaptiveLogDecision(mode,
         (std::string("probe_") + IntegrationModeName(other)).c_str(), tau);
     this->adaptiveRequestSwitch(other,
@@ -5969,33 +4477,11 @@ double Simulation::individualEntryReference(void) const
     return reference;
 }
 
-// Global-dwell anchor suggestion: the latest step at default 0, or the median
-// of the dwell's post-ramp CFL/source suggestions under RICH_ADAPTIVE_DWELL_FAST=1.
-double Simulation::adaptiveGlobalAnchorSuggestion(void) const
-{
-    if(AgreedSchSwitches().AdaptiveDwellFast == 0 || this->adaptiveMode.GlobalDwellCflSteps.empty())
-        return this->adaptiveMode.anchorReferenceStep;
-    std::vector<double> Samples = this->adaptiveMode.GlobalDwellCflSteps;
-    std::size_t const Ramp = adaptiveIntegrationRuntimeOptions().ramp_global_steps;
-    if(Samples.size() > Ramp)
-        Samples.erase(Samples.begin(), Samples.begin() + static_cast<std::ptrdiff_t>(Ramp));
-    std::size_t const Mid = Samples.size() / 2;
-    std::nth_element(Samples.begin(), Samples.begin() + static_cast<std::ptrdiff_t>(Mid), Samples.end());
-    double Median = Samples[Mid];
-    if(Samples.size() % 2 == 0)
-    {
-        double const Lower = *std::max_element(Samples.begin(), Samples.begin() + static_cast<std::ptrdiff_t>(Mid));
-        Median = 0.5 * Lower + 0.5 * Median;
-    }
-    return Median;
-}
-
-// The anchor reference: the global dwell's CFL/source suggestion (latest step
-// at default 0, median under RICH_ADAPTIVE_DWELL_FAST=1), capped by the
-// tightest individual per-cell limit on the switch state.
+// The anchor reference: the latest global step's CFL/source suggestion,
+// capped by the tightest individual per-cell limit on the switch state.
 double Simulation::individualAnchorReference(void) const
 {
-    double const global = this->adaptiveGlobalAnchorSuggestion();
+    double const global = this->adaptiveMode.anchorReferenceStep;
     double const entry = this->individualEntryReference();
     if(global > 0 && entry > 0)
         return std::min(global, entry);
@@ -6138,9 +4624,7 @@ void Simulation::step(void)
     MEMORY_DEBUG_PRINT("Simulation::step START cycle=" + std::to_string(this->tracker.getCycle()));
     this->lastPhysicsTimes.clear();
     this->lastLocalPhysicsTimes.clear();
-    this->lastLocalPhysicsMpiTimes.clear();
     auto stepWallStart = std::chrono::high_resolution_clock::now();
-    double const step_mpi_start = mpi_wait_profiler::Seconds();
     std::size_t const step_cycle = this->tracker.getCycle();
     double const step_start_time = this->tracker.getTime();
     std::uint64_t const local_step_active_cells =
@@ -6187,6 +4671,12 @@ void Simulation::step(void)
             // }
 
             std::string LB = physics->getRequiredLB();
+            // A step that requires no particular load balance ("", e.g. RadiationStep without a cost calculator) runs on the
+            // current one. Switching to "" and back made the next step restore its balance every cycle: SetLoadBalancer
+            // exchanges all points and rebuilds the mesh (4.3 s per step in 2D_h1, more than the physics).
+            bool const noRequiredLB = LB.empty();
+            if(noRequiredLB)
+                LB = this->currentLB;
             bool firstTime = false;
 
             if(this->currentLB != LB)
@@ -6214,7 +4704,7 @@ void Simulation::step(void)
             bool forceRebalance = this->forceRebalanceSteps > 0 && this->tracker.getCycle() < this->forceRebalanceSteps;
             double rebalanceTime = 0;
 
-            if(physics->allowRebalance() || forceRebalance)
+            if(!noRequiredLB && (physics->allowRebalance() || forceRebalance))
             {
                 if(detailed_runtime_log && this->rank == 0) std::cout << "allowRebalance=true, computing weights..." << std::endl;
                 std::vector<double> weights = physics->getLoadBalanceWeights();
@@ -6274,7 +4764,6 @@ void Simulation::step(void)
             MPI_Barrier(MPI_COMM_WORLD);
         #endif // RICH_MPI
         auto start = std::chrono::high_resolution_clock::now();
-        double const physics_mpi_start = mpi_wait_profiler::Seconds();
 
         if(not didRebalance and this->tracker.getCycle() > 100)
         {
@@ -6289,8 +4778,6 @@ void Simulation::step(void)
 
         double localTime = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - start).count();
-        this->lastLocalPhysicsMpiTimes[name] =
-            mpi_wait_profiler::Seconds() - physics_mpi_start;
 
         #ifdef RICH_MPI
             MPI_Barrier(MPI_COMM_WORLD);
@@ -6372,16 +4859,13 @@ void Simulation::step(void)
     // Anchor reference for a later individual phase: this step's CFL/source
     // suggestion, taken here while the mesh and the step's limits agree (the
     // post-step callback below may run AMR).  Collective; 0 when unavailable.
-    if(IndividualBinAnchorMargin() > 0)
+    if(this->adaptiveMode.individualOptions.bin_anchor_margin > 0)
     {
         double suggested = this->tsc->SuggestTimeStep();
 #ifdef RICH_MPI
         MPI_Allreduce(MPI_IN_PLACE, &suggested, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
 #endif
         this->adaptiveMode.anchorReferenceStep = std::isfinite(suggested) && suggested > 0 ? suggested : 0;
-        if(this->adaptiveMode.enabled && !this->adaptiveMode.probing &&
-           this->adaptiveMode.anchorReferenceStep > 0 && AgreedSchSwitches().AdaptiveDwellFast != 0)
-            this->adaptiveMode.GlobalDwellCflSteps.push_back(this->adaptiveMode.anchorReferenceStep);
     }
     // The run's global post-step work follows the completed cycle, as in a
     // global driver's main loop, and is part of the timed step so that the
@@ -6394,10 +4878,6 @@ void Simulation::step(void)
     double const local_step_seconds = std::chrono::duration<double>(
         std::chrono::high_resolution_clock::now() - stepWallStart).count();
     this->wallclockTime += local_step_seconds;
-#ifdef RICH_MPI
-    this->reportPhaseBusyTimes("global", step_cycle, local_step_seconds,
-        mpi_wait_profiler::Seconds() - step_mpi_start);
-#endif
 
     RuntimeStepOutput output;
     output.mode = "global";
@@ -6442,69 +4922,6 @@ void Simulation::step(void)
 #ifdef RICH_MPI
 namespace
 {
-// RICH_INDIVIDUAL_LB_ADJACENCY_CAPTURE (F3 of the partial-mesh plan, 2026-11-19).  An applied individual migration
-// drops the partial-build adjacency cache, and the next partial builds then start unseeded and retry.  After the
-// migration the tessellation holds the mesh MockMesh built on the new ownership from each cell's previous face
-// neighbours; with the generators unmoved, every owned cell has its full-mesh Voronoi cell there.  This records the
-// face neighbours of every owned cell on that mesh and installs them as the cache.
-//   0 / off      off (default);
-//   1 / on       capture and install;
-//   2 / capture  capture and discard (times the capture alone);
-//   3 / verify   capture, rebuild the full mesh on the new ownership, record it the same way, report the
-//                differences, and install the captured records (diagnostic).
-// Collective on first use (an applied migration, agreed on every rank); must agree on every rank.
-int AgreedLBAdjacencyCaptureMode(void)
-{
-    static int const mode = []()
-    {
-        char const* const value = std::getenv("RICH_INDIVIDUAL_LB_ADJACENCY_CAPTURE");
-        std::string const text = value == nullptr ? "" : value;
-        int local = -1;
-        if(text.empty() || text == "0" || text == "off")
-            local = 0;
-        else if(text == "1" || text == "on")
-            local = 1;
-        else if(text == "2" || text == "capture")
-            local = 2;
-        else if(text == "3" || text == "verify")
-            local = 3;
-        int extrema[2] = {local, -local};
-        MPI_Allreduce(MPI_IN_PLACE, extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(extrema[0] != -extrema[1])
-            throw std::invalid_argument("RICH_INDIVIDUAL_LB_ADJACENCY_CAPTURE differs across MPI ranks");
-        if(extrema[0] < 0)
-            throw std::invalid_argument(
-                "RICH_INDIVIDUAL_LB_ADJACENCY_CAPTURE must be 0, 1, 2, 3, off, on, capture or verify");
-        return extrema[0];
-    }();
-    return mode;
-}
-
-// RICH_INDIVIDUAL_FULL_MESH_AFTER_MIGRATION (strict 0/1, default 0): after an applied individual migration, build
-// the next individual event mesh in full; the simplest alternative to the capture above.  Collective on first use;
-// must agree on every rank.
-bool AgreedFullMeshAfterMigration(void)
-{
-    static bool const enabled = []()
-    {
-        char const* const value = std::getenv("RICH_INDIVIDUAL_FULL_MESH_AFTER_MIGRATION");
-        std::string const text = value == nullptr ? "" : value;
-        int local = -1;
-        if(text.empty() || text == "0")
-            local = 0;
-        else if(text == "1")
-            local = 1;
-        int extrema[2] = {local, -local};
-        MPI_Allreduce(MPI_IN_PLACE, extrema, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(extrema[0] != -extrema[1])
-            throw std::invalid_argument("RICH_INDIVIDUAL_FULL_MESH_AFTER_MIGRATION differs across MPI ranks");
-        if(extrema[0] < 0)
-            throw std::invalid_argument("RICH_INDIVIDUAL_FULL_MESH_AFTER_MIGRATION must be 0 or 1");
-        return extrema[0] != 0;
-    }();
-    return enabled;
-}
-
 // Records, on the mesh the tessellation holds, the face neighbours of every owned cell by stable ID with the
 // owner's rank, by the rules of the event-mesh recorder in HDSim3D (mirrors and points outside the box skipped,
 // remote ghosts by ID).  Ghost IDs come from one exchange of owned IDs over the mesh's ghost maps, entered by every
@@ -6512,12 +4929,9 @@ bool AgreedFullMeshAfterMigration(void)
 // slots inside the ghost range and claimed by one peer, one ID per ghost slot), no rank keeps records and the
 // function returns false on every rank.
 bool RecordMeshAdjacencyById(Tessellation3D const& tess, std::vector<ComputationalCell3D> const& cells,
-    int const rank, std::vector<IndividualAMRChangeSet::AdjacencyEntry>& entries, unsigned long long& edges,
-    unsigned long long& skipped)
+    int const rank, std::vector<IndividualAMRChangeSet::AdjacencyEntry>& entries)
 {
     entries.clear();
-    edges = 0;
-    skipped = 0;
     std::size_t const owned = cells.size();
     std::size_t const mesh_size = tess.getMeshPoints().size();
     std::vector<int> const peers = tess.GetDuplicatedProcs();
@@ -6595,171 +5009,21 @@ bool RecordMeshAdjacencyById(Tessellation3D const& tess, std::vector<Computation
             }
             int const owner = ghost_owner[neighbor];
             if(owner < 0 || owner == rank || ghost_id[neighbor] == no_id)
-            {
-                ++skipped;
                 continue;
-            }
             entry.neighbor_ids.push_back(ghost_id[neighbor]);
             entry.neighbor_owners.push_back(owner);
         }
-        edges += entry.neighbor_ids.size();
     }
     return true;
-}
-
-// Differences between two record sets of the same cells (slot by slot), as sets of (neighbour ID, owner):
-// cells whose sets differ, pairs only in the reference, pairs only in the candidate, and IDs present in both
-// with different owners.  `example` describes the first differing cell.
-struct AdjacencyDifference
-{
-    unsigned long long cells = 0, missing = 0, extra = 0, owner = 0, reference_edges = 0;
-    std::string example;
-};
-
-AdjacencyDifference CompareAdjacency(std::vector<IndividualAMRChangeSet::AdjacencyEntry> const& candidate,
-    std::vector<IndividualAMRChangeSet::AdjacencyEntry> const& reference)
-{
-    AdjacencyDifference difference;
-    if(candidate.size() != reference.size())
-    {
-        difference.cells = std::max(candidate.size(), reference.size());
-        difference.example = "record counts differ: " + std::to_string(candidate.size()) + " against " +
-            std::to_string(reference.size());
-        return difference;
-    }
-    typedef std::pair<std::size_t, int> Pair;
-    std::vector<Pair> a, b, only_a, only_b;
-    for(std::size_t i = 0; i < candidate.size(); ++i)
-    {
-        a.clear();
-        b.clear();
-        for(std::size_t k = 0; k < candidate[i].neighbor_ids.size(); ++k)
-            a.emplace_back(candidate[i].neighbor_ids[k], candidate[i].neighbor_owners[k]);
-        for(std::size_t k = 0; k < reference[i].neighbor_ids.size(); ++k)
-            b.emplace_back(reference[i].neighbor_ids[k], reference[i].neighbor_owners[k]);
-        difference.reference_edges += b.size();
-        std::sort(a.begin(), a.end());
-        std::sort(b.begin(), b.end());
-        if(a == b && candidate[i].cell_id == reference[i].cell_id)
-            continue;
-        only_a.clear();
-        only_b.clear();
-        std::set_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(only_a));
-        std::set_difference(b.begin(), b.end(), a.begin(), a.end(), std::back_inserter(only_b));
-        ++difference.cells;
-        difference.extra += only_a.size();
-        difference.missing += only_b.size();
-        for(Pair const& pair : only_a)
-            for(Pair const& other : only_b)
-                if(pair.first == other.first)
-                    ++difference.owner;
-        if(difference.example.empty())
-        {
-            std::ostringstream text;
-            text << "cell " << candidate[i].cell_id << " (reference " << reference[i].cell_id << ") only_captured=";
-            for(std::size_t k = 0; k < only_a.size() && k < 4; ++k)
-                text << (k ? "," : "") << only_a[k].first << "@" << only_a[k].second;
-            text << " only_full=";
-            for(std::size_t k = 0; k < only_b.size() && k < 4; ++k)
-                text << (k ? "," : "") << only_b[k].first << "@" << only_b[k].second;
-            difference.example = text.str();
-        }
-    }
-    return difference;
 }
 }  // namespace
 
 void Simulation::afterAppliedIndividualMigration(void)
 {
-    int const mode = AgreedLBAdjacencyCaptureMode();
-    if(mode != 0)
-    {
-        auto const start = std::chrono::steady_clock::now();
-        std::vector<IndividualAMRChangeSet::AdjacencyEntry> entries;
-        unsigned long long edges = 0;
-        unsigned long long skipped = 0;
-        bool const captured =
-            RecordMeshAdjacencyById(this->tess, this->cells, this->rank, entries, edges, skipped);
-        double const capture_seconds =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        AdjacencyDifference difference;
-        double verify_seconds = 0;
-        int verified = 0;
-        if(captured && mode == 3)
-        {
-            // Diagnostic: the full mesh on the new ownership, recorded the same way.
-            auto const verify_start = std::chrono::steady_clock::now();
-            std::vector<Vector3D> points = this->tess.getAllPoints();
-            int local_points_valid = points.size() >= this->cells.size() ? 1 : 0;
-            MPI_Allreduce(MPI_IN_PLACE, &local_points_valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-            if(local_points_valid != 0)
-            {
-                points.resize(this->cells.size());
-                {
-                    MeshBuildTimer mesh_build_timer(this->individualMeshBuildTiming);
-                    ++this->individualMeshBuildTiming.full_builds;
-                    this->tess.BuildParallel(points, true /* no rebalance */, true /* no exchange */);
-                }
-                std::vector<IndividualAMRChangeSet::AdjacencyEntry> reference;
-                unsigned long long reference_edges = 0;
-                unsigned long long reference_skipped = 0;
-                if(RecordMeshAdjacencyById(this->tess, this->cells, this->rank, reference, reference_edges,
-                                           reference_skipped))
-                {
-                    verified = 1;
-                    difference = CompareAdjacency(entries, reference);
-                }
-            }
-            verify_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - verify_start).count();
-        }
-        int installed = 0;
-        if(captured && (mode == 1 || mode == 3))
-            for(std::shared_ptr<PhysicsStep> const& physicsStep : this->physics)
-                if(physicsStep->installIndividualAMRAdjacency(entries))
-                    installed = 1;
-        std::vector<IndividualAMRChangeSet::AdjacencyEntry>().swap(entries);
-        double sums[10] = {static_cast<double>(this->cells.size()), static_cast<double>(edges),
-            static_cast<double>(skipped), capture_seconds, static_cast<double>(installed),
-            static_cast<double>(difference.cells), static_cast<double>(difference.missing),
-            static_cast<double>(difference.extra), static_cast<double>(difference.owner),
-            static_cast<double>(difference.reference_edges)};
-        double maxima[2] = {capture_seconds, verify_seconds};
-        MPI_Allreduce(MPI_IN_PLACE, sums, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        int verified_everywhere = verified;
-        MPI_Allreduce(MPI_IN_PLACE, &verified_everywhere, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(this->rank == 0)
-        {
-            std::cout << std::setprecision(9) << "INDIVIDUAL_LB_ADJACENCY_CAPTURE cycle=" << this->tracker.getCycle()
-                      << " mode=" << mode << " captured=" << (captured ? 1 : 0)
-                      << " installed_ranks=" << static_cast<unsigned long long>(sums[4])
-                      << " owned_cells=" << static_cast<unsigned long long>(sums[0])
-                      << " edges=" << static_cast<unsigned long long>(sums[1])
-                      << " skipped_edges=" << static_cast<unsigned long long>(sums[2])
-                      << " lb_capture_s_max=" << maxima[0]
-                      << " lb_capture_s_mean=" << sums[3] / static_cast<double>(this->size);
-            if(mode == 3)
-                std::cout << " verified=" << verified_everywhere << " verify_full_s_max=" << maxima[1]
-                          << " verify_reference_edges=" << static_cast<unsigned long long>(sums[9])
-                          << " verify_cells_differing=" << static_cast<unsigned long long>(sums[5])
-                          << " verify_missing_edges=" << static_cast<unsigned long long>(sums[6])
-                          << " verify_extra_edges=" << static_cast<unsigned long long>(sums[7])
-                          << " verify_owner_differences=" << static_cast<unsigned long long>(sums[8]);
-            std::cout << std::endl;
-        }
-        if(mode == 3 && sums[5] > 0)
-        {
-            // One representative example, from the lowest rank that has one.
-            int example_rank = difference.cells > 0 ? this->rank : this->size;
-            MPI_Allreduce(MPI_IN_PLACE, &example_rank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-            if(this->rank == example_rank)
-                std::cout << "INDIVIDUAL_LB_ADJACENCY_VERIFY_EXAMPLE rank=" << this->rank << " "
-                          << difference.example << std::endl;
-        }
-    }
-    if(AgreedFullMeshAfterMigration())
+    std::vector<IndividualAMRChangeSet::AdjacencyEntry> entries;
+    if(RecordMeshAdjacencyById(this->tess, this->cells, this->rank, entries))
         for(std::shared_ptr<PhysicsStep> const& physicsStep : this->physics)
-            physicsStep->requestIndividualFullEventMesh();
+            physicsStep->installIndividualAMRAdjacency(entries);
 }
 
 Simulation::IndividualRebalanceResult Simulation::rebalanceToPositionalOwnership(
@@ -6777,7 +5041,7 @@ Simulation::IndividualRebalanceResult Simulation::rebalanceToPositionalOwnership
             "Positional Hilbert ownership needs a Hilbert balancer and canonical generators");
     points.resize(this->cells.size());
     double const planning_start = MPI_Wtime();
-    std::shared_ptr<HilbertLoadBalancer<Vector3D>> proposal = current->clone();
+    std::shared_ptr<HilbertLoadBalancer<Vector3D>> proposal = CloneHilbertBalancer(*current);
     proposal->rebalance(points, std::vector<double>());
     double planning_seconds = MPI_Wtime() - planning_start;
     MPI_Allreduce(MPI_IN_PLACE, &planning_seconds, 1, MPI_DOUBLE, MPI_MAX,
@@ -7006,8 +5270,8 @@ Simulation::rebalanceCommittedIndividualState(
 
 bool Simulation::individualActiveHilbertBalanceEnabled(void) const
 {
-    IndividualActiveHilbertRuntimeOptions const& options =
-        individualActiveHilbertRuntimeOptions();
+    IndividualActiveHilbertRuntimeOptions const options =
+        individualActiveHilbertOptions(this->individualScheduler->options());
     if(!options.enabled)
         return false;
 
@@ -7047,8 +5311,8 @@ void Simulation::maybeRebalanceBeforeFirstIndividualEvent(
     if(activeHilbertBalance)
         return;
 
-    IndividualRebalanceRuntimeOptions const& options =
-        individualRebalanceRuntimeOptions();
+    IndividualRebalanceRuntimeOptions const options =
+        individualRebalanceOptions(this->individualScheduler->options());
     auto const trace_decision = [&](char const* const reason,
                                     bool const supported,
                                     double const owned_cell_skew,
@@ -7167,187 +5431,13 @@ void Simulation::maybeRebalanceBeforeFirstIndividualEvent(
                   << std::endl;
 }
 
-// RICH_MPI_WAIT_PROFILE=1: for each timed phase of this step (the physics steps, AMR, the
-// active-Hilbert decision, the load balance, the unattributed rest, and the
-// whole step), the rank distribution of busy time (wall minus time inside MPI
-// calls), plus a HEURISTIC of what the phase would cost with its busy work
-// spread evenly: heuristic_balanced = mean busy + the smallest per-rank MPI
-// time, heuristic_imbalance = 1 - heuristic_balanced / wall max.  Not a bound:
-// it misses imbalance when the slowest rank changes between collectives
-// inside a phase (two ranks alternating 10 s of work between barriers show
-// 0), and busy time that no ownership change moves counts as balanced work.
-// Enabled by RICH_MPI_WAIT_PROFILE=1 alone (agreed across ranks on the first
-// call, which every rank makes on its first step).  One rank-0 record
-// <MODE>_PHASE_BUSY per phase.  Collective.
-void Simulation::reportPhaseBusyTimes(std::string const& mode,
-    std::size_t const cycle, double const step_seconds,
-    double const step_mpi_seconds)
-{
-    static int profile_agreed = -1;
-    if(profile_agreed < 0)
-    {
-        int minimum = mpi_wait_profiler::Enabled() ? 1 : 0;
-        int maximum = minimum;
-        MPI_Allreduce(MPI_IN_PLACE, &minimum, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &maximum, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(minimum != maximum)
-            throw std::invalid_argument(
-                "RICH_MPI_WAIT_PROFILE differs across MPI ranks");
-        profile_agreed = maximum;
-    }
-    if(profile_agreed == 0)
-        return;
-
-    // A fixed layout on every rank: a phase that did not run reports zeros.
-    std::vector<std::string> phases;
-    for(std::shared_ptr<PhysicsStep> const& physicsStep : this->physics)
-        phases.push_back(physicsStep->getName());
-    if(mode == "individual")
-        for(char const* const phase : {"individual-amr",
-                                       "individual-active-hilbert-balance",
-                                       "individual-load-balance"})
-            phases.push_back(phase);
-    std::size_t const timed = phases.size();
-    phases.push_back("unattributed");
-    phases.push_back("step");
-    std::vector<double> local(2 * phases.size(), 0);
-    double attributed_wall = 0;
-    double attributed_mpi = 0;
-    for(std::size_t k = 0; k < timed; ++k)
-    {
-        auto const wall = this->lastLocalPhysicsTimes.find(phases[k]);
-        auto const mpi = this->lastLocalPhysicsMpiTimes.find(phases[k]);
-        if(wall == this->lastLocalPhysicsTimes.end() ||
-           mpi == this->lastLocalPhysicsMpiTimes.end())
-            continue;
-        local[2 * k] = wall->second;
-        local[2 * k + 1] = mpi->second;
-        attributed_wall += wall->second;
-        attributed_mpi += mpi->second;
-    }
-    local[2 * timed] = step_seconds - attributed_wall;
-    local[2 * timed + 1] = step_mpi_seconds - attributed_mpi;
-    local[2 * timed + 2] = step_seconds;
-    local[2 * timed + 3] = step_mpi_seconds;
-
-    std::vector<double> gathered(this->rank == 0 ?
-        local.size() * static_cast<std::size_t>(this->size) : 0);
-    MPI_Gather(local.data(), static_cast<int>(local.size()), MPI_DOUBLE,
-               this->rank == 0 ? gathered.data() : nullptr,
-               static_cast<int>(local.size()), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    if(this->rank != 0)
-        return;
-    std::string label = mode;
-    for(char& c : label)
-        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    for(std::size_t k = 0; k < phases.size(); ++k)
-    {
-        double wall_max = 0, busy_max = 0, busy_sum = 0;
-        double busy_min = std::numeric_limits<double>::infinity();
-        double mpi_min = std::numeric_limits<double>::infinity(), mpi_max = 0;
-        int busy_max_rank = 0;
-        for(int r = 0; r < this->size; ++r)
-        {
-            double const wall = gathered[static_cast<std::size_t>(r) * local.size() + 2 * k];
-            double const mpi = gathered[static_cast<std::size_t>(r) * local.size() + 2 * k + 1];
-            double const busy = wall - mpi;
-            wall_max = std::max(wall_max, wall);
-            if(busy > busy_max || r == 0)
-            {
-                busy_max = busy;
-                busy_max_rank = r;
-            }
-            busy_min = std::min(busy_min, busy);
-            busy_sum += busy;
-            mpi_min = std::min(mpi_min, mpi);
-            mpi_max = std::max(mpi_max, mpi);
-        }
-        double const busy_mean = busy_sum / this->size;
-        double const balanced = busy_mean + mpi_min;
-        std::cout << std::setprecision(6) << label << "_PHASE_BUSY cycle=" << cycle
-                  << " phase=" << phases[k] << " wall_max=" << wall_max
-                  << " busy_max=" << busy_max << " busy_max_rank=" << busy_max_rank
-                  << " busy_mean=" << busy_mean << " busy_min=" << busy_min
-                  << " mpi_min=" << mpi_min << " mpi_max=" << mpi_max
-                  << " heuristic_balanced=" << balanced
-                  << " heuristic_imbalance=" << (wall_max > 0 ?
-                      std::max(0.0, 1.0 - balanced / wall_max) : 0.0)
-                  << std::endl;
-    }
-}
-
-void Simulation::AlignIndividualTargetCounts(void)
-{
-    IndividualTargetObservationState& Observed = this->IndividualTargetObservation;
-    std::size_t const Owned = this->cells.size();
-    if(Observed.Epoch != this->individualOwnershipEpoch)
-    {
-        // A migration (or the first use): the counts and event counters restart on the new ownership.
-        Observed = IndividualTargetObservationState();
-        Observed.Epoch = this->individualOwnershipEpoch;
-        Observed.Counts.assign(Owned, 0);
-        Observed.Ids.resize(Owned);
-        for(std::size_t i = 0; i < Owned; ++i)
-            Observed.Ids[i] = this->cells[i].ID;
-        return;
-    }
-    bool Aligned = Observed.Ids.size() == Owned && Observed.Counts.size() == Owned;
-    for(std::size_t i = 0; Aligned && i < Owned; ++i)
-        Aligned = Observed.Ids[i] == this->cells[i].ID;
-    if(Aligned)
-        return;
-    // AMR changed the owned cells without a migration: surviving cells keep their counts by stable ID, as the
-    // scheduler states do (applyAMRChangeSet); new cells start at zero and removed cells drop.
-    std::unordered_map<std::size_t, std::uint32_t> ById;
-    ById.reserve(Observed.Ids.size());
-    for(std::size_t k = 0; k < Observed.Ids.size() && k < Observed.Counts.size(); ++k)
-        ById.emplace(Observed.Ids[k], Observed.Counts[k]);
-    Observed.Counts.assign(Owned, 0);
-    Observed.Ids.resize(Owned);
-    for(std::size_t i = 0; i < Owned; ++i)
-    {
-        Observed.Ids[i] = this->cells[i].ID;
-        auto const Found = ById.find(Observed.Ids[i]);
-        if(Found != ById.end())
-            Observed.Counts[i] = Found->second;
-    }
-}
-
-void Simulation::ObserveIndividualEventTargets(bool const AllActiveEvent)
-{
-    this->AlignIndividualTargetCounts();
-    IndividualTargetObservationState& Observed = this->IndividualTargetObservation;
-    IndividualEventTargetRecord& Record = this->IndividualEventTargets;
-    if(AllActiveEvent)
-        ++Observed.AllActiveEvents;
-    else if(!Record.Recorded)
-        ++Observed.UnrecordedEvents;
-    else if(!Record.MeshPartial)
-    {
-        // A full event mesh: every owned cell is a target.
-        ++Observed.FullMeshEvents;
-        for(std::uint32_t& Count : Observed.Counts)
-            ++Count;
-    }
-    else
-    {
-        ++Observed.PartialEvents;
-        for(std::size_t const Global : Record.Targets)
-            if(Global < Observed.Counts.size())
-                ++Observed.Counts[Global];
-    }
-    Record.Recorded = false;
-    Record.Targets.clear();
-}
-
 void Simulation::maybeBalanceIndividualEventByActiveBins(
     IndividualStepContext& context, std::uint64_t const eventTick)
 {
-    IndividualActiveHilbertRuntimeOptions const& options =
-        individualActiveHilbertRuntimeOptions();
+    IndividualActiveHilbertRuntimeOptions const options =
+        individualActiveHilbertOptions(this->individualScheduler->options());
 
     auto const decision_start = std::chrono::high_resolution_clock::now();
-    double const decision_mpi_start = mpi_wait_profiler::Seconds();
     std::shared_ptr<PhysicsStep> const balance_step =
         this->findIndividualBalanceStep();
     std::shared_ptr<HilbertLoadBalancer<Vector3D>> current_load_balance =
@@ -7509,20 +5599,11 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
             // migration.  A loss reverts to positional, with a cooldown that
             // doubles on every revert.
             rebuild_boundaries = false;
-            IndividualRebalanceRuntimeOptions const& balance_options =
-                individualRebalanceRuntimeOptions();
+            IndividualRebalanceRuntimeOptions const balance_options =
+                individualRebalanceOptions(this->individualScheduler->options());
             IndividualSegmentDecisionState& decision =
                 this->individualSegmentDecision;
             ++decision.event_counter;
-            // RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK_AUTO (agreed): this
-            // ledger also chooses the work weight of every interleaved plan it
-            // builds (bin-balanced plans take no work weight).
-            bool const SegmentWorkAuto = AgreedSchSwitches().SegmentWorkAuto != 0 && !options.segment_bins;
-            // RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN (agreed; stepIndividual checked that plans are interleaved).
-            int const TargetPlan = AgreedSchSwitches().TargetPlan;
-            // RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE (agreed): signed CUSUM aging debt and canonical-mesh
-            // deferral for non-safety segmented-aging replans.
-            int const ActiveHilbertAgingMode = AgreedSchSwitches().ActiveHilbertAgingMode;
             // The previous event's ledger seconds (max over ranks); named
             // "mesh" for the debt baseline it also feeds.
             double last_event_mesh = this->lastIndividualEventLedgerLocalSeconds;
@@ -7606,8 +5687,7 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     if((dominant || measuring) && !decision.HasPositionalReference(k))
                         references_ready = false;
                 }
-                // The gate reads measured seconds: off with the reverts
-                // (RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_REVERT=0, replay).
+                // The gate reads measured seconds: off when segment_revert is false.
                 replan = decision.event_counter >= decision.cooldown_until_event &&
                     positional_samples >= cooldown && (references_ready || !options.segment_revert) &&
                     current_bin_skew > options.active_threshold;
@@ -7623,14 +5703,6 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     decision.measured_seconds += last_event_mesh;
                     decision.class_seconds[static_cast<std::size_t>(measured_class)] +=
                         last_event_mesh;
-                    // The same sample, for the work weight of the plan it ran on.
-                    if(SegmentWorkAuto && decision.CurrentWork >= 0)
-                    {
-                        std::size_t const K = static_cast<std::size_t>(decision.CurrentWork);
-                        decision.WorkSum[K][static_cast<std::size_t>(measured_class)] += last_event_mesh;
-                        decision.WorkCount[K][static_cast<std::size_t>(measured_class)] += 1;
-                        decision.WorkEvents[K] += 1;
-                    }
                     decision.window_measured_seconds += last_event_mesh;
                     double const reference = positional_reference(measured_class);
                     if(reference >= 0)
@@ -7655,14 +5727,12 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                             decision.age_base_sum[k] += last_event_mesh;
                             ++decision.age_base_count[k];
                         }
-                        else if(ActiveHilbertAgingMode == 1) {
+                        else
+                        {
                             double const Base = decision.age_base_sum[k] /
                                 static_cast<double>(decision.age_base_count[k]);
                             decision.age_debt = std::max(0.0, decision.age_debt + (last_event_mesh - Base));
                         }
-                        else
-                            decision.age_debt += std::max(0.0, last_event_mesh -
-                                decision.age_base_sum[k] / static_cast<double>(decision.age_base_count[k]));
                         if(decision.baseline_pending)
                         {
                             decision.baseline_mesh = last_event_mesh;
@@ -7791,31 +5861,29 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     // flows; job 10232900: partial events 1.0 -> 4.2 s over
                     // 300 events at a constant cell balance): a fresh plan from
                     // the current positions once the same-class excess has
-                    // paid for a migration.
-                    if(ActiveHilbertAgingMode == 1) {
-                        bool CanonicalMesh = this->tess.GetPointNo() == this->cells.size();
-                        Tessellation3D::AllPointsMap const& BuildMap = this->tess.GetIndicesInAllPoints();
-                        for(std::size_t Index = 0; CanonicalMesh && Index < this->cells.size(); ++Index) {
-                            auto const Entry = BuildMap.find(Index);
-                            CanonicalMesh = Entry != BuildMap.end() && Entry->second == Index;
-                        }
-                        int CanonicalEverywhere = CanonicalMesh ? 1 : 0;
-                        MPI_Allreduce(MPI_IN_PLACE, &CanonicalEverywhere, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-                        constexpr std::uint64_t MaxAgingDeferEvents = 32;
-                        if(CanonicalEverywhere != 0 || decision.age_defer_events >= MaxAgingDeferEvents) {
-                            replan = true;
-                            replan_reason = "segmented-aging";
-                            decision.age_defer_events = 0;
-                        }
-                        else {
-                            ++decision.age_defer_events;
-                            proposal_source = "none";
-                            action = "defer-segmented-aging";
-                        }
+                    // paid for a migration, deferred until a canonical mesh
+                    // (capped at MaxAgingDeferEvents).
+                    bool CanonicalMesh = this->tess.GetPointNo() == this->cells.size();
+                    Tessellation3D::AllPointsMap const& BuildMap = this->tess.GetIndicesInAllPoints();
+                    for(std::size_t Index = 0; CanonicalMesh && Index < this->cells.size(); ++Index)
+                    {
+                        auto const Entry = BuildMap.find(Index);
+                        CanonicalMesh = Entry != BuildMap.end() && Entry->second == Index;
                     }
-                    else {
+                    int CanonicalEverywhere = CanonicalMesh ? 1 : 0;
+                    MPI_Allreduce(MPI_IN_PLACE, &CanonicalEverywhere, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                    constexpr std::uint64_t MaxAgingDeferEvents = 32;
+                    if(CanonicalEverywhere != 0 || decision.age_defer_events >= MaxAgingDeferEvents)
+                    {
                         replan = true;
                         replan_reason = "segmented-aging";
+                        decision.age_defer_events = 0;
+                    }
+                    else
+                    {
+                        ++decision.age_defer_events;
+                        proposal_source = "none";
+                        action = "defer-segmented-aging";
                     }
                 }
                 else
@@ -7830,35 +5898,13 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
             {
                 double const planning_start = MPI_Wtime();
                 ++this->individualActiveHilbertBuiltRebuilds;
-                // The work weight of this plan: the configured beta, or the
-                // ledger's choice among SegmentWorkCandidates.  A frozen ledger
-                // (no reverts: the replay setting) keeps the configured beta,
-                // so ownership stays a function of the state alone.  A changed
-                // beta rides on this re-plan's migration, charged below as
-                // every segmented migration is.
-                double PlanWork = options.segment_work;
-                std::vector<double> WorkCandidates;
-                SegmentWorkChoice WorkChoice;
-                decision.PendingWork = -1;
-                if(SegmentWorkAuto)
-                {
-                    WorkCandidates = SegmentWorkCandidates(options.segment_work);
-                    int const Configured = static_cast<int>(std::find(WorkCandidates.begin(),
-                        WorkCandidates.end(), options.segment_work) - WorkCandidates.begin());
-                    WorkChoice = ChooseSegmentWork(decision, WorkCandidates, Configured, 32 * cooldown);
-                    if(!options.segment_revert)
-                    {
-                        WorkChoice.Candidate = Configured;
-                        WorkChoice.Basis = "frozen";
-                    }
-                    PlanWork = WorkCandidates[static_cast<std::size_t>(WorkChoice.Candidate)];
-                }
+                double const PlanWork = options.segment_work;
                 proposed_load_balance = options.segment_bins ?
                     buildIndividualBinBalancedSegments(*current_load_balance,
                         points, this->individualScheduler->states(), occupancy,
                         options.segments_per_rank, this->size,
                         options.active_threshold, plan_stats) :
-                    current_load_balance->clone();
+                    CloneHilbertBalancer(*current_load_balance);
                 if(!options.segment_bins)
                 {
                     std::vector<double> piece_weights;
@@ -7894,34 +5940,6 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                 proposed_load = measureIndividualHilbertPartition(
                     *proposed_load_balance, points, context.active_mask,
                     this->size);
-                // RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN: score a target-weighted interleave beside this plan
-                // (the control), built on a clone.  1 keeps the control; 2 installs the candidate when it owns every
-                // rank within the owned-cell cap, the control otherwise.  The checks below then apply to whichever
-                // is installed.  The configured beta weighs the targets.
-                IndividualTargetPlanScore TargetScore;
-                IndividualHilbertPartitionLoad TargetControlLoad;
-                double TargetControlSeconds = 0;
-                double TargetShadowSeconds = 0;
-                bool TargetCandidateInstalled = false;
-                if(TargetPlan != 0)
-                {
-                    double const ShadowStart = MPI_Wtime();
-                    TargetControlSeconds = ShadowStart - planning_start;
-                    TargetControlLoad = proposed_load;
-                    this->AlignIndividualTargetCounts();
-                    IndividualTargetObservationState const& Observed = this->IndividualTargetObservation;
-                    TargetScore = ScoreIndividualTargetPlan(*current_load_balance, *proposed_load_balance,
-                        proposed_load, points, context.active_mask, Observed.Counts,
-                        Observed.PartialEvents + Observed.FullMeshEvents, options.segment_work,
-                        options.segments_per_rank, options.maximum_owned_cell_skew, this->size);
-                    if(TargetPlan == 2 && TargetScore.Candidate && TargetScore.CandidateAcceptable)
-                    {
-                        proposed_load_balance = TargetScore.Candidate;
-                        proposed_load = TargetScore.CandidateLoad;
-                        TargetCandidateInstalled = true;
-                    }
-                    TargetShadowSeconds = MPI_Wtime() - ShadowStart;
-                }
                 proposal_source = "segmented";
                 // Bin plans must also meet the per-bin cap (slack 2 on the
                 // active threshold, plan section 1.2) and improve the skew.
@@ -7954,10 +5972,6 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                         force_segment_migration = true;
                 }
                 double planning_seconds = MPI_Wtime() - planning_start;
-                // TARGET_PLAN=1 charges the control's planning only: the shadow is no part of the run's plan.  At 2
-                // both builds are charged, as both ran.
-                if(TargetPlan == 1)
-                    planning_seconds -= TargetShadowSeconds;
                 MPI_Allreduce(MPI_IN_PLACE, &planning_seconds, 1, MPI_DOUBLE,
                               MPI_MAX, MPI_COMM_WORLD);
                 this->individualSegmentMigrationSeconds += planning_seconds;
@@ -7977,129 +5991,6 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                         revert_to_positional = true;
                         proposal_source = "positional";
                         action = "revert-segmented-unsafe";
-                    }
-                }
-                if(SegmentWorkAuto)
-                {
-                    if(proposed_load_balance)
-                        decision.PendingWork = WorkChoice.Candidate;
-                    if(this->rank == 0)
-                    {
-                        // One line per work-weight decision: each candidate's
-                        // cost (seconds per event, -1 if not comparable), its
-                        // measured events, plans, migration and planning seconds
-                        // per event, and events since its latest plan.
-                        std::ostringstream Line;
-                        Line << std::setprecision(6) << "RICH_SEGMENT_WORK_DECISION cycle="
-                             << this->tracker.getCycle() << " event=" << decision.event_counter << " reason="
-                             << replan_reason << " previous=";
-                        if(decision.CurrentWork >= 0 && !current_positional)
-                            Line << WorkCandidates[static_cast<std::size_t>(decision.CurrentWork)];
-                        else
-                            Line << (current_positional ? "positional" : "unknown");
-                        Line << " chosen=" << PlanWork << " basis=" << WorkChoice.Basis << " outcome=" << action;
-                        for(std::size_t K = 0; K < WorkCandidates.size(); ++K)
-                        {
-                            Line << " beta" << WorkCandidates[K] << "_cost=" << WorkChoice.Cost[K]
-                                 << " beta" << WorkCandidates[K] << "_events=" << decision.WorkEvents[K]
-                                 << " beta" << WorkCandidates[K] << "_plans=" << decision.WorkPlans[K]
-                                 << " beta" << WorkCandidates[K] << "_charges_per_event="
-                                 << (decision.WorkEvents[K] > 0 ?
-                                     decision.WorkCharges[K] / decision.WorkEvents[K] : -1.0)
-                                 << " beta" << WorkCandidates[K] << "_age=";
-                            if(decision.WorkPlans[K] > 0)
-                                Line << decision.event_counter - decision.WorkLastPlanEvent[K];
-                            else
-                                Line << -1;
-                        }
-                        std::cout << Line.str() << std::endl;
-                    }
-                }
-                if(TargetPlan != 0)
-                {
-                    // Planning seconds of the control and of the shadow (candidate build, measurement, scoring):
-                    // rank maximum, mean and the rank of the maximum.  Collective (one MPI_Gather).
-                    double const LocalSeconds[2] = {TargetControlSeconds, TargetShadowSeconds};
-                    std::vector<double> RankSeconds(this->rank == 0 ? 2 * static_cast<std::size_t>(this->size) : 0);
-                    MPI_Gather(LocalSeconds, 2, MPI_DOUBLE, RankSeconds.data(), 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-                    if(this->rank == 0)
-                    {
-                        double SecondsMax[2] = {-1, -1};
-                        double SecondsSum[2] = {0, 0};
-                        int SecondsRank[2] = {0, 0};
-                        for(int Rank = 0; Rank < this->size; ++Rank)
-                            for(int Part = 0; Part < 2; ++Part)
-                            {
-                                double const Value =
-                                    RankSeconds[2 * static_cast<std::size_t>(Rank) + static_cast<std::size_t>(Part)];
-                                SecondsSum[Part] += Value;
-                                if(Value > SecondsMax[Part])
-                                {
-                                    SecondsMax[Part] = Value;
-                                    SecondsRank[Part] = Rank;
-                                }
-                            }
-                        IndividualTargetObservationState const& Observed = this->IndividualTargetObservation;
-                        // none: the ledger rejected the plan (only the control can fail: a candidate is installed
-                        // only when it passes the same checks).
-                        char const* const Installed = !proposed_load_balance ? "none" :
-                            (TargetCandidateInstalled ? "candidate" : "control");
-                        char const* const CandidateState = !TargetScore.Candidate ? "control_weights" :
-                            (!TargetScore.CandidateLoad.ownsEveryRank() ? "empty_rank" :
-                             (TargetScore.CandidateAcceptable ? "acceptable" : "owned_skew"));
-                        IndividualHilbertPartitionLoad const& CandidateLoad = TargetScore.Candidate ?
-                            TargetScore.CandidateLoad : TargetControlLoad;
-                        double const Ranks = static_cast<double>(this->size);
-                        auto const Ratio = [](double const Max, double const Mean) {
-                            return Mean > 0 ? Max / Mean : 0.0;
-                        };
-                        std::ostringstream Line;
-                        Line << std::setprecision(6) << "RICH_TARGET_PLAN_SHADOW cycle=" << this->tracker.getCycle()
-                             << " event=" << decision.event_counter << " mode=" << TargetPlan << " reason="
-                             << replan_reason << " outcome=" << action << " installed=" << Installed
-                             << " events=" << Observed.PartialEvents + Observed.FullMeshEvents
-                             << " partial_mesh_events=" << Observed.PartialEvents
-                             << " full_mesh_events=" << Observed.FullMeshEvents
-                             << " all_active_events=" << Observed.AllActiveEvents
-                             << " unrecorded_events=" << Observed.UnrecordedEvents
-                             << " counted_targets=" << TargetScore.CountedTargets << " beta=" << options.segment_work
-                             << " control_beta=" << PlanWork << " candidate=" << CandidateState
-                             << " control_target_max=" << TargetScore.ControlTargetMax
-                             << " control_target_mean=" << TargetScore.ControlTargetMean
-                             << " control_target_max_mean="
-                             << Ratio(TargetScore.ControlTargetMax, TargetScore.ControlTargetMean)
-                             << " candidate_target_max=" << TargetScore.CandidateTargetMax
-                             << " candidate_target_mean=" << TargetScore.CandidateTargetMean
-                             << " candidate_target_max_mean="
-                             << Ratio(TargetScore.CandidateTargetMax, TargetScore.CandidateTargetMean)
-                             << " control_owned_max=" << TargetControlLoad.maximum_owned_cells
-                             << " control_owned_mean=" << static_cast<double>(TargetControlLoad.owned_cells) / Ranks
-                             << " control_owned_max_mean=" << TargetControlLoad.ownedMaxMean()
-                             << " candidate_owned_max=" << CandidateLoad.maximum_owned_cells
-                             << " candidate_owned_mean=" << static_cast<double>(CandidateLoad.owned_cells) / Ranks
-                             << " candidate_owned_max_mean=" << CandidateLoad.ownedMaxMean()
-                             << " candidate_owned_min=" << CandidateLoad.minimum_owned_cells
-                             << " control_plan_s_max=" << SecondsMax[0] << " control_plan_s_mean="
-                             << SecondsSum[0] / Ranks << " control_plan_s_rank=" << SecondsRank[0]
-                             << " shadow_s_max=" << SecondsMax[1] << " shadow_s_mean=" << SecondsSum[1] / Ranks
-                             << " shadow_s_rank=" << SecondsRank[1];
-                        std::cout << Line.str() << std::endl;
-                        if(TargetPlan == 2)
-                        {
-                            // Which map the ledger installs at this build and its predicted target load.
-                            bool const Candidate = TargetCandidateInstalled;
-                            double const InstalledMax = Candidate ? TargetScore.CandidateTargetMax :
-                                TargetScore.ControlTargetMax;
-                            double const InstalledMean = Candidate ? TargetScore.CandidateTargetMean :
-                                TargetScore.ControlTargetMean;
-                            std::cout << std::setprecision(6) << "RICH_TARGET_PLAN_INSTALL cycle="
-                                      << this->tracker.getCycle() << " event=" << decision.event_counter
-                                      << " reason=" << replan_reason << " outcome=" << action << " installed="
-                                      << Installed << " candidate=" << CandidateState << " target_max="
-                                      << InstalledMax << " target_mean=" << InstalledMean << " target_max_mean="
-                                      << Ratio(InstalledMax, InstalledMean) << " owned_max_mean="
-                                      << (proposed_load_balance ? proposed_load.ownedMaxMean() : 0.0) << std::endl;
-                        }
                     }
                 }
             }
@@ -8146,7 +6037,7 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
             if(minimum_cached_is_current != maximum_cached_is_current)
                 throw std::logic_error(
                     "Active Hilbert cached cut comparison differs across MPI ranks");
-            proposed_load_balance = current_load_balance->clone();
+            proposed_load_balance = CloneHilbertBalancer(*current_load_balance);
             proposed_load_balance->setSegments(cached->second, {});
             proposed_load = maximum_cached_is_current != 0 ?
                 current_position_load : measureIndividualHilbertPartition(
@@ -8186,7 +6077,7 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
         else if(rebuild_boundaries)
         {
             ++this->individualActiveHilbertBuiltRebuilds;
-            proposed_load_balance = current_load_balance->clone();
+            proposed_load_balance = CloneHilbertBalancer(*current_load_balance);
             proposed_load_balance->rebalance(points, active_weights);
             proposed_load = measureIndividualHilbertPartition(
                 *proposed_load_balance, points, context.active_mask,
@@ -8268,14 +6159,6 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
         fresh.event_counter = decision.event_counter;
         fresh.reverts = decision.reverts;
         fresh.pending_class = decision.pending_class;
-        // The work-weight samples belong to the domain, not to the probe: a
-        // revert keeps them (the next plan starts from positional ownership).
-        fresh.WorkSum = decision.WorkSum;
-        fresh.WorkCount = decision.WorkCount;
-        fresh.WorkEvents = decision.WorkEvents;
-        fresh.WorkCharges = decision.WorkCharges;
-        fresh.WorkPlans = decision.WorkPlans;
-        fresh.WorkLastPlanEvent = decision.WorkLastPlanEvent;
         // Only a measuring revert keeps its classes: any other revert starts
         // a reference period in which every class may be measured again.
         if(action == "revert-measure")
@@ -8367,28 +6250,6 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                 // debt baseline restarts.
                 decision.net_benefit -= migration.maximumSeconds +
                     decision.pending_planning_seconds;
-                // The work-weight ledger charges the same migration and
-                // planning to the plan's candidate, after halving that
-                // candidate's older samples.
-                if(AgreedSchSwitches().SegmentWorkAuto != 0)
-                {
-                    decision.CurrentWork = decision.PendingWork;
-                    if(decision.PendingWork >= 0)
-                    {
-                        std::size_t const K = static_cast<std::size_t>(decision.PendingWork);
-                        for(std::size_t C = 0; C < IndividualSegmentDecisionState::classes; ++C)
-                        {
-                            decision.WorkSum[K][C] *= 0.5;
-                            decision.WorkCount[K][C] *= 0.5;
-                        }
-                        decision.WorkEvents[K] *= 0.5;
-                        decision.WorkCharges[K] = 0.5 * decision.WorkCharges[K] + migration.maximumSeconds +
-                            decision.pending_planning_seconds;
-                        ++decision.WorkPlans[K];
-                        decision.WorkLastPlanEvent[K] = decision.event_counter;
-                    }
-                    decision.PendingWork = -1;
-                }
                 decision.pending_planning_seconds = 0;
                 decision.last_migration_seconds = migration.maximumSeconds;
                 decision.events_since_migration = 0;
@@ -8401,7 +6262,7 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                 // The fresh plan is judged for at least one cooldown.
                 decision.cooldown_until_event = std::max(decision.cooldown_until_event,
                     decision.event_counter + static_cast<std::uint64_t>(
-                        std::max<std::size_t>(individualRebalanceRuntimeOptions().cooldown_events, 1)));
+                        std::max<std::size_t>(this->individualScheduler->options().rebalance_cooldown_events, 1)));
                 decision.debt = 0;
             }
             context = this->individualScheduler->prepareEvent(
@@ -8413,10 +6274,6 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
 
     double local_decision_seconds = std::chrono::duration<double>(
         std::chrono::high_resolution_clock::now() - decision_start).count();
-    // MPI time over the same interval as the wall time (before the timing
-    // reduction below), so busy = wall - MPI covers identical code.
-    double const decision_mpi_seconds =
-        mpi_wait_profiler::Seconds() - decision_mpi_start;
     double maximum_decision_seconds = local_decision_seconds;
     MPI_Allreduce(MPI_IN_PLACE, &maximum_decision_seconds, 1, MPI_DOUBLE,
                   MPI_MAX, MPI_COMM_WORLD);
@@ -8424,8 +6281,6 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
         maximum_decision_seconds;
     this->lastLocalPhysicsTimes["individual-active-hilbert-balance"] =
         local_decision_seconds;
-    this->lastLocalPhysicsMpiTimes["individual-active-hilbert-balance"] =
-        decision_mpi_seconds;
 
     bool const proposal_measured = std::string(proposal_source) != "none";
     if(options.trace && this->rank == 0)
@@ -8474,10 +6329,6 @@ void Simulation::stepIndividual(void)
 {
     bool const detailed_runtime_log = RuntimeLogDetailed();
     bool const runtime_color_enabled = RuntimeColorEnabled();
-    // Every rank enters here at every event: the first call agrees the s49 switches (one reduction per run).
-    SchSwitches const& S49Switches = AgreedSchSwitches();
-    bool const D2Timers = S49Switches.D2Timers != 0;
-    std::array<double, D2SchPartCount> D2Seconds{};
     if(!this->individualScheduler)
         throw std::logic_error("Individual timestep mode has no scheduler");
     if(!this->individualScheduler->initialized())
@@ -8509,7 +6360,7 @@ void Simulation::stepIndividual(void)
         // on the initial step.  The reference is collective, so every rank
         // takes the same branch.
         // An explicitly configured quantum fixes the grid itself, so it keeps it.
-        double const anchor_margin = IndividualBinAnchorMargin();
+        double const anchor_margin = this->individualScheduler->options().bin_anchor_margin;
         double const anchor_reference = this->individualAnchorReference();
         double const anchor_dt = anchor_margin > 0 && std::isfinite(anchor_reference) &&
             anchor_reference > 0 && !(this->individualScheduler->options().time_quantum > 0) ?
@@ -8552,16 +6403,11 @@ void Simulation::stepIndividual(void)
                       << " first_interval=" << this->individualScheduler->nextEventTimeStep() << std::endl;
         this->individualScheduler->enforceNeighborBinClosure(
             this->tess, this->cells);
-        // A new grid: the shadow's streaks start again at this boundary.
-        if(S49Switches.Reanchor == 2)
-            this->IndividualReanchorShadow = IndividualReanchorShadowState();
     }
 
     this->lastPhysicsTimes.clear();
     this->lastLocalPhysicsTimes.clear();
-    this->lastLocalPhysicsMpiTimes.clear();
     const auto stepWallStart = std::chrono::high_resolution_clock::now();
-    double const step_mpi_start = mpi_wait_profiler::Seconds();
     // Exclusive per-rank timers for the scheduler-side sections outside the
     // physics steps (decision 2026-09-22 D2, plan r2 step 3).  Rank maxima
     // are taken once, at output; no control flow depends on them.
@@ -8584,22 +6430,18 @@ void Simulation::stepIndividual(void)
     SourceStepTiming local_source_timing;
     MeshBuildTiming local_mesh_build_timing;
 #ifndef RICH_MPI
-    requireSerialIndividualActiveHilbertCompatibility();
-    if(S49Switches.TargetPlan != 0)
-        throw std::invalid_argument("RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN needs an MPI build");
+    if(this->individualScheduler->options().active_hilbert_require &&
+       this->individualScheduler->options().active_hilbert_cache)
+        throw std::logic_error("Active Hilbert balancing requires an MPI build");
 #endif
 #ifdef RICH_MPI
     this->individualMeshBuildTiming = MeshBuildTiming();
     bool const active_hilbert_balance =
         this->individualActiveHilbertBalanceEnabled();
-    if(S49Switches.TargetPlan != 0)
-        RequireIndividualTargetPlanSupport(S49Switches.TargetPlan, S49Switches.SegmentWorkAuto, active_hilbert_balance);
     // Restart state is already committed.  Any ownership migration must
     // finish before prepareEvent creates an in-flight event context.
     this->maybeRebalanceBeforeFirstIndividualEvent(active_hilbert_balance);
 #endif
-    if(S49Switches.Reanchor == 2)
-        this->ReportIndividualReanchorShadow();
 
     this->individualEventInProgress = true;
     struct EventProgressReset
@@ -8659,14 +6501,10 @@ void Simulation::stepIndividual(void)
     }
 #endif
 #ifdef RICH_MPI
-    IndividualForceAllActiveRuntimeOptions const& force_options =
-        individualForceAllActiveRuntimeOptions();
     auto const closure_start = std::chrono::high_resolution_clock::now();
     double closure_sync_seconds = 0;
     double closure_prepare_seconds = 0;
-    double closure_release_seconds = 0;
-    if(force_options.enabled || force_all_active_latched ||
-       force_all_active_once)
+    if(force_all_active_latched || force_all_active_once)
     {
         std::uint64_t closure_counts[2] = {
             static_cast<std::uint64_t>(this->cells.size()),
@@ -8692,54 +6530,7 @@ void Simulation::stepIndividual(void)
                           MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
             closure_sync_seconds += seconds_since(sync_start);
         }
-        std::uint64_t const force_threshold_ticks =
-            force_options.enabled ?
-            (std::uint64_t(1) << force_options.minimum_bin) : 0;
-        bool const threshold_reached = force_options.enabled &&
-            maximum_active_interval_ticks >= force_threshold_ticks;
-        bool const latch_now = force_all_active_latched ||
-            (force_options.latch_enabled && threshold_reached);
-        if(latch_now && !force_all_active_latched)
-        {
-            this->individualScheduler->setForceAllActiveLatched(true);
-            auto const release_start =
-                std::chrono::high_resolution_clock::now();
-            for(std::shared_ptr<PhysicsStep> const& physicsStep : this->physics)
-                physicsStep->onIndividualForceAllActiveLatch();
-            double release_seconds = std::chrono::duration<double>(
-                std::chrono::high_resolution_clock::now() -
-                release_start).count();
-            closure_release_seconds += release_seconds;
-            {
-                auto const sync_start = std::chrono::high_resolution_clock::now();
-                MPI_Allreduce(MPI_IN_PLACE, &release_seconds, 1, MPI_DOUBLE,
-                              MPI_MAX, MPI_COMM_WORLD);
-                closure_sync_seconds += seconds_since(sync_start);
-            }
-            if(this->rank == 0)
-                std::clog << std::setprecision(17)
-                          << "INDIVIDUAL_FORCE_ALL_ACTIVE_LATCH_SET"
-                          << " cycle=" << this->tracker.getCycle()
-                          << " previous_event_tick="
-                          << this->individualScheduler->currentTick()
-                          << " event_tick=" << event_tick
-                          << " maximum_active_interval_ticks="
-                          << maximum_active_interval_ticks
-                          << " maximum_active_interval_dt="
-                          << (this->individualScheduler->timeQuantum() *
-                              static_cast<double>(
-                                  maximum_active_interval_ticks))
-                          << " minimum_bin=" << force_options.minimum_bin
-                          << " threshold_ticks=" << force_threshold_ticks
-                          << " global_active=" << closure_counts[1]
-                          << " global_owned_cells=" << closure_counts[0]
-                          << " topology_release_seconds_max="
-                          << release_seconds
-                          << std::endl;
-        }
-        bool const force_all_active = closure_counts[1] < closure_counts[0] &&
-            (latch_now || threshold_reached || force_all_active_once);
-        if(force_all_active)
+        if(closure_counts[1] < closure_counts[0])
         {
             std::uint64_t const global_promoted_cells =
                 closure_counts[0] - closure_counts[1];
@@ -8752,9 +6543,8 @@ void Simulation::stepIndividual(void)
             if(this->rank == 0)
                 std::clog << std::setprecision(17)
                           << "INDIVIDUAL_FORCE_ALL_ACTIVE"
-                          << " reason=" << (force_all_active_once ?
-                              "requested" : (latch_now ? "latched" : "threshold"))
-                          << " latched=" << (latch_now ? 1 : 0)
+                          << " reason=" << (force_all_active_once ? "requested" : "latched")
+                          << " latched=" << (force_all_active_latched ? 1 : 0)
                           << " cycle=" << this->tracker.getCycle()
                           << " previous_event_tick="
                           << this->individualScheduler->currentTick()
@@ -8768,10 +6558,6 @@ void Simulation::stepIndividual(void)
                           << (this->individualScheduler->timeQuantum() *
                               static_cast<double>(
                                   maximum_active_interval_ticks))
-                          << " minimum_bin=" << force_options.minimum_bin
-                          << " threshold_enabled="
-                          << (force_options.enabled ? 1 : 0)
-                          << " threshold_ticks=" << force_threshold_ticks
                           << " global_active_before=" << closure_counts[1]
                           << " global_owned_cells=" << closure_counts[0]
                           << " global_promoted_cells="
@@ -8780,28 +6566,14 @@ void Simulation::stepIndividual(void)
     }
     individual_sync_seconds += closure_sync_seconds;
     individual_prepare_seconds += closure_prepare_seconds;
-    if(closure_release_seconds > 0)
-        this->lastLocalPhysicsTimes["individual-topology-release"] +=
-            closure_release_seconds;
-    // Local closure work only: the block minus its collectives, its
-    // prepareEvent and the latch-release loop (reported separately as
-    // topology_release_seconds_max).
     individual_closure_seconds += std::max(0.0, seconds_since(closure_start) -
-        closure_sync_seconds - closure_prepare_seconds -
-        closure_release_seconds);
+        closure_sync_seconds - closure_prepare_seconds);
 #endif
 #ifdef RICH_MPI
     if(active_hilbert_balance)
         this->maybeBalanceIndividualEventByActiveBins(context, event_tick);
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN: the hydro step records this event's final event-mesh targets (the
-    // context is final here; the balance above may have prepared it again).
-    if(S49Switches.TargetPlan != 0)
-    {
-        this->IndividualEventTargets.Recorded = false;
-        context.event_target_record = &this->IndividualEventTargets;
-    }
-    IndividualRebalanceRuntimeOptions const& balance_options =
-        individualRebalanceRuntimeOptions();
+    IndividualRebalanceRuntimeOptions const balance_options =
+        individualRebalanceOptions(this->individualScheduler->options());
 #endif
     std::vector<double> timeStepLimits(
         this->individualScheduler->states().size(),
@@ -8859,14 +6631,6 @@ void Simulation::stepIndividual(void)
         individual_sync_seconds += seconds_since(sync_start);
     }
 #endif
-    // Read only by the step report; RICH_STEP_REPORT_FUSED=1 reduces them there.
-    double applied_dt_min = local_applied_dt_min;
-    double applied_dt_max = local_applied_dt_max;
-    if(S49Switches.StepReportFused != 1)
-    {
-        applied_dt_min = RuntimeMinimum(local_applied_dt_min);
-        applied_dt_max = RuntimeMaximum(local_applied_dt_max);
-    }
     std::ostringstream active_bins_stream;
     active_bins_stream << '['
                        << std::setprecision(runtime_simulation_digits);
@@ -8907,14 +6671,11 @@ void Simulation::stepIndividual(void)
             });
         MEMORY_DEBUG_PRINT("Before individual " + name);
         const auto start = std::chrono::high_resolution_clock::now();
-        double const physics_mpi_start = mpi_wait_profiler::Seconds();
         physicsStep->stepIndividual(context);
         const double elapsed = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - start).count();
         this->lastPhysicsTimes[name] = elapsed;
         this->lastLocalPhysicsTimes[name] = elapsed;
-        this->lastLocalPhysicsMpiTimes[name] =
-            mpi_wait_profiler::Seconds() - physics_mpi_start;
         for(auto const& counter :
             physicsStep->getIndividualPerformanceCounters())
             this->lastLocalPhysicsTimes[counter.first] = counter.second;
@@ -8933,14 +6694,6 @@ void Simulation::stepIndividual(void)
             std::cout << "Individual physics " << name << " time: "
                       << elapsed << std::endl;
     }
-#ifdef RICH_MPI
-    // The event's physics completed on every rank: count its targets (local; the class inputs are global).
-    if(S49Switches.TargetPlan != 0)
-    {
-        context.event_target_record = nullptr;
-        this->ObserveIndividualEventTargets(global_active_cells == global_total_cells);
-    }
-#endif
 
     if(this->individualPostPhysics)
     {
@@ -8952,42 +6705,10 @@ void Simulation::stepIndividual(void)
         this->lastLocalPhysicsTimes["individual-post-physics"] = elapsed;
     }
 
-    // Cadence diagnostic (RICH_INDIVIDUAL_CADENCE_TRACE=1, rank-consistent):
-    // which physics step set each cell's limit, and after the commit why the
-    // active cells assigned the finest bin got it.
-    // Gates collectives (the change-wake statistics), so it must agree.
-    static bool const cadence_trace = []()
-    {
-        bool valid = true;
-        bool const value = parseEnvironmentToggle(
-            "RICH_INDIVIDUAL_CADENCE_TRACE", false, valid);
-        int code[2] = {valid ? (value ? 1 : 0) : -1, 0};
-        code[1] = -code[0];
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, code, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-#endif
-        if(code[0] < 0 || code[0] != -code[1])
-            throw std::invalid_argument(
-                "RICH_INDIVIDUAL_CADENCE_TRACE must be one boolean on every rank");
-        return value;
-    }();
-    std::vector<unsigned char> cadence_limit_step;
-    std::vector<double> cadence_limits_before;
-    if(cadence_trace)
-        cadence_limit_step.assign(timeStepLimits.size(), 0);
-    std::size_t cadence_step_index = 0;
     for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
     {
         const auto start = std::chrono::high_resolution_clock::now();
-        if(cadence_trace)
-            cadence_limits_before = timeStepLimits;
         physicsStep->suggestIndividualTimeSteps(context, timeStepLimits);
-        if(cadence_trace)
-            for(std::size_t i = 0; i < timeStepLimits.size(); ++i)
-                if(timeStepLimits[i] < cadence_limits_before[i])
-                    cadence_limit_step[i] =
-                        static_cast<unsigned char>(cadence_step_index + 1);
-        ++cadence_step_index;
         physicsStep->suggestIndividualWakeDeadlines(
             context, signalWakeDeadlines);
         physicsStep->suggestIndividualChangeWakes(context, changeWakeRatios);
@@ -9001,24 +6722,14 @@ void Simulation::stepIndividual(void)
     this->lastLocalPhysicsTimes["individual-suggest"] = individual_suggest_seconds;
 
     auto const wake_start = std::chrono::high_resolution_clock::now();
-    int const WakeFastMode = S49Switches.WakeFast;
     std::uint64_t const WakeOwnershipEpoch =
 #ifdef RICH_MPI
         this->individualOwnershipEpoch;
 #else
         0;
 #endif
-    IndividualFullSourceSweepReport full_source_sweep;
-    if(WakeFastMode == 0)
-        full_source_sweep = limitIndividualTreeWakeTimeSteps(
-            context, this->tess, this->cells, this->eos, this->physics,
-            scheduler_states, timeStepLimits,
-            signalWakeDeadlines,
-            this->individualScheduler->lastFullSourceSweepTick(),
-            this->individualScheduler->options().
-                full_source_sweep_interval_minimum_steps);
-    else if(WakeFastMode == 1)
-        full_source_sweep = LimitIndividualTreeWakeTimeStepsFast(
+    IndividualFullSourceSweepReport const full_source_sweep =
+        LimitIndividualTreeWakeTimeStepsFast(
             context, this->tess, this->cells, this->eos, this->physics,
             scheduler_states, timeStepLimits,
             signalWakeDeadlines,
@@ -9026,94 +6737,13 @@ void Simulation::stepIndividual(void)
             this->individualScheduler->options().
                 full_source_sweep_interval_minimum_steps,
             this->IndividualWakeCache, WakeOwnershipEpoch);
-    else
-    {
-        std::vector<double> FastWakeDeadlines = signalWakeDeadlines;
-        IndividualFullSourceSweepReport const FastReport =
-            LimitIndividualTreeWakeTimeStepsFast(
-                context, this->tess, this->cells, this->eos, this->physics,
-                scheduler_states, timeStepLimits,
-                FastWakeDeadlines,
-                this->individualScheduler->lastFullSourceSweepTick(),
-                this->individualScheduler->options().
-                    full_source_sweep_interval_minimum_steps,
-                this->IndividualWakeCache, WakeOwnershipEpoch);
-        full_source_sweep = limitIndividualTreeWakeTimeSteps(
-            context, this->tess, this->cells, this->eos, this->physics,
-            scheduler_states, timeStepLimits,
-            signalWakeDeadlines,
-            this->individualScheduler->lastFullSourceSweepTick(),
-            this->individualScheduler->options().
-                full_source_sweep_interval_minimum_steps);
-        unsigned long long Mismatches = 0;
-        std::string Example;
-        std::size_t const Count = std::min(signalWakeDeadlines.size(), FastWakeDeadlines.size());
-        if(FastReport.performed != full_source_sweep.performed && Mismatches++ == 0)
-            Example = "full_source_sweep performed flag differs";
-        if(signalWakeDeadlines.size() != FastWakeDeadlines.size() && Mismatches++ == 0)
-            Example = "wake deadline vector sizes differ";
-        for(std::size_t Index = 0; Index < Count; ++Index)
-            if(!SameBits(signalWakeDeadlines[Index], FastWakeDeadlines[Index]) && Mismatches++ == 0)
-            {
-                std::ostringstream Text;
-                Text << std::setprecision(17) << "wake deadline of cell "
-                     << (Index < this->cells.size() ? this->cells[Index].ID : Index)
-                     << ": reference " << signalWakeDeadlines[Index]
-                     << ", fast " << FastWakeDeadlines[Index];
-                Example = Text.str();
-            }
-        RequireNoSchVerifyMismatch("RICH_INDIVIDUAL_WAKE_FAST", Mismatches, Count, Example);
-    }
 
     {
         double const wake_total = seconds_since(wake_start);
-        WakeRoutingAdaptiveState& Adaptive = WakeRoutingAdaptive();
-        if(Adaptive.RoutedThisCall)
-        {
-            Adaptive.PendingLocalSeconds = wake_total;
-            Adaptive.PendingMode = Adaptive.ModeThisCall;
-            Adaptive.RoutedThisCall = false;
-        }
         individual_sweep_seconds = full_source_sweep.performed ?
             full_source_sweep.seconds_local : 0;
         individual_wake_seconds = std::max(0.0, wake_total - individual_sweep_seconds);
-        if(D2Timers)
-        {
-            IndividualFullSourceSweepReport const& Wake = full_source_sweep;
-            D2Seconds[D2WakeTotal] = wake_total;
-            D2Seconds[D2WakePrepare] = Wake.prepare_seconds;
-            D2Seconds[D2WakeSources] = Wake.sources_seconds;
-            D2Seconds[D2WakeTreeInsert] = Wake.tree_local_seconds - Wake.TreeSummarySeconds;
-            D2Seconds[D2WakeSummaries] = Wake.TreeSummarySeconds;
-            D2Seconds[D2WakeRoutingTree] = Wake.tree_distributed_seconds;
-            D2Seconds[D2WakeReuseCheck] = Wake.tree_reuse_check_seconds;
-            D2Seconds[D2WakeReuseReduce] = Wake.tree_reuse_reduce_seconds;
-            D2Seconds[D2WakeTreeOther] = Wake.tree_seconds - Wake.tree_local_seconds - Wake.tree_distributed_seconds -
-                Wake.tree_reuse_check_seconds - Wake.tree_reuse_reduce_seconds;
-            D2Seconds[D2WakeLocalEval] = Wake.local_eval_seconds;
-            D2Seconds[D2WakeRoute] = Wake.route_seconds;
-            D2Seconds[D2WakeExchange] = Wake.exchange_seconds;
-            D2Seconds[D2WakeRemote] = Wake.remote_seconds;
-        }
     }
-#ifdef RICH_MPI
-    {
-        static std::uint64_t routing_rebuilds = 0;
-        static std::uint64_t routing_reuses = 0;
-        routing_rebuilds += full_source_sweep.routing_rebuilds;
-        routing_reuses += full_source_sweep.routing_reuses;
-        if(this->rank == 0 && individualActiveHilbertRuntimeOptions().trace &&
-           full_source_sweep.routing_rebuilds + full_source_sweep.routing_reuses > 0 &&
-           (routing_rebuilds + routing_reuses) % 20 == 0)
-            std::cout << "INDIVIDUAL_WAKE_ROUTING cycle=" << this->tracker.getCycle()
-                      << " rebuilds=" << routing_rebuilds
-                      << " reuses=" << routing_reuses
-                      << " adaptive_reuse_mean_s=" << WakeRoutingAdaptive().MeanSeconds[1]
-                      << " adaptive_rebuild_mean_s=" << WakeRoutingAdaptive().MeanSeconds[0]
-                      << " tree_seconds_local=" << full_source_sweep.tree_seconds
-                      << std::endl;
-    }
-#endif
     // Sub-phases of wake_s + sweep_s (S5); nested, so not subtracted from other_s.
     this->lastLocalPhysicsTimes["individual-wake-prepare"] =
         full_source_sweep.prepare_seconds;
@@ -9125,10 +6755,6 @@ void Simulation::stepIndividual(void)
         full_source_sweep.tree_local_seconds;
     this->lastLocalPhysicsTimes["individual-wake-tree-distributed"] =
         full_source_sweep.tree_distributed_seconds;
-    this->lastLocalPhysicsTimes["individual-wake-tree-reuse-check"] =
-        full_source_sweep.tree_reuse_check_seconds;
-    this->lastLocalPhysicsTimes["individual-wake-tree-reuse-reduce"] =
-        full_source_sweep.tree_reuse_reduce_seconds;
     this->lastLocalPhysicsTimes["individual-wake-local-route"] =
         full_source_sweep.local_route_seconds;
     this->lastLocalPhysicsTimes["individual-wake-local-eval"] =
@@ -9139,169 +6765,12 @@ void Simulation::stepIndividual(void)
         full_source_sweep.exchange_seconds;
     this->lastLocalPhysicsTimes["individual-wake-remote"] =
         full_source_sweep.remote_seconds;
-    std::vector<std::uint8_t> cadence_old_bins;
-    if(cadence_trace)
-    {
-        std::vector<CellTimeState> const& before_commit =
-            this->individualScheduler->states();
-        cadence_old_bins.reserve(context.active_indices.size());
-        for(std::size_t const global : context.active_indices)
-            cadence_old_bins.push_back(global < before_commit.size() ?
-                before_commit[global].time_bin : 0);
-    }
     auto const commit_start = std::chrono::high_resolution_clock::now();
     this->individualScheduler->commitEvent(context, this->tess,
                                            this->cells, timeStepLimits,
                                            signalWakeDeadlines,
                                            changeWakeRatios);
     individual_commit_seconds += seconds_since(commit_start);
-    if(cadence_trace)
-    {
-        // Categories: 0 hydro CFL/source, 1 mesh drift, 2 mass loss,
-        // 3 thermal loss, 4 another physics step (radiation), 5 one-bin
-        // growth cap, 6 scheduler below the physics bin (neighbour closure,
-        // wake, synchronisation), 7 unattributed.
-        constexpr int categories = 8;
-        std::vector<unsigned char> hydro_reasons;
-        std::size_t hydro_step = this->physics.size();
-        for(std::size_t k = 0; k < this->physics.size(); ++k)
-            if(this->physics[k]->contributesIndividualHydrodynamicSignal() &&
-               this->physics[k]->getIndividualLimitReasons(hydro_reasons))
-            {
-                hydro_step = k;
-                break;
-            }
-        std::vector<CellTimeState> const& after_commit =
-            this->individualScheduler->states();
-        int const maximum_bin = static_cast<int>(
-            this->individualScheduler->options().maximum_bin);
-        std::vector<int> category(context.active_indices.size(), 7);
-        std::vector<int> physics_bin(context.active_indices.size(), maximum_bin);
-        int finest = std::numeric_limits<int>::max();
-        for(std::size_t k = 0; k < context.active_indices.size(); ++k)
-        {
-            std::size_t const global = context.active_indices[k];
-            if(global >= after_commit.size() || global >= timeStepLimits.size())
-                continue;
-            int const new_bin = after_commit[global].time_bin;
-            finest = std::min(finest, new_bin);
-            double const limit = timeStepLimits[global];
-            // The scheduler's own quantization (saturating, trap-safe); a limit
-            // it would reject leaves the cell counted as unconstrained here.
-            if(limit > 0 && (std::isfinite(limit) || std::isinf(limit)))
-                physics_bin[k] = this->individualScheduler->binForTimeStep(limit);
-            if(new_bin < physics_bin[k])
-                category[k] = new_bin == static_cast<int>(cadence_old_bins[k]) + 1 ?
-                    5 : 6;
-            else
-            {
-                unsigned char const step = global < cadence_limit_step.size() ?
-                    cadence_limit_step[global] : 0;
-                if(step == 0)
-                    category[k] = 7;
-                else if(static_cast<std::size_t>(step - 1) == hydro_step &&
-                        global < hydro_reasons.size() &&
-                        hydro_reasons[global] >= 1 && hydro_reasons[global] <= 4)
-                    category[k] = hydro_reasons[global] - 1;
-                else if(static_cast<std::size_t>(step - 1) == hydro_step)
-                    category[k] = 7;
-                else
-                    category[k] = 4;
-            }
-        }
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, &finest, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-#endif
-        // Slot 2*categories: active cells whose committed interval ends before
-        // its bin's full length (signal wake or alignment), which moves the
-        // next event without changing any bin.
-        unsigned long long counts[2 * categories + 1] = {};
-        struct { double value; int rank; } example{
-            std::numeric_limits<double>::infinity(), this->rank};
-        std::size_t example_k = context.active_indices.size();
-        for(std::size_t k = 0; k < context.active_indices.size(); ++k)
-        {
-            std::size_t const global = context.active_indices[k];
-            if(global >= after_commit.size())
-                continue;
-            ++counts[categories + category[k]];
-            CellTimeState const& committed = after_commit[global];
-            if(committed.end_tick > committed.begin_tick &&
-               committed.end_tick - committed.begin_tick <
-                   this->individualScheduler->binTicks(committed.time_bin))
-                ++counts[2 * categories];
-            if(committed.time_bin != finest)
-                continue;
-            ++counts[category[k]];
-            // A present candidate always beats an absent one in the MINLOC
-            // below, even when its limit is unconstrained (infinite).
-            double const limit = std::min(timeStepLimits[global],
-                std::numeric_limits<double>::max());
-            if(limit < example.value || example_k == context.active_indices.size())
-            {
-                example.value = limit;
-                example_k = k;
-            }
-        }
-        double example_record[7] = {-1, -1, -1, -1, -1, -1, -1};
-        if(example_k < context.active_indices.size())
-        {
-            std::size_t const global = context.active_indices[example_k];
-            ComputationalCell3D const& cell = this->cells[global];
-            example_record[0] = static_cast<double>(cell.ID);
-            example_record[1] = cadence_old_bins[example_k];
-            example_record[2] = after_commit[global].time_bin;
-            example_record[3] = physics_bin[example_k];
-            example_record[4] = category[example_k];
-            example_record[5] = cell.density;
-            example_record[6] = fastabs(cell.velocity);
-        }
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, counts, 2 * categories + 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &example, 1, MPI_DOUBLE_INT, MPI_MINLOC,
-                      MPI_COMM_WORLD);
-        unsigned long long example_id =
-            static_cast<unsigned long long>(example_record[0] < 0 ? 0 : example_record[0]);
-        if(example_k < context.active_indices.size())
-            example_id = static_cast<unsigned long long>(
-                this->cells[context.active_indices[example_k]].ID);
-        MPI_Bcast(&example_id, 1, MPI_UNSIGNED_LONG_LONG, example.rank, MPI_COMM_WORLD);
-        MPI_Bcast(example_record, 7, MPI_DOUBLE, example.rank, MPI_COMM_WORLD);
-#else
-        unsigned long long const example_id =
-            static_cast<unsigned long long>(example_record[0] < 0 ? 0 : example_record[0]);
-#endif
-        if(this->rank == 0)
-        {
-            static char const* const names[categories] = {"cfl", "drift", "mass",
-                "thermal", "radiation", "growth_cap", "scheduler", "unattributed"};
-            std::ostringstream line;
-            // Next-bin attribution for this event's active cells; the
-            // shortened count covers wake/alignment-shortened intervals.
-            line << std::setprecision(6) << "INDIVIDUAL_CADENCE event_tick="
-                 << context.event_tick << " finest_new_bin=" << finest;
-            unsigned long long finest_cells = 0;
-            for(int c = 0; c < categories; ++c)
-                finest_cells += counts[c];
-            line << " finest_cells=" << finest_cells;
-            for(int c = 0; c < categories; ++c)
-                line << " finest_" << names[c] << "=" << counts[c];
-            for(int c = 0; c < categories; ++c)
-                line << " all_" << names[c] << "=" << counts[categories + c];
-            line << " all_shortened_interval=" << counts[2 * categories];
-            line << " example_id=" << example_id
-                 << " example_old_bin=" << example_record[1]
-                 << " example_new_bin=" << example_record[2]
-                 << " example_physics_bin=" << example_record[3]
-                 << " example_category=" << (example_record[4] >= 0 ?
-                        names[static_cast<int>(example_record[4])] : "none")
-                 << " example_limit=" << example.value
-                 << " example_density=" << example_record[5]
-                 << " example_speed=" << example_record[6];
-            std::cout << line.str() << std::endl;
-        }
-    }
     if(full_source_sweep.performed)
     {
         this->individualScheduler->recordFullSourceSweep(
@@ -9351,33 +6820,14 @@ void Simulation::stepIndividual(void)
     std::uint64_t local_amr_removed_cells = 0;
     // Adjacency records captured by the AMR pass (installed after the AMR hooks below).
     std::vector<IndividualAMRChangeSet::AdjacencyEntry> amr_adjacency;
-    int amr_adjacency_mode = 0;
     if(this->individualAMR)
     {
         const auto amr_start = std::chrono::high_resolution_clock::now();
-        double const amr_mpi_start = mpi_wait_profiler::Seconds();
-        double const D2AmrStart = D2Timers ? D2Now() : 0;
-        double D2Mark = D2AmrStart;
-        // AMR rebuilds its mesh from these event-time generators; the
-        // context's gravity source points are cell centroids.  Collective.
-        // RICH_INDIVIDUAL_LAZY_GENERATORS=1 (agreed on every rank) leaves them
-        // empty: the callback runs no pass on most events, and AMR3D builds
-        // the same vector from CommittedGeneratorPoints() when it runs one
-        // (nothing before that call changes the committed generators).
-        if(S49Switches.LazyGenerators != 1)
-            context.generator_points = this->CommittedGeneratorPoints();
-        if(D2Timers)
-        {
-            double const Now = D2Now();
-            D2Seconds[D2GeneratorCopy] = Now - D2Mark;
-            D2Mark = Now;
-        }
+        // Leave context.generator_points empty here: AMR3D builds committed
+        // generators lazily via CommittedGeneratorPoints() only when a pass runs.
         IndividualAMRChangeSet changes = this->individualAMR(context);
-        if(D2Timers)
-            D2Seconds[D2AmrCallback] = D2Now() - D2Mark;
         std::vector<Vector3D>().swap(context.generator_points);
         amr_adjacency.swap(changes.adjacency);
-        amr_adjacency_mode = changes.adjacency_capture_mode;
         local_mesh_build_timing.seconds += changes.mesh_build_timing.seconds;
         local_mesh_build_timing.builds += changes.mesh_build_timing.builds;
         local_mesh_build_timing.full_builds +=
@@ -9396,48 +6846,26 @@ void Simulation::stepIndividual(void)
         int any_individual_amr_mesh_built =
             (changes.mesh_build_timing.builds > 0 || changes.mesh_build_timing.full_builds > 0) ? 1 : 0;
 #ifdef RICH_MPI
-        if(S49Switches.CommitFast == 0)
-            MPI_Allreduce(MPI_IN_PLACE, &any_individual_amr_applied, 1, MPI_INT,
-                          MPI_MAX, MPI_COMM_WORLD);
-        else
-        {
-            int AmrFlags[2] = {any_individual_amr_applied, any_individual_amr_mesh_built};
-            MPI_Allreduce(MPI_IN_PLACE, AmrFlags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-            any_individual_amr_applied = AmrFlags[0];
-            any_individual_amr_mesh_built = AmrFlags[1];
-        }
+        int AmrFlags[2] = {any_individual_amr_applied, any_individual_amr_mesh_built};
+        MPI_Allreduce(MPI_IN_PLACE, AmrFlags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        any_individual_amr_applied = AmrFlags[0];
+        any_individual_amr_mesh_built = AmrFlags[1];
 #endif
         individual_amr_applied = any_individual_amr_applied != 0;
-        if(D2Timers)
-            D2Mark = D2Now();
         if(individual_amr_applied)
-        {
             this->individualScheduler->applyAMRChangeSet(this->cells, changes,
                                                           &this->tess);
-            if(D2Timers)
-                D2Seconds[D2ApplyChangeSet] = D2Now() - D2Mark;
-        }
         else
         {
-            if(S49Switches.CommitFast != 0 && any_individual_amr_mesh_built != 0)
+            if(any_individual_amr_mesh_built != 0)
                 this->individualScheduler->invalidateCachedClosureMesh();
             this->individualScheduler->enforceNeighborBinClosure(this->tess,
                                                                  this->cells);
-        }
-        if(D2Timers)
-        {
-            double const Now = D2Now();
-            D2Seconds[D2Closure] = Now - D2Mark;
-            D2Seconds[D2AmrTotal] = Now - D2AmrStart;
-            D2Seconds[D2AmrRest] = D2Seconds[D2AmrTotal] - D2Seconds[D2GeneratorCopy] - D2Seconds[D2AmrCallback] -
-                D2Seconds[D2Closure];
         }
         const double elapsed = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - amr_start).count();
         this->lastPhysicsTimes["individual-amr"] = elapsed;
         this->lastLocalPhysicsTimes["individual-amr"] = elapsed;
-        this->lastLocalPhysicsMpiTimes["individual-amr"] =
-            mpi_wait_profiler::Seconds() - amr_mpi_start;
         if(detailed_runtime_log && this->rank == 0)
             std::cout << "Individual AMR time: " << elapsed << std::endl;
     }
@@ -9470,8 +6898,8 @@ void Simulation::stepIndividual(void)
             std::chrono::high_resolution_clock::now();
         for(const std::shared_ptr<PhysicsStep>& physicsStep : this->physics)
             physicsStep->afterIndividualAMR();
-        // Mode 1 only; mode 2 captures for timing and discards. Local, no communication.
-        if(amr_adjacency_mode == 1 && !amr_adjacency.empty())
+        // Local, no communication.
+        if(!amr_adjacency.empty())
             for(const std::shared_ptr<PhysicsStep>& physicsStep : this->physics)
                 physicsStep->installIndividualAMRAdjacency(amr_adjacency);
         std::vector<IndividualAMRChangeSet::AdjacencyEntry>().swap(amr_adjacency);
@@ -9495,12 +6923,10 @@ void Simulation::stepIndividual(void)
     bool const forced_balance = this->forceRebalanceSteps > 0 &&
         this->tracker.getCycle() < this->forceRebalanceSteps &&
         this->lastRebalanceCycle != this->tracker.getCycle();
-    // RICH_INDIVIDUAL_SKIP_UNREAD_REDUCTIONS=1: with active-Hilbert balance
-    // on, request_balance and automatic_balance are false whatever these four
-    // reductions give, and only the trace line below reads them otherwise.
-    // Both flags are agreed on every rank.
-    bool const SkipBalanceReductions = S49Switches.SkipUnreadReductions != 0 &&
-        active_hilbert_balance && !balance_options.trace;
+    // With active-Hilbert balance on, request_balance and automatic_balance are
+    // false whatever these four reductions give, and only the trace line below
+    // reads them otherwise.  Both flags are agreed on every rank.
+    bool const SkipBalanceReductions = active_hilbert_balance && !balance_options.trace;
     unsigned long long local_owned_cells =
         static_cast<unsigned long long>(this->cells.size());
     unsigned long long total_owned_cells = local_owned_cells;
@@ -9578,23 +7004,16 @@ void Simulation::stepIndividual(void)
         if(!balance_step)
             throw std::logic_error(
                 "Individual load balancing has no supporting physics step");
-        // Wall and MPI time over the same interval: the whole call, including
-        // the reductions it makes after its own internal timer stops.
         auto const balance_start = std::chrono::high_resolution_clock::now();
-        double const balance_mpi_start = mpi_wait_profiler::Seconds();
         IndividualRebalanceResult const result =
             this->rebalanceCommittedIndividualState(
                 balance_step, forced_balance, balance_options.threshold);
-        double const balance_mpi_seconds =
-            mpi_wait_profiler::Seconds() - balance_mpi_start;
         double const balance_local_seconds = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - balance_start).count();
         this->lastPhysicsTimes["individual-load-balance"] =
             result.maximumSeconds;
         this->lastLocalPhysicsTimes["individual-load-balance"] =
             balance_local_seconds;
-        this->lastLocalPhysicsMpiTimes["individual-load-balance"] =
-            balance_mpi_seconds;
         if(detailed_runtime_log && this->rank == 0)
             std::cout << "Individual load balance time: "
                       << result.maximumSeconds
@@ -9612,39 +7031,16 @@ void Simulation::stepIndividual(void)
     {
         auto const finalize_start = std::chrono::high_resolution_clock::now();
         IndividualTimeStepScheduler::ChangeWakeFinalization const wakes =
-            this->individualScheduler->finalizeChangeWakes(cadence_trace);
+            this->individualScheduler->finalizeChangeWakes(false);
         change_wake_next_tick = wakes.next_tick_after;
         individual_commit_seconds += seconds_since(finalize_start);
-        if(cadence_trace && this->rank == 0)
-        {
-            std::uint64_t const spacing = wakes.next_tick_after - event_tick;
-            unsigned on_grid_bin = 0;
-            while(on_grid_bin < 63 && wakes.next_tick_after % (std::uint64_t(2) << on_grid_bin) == 0)
-                ++on_grid_bin;
-            std::cout << "INDIVIDUAL_EVENT_DEADLINE event_tick=" << event_tick
-                      << " next_event_tick=" << wakes.next_tick_after << " spacing_ticks=" << spacing
-                      << " on_grid_bin=" << on_grid_bin << " finest_bin="
-                      << static_cast<unsigned>(this->individualScheduler->minimumOccupiedBin())
-                      << " change_wakes=" << wakes.applied << " change_wakes_shortened=" << wakes.shortened
-                      << " merge_wakes=" << wakes.merge_wakes
-                      << " lowered=" << wakes.lowered[0] << "," << wakes.lowered[1] << "," << wakes.lowered[2]
-                      << "," << wakes.lowered[3]
-                      << " lowered_overdue=" << wakes.lowered_overdue[0] << "," << wakes.lowered_overdue[1]
-                      << "," << wakes.lowered_overdue[2] << "," << wakes.lowered_overdue[3]
-                      << " lowered_worst_ratio=" << wakes.lowered_worst_ratio[0]
-                      << "," << wakes.lowered_worst_ratio[1] << "," << wakes.lowered_worst_ratio[2]
-                      << "," << wakes.lowered_worst_ratio[3]
-                      << " largest_ratio=" << wakes.largest_ratio << std::endl;
-        }
     }
     std::uint64_t next_tick = this->individualScheduler->nextEventTick();
 #ifdef RICH_MPI
     MPI_Allreduce(MPI_IN_PLACE, &next_tick, 1, MPI_UINT64_T,
                   MPI_MIN, MPI_COMM_WORLD);
 #endif
-    // Both values are collective, so every rank throws together.  The
-    // reference rule (spacing_ticks) may create events, so it is not checked.
-    if(IndividualTimeStepScheduler::changeWakesJoinNextEvent() && next_tick != change_wake_next_tick)
+    if(next_tick != change_wake_next_tick)
         throw std::logic_error("Conserved-change wakes changed the next individual event");
     const double next_dt = next_tick == std::numeric_limits<std::uint64_t>::max()
         ? std::numeric_limits<double>::infinity()
@@ -9690,11 +7086,9 @@ void Simulation::stepIndividual(void)
         LocalRuntimePhase(this->lastLocalPhysicsTimes, "individual-amr") -
         LocalRuntimePhase(this->lastLocalPhysicsTimes,
             "individual-active-hilbert-balance"));
-    this->reportPhaseBusyTimes("individual", step_cycle, local_step_seconds,
-        mpi_wait_profiler::Seconds() - step_mpi_start);
-    if((balance_options.trace || detailed_runtime_log) && S49Switches.StepReportFused != 0) {
-        // The same RICH_STEP_DETAIL lines from one gather (mode 2: from the
-        // separate gathers, compared with the fused one on rank 0).
+    if(balance_options.trace || detailed_runtime_log)
+    {
+        // All RICH_STEP_DETAIL lines gathered in one MPI_Gather.
         std::vector<std::string> Names;
         std::vector<double> Values;
         std::vector<char const*> Units;
@@ -9717,13 +7111,7 @@ void Simulation::stepIndividual(void)
                  "count");
         AddEntry("current-rss", currentResidentSetKiB(), "KiB");
         AddEntry("peak-rss", peakResidentSetKiB(), "KiB");
-        std::vector<std::vector<double>> Separate;
-        if(S49Switches.StepReportFused == 2)
-            for(double const Value : Values)
-                Separate.push_back(GatherIndividualRankValues(this->rank, this->size, Value));
         std::vector<double> const Fused = GatherIndividualRankValuesFused(this->rank, this->size, Names, Values);
-        unsigned long long Mismatches = 0;
-        std::string Example;
         if(this->rank == 0)
             for(std::size_t Entry = 0; Entry < Values.size(); ++Entry)
             {
@@ -9731,44 +7119,8 @@ void Simulation::stepIndividual(void)
                 for(int Source = 0; Source < this->size; ++Source)
                     Column[static_cast<std::size_t>(Source)] =
                         Fused[static_cast<std::size_t>(Source) * Values.size() + Entry];
-                if(S49Switches.StepReportFused == 2)
-                    for(int Source = 0; Source < this->size; ++Source)
-                        if(!SameBits(Column[static_cast<std::size_t>(Source)],
-                                     Separate[Entry][static_cast<std::size_t>(Source)]) && Mismatches++ == 0)
-                            Example = "step detail " + Names[Entry] + " of rank " + std::to_string(Source);
-                printIndividualRankDistribution(step_cycle, Names[Entry], S49Switches.StepReportFused == 2 ?
-                    Separate[Entry] : Column, Units[Entry]);
+                printIndividualRankDistribution(step_cycle, Names[Entry], std::move(Column), Units[Entry]);
             }
-        if(S49Switches.StepReportFused == 2)
-            RequireNoS49Mismatch("RICH_STEP_REPORT_FUSED", Mismatches,
-                this->rank == 0 ? static_cast<unsigned long long>(Values.size()) * this->size : 0, Example);
-    }
-    if((balance_options.trace || detailed_runtime_log) && S49Switches.StepReportFused == 0) {
-        for(auto const& phase : this->lastLocalPhysicsTimes)
-            reportIndividualRankDistribution(
-                this->rank, this->size, step_cycle, phase.first,
-                phase.second, "seconds");
-        reportIndividualRankDistribution(
-            this->rank, this->size, step_cycle, "event-wall",
-            local_step_seconds, "seconds");
-        reportIndividualRankDistribution(
-            this->rank, this->size, step_cycle, "individual-wake-signal-sources",
-            static_cast<double>(full_source_sweep.local_signal_sources), "count");
-        reportIndividualRankDistribution(
-            this->rank, this->size, step_cycle, "individual-wake-outgoing-records",
-            static_cast<double>(full_source_sweep.local_outgoing_records), "count");
-        reportIndividualRankDistribution(
-            this->rank, this->size, step_cycle, "individual-wake-incoming-records",
-            static_cast<double>(full_source_sweep.local_incoming_records), "count");
-        reportIndividualRankDistribution(
-            this->rank, this->size, step_cycle, "individual-wake-saturated-sources",
-            static_cast<double>(full_source_sweep.local_saturated_sources), "count");
-        reportIndividualRankDistribution(
-            this->rank, this->size, step_cycle, "current-rss",
-            currentResidentSetKiB(), "KiB");
-        reportIndividualRankDistribution(
-            this->rank, this->size, step_cycle, "peak-rss",
-            peakResidentSetKiB(), "KiB");
     }
 #endif
 
@@ -9779,14 +7131,10 @@ void Simulation::stepIndividual(void)
     output.end_time = context.event_time;
     output.event_dt = context.time_quantum * static_cast<double>(
         context.event_tick - context.previous_event_tick);
-    output.applied_dt_min = applied_dt_min;
-    output.applied_dt_max = applied_dt_max;
     output.next_event_dt = next_dt;
     output.active_cells = global_active_cells;
     output.total_cells = global_total_cells;
     output.active_bins = active_bins;
-    // Local only; ahead of every report reduction so that the separate and
-    // the fused maxima below read the same values.
 #ifdef RICH_MPI
     local_mesh_build_timing.seconds +=
         this->individualMeshBuildTiming.seconds;
@@ -9795,45 +7143,9 @@ void Simulation::stepIndividual(void)
     local_mesh_build_timing.full_builds +=
         this->individualMeshBuildTiming.full_builds;
 #endif
-    if(S49Switches.StepReportFused != 1)
     {
-        output.source_calls = RuntimeMaximum(static_cast<std::uint64_t>(
-            local_source_timing.calls));
-        output.mesh_builds = RuntimeMaximum(static_cast<std::uint64_t>(
-            local_mesh_build_timing.builds));
-        output.mesh_seconds = RuntimeMaximum(local_mesh_build_timing.seconds);
-        output.hydro_seconds = RuntimeMaximum(LocalRuntimePhase(
-            this->lastLocalPhysicsTimes, "hydro"));
-        output.gravity_seconds = RuntimeMaximum(LocalRuntimePhase(
-            this->lastLocalPhysicsTimes, "gravity"));
-        output.radiation_seconds = RuntimeMaximum(LocalRuntimePhase(
-            this->lastLocalPhysicsTimes, "radiation"));
-        output.amr_seconds = RuntimeMaximum(LocalRuntimePhase(
-            this->lastLocalPhysicsTimes, "amr") + LocalRuntimePhase(
-            this->lastLocalPhysicsTimes, "topology-release"));
-        output.source_seconds = RuntimeMaximum(
-            local_source_timing.totalSeconds());
-        output.source_first_seconds = RuntimeMaximum(
-            local_source_timing.first_seconds);
-        output.source_second_seconds = RuntimeMaximum(
-            local_source_timing.second_seconds);
-        output.step_seconds = RuntimeMaximum(local_step_seconds);
-        output.sync_seconds = RuntimeMaximum(individual_sync_seconds);
-        output.prepare_seconds = RuntimeMaximum(individual_prepare_seconds);
-        output.closure_seconds = RuntimeMaximum(individual_closure_seconds);
-        output.suggest_seconds = RuntimeMaximum(individual_suggest_seconds);
-        output.wake_seconds = RuntimeMaximum(individual_wake_seconds);
-        output.sweep_seconds = RuntimeMaximum(individual_sweep_seconds);
-        output.commit_seconds = RuntimeMaximum(individual_commit_seconds);
-        output.other_seconds = RuntimeMaximum(local_other_seconds);
-        output.full_builds = RuntimeMaximum(static_cast<std::uint64_t>(
-            local_mesh_build_timing.full_builds));
-    }
-    if(S49Switches.StepReportFused != 0)
-    {
-        // RICH_STEP_REPORT_FUSED: the same rank maxima (and the applied-dt
-        // minimum as the negated maximum, exact) in one reduction per type.
-        // Mode 2 keeps the separate results and compares.
+        // All rank maxima (and the applied-dt minimum as the negated maximum,
+        // exact) in one reduction per type.
         std::array<double, 19> Maxima{{-local_applied_dt_min, local_applied_dt_max,
             local_mesh_build_timing.seconds,
             LocalRuntimePhase(this->lastLocalPhysicsTimes, "hydro"),
@@ -9864,38 +7176,11 @@ void Simulation::stepIndividual(void)
             &output.commit_seconds, &output.other_seconds}};
         std::array<std::uint64_t*, 3> const CountFields{{&output.source_calls, &output.mesh_builds,
             &output.full_builds}};
-        if(S49Switches.StepReportFused == 1)
-        {
-            for(std::size_t Index = 0; Index < Fields.size(); ++Index)
-                *Fields[Index] = Maxima[Index];
-            for(std::size_t Index = 0; Index < CountFields.size(); ++Index)
-                *CountFields[Index] = CountMaxima[Index];
-        }
-        else
-        {
-            unsigned long long Mismatches = 0;
-            std::string Example;
-            for(std::size_t Index = 0; Index < Fields.size(); ++Index)
-                if(!SameBits(*Fields[Index], Maxima[Index]) && Mismatches++ == 0)
-                {
-                    std::ostringstream Text;
-                    Text << std::setprecision(17) << "step-report maximum " << Index << ": separate "
-                         << *Fields[Index] << ", fused " << Maxima[Index];
-                    Example = Text.str();
-                }
-            for(std::size_t Index = 0; Index < CountFields.size(); ++Index)
-                if(*CountFields[Index] != CountMaxima[Index] && Mismatches++ == 0)
-                    Example = "step-report count " + std::to_string(Index) + ": separate " +
-                        std::to_string(*CountFields[Index]) + ", fused " + std::to_string(CountMaxima[Index]);
-            RequireNoS49Mismatch("RICH_STEP_REPORT_FUSED", Mismatches, Fields.size() + CountFields.size(), Example);
-        }
+        for(std::size_t Index = 0; Index < Fields.size(); ++Index)
+            *Fields[Index] = Maxima[Index];
+        for(std::size_t Index = 0; Index < CountFields.size(); ++Index)
+            *CountFields[Index] = CountMaxima[Index];
     }
-    if(D2Timers)
-        ReportD2SchEvent(step_cycle, context.event_tick, context.event_time, global_active_cells,
-                         global_total_cells, individual_amr_applied, S49Switches.LazyGenerators, D2Seconds);
-    // Reduced counts, so the same on every rank.
-    if(S49Switches.Reanchor == 2)
-        this->IndividualReanchorShadow.PreviousEventAllActive = global_active_cells == global_total_cells;
     WriteRuntimeStep(this->rank, detailed_runtime_log,
                      runtime_color_enabled, output);
     if(individual_amr_applied)

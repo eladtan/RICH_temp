@@ -47,6 +47,56 @@ namespace
 			throw std::invalid_argument(std::string("Invalid positive integer in ") + name);
 		return static_cast<size_t>(parsed);
 	}
+
+	bool EnvironmentFlag(char const* name)
+	{
+		char const* value = std::getenv(name);
+		return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+	}
+
+	std::string ParseIndividualMode()
+	{
+		char const* value = std::getenv("RICH_INDIVIDUAL_MODE");
+		if(value == nullptr || value[0] == '\0')
+			return std::string();
+		std::string mode(value);
+		if(mode == "global")
+			return std::string();
+		if(mode != "full" && mode != "full-variable" && mode != "partial")
+			throw std::invalid_argument(
+				"RICH_INDIVIDUAL_MODE must be 'global', 'full', 'full-variable', or 'partial'");
+		return mode;
+	}
+
+	bool PrepareIndividualTerminalEvent(Simulation& simulation, double final_time)
+	{
+		IndividualTimeStepScheduler* scheduler =
+			simulation.GetIndividualTimeStepScheduler();
+		if(scheduler == nullptr || !scheduler->initialized())
+			return true;
+
+		long double const origin = static_cast<long double>(scheduler->timeOrigin());
+		long double const quantum = static_cast<long double>(scheduler->timeQuantum());
+		long double const target = static_cast<long double>(final_time);
+		if(!(std::isfinite(origin) && std::isfinite(quantum) && quantum > 0 &&
+			 std::isfinite(target)))
+			throw std::runtime_error(
+				"invalid individual timeline parameters for terminal clamp");
+		if(target <= origin)
+			return false;
+		long double const relative_tick = (target - origin) / quantum;
+		if(!(std::isfinite(relative_tick) && relative_tick >= 0) ||
+		   relative_tick > static_cast<long double>(
+			   std::numeric_limits<std::uint64_t>::max() - 4096))
+			throw std::runtime_error(
+				"requested final time is outside the individual tick timeline");
+		std::uint64_t const terminal_tick = static_cast<std::uint64_t>(
+			std::round(relative_tick));
+		if(terminal_tick <= scheduler->currentTick())
+			return false;
+		scheduler->clampToTerminalTick(terminal_tick);
+		return true;
+	}
 }
 
 int main(void)
@@ -139,32 +189,28 @@ int main(void)
 	simulation.addPhysics(radStep);
 	simulation.SetTimeStep(old_dt);
 
-	bool individual_enabled = false;
-	char const* individual_mode = std::getenv("RICH_INDIVIDUAL_MODE");
-	if(individual_mode != nullptr && individual_mode[0] != '\0')
+	std::string const individual_mode_name = ParseIndividualMode();
+	bool const individual_enabled = !individual_mode_name.empty();
+	if(individual_enabled)
 	{
 		IndividualTimeStepOptions options;
-		std::string const mode(individual_mode);
-		bool const synchronized = mode == "full";
-		bool const auto_partial = mode == "partial";
-		if(!synchronized && !auto_partial && mode != "full-variable")
-			throw std::invalid_argument(
-				"RICH_INDIVIDUAL_MODE must be 'full', 'full-variable', or 'partial'");
-		options.initial_bin = synchronized ? 0 : 4;
-		options.maximum_bin = synchronized ? 0 : 60;
-		options.time_quantum = std::ldexp(old_dt,
-			-static_cast<int>(options.initial_bin));
+		bool const synchronized = individual_mode_name == "full";
+		bool const auto_partial = individual_mode_name == "partial";
+		int constexpr start_bin = 10;
+		options.maximum_bin = 20;
+		options.initial_bin = options.maximum_bin;
+		options.force_synchronized = synchronized;
+		options.time_quantum = std::ldexp(old_dt, -start_bin);
 		options.mesh_build_policy = auto_partial ?
 			IndividualMeshBuildPolicy::AutoPartial :
 			IndividualMeshBuildPolicy::FullReference;
-		options.verify_partial_build = std::getenv(
-			"RICH_VERIFY_PARTIAL_BUILD") != nullptr;
+		options.verify_partial_build = EnvironmentFlag(
+			"RICH_VERIFY_PARTIAL_BUILD");
 		simulation.EnableIndividualTimeSteps(options);
-		individual_enabled = true;
 
-		if(std::getenv("RICH_TEST_SPARSE_INITIAL_BIN") != nullptr)
+		if(EnvironmentFlag("RICH_TEST_SPARSE_INITIAL_BIN"))
 		{
-			if(synchronized || options.initial_bin < 2)
+			if(synchronized)
 				throw std::invalid_argument(
 					"RICH_TEST_SPARSE_INITIAL_BIN requires variable individual timesteps");
 			IndividualTimeStepScheduler* scheduler =
@@ -176,8 +222,11 @@ int main(void)
 				throw std::logic_error(
 					"RICH_TEST_SPARSE_INITIAL_BIN requires at least one cell");
 			CellTimeState& sparse_state = states[states.size() / 2];
+			if(sparse_state.time_bin < 2)
+				throw std::invalid_argument(
+					"RICH_TEST_SPARSE_INITIAL_BIN requires initial time bin >= 2");
 			sparse_state.time_bin = static_cast<std::uint8_t>(
-				options.initial_bin - 2);
+				sparse_state.time_bin - 2);
 			sparse_state.end_tick = std::uint64_t(1) << sparse_state.time_bin;
 		}
 	}
@@ -194,7 +243,12 @@ int main(void)
 
 		try
 		{
-			if(!individual_enabled)
+			if(individual_enabled)
+			{
+				if(!PrepareIndividualTerminalEvent(simulation, tf))
+					break;
+			}
+			else
 				simulation.SetTimeStep(old_dt);
 			double const previous_time = simulation.GetTime();
 			simulation.step();
@@ -232,14 +286,16 @@ int main(void)
 	std::string profile_path = dir_path + "/marshak_profile.txt";
 
 	{
-		size_t const N = tess.GetPointNo();
+		std::vector<Vector3D> const final_points =
+			simulation.CommittedGeneratorPoints();
+		size_t const N = final_points.size();
 		std::vector<size_t> idx(N);
 		std::iota(idx.begin(), idx.end(), 0);
 		std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
-			return tess.GetMeshPoint(a).x < tess.GetMeshPoint(b).x;
+			return final_points[a].x < final_points[b].x;
 		});
 
-		auto const& final_cells = sim.getCells();
+		auto const& final_cells = simulation.getCells();
 		std::ofstream out(profile_path);
 		out << std::scientific << std::setprecision(12);
 		for (size_t i = 0; i < N; ++i)
@@ -247,7 +303,7 @@ int main(void)
 			size_t const k = idx[i];
 			double const Trad = std::pow(final_cells[k].Erad * final_cells[k].density
 				/ CG::radiation_constant, 0.25);
-			out << tess.GetMeshPoint(k).x << " "
+			out << final_points[k].x << " "
 				<< final_cells[k].temperature << " "
 				<< Trad << "\n";
 		}

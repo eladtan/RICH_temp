@@ -89,8 +89,7 @@ bijection may be identity or a post-AMR permutation. Fractional rejection and
 rollback remain in the individual event loop.
 `MG_INDIVIDUAL_ALL_ACTIVE_FAST_PATH` records the owned-cell count, mapping kind,
 and candidate interval. Sparse events continue to use distributed-active
-BiCGSTAB; the gate requires both paths explicitly. Set
-`RICH_INDIVIDUAL_MAPPED_ALL_ACTIVE=0` to retain the legacy identity-only guard.
+BiCGSTAB; the gate requires both paths explicitly.
 Grey and multigroup diffusion both use the shortcut after validating that their
 global solvers are safe on MPI ranks with zero owned rows. Sparse events remain
 on the active-row path.

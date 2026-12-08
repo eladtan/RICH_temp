@@ -37,6 +37,12 @@ namespace fs = std::filesystem;
 #include <sstream>
 #include <source/monte/deps/CMMC/src/planck_integral/planck_integral.hpp>
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include "boost/math/special_functions/pow.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include <string_view>
@@ -50,6 +56,74 @@ static constexpr double kev = 1e3 * ev;
 
 static constexpr double ev_kelvin = ev / CG::boltzmann_constant;
 static constexpr double kev_kelvin = 1e3 * ev_kelvin;
+
+std::size_t EnvironmentSize(char const* name, std::size_t fallback) {
+  char const* value = std::getenv(name);
+  if (value == nullptr || value[0] == '\0') {
+    return fallback;
+  }
+  char* end = nullptr;
+  unsigned long long const parsed = std::strtoull(value, &end, 10);
+  if (end == value || *end != '\0' || parsed == 0) {
+    throw std::invalid_argument(std::string("Invalid positive integer in ") + name);
+  }
+  return static_cast<std::size_t>(parsed);
+}
+
+bool EnvironmentFlag(char const* name) {
+  char const* value = std::getenv(name);
+  return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+}
+
+std::string ParseIndividualMode() {
+  char const* value = std::getenv("RICH_INDIVIDUAL_MODE");
+  if (value == nullptr || value[0] == '\0') {
+    return std::string();
+  }
+  std::string mode(value);
+  if (mode == "global") {
+    return std::string();
+  }
+  if (mode != "full" && mode != "full-variable" && mode != "partial") {
+    throw std::invalid_argument(
+        "RICH_INDIVIDUAL_MODE must be 'global', 'full', 'full-variable', or 'partial'");
+  }
+  return mode;
+}
+
+bool PrepareIndividualTerminalEvent(Simulation& simulation, double final_time) {
+  IndividualTimeStepScheduler* scheduler =
+      simulation.GetIndividualTimeStepScheduler();
+  if (scheduler == nullptr || !scheduler->initialized()) {
+    return true;
+  }
+
+  long double const origin = static_cast<long double>(scheduler->timeOrigin());
+  long double const quantum = static_cast<long double>(scheduler->timeQuantum());
+  long double const target = static_cast<long double>(final_time);
+  if (!(std::isfinite(origin) && std::isfinite(quantum) && quantum > 0 &&
+        std::isfinite(target))) {
+    throw std::runtime_error(
+        "invalid individual timeline parameters for terminal clamp");
+  }
+  if (target <= origin) {
+    return false;
+  }
+  long double const relative_tick = (target - origin) / quantum;
+  if (!(std::isfinite(relative_tick) && relative_tick >= 0) ||
+      relative_tick > static_cast<long double>(
+          std::numeric_limits<std::uint64_t>::max() - 4096)) {
+    throw std::runtime_error(
+        "requested final time is outside the individual tick timeline");
+  }
+  std::uint64_t const terminal_tick = static_cast<std::uint64_t>(
+      std::round(relative_tick));
+  if (terminal_tick <= scheduler->currentTick()) {
+    return false;
+  }
+  scheduler->clampToTerminalTick(terminal_tick);
+  return true;
+}
 
 struct Case {
   std::string const description;
@@ -274,9 +348,50 @@ int main(int argc, char* argv[]) {
       matrix_builder, false);
   simulation.addPhysics(radStep);
 
-  while (simulation.GetTime() < tf) {
+  std::string const individual_mode_name = ParseIndividualMode();
+  bool const individual_enabled = !individual_mode_name.empty();
+  if (individual_enabled) {
+    IndividualTimeStepOptions options;
+    bool const synchronized = individual_mode_name == "full";
+    bool const auto_partial = individual_mode_name == "partial";
+    double const base_dt = force_time_step ? *force_time_step : init_dt;
+    double const max_dt = force_time_step ? *force_time_step : (1e-10 / tscale);
+    if (!(base_dt > 0.0) || !std::isfinite(base_dt)) {
+      throw std::invalid_argument("till_compton timestep must be positive and finite");
+    }
+    int constexpr start_bin = 10;
+    options.time_quantum = std::ldexp(base_dt, -start_bin);
+    std::uint8_t max_bin = static_cast<std::uint8_t>(start_bin);
+    while (max_bin < 60 &&
+           std::ldexp(options.time_quantum, static_cast<int>(max_bin + 1)) <=
+               max_dt * (1.0 + 1e-12)) {
+      ++max_bin;
+    }
+    options.maximum_bin = max_bin;
+    options.initial_bin = options.maximum_bin;
+    options.force_synchronized = synchronized;
+    options.mesh_build_policy = auto_partial ?
+        IndividualMeshBuildPolicy::AutoPartial :
+        IndividualMeshBuildPolicy::FullReference;
+    options.verify_partial_build =
+        EnvironmentFlag("RICH_VERIFY_PARTIAL_BUILD");
+    simulation.SetTimeStep(base_dt);
+    simulation.EnableIndividualTimeSteps(options);
+  }
+
+  std::size_t const maximum_cycles = EnvironmentSize(
+      "RICH_TEST_MAX_CYCLES", std::numeric_limits<std::size_t>::max());
+
+  while (simulation.GetTime() < tf &&
+         simulation.GetCycle() < maximum_cycles) {
     try {
-      simulation.SetTimeStep(old_dt);
+      if (individual_enabled) {
+        if (!PrepareIndividualTerminalEvent(simulation, tf)) {
+          break;
+        }
+      } else {
+        simulation.SetTimeStep(old_dt);
+      }
       simulation.step();
       new_dt = simulation.GetTimeStep();
       double const elapsed_time = simulation.GetTime();
@@ -288,24 +403,30 @@ int main(int argc, char* argv[]) {
       }
       old_time = elapsed_time;
 
-      auto const& cell = simulation.getCells()[0];
-      Tgas.push_back(cell.temperature);
-      Trad.push_back(std::pow(cell.Erad * cell.density / CG::radiation_constant, 0.25));
-      Etotal.push_back(cell.internal_energy + cell.Erad);
-      time.push_back(simulation.GetTime());
-
-      if (force_time_step) {
-        new_dt = force_time_step.value();
-      } else {
-        new_dt = std::min(old_dt * 1.2, 1e-10);
+      if (!simulation.getCells().empty()) {
+        auto const& cell = simulation.getCells()[0];
+        Tgas.push_back(cell.temperature);
+        Trad.push_back(std::pow(cell.Erad * cell.density / CG::radiation_constant, 0.25));
+        Etotal.push_back(cell.internal_energy + cell.Erad);
+        time.push_back(simulation.GetTime());
       }
 
-      old_dt = new_dt;
+      if (!individual_enabled) {
+        if (force_time_step) {
+          new_dt = force_time_step.value();
+        } else {
+          new_dt = std::min(old_dt * 1.2, 1e-10);
+        }
+
+        old_dt = new_dt;
+      }
     } catch (UniversalError const& eo) {
       reportError(eo);
       throw;
     }
   }
+  std::vector<Vector3D> const final_points = simulation.CommittedGeneratorPoints();
+  (void)final_points;
   const char *envArtifact = std::getenv("THUNDER_ARTIFACT_DIR");
   std::string const case_dir = (envArtifact && envArtifact[0] != '\0')
       ? std::string(envArtifact) : fs::current_path().string();

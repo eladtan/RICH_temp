@@ -1,7 +1,12 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/3D/output/write3D.hpp"
@@ -31,6 +36,125 @@ static const double P0 = 10.0;
 static const double PERTURBATION_AMP = 0.03;
 static const double T_END = 3.0;
 static const int LOG_INTERVAL = 10;
+
+namespace
+{
+size_t EnvironmentSize(char const* name, size_t fallback)
+{
+    char const* value = std::getenv(name);
+    if(value == nullptr || value[0] == '\0')
+        return fallback;
+    char* end = nullptr;
+    unsigned long long const parsed = std::strtoull(value, &end, 10);
+    if(end == value || *end != '\0')
+        throw std::invalid_argument(std::string("Invalid integer in ") + name);
+    return static_cast<size_t>(parsed);
+}
+
+struct IndividualTerminalTarget
+{
+    std::uint64_t tick = 0;
+    double time_origin = 0;
+    double represented_time = 0;
+    double time_quantum = 0;
+};
+
+double ComputeInitialIndividualDt(
+    CourantFriedrichsLewy const& tsf,
+    Tessellation3D const& tess,
+    std::vector<ComputationalCell3D> const& cells,
+    EquationOfState const& eos,
+    double final_time)
+{
+    std::vector<Vector3D> const zero_face_vel(tess.GetTotalFacesNumber(), Vector3D());
+    std::vector<double> limits;
+    tsf.CellTimeSteps(tess, cells, eos, zero_face_vel, limits, false);
+    double local_min = std::numeric_limits<double>::max();
+    for(double const limit : limits)
+        if(std::isfinite(limit) && limit > 0.0)
+            local_min = std::min(local_min, limit);
+    double global_min = local_min;
+#ifdef RICH_MPI
+    MPI_Allreduce(&local_min, &global_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    if(!(std::isfinite(global_min) && global_min > 0.0 &&
+         global_min < std::numeric_limits<double>::max()))
+        throw std::runtime_error("Failed to compute positive initial individual timestep");
+    return std::min(global_min, 0.5 * final_time);
+}
+
+bool GetIndividualTerminalTarget(Simulation& simulation, double final_time,
+                                 IndividualTerminalTarget& target)
+{
+    IndividualTimeStepScheduler* scheduler =
+        simulation.GetIndividualTimeStepScheduler();
+    if(scheduler == nullptr || !scheduler->initialized())
+        return false;
+    long double const relative_tick =
+        (static_cast<long double>(final_time) - scheduler->timeOrigin()) /
+        scheduler->timeQuantum();
+    if(!(std::isfinite(relative_tick) && relative_tick >= 0) ||
+       relative_tick > static_cast<long double>(std::numeric_limits<std::uint64_t>::max()))
+        throw std::runtime_error(
+            "requested final time is outside the individual tick timeline");
+    target.tick = static_cast<std::uint64_t>(std::round(relative_tick));
+    target.time_origin = scheduler->timeOrigin();
+    target.time_quantum = scheduler->timeQuantum();
+    target.represented_time = target.time_origin +
+        target.time_quantum * static_cast<double>(target.tick);
+    return true;
+}
+
+bool PrepareIndividualTerminalEvent(
+    Simulation& simulation, IndividualTerminalTarget const& target)
+{
+    IndividualTimeStepScheduler* scheduler =
+        simulation.GetIndividualTimeStepScheduler();
+    if(scheduler == nullptr || !scheduler->initialized())
+        return true;
+    if(target.tick <= scheduler->currentTick())
+        return false;
+    scheduler->clampToTerminalTick(target.tick);
+    return true;
+}
+
+bool IsCanonicalMeshEverywhere(Tessellation3D const& tess, std::size_t owned_count)
+{
+    bool identity_mesh = tess.GetPointNo() == owned_count;
+    auto const& index_map = tess.GetIndicesInAllPoints();
+    for(std::size_t i = 0; identity_mesh && i < owned_count; ++i)
+    {
+        auto const entry = index_map.find(i);
+        identity_mesh = entry != index_map.end() && entry->second == i;
+    }
+    int canonical = identity_mesh ? 1 : 0;
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &canonical, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    return canonical != 0;
+}
+
+void RestoreCanonicalMeshIfNeeded(Voronoi3D& tess, Simulation const& simulation)
+{
+    if(simulation.GetTimeIntegrationMode() != TimeIntegrationMode::Individual)
+        return;
+    std::size_t const owned_count = simulation.getExtensives().size();
+    if(IsCanonicalMeshEverywhere(tess, owned_count))
+        return;
+    std::vector<Vector3D> points = simulation.CommittedGeneratorPoints();
+    int valid = points.size() == owned_count ? 1 : 0;
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    if(valid == 0)
+        throw std::runtime_error("Final partial mesh lost canonical generator positions");
+#ifdef RICH_MPI
+    tess.BuildParallel(points, true, true);
+#else
+    tess.Build(points);
+#endif
+}
+} // namespace
 
 int main(void)
 {
@@ -129,32 +253,101 @@ int main(void)
     simulation.addPhysics(hydroStep);
     simulation.SetTimeStep(1.0);
 
+    bool individual_enabled = false;
+    char const* individual_mode = std::getenv("RICH_INDIVIDUAL_MODE");
+    if(individual_mode != nullptr && individual_mode[0] != '\0')
+    {
+        std::string const mode(individual_mode);
+        if(mode != "global")
+        {
+            bool const synchronized = mode == "full";
+            bool const auto_partial = mode == "partial";
+            if(!synchronized && !auto_partial && mode != "full-variable")
+                throw std::invalid_argument(
+                    "RICH_INDIVIDUAL_MODE must be 'global', 'full', 'full-variable', or 'partial'");
+            double const initial_dt = ComputeInitialIndividualDt(
+                *tsf, tess, simulation.getCells(), eos, T_END);
+            simulation.SetTimeStep(initial_dt);
+            IndividualTimeStepOptions options;
+            options.initial_bin = 12;
+            options.maximum_bin = 44;
+            options.maximum_neighbor_bin_difference = 1;
+            options.time_quantum = std::ldexp(initial_dt,
+                -static_cast<int>(options.initial_bin));
+            options.force_synchronized = synchronized;
+            options.mesh_build_policy = auto_partial ?
+                IndividualMeshBuildPolicy::AutoPartial :
+                IndividualMeshBuildPolicy::FullReference;
+            char const* verify_env = std::getenv("RICH_VERIFY_PARTIAL_BUILD");
+            options.verify_partial_build = verify_env != nullptr &&
+                verify_env[0] != '\0' && std::string(verify_env) != "0";
+            simulation.EnableIndividualTimeSteps(options);
+            individual_enabled = true;
+        }
+    }
+
     std::ofstream ek_file;
     if (rank == 0) {
         ek_file.open("rt_kinetic_energy.txt");
     }
 
-    double old_time = simulation.GetTime();
-    while (simulation.GetTime() < T_END) {
-        try {
-            if (simulation.GetCycle() % LOG_INTERVAL == 0) {
-                double local_ekz = 0.0;
-                size_t const Nloc = sim.getTessellation().GetPointNo();
-                for (size_t i = 0; i < Nloc; ++i) {
-                    double vz = sim.getCells()[i].velocity.z;
-                    double rho = sim.getCells()[i].density;
-                    double vol = sim.getTessellation().GetVolume(i);
-                    local_ekz += 0.5 * rho * vol * vz * vz;
-                }
-                double global_ekz = local_ekz;
+    bool logged_any_ek = false;
+    double last_logged_ek_time = -1.0;
+    auto log_kinetic_energy = [&]() {
+        double local_ekz = 0.0;
+        size_t const Nloc = sim.getTessellation().GetPointNo();
+        for (size_t i = 0; i < Nloc; ++i) {
+            double vz = sim.getCells()[i].velocity.z;
+            double rho = sim.getCells()[i].density;
+            double vol = sim.getTessellation().GetVolume(i);
+            local_ekz += 0.5 * rho * vol * vz * vz;
+        }
+        double global_ekz = local_ekz;
 #ifdef RICH_MPI
-                MPI_Allreduce(&local_ekz, &global_ekz, 1, MPI_DOUBLE,
-                              MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&local_ekz, &global_ekz, 1, MPI_DOUBLE,
+                      MPI_SUM, MPI_COMM_WORLD);
 #endif
-                if (rank == 0) {
-                    ek_file << simulation.GetTime() << " " << global_ekz << "\n";
-                    ek_file.flush();
+        if (rank == 0) {
+            ek_file << simulation.GetTime() << " " << global_ekz << "\n";
+            ek_file.flush();
+        }
+        logged_any_ek = true;
+        last_logged_ek_time = simulation.GetTime();
+    };
+
+    size_t const max_cycles = EnvironmentSize("RICH_TEST_MAX_CYCLES",
+        std::numeric_limits<size_t>::max());
+    IndividualTerminalTarget terminal_target;
+    bool has_terminal_target = false;
+    auto evolution_pending = [&]() {
+        if(simulation.GetCycle() >= max_cycles)
+            return false;
+        if(!individual_enabled)
+            return simulation.GetTime() < T_END;
+        if(!has_terminal_target)
+            has_terminal_target = GetIndividualTerminalTarget(
+                simulation, T_END, terminal_target);
+        if(!has_terminal_target)
+            return simulation.GetTime() < T_END;
+        IndividualTimeStepScheduler const* scheduler =
+            simulation.GetIndividualTimeStepScheduler();
+        return scheduler->currentTick() < terminal_target.tick;
+    };
+
+    double old_time = simulation.GetTime();
+    while (evolution_pending()) {
+        try {
+            if (!individual_enabled) {
+                if (simulation.GetCycle() % LOG_INTERVAL == 0) {
+                    log_kinetic_energy();
                 }
+            } else if ((!logged_any_ek || simulation.GetTime() - last_logged_ek_time >= 0.01) &&
+                       IsCanonicalMeshEverywhere(tess, simulation.getExtensives().size())) {
+                log_kinetic_energy();
+            }
+
+            if (individual_enabled && has_terminal_target) {
+                PrepareIndividualTerminalEvent(simulation, terminal_target);
             }
 
             if (rank == 0) {
@@ -169,6 +362,11 @@ int main(void)
             reportError(eo);
             throw;
         }
+    }
+
+    RestoreCanonicalMeshIfNeeded(tess, simulation);
+    if (individual_enabled && (!logged_any_ek || simulation.GetTime() > last_logged_ek_time)) {
+        log_kinetic_energy();
     }
 
     if (rank == 0) {

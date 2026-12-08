@@ -1,6 +1,9 @@
 #include "RadiationMCStep.hpp"
 #include "3D/radiation/MonteCarloPhysics3D.hpp"
 #include "3D/radiation/RadiationIMC.hpp"
+#ifdef RICH_MPI
+#include "monte/manager/MonteCarloManagerFactory.hpp"
+#endif // RICH_MPI
 #include "utils/rma/RMAFactory.hpp"
 #include "misc/universal_error.hpp"
 #include <algorithm>
@@ -8,6 +11,7 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace
@@ -47,7 +51,7 @@ RadiationMCStep::RadiationMCStep(const Tessellation3D &tess,
                                     , std::shared_ptr<CostCalculator3D> cost
                                     , const MonteCarloConfig &monteCarloConfig
                                 #endif // RICH_MPI
-                            ) : tess(tess), cells(cells), extensives(extensives), particles(particles), popControl(popControl), boundaryCond(boundaryCond), physics(physics), withHydro(withHydro)
+                            ) : tess(tess), cells(cells), extensives(extensives), popControl(popControl), boundaryCond(boundaryCond), physics(physics), withHydro(withHydro)
                                 #ifdef RICH_MPI
                                 , managerType(managerType), cost(cost)
                                 #endif // RICH_MPI
@@ -55,61 +59,91 @@ RadiationMCStep::RadiationMCStep(const Tessellation3D &tess,
     this->stepCounter = 0;
     this->suggested_dt = std::numeric_limits<double>::max();
     #ifdef RICH_MPI
+        std::shared_ptr<::RadiationIMC> concreteIMC =
+            std::dynamic_pointer_cast<::RadiationIMC>(physics);
+        STORM::ManagerType strategy = STORM::ManagerType::RDMA;
+        STORM::RDMAEngine backend = STORM::RDMAEngine::OFI;
         switch(this->managerType)
         {
-            case ManagerType::LEGACY_MPI_RMA:
-            case ManagerType::LEGACY_IBV_RDMA:
-            case ManagerType::LEGACY_AUTO_RDMA:
-            {
-                RDMA_Type type;
-                if(managerType == ManagerType::LEGACY_IBV_RDMA)
-                    type = RDMA_Type::IBV_RDMA;
-                else if(managerType == ManagerType::LEGACY_MPI_RMA)
-                    type = RDMA_Type::MPI_RMA;
-                else
-                    type = RDMA_Type::AUTO_RDMA;
-                this->manager = std::make_shared<RDMAMonteCarloManagerLegacy3D>(tess, physics, popControl, boundaryCond, monteCarloConfig, MPI_COMM_WORLD, type);
-                break;
-            }
             case ManagerType::P2P:
-                this->manager = std::make_shared<TwoSidedMonteCarloManager3D>(tess, physics, popControl, boundaryCond);
+                strategy = STORM::ManagerType::P2P;
                 break;
-            case ManagerType::RDMA:
-                this->manager = std::make_shared<RDMAMonteCarloManager3D>(tess, physics, popControl, boundaryCond, monteCarloConfig, MPI_COMM_WORLD, RDMA_Type::AUTO_RDMA);
+            case ManagerType::LEGACY_MPI_RMA:
+                backend = STORM::RDMAEngine::MPI;
                 break;
+            case ManagerType::LEGACY_IBV_RDMA:
             case ManagerType::RDMA_IBV:
-                this->manager = std::make_shared<RDMAMonteCarloManager3D>(tess, physics, popControl, boundaryCond, monteCarloConfig, MPI_COMM_WORLD, RDMA_Type::IBV_RDMA);
+                backend = STORM::RDMAEngine::IBV;
+                break;
+            case ManagerType::LEGACY_AUTO_RDMA:
+            case ManagerType::RDMA:
+                strategy = STORM::ManagerType::Auto;
                 break;
         }
+        std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine = STORM::CreateCommunicationEngine<Vector3D>(
+            tess, strategy, backend, monteCarloConfig, MPI_COMM_WORLD);
+        if(concreteIMC)
+        {
+            this->manager = std::make_shared<MonteCarloManager3D>(
+                tess, concreteIMC, popControl, boundaryCond, monteCarloConfig, std::move(engine));
+        }
+        else
+        {
+            this->manager = std::make_shared<MonteCarloManager3D>(
+                tess, physics, popControl, boundaryCond, monteCarloConfig, std::move(engine));
+        }
     #else // RICH_MPI
-        this->manager = std::make_shared<MonteCarloManagerSerial3D>(tess, physics, popControl, boundaryCond);
+        this->manager = std::make_shared<MonteCarloManager3D>(tess, physics, popControl, boundaryCond);
     #endif // RICH_MPI
 
-    if(this->particles.empty())
+    this->manager->getParticles() = particles;
+    if(std::as_const(*this->manager).getParticles().empty())
     {
-        this->particles = this->physics->generateInitialParticles(initialParticlesPerCell);
+        this->manager->getParticles() =
+            this->physics->generateInitialParticles(initialParticlesPerCell);
         int rank = 0;
         #ifdef RICH_MPI
             MPI_Comm_rank(MPI_COMM_WORLD, &rank);
         #endif
         if(rank == 0)
-            std::cout << "RadiationMCStep: generated " << this->particles.size() << " initial photon particles" << std::endl;
+        {
+            std::cout << "RadiationMCStep: generated " << std::as_const(*this->manager).getParticles().size() << " initial photon particles" << std::endl;
+        }
     }
 }
 
 std::vector<Particle3D> &RadiationMCStep::getParticles(void)
 {
-    return this->particles;
+    return this->manager->getParticles();
 }
 
 const std::vector<Particle3D> &RadiationMCStep::getParticles(void) const
 {
-    return this->particles;
+    return std::as_const(*this->manager).getParticles();
 }
 
 double RadiationMCStep::suggestTimeStep(void) const
 {
     return suggested_dt;
+}
+
+void RadiationMCStep::afterMeshChange(void)
+{
+    // Same hazard as afterLB: the cells vector was resized and renumbered, so the
+    // manager's cached pointer into it must not be dereferenced.
+    this->manager->invalidateCellCache();
+    std::vector<Particle3D> &particles = this->manager->getParticles();
+    // Cell-ID matching keeps photons whose cell survived unchanged, the face walk
+    // fixes photons whose stale index now points at a neighbour, and the tree
+    // search (plus an inter-rank exchange under MPI) handles the rest.
+    UpdateNewCells(this->tess, particles, this->cells);
+    SyncParticleCellIDs(this->cells, particles, "RadiationMCStep::afterMeshChange");
+    size_t const N = this->tess.GetPointNo();
+    this->manager->GetCellsStepsCounters().resize(N, 0);
+    // The physics reassigns its per-cell tallies at the next step; until then keep
+    // them at the cell count so outputs taken in between see consistent sizes.
+    this->physics->getEradTimeAvg().resize(N, 0.0);
+    this->physics->getEgTimeAvg().resize(N);
 }
 
 void RadiationMCStep::step(double dt)
@@ -136,20 +170,17 @@ void RadiationMCStep::step(double dt)
     auto preManagerStart = std::chrono::high_resolution_clock::now();
     if(this->withHydro)
     {
-        UpdateNewCells(this->tess, this->particles, this->cells);
+        UpdateNewCells(this->tess, this->manager->getParticles(), this->cells);
     }
-    // it's adjustExistingParticles's reponsibility to call UNC inside, if needed
-    this->physics->adjustExistingParticles(this->particles, dt);
-    // if(this->withHydro)
-    // {
-    //     UpdateNewCells(this->tess, this->particles, this->cells);
-    // }
+    if(this->physics->requiresHostParticleAdjustment())
+    {
+        // adjustExistingParticles calls UNC itself when required.
+        this->physics->adjustExistingParticles(this->manager->getParticles(), dt);
+    }
     double preManagerTime = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - preManagerStart).count();
 
     auto managerStart = std::chrono::high_resolution_clock::now();
-    this->particles = this->manager->step(std::move(this->particles), this->cells, dt);
-    SyncParticleCellIDs(this->cells, this->particles,
-                        "RadiationMCStep::step after manager");
+    this->manager->step(this->cells, dt);
     double managerTime = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - managerStart).count();
 
     int rank = 0;
@@ -317,7 +348,20 @@ void RadiationMCStep::step(double dt)
 
     bool RadiationMCStep::allowRebalance(void)
     {
-        return (this->stepCounter % 10 == 0) and this->stepCounter != 0;
+        // The MC partition goes stale fast when the load is concentrated in a
+        // few cells: the balancer fixes a 30x weight imbalance whenever it is
+        // asked, but by the tenth step the work has drifted back. Drivers with
+        // a moving hotspot should ask every step.
+        if(this->rebalanceInterval == 0)
+        {
+            return false;
+        }
+        return (this->stepCounter % this->rebalanceInterval == 0) and this->stepCounter != 0;
+    }
+
+    void RadiationMCStep::setRebalanceInterval(size_t interval)
+    {
+        this->rebalanceInterval = interval;
     }
 
     std::string RadiationMCStep::getRequiredLB(void) const
@@ -335,14 +379,20 @@ void RadiationMCStep::step(double dt)
         if(this->withHydro)
         {
             // update to current cells first
-            UpdateNewCells(this->tess, this->particles, this->cells);
+            UpdateNewCells(this->tess, this->manager->getParticles(), this->cells);
         }
     }
 
     void RadiationMCStep::afterLB(void)
     {
-        UpdateNewCellsAfterExchange(this->tess, this->particles);
-        SyncParticleCellIDs(this->cells, this->particles,
+        // The rebalance renumbered the cells, so the manager's cached pointer
+        // to the pre-rebalance cells no longer matches the particles' cell
+        // indices. Drop it before touching the particles: indexing it here is
+        // out of bounds, and the SyncParticleCellIDs call below re-stamps every
+        // cellID against the live cells anyway.
+        this->manager->invalidateCellCache();
+        UpdateNewCellsAfterExchange(this->tess, this->manager->getParticles());
+        SyncParticleCellIDs(this->cells, this->manager->getParticles(),
                             "RadiationMCStep::afterLB");
     }
 

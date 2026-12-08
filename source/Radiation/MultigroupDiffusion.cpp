@@ -7,9 +7,10 @@
 // TODO: make a units namespace used by all the program 
 #include "CMMC/src/units/units.hpp"
 #include "CMMC/src/planck_integral/planck_integral.hpp"
+#include "radiation/compton/CMMCComptonBackend.hpp"
+#include "radiation/compton/ComptonPairThrottle.hpp"
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +22,10 @@
 #include <sstream>
 #include <stdexcept>
 #include <typeinfo>
+#ifdef STORM_WITH_COMPTON
+#include "CMMC/src/compton_matrix_mc.hpp"
+#include "radiation/compton/ComptonDetailedBalance.hpp"
+#endif
 
 using boost::math::pow;
 
@@ -35,25 +40,6 @@ bool mgRuntimeFlagEnabled(char const* const name)
     std::string const setting = value == nullptr ? "" : std::string(value);
     return !setting.empty() && setting != "0" && setting != "false" &&
         setting != "off" && setting != "no";
-}
-
-struct MgStrictRuntimeFlag
-{
-    bool valid;
-    bool enabled;
-};
-
-MgStrictRuntimeFlag mgStrictRuntimeFlag(char const* const name)
-{
-    char const* const value = std::getenv(name);
-    std::string const setting = value == nullptr ? "" : std::string(value);
-    if(setting.empty() || setting == "0" || setting == "false" ||
-       setting == "off" || setting == "no")
-        return {true, false};
-    if(setting == "1" || setting == "true" || setting == "on" ||
-       setting == "yes")
-        return {true, true};
-    return {false, false};
 }
 
 using MultigroupClock = std::chrono::steady_clock;
@@ -82,26 +68,70 @@ ComputationalCell3D multigroupRadiationCellInCgs(
     return result;
 }
 
-std::vector<double> comptonTransportScatteringExtinction(
-    std::vector<std::vector<double>> const& tau_matrix,
-    std::vector<double> const& occupation)
+#ifdef STORM_WITH_COMPTON
+class PrecomputedCMMCComptonBackendCore final : public STORM::ComptonTableBackendCore
 {
-    if(tau_matrix.size() != occupation.size())
-        throw std::logic_error("inconsistent Compton transport group count");
-    std::vector<double> extinction(occupation.size(), 0.0);
-    for(std::size_t group = 0; group < occupation.size(); ++group) {
-        if(tau_matrix[group].size() != occupation.size())
-            throw std::logic_error("inconsistent Compton transport matrix");
-        double outgoing_rate = 0;
-        for(std::size_t target_group = 0;
-            target_group < occupation.size(); ++target_group)
-            if(target_group != group)
-                outgoing_rate += tau_matrix[group][target_group] *
-                    (1 + occupation[target_group]);
-        extinction[group] = std::max(0.0, outgoing_rate);
+public:
+    PrecomputedCMMCComptonBackendCore(std::vector<double> const& centers,
+                                      std::vector<double> const& boundaries,
+                                      std::size_t const samples,
+                                      bool const detailed_balance,
+                                      int const seed)
+        : group_count_(centers.size()),
+          centers_(centers),
+          boundaries_(boundaries),
+          detailed_balance_(detailed_balance),
+          matrix_(centers, boundaries, samples, detailed_balance, seed)
+    {}
+
+    void SetTables(std::vector<double> const& temperatures)
+    {
+        minimum_temperature_ = temperatures.empty() ? 0.0 : temperatures.front();
+        matrix_.set_tables(temperatures);
+        matrix_.set_precomputed_linear_tables(true);
     }
-    return extinction;
-}
+
+    STORM::ComptonMatrixData GetTauMatrix(double const temperature,
+                                          double const density,
+                                          double const atomic_weight,
+                                          double const ionization) const override
+    {
+        STORM::ComptonMatrixData result;
+        result.tau.assign(group_count_, std::vector<double>(group_count_, 0.0));
+        result.dtau_dUm.assign(group_count_, std::vector<double>(group_count_, 0.0));
+        matrix_.get_tau_matrix(temperature, density, atomic_weight, ionization, result.tau, result.dtau_dUm);
+        std::pair<double, double> const last_group =
+            matrix_.get_last_group_upscattering_and_downscattering(temperature, density, atomic_weight, ionization);
+        result.lastGroupUpScatter = last_group.first;
+        result.lastGroupDownScatter = last_group.second;
+        if (detailed_balance_)
+            STORM::EnforceComptonDetailedBalance(centers_, boundaries_, temperature, true, false, result);
+        return result;
+    }
+
+    double GetMinimumTemperature() const override { return minimum_temperature_; }
+
+    double GetMaximumTemperature() const override { return matrix_.get_maximum_temperature_grid(); }
+
+    void GetAngleCdf(double const temperature,
+                     std::size_t const source_group,
+                     std::size_t const target_group,
+                     std::vector<double>& cdf) const override
+    {
+        matrix_.get_angle_cdf(temperature, source_group, target_group, cdf);
+    }
+
+    std::size_t GetAngleBinCount() const override { return ComptonMatrixMC::NUM_ANGLE_BINS; }
+
+private:
+    std::size_t group_count_ = 0;
+    std::vector<double> centers_;
+    std::vector<double> boundaries_;
+    bool detailed_balance_ = true;
+    mutable ComptonMatrixMC matrix_;
+    double minimum_temperature_ = 0.0;
+};
+#endif
 
 class MultigroupPhaseTimer
 {
@@ -122,50 +152,6 @@ private:
     double* elapsed_;
     MultigroupClock::time_point start_;
 };
-
-template<class Sequence>
-void appendDirectStructureSequence(std::vector<std::size_t>& key,
-                                   Sequence const& sequence)
-{
-    key.push_back(sequence.size());
-    for(auto const value : sequence)
-        key.push_back(static_cast<std::size_t>(value));
-}
-
-template<class NestedSequence>
-void appendDirectStructureNestedSequence(
-    std::vector<std::size_t>& key,
-    NestedSequence const& sequences)
-{
-    key.push_back(sequences.size());
-    for(auto const& sequence : sequences)
-        appendDirectStructureSequence(key, sequence);
-}
-
-std::uint64_t mgDoubleBits(double const value)
-{
-    std::uint64_t bits = 0;
-    static_assert(sizeof(bits) == sizeof(value),
-                  "double and uint64_t must have equal size");
-    std::memcpy(&bits, &value, sizeof(bits));
-    return bits;
-}
-
-std::uint64_t mgUlpDistance(double const left, double const right)
-{
-    if(!std::isfinite(left) || !std::isfinite(right))
-        return std::numeric_limits<std::uint64_t>::max();
-    auto const ordered = [](std::uint64_t const bits) {
-        std::uint64_t const mask = (bits >> 63) != 0 ?
-            std::numeric_limits<std::uint64_t>::max() :
-            (std::uint64_t(1) << 63);
-        return bits ^ mask;
-    };
-    std::uint64_t const ordered_left = ordered(mgDoubleBits(left));
-    std::uint64_t const ordered_right = ordered(mgDoubleBits(right));
-    return ordered_left >= ordered_right ?
-        ordered_left - ordered_right : ordered_right - ordered_left;
-}
 }
 
 char const* MultigroupDiffusion::comptonOccupationModeLabel(ComptonOccupationMode const mode)
@@ -411,27 +397,9 @@ std::vector<double> compton_temperatures() {
 
 namespace {
 
-std::size_t compton_matrix_sample_count(bool const compton_on) {
-    constexpr std::size_t production_sample_count = 100000;
+std::size_t compton_matrix_sample_count(bool const compton_on, std::size_t const requested_samples) {
     constexpr std::size_t disabled_sample_count = 10;
-    if (!compton_on) {
-        return disabled_sample_count;
-    }
-
-    char const* const value = std::getenv("RICH_TEST_COMPTON_MATRIX_SAMPLES");
-    if (value == nullptr || value[0] == '\0') {
-        return production_sample_count;
-    }
-
-    errno = 0;
-    char* end = nullptr;
-    unsigned long long const parsed = std::strtoull(value, &end, 10);
-    if (errno == ERANGE || value[0] == '-' || end == value || *end != '\0' ||
-        parsed < 4 || parsed > std::numeric_limits<std::size_t>::max()) {
-        throw std::invalid_argument(
-            "RICH_TEST_COMPTON_MATRIX_SAMPLES must be an integer of at least 4");
-    }
-    return static_cast<std::size_t>(parsed);
+    return compton_on ? requested_samples : disabled_sample_count;
 }
 
 } // namespace
@@ -459,7 +427,8 @@ MultigroupDiffusion::MultigroupDiffusion(std::vector<double> const& energy_group
                                          double const minimum_temperature,
                                          bool const protections_on,
                                          bool const cooling_time_limiter_on,
-                                         CG::PreconditionerKind const preconditioner_kind) :
+                                         CG::PreconditionerKind const preconditioner_kind,
+                                         std::size_t const compton_matrix_samples) :
     RadiationDriver(eos,
         zero_cells,
         flux_limiter,
@@ -485,13 +454,8 @@ MultigroupDiffusion::MultigroupDiffusion(std::vector<double> const& energy_group
     grad(),
     doppler_on_(doppler_on),
     minimum_temperature_(minimum_temperature),
-    displayed_warning_(false),
-    compton_matrix_gen(
-        energy_groups_center_,
-        energy_groups_boundary_,
-        compton_matrix_sample_count(compton_on),
-        true, // num of samples
-        1),
+    compton_matrix_samples_(compton_matrix_sample_count(compton_on, compton_matrix_samples)),
+    compton_tables_(),
     tau(ENERGY_GROUPS_NUM, std::vector<double>(ENERGY_GROUPS_NUM, 0.0)),
     dtau_dUm(ENERGY_GROUPS_NUM, std::vector<double>(ENERGY_GROUPS_NUM, 0.0)),
     S(ENERGY_GROUPS_NUM, std::vector<double>(ENERGY_GROUPS_NUM, 0.0)),
@@ -508,7 +472,11 @@ MultigroupDiffusion::MultigroupDiffusion(std::vector<double> const& energy_group
     compton_jacobian_frozen_(),
     compton_deferred_(),
     protections_on_(protections_on),
-    cooling_time_limiter_on_(cooling_time_limiter_on) {
+    cooling_time_limiter_on_(cooling_time_limiter_on),
+    displayed_warning_(false),
+    compton_occupation_cap_scratch_(ENERGY_GROUPS_NUM, 100.0),
+    compton_planck_fraction_scratch_(ENERGY_GROUPS_NUM, 0.0),
+    compton_lte_planck_fraction_scratch_(ENERGY_GROUPS_NUM, 0.0) {
 
     if (energy_groups_center.size() != ENERGY_GROUPS_NUM) {
         std::clog << "bad energy_groups_center.size()" << std::endl;
@@ -530,11 +498,6 @@ MultigroupDiffusion::MultigroupDiffusion(std::vector<double> const& energy_group
             std::clog << "bad energy_groups_boundary and energy_groups_center" << std::endl;
             exit(1);
         }
-    }
-    if(compton_on) {
-        compton_matrix_gen.set_tables(compton_temperatures());
-        compton_matrix_gen.set_precomputed_linear_tables(
-            mgRuntimeFlagEnabled("RICH_MG_PRECOMPUTED_COMPTON_EXP"));
     }
 }
 
@@ -561,6 +524,58 @@ bool MultigroupDiffusion::HistoricalMGComptonFallbackAvailable(
     return available != 0;
 }
 
+STORM::ComptonTableBackendCore const& MultigroupDiffusion::compton_tables() const {
+    if (!compton_tables_) {
+        if (compton_mace_tables_ && compton_top_group_term_) {
+            throw std::invalid_argument("MultigroupDiffusion: the Compton top-group term needs CMMC tables");
+        }
+        if (compton_mace_tables_) {
+            compton_tables_ = std::make_unique<STORM::MACEComptonBackendCore>(energy_groups_center,
+                                                                              energy_groups_boundary,
+                                                                              compton_table_options_);
+        } else {
+#ifdef STORM_WITH_COMPTON
+            auto core = std::make_unique<PrecomputedCMMCComptonBackendCore>(
+                energy_groups_center, energy_groups_boundary, compton_matrix_samples_, true, 1);
+            core->SetTables(compton_temperatures());
+            compton_tables_ = std::move(core);
+#else
+            auto core = std::make_unique<STORM::CMMCComptonBackendCore>(
+                energy_groups_center, energy_groups_boundary, compton_matrix_samples_, true, 1);
+            core->SetTables(compton_temperatures());
+            compton_tables_ = std::move(core);
+#endif
+        }
+    }
+    return *compton_tables_;
+}
+
+void MultigroupDiffusion::SetComptonTopGroupTerm(bool const on) {
+    // Checked against the table source when the tables are created (the source may be chosen later).
+    compton_top_group_term_ = on;
+}
+
+double MultigroupDiffusion::compton_table_temperature(double const T) const {
+    // A backend that clamps itself (MACE) gets the physical temperature (zero derivative outside its table);
+    // CMMC requires a temperature strictly inside (T_min, T_max) because lower_bound at T_min yields index -1.
+    if (compton_tables().ClampsTemperature())
+        return std::max(T, std::numeric_limits<double>::min());
+    return std::clamp(T,
+                      compton_tables().GetMinimumTemperature() * 1.0001,
+                      compton_tables().GetMaximumTemperature() * 0.9999);
+}
+
+void MultigroupDiffusion::SetComptonTableSource(bool const mace, std::string const& cache_dir,
+                                                std::size_t const angle_bins, bool const exact_solver,
+                                                int const threads) {
+    compton_mace_tables_ = mace;
+    compton_table_options_.cacheDir = cache_dir;
+    compton_table_options_.angleBins = angle_bins;
+    compton_table_options_.exactSolver = exact_solver;
+    compton_table_options_.threads = threads;
+    compton_tables_.reset();
+}
+
 bool MultigroupDiffusion::prestep(Tessellation3D const& tess,
                                   std::vector<ComputationalCell3D> const& cells) const {
     MEMORY_PROFILE_SCOPE("multigroup diffusion prestep");
@@ -570,6 +585,24 @@ bool MultigroupDiffusion::prestep(Tessellation3D const& tess,
     current_cell_ids_.resize(N);
     for(std::size_t Cell = 0; Cell < N; ++Cell)
         current_cell_ids_[Cell] = cells[Cell].ID;
+
+    // Every rank runs prestep (and prestepIndividual delegates here), so the (collective) MACE table load happens here.
+    if (compton_on_)
+        compton_tables();
+
+    if (compton_on_ && !scattering_in_rosseland_reported_) {
+        scattering_in_rosseland_reported_ = true;
+        int rank = 0;
+#ifdef RICH_MPI
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+#endif
+        bool const included = scattering_in_rosseland_.value_or(coefficient_calculator.ComptonIncludedInTransport());
+        if (rank == 0)
+            std::cout << "MultigroupDiffusion Compton transport: electron scattering in the opacity's Rosseland = "
+                      << (included ? "yes (nothing added)" : "no (scattering added)")
+                      << (scattering_in_rosseland_ ? " [set by driver]" : " [opacity default]")
+                      << ", in-group scattering " << (compton_in_group_transport_ ? "included" : "excluded") << std::endl;
+    }
 
     resize_group_matrix(sigma_absorption_group, N);
     resize_group_matrix(sigma_scattering_group, N);
@@ -664,12 +697,9 @@ bool MultigroupDiffusion::prestepIndividual(
 void MultigroupDiffusion::ReleaseDormantGlobalSolverStorage() const
 {
     bool const had_storage =
-        direct_structure_cache_key_.capacity() != 0 ||
-        direct_structure_cache_probe_.capacity() != 0 ||
         cg_workspace_.HasAllocatedStorage() ||
         new_Eg.capacity() != 0 ||
         new_Eg_full.capacity() != 0;
-    invalidateDirectStructureCache(true);
     if(cg_workspace_.HasAllocatedStorage())
         cg_workspace_.Release();
     release_container_memory(new_Eg);
@@ -1197,67 +1227,6 @@ void MultigroupDiffusion::prepareIndividualCandidate(
     for(std::size_t Cell = 0; Cell < cell_count; ++Cell)
         current_cell_ids_[Cell] = cells[Cell].ID;
 
-    char const* const elide_value =
-        std::getenv("RICH_MG_ELIDE_ALL_ACTIVE_PREPARE");
-    std::string const elide_setting = elide_value == nullptr ? "" :
-        std::string(elide_value);
-    bool const elide_option_valid = elide_setting.empty() ||
-        elide_setting == "0" || elide_setting == "false" ||
-        elide_setting == "off" || elide_setting == "no" ||
-        elide_setting == "1" || elide_setting == "true" ||
-        elide_setting == "on" || elide_setting == "yes";
-    bool const elide_requested = elide_option_valid &&
-        (elide_setting == "1" || elide_setting == "true" ||
-         elide_setting == "on" || elide_setting == "yes");
-    char const* const reset_limiter_value =
-        std::getenv("RICH_MG_RESET_COMPTON_LIMITER_CANDIDATE");
-    std::string const reset_limiter_setting =
-        reset_limiter_value == nullptr ? "" :
-        std::string(reset_limiter_value);
-    bool const reset_limiter_valid = reset_limiter_setting.empty() ||
-        reset_limiter_setting == "0" ||
-        reset_limiter_setting == "false" ||
-        reset_limiter_setting == "off" ||
-        reset_limiter_setting == "no" ||
-        reset_limiter_setting == "1" ||
-        reset_limiter_setting == "true" ||
-        reset_limiter_setting == "on" ||
-        reset_limiter_setting == "yes";
-    bool const reset_limiter_requested = reset_limiter_valid &&
-        (reset_limiter_setting == "1" ||
-         reset_limiter_setting == "true" ||
-         reset_limiter_setting == "on" ||
-         reset_limiter_setting == "yes");
-    bool const all_active_global_route = individual_context_ == nullptr;
-    int collectively_elide = elide_requested && reset_limiter_requested &&
-        all_active_global_route &&
-        individual_compton_force_deferred_ids_.empty() ? 1 : 0;
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &collectively_elide, 1, MPI_INT, MPI_MIN,
-                  MPI_COMM_WORLD);
-#endif
-
-    bool const trace_prepare =
-        mgRuntimeFlagEnabled("RICH_INDIVIDUAL_PERF_TRACE");
-    int prepare_rank = 0;
-#ifdef RICH_MPI
-    MPI_Comm_rank(MPI_COMM_WORLD, &prepare_rank);
-#endif
-    if(trace_prepare && prepare_rank == 0)
-        RuntimeTraceStream() << "MG_ALL_ACTIVE_PREPARE"
-                  << " scope=" << (all_active_global_route ?
-                        "all_active_global" : "reduced_active")
-                  << " requested=" << (elide_requested ? 1 : 0)
-                  << " valid=" << (elide_option_valid ? 1 : 0)
-                  << " reset=" << (reset_limiter_requested ? 1 : 0)
-                  << " reset_valid=" << (reset_limiter_valid ? 1 : 0)
-                  << " forced_ids="
-                  << individual_compton_force_deferred_ids_.size()
-                  << " elided=" << collectively_elide
-                  << std::endl;
-    if(collectively_elide != 0)
-        return;
-
     old_Er.resize(cell_count);
     old_Tm.resize(cell_count);
     old_Eg.resize(cell_count);
@@ -1366,8 +1335,6 @@ bool MultigroupDiffusion::deferComptonForNonphysicalSolution(
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
-    bool const emit_fallback_details =
-        std::getenv("RICH_TEST_MG_COMPTON_FALLBACK_DETAILS") != nullptr;
 
     std::set<std::size_t> offending_cells;
     unsigned long long local_cells = 0;
@@ -1433,27 +1400,6 @@ bool MultigroupDiffusion::deferComptonForNonphysicalSolution(
         bool const selected = pre.finite && post.finite &&
             CG::ShouldDeferComptonForResidualCorrectionCausality(
                 pre.significant, post.significant);
-        if(emit_fallback_details && pre.finite && post.finite &&
-           (pre.significant || post.significant))
-            std::clog << std::setprecision(17)
-                      << "MG_COMPTON_FALLBACK_CELL_PROBE"
-                      << " rank=" << rank
-                      << " cell_id=" << cells[cell].ID
-                      << " pre_group=" << pre.most_negative_group
-                      << " pre_Eg=" << pre.most_negative_energy
-                      << " pre_significant=" << pre.significant
-                      << " post_group=" << post.most_negative_group
-                      << " post_Eg=" << post.most_negative_energy
-                      << " post_significant=" << post.significant
-                      << " global_maximum_absolute_Eg="
-                      << global_maximum_absolute_Eg
-                      << " comparison_scale_source="
-                      << (fixed_scale_valid ? "fixed_pre_solve" :
-                                                "post_candidate_fallback")
-                      << " threshold="
-                      << CG::historical_mg_positivity_continuation_trigger_fraction *
-                             global_maximum_absolute_Eg
-                      << " selected=" << selected << std::endl;
         if(!selected)
             continue;
 
@@ -1760,20 +1706,11 @@ bool MultigroupDiffusion::step(double const tolerance,
                                double const time) const {
 
     auto const N = tess.GetPointNo();
-    bool const outer_transaction_covers_state =
-        outerAllActiveTransactionCovers(cells, extensives);
-    std::vector<ComputationalCell3D> const base_cells =
-        outer_transaction_covers_state ?
-        std::vector<ComputationalCell3D>() : cells;
-    std::vector<Conserved3D> const base_extensives =
-        outer_transaction_covers_state ? std::vector<Conserved3D>() :
-        extensives;
-    auto rollback = [&cells, &extensives, &base_cells, &base_extensives,
-                     outer_transaction_covers_state]() {
-        if(!outer_transaction_covers_state) {
-            cells = base_cells;
-            extensives = base_extensives;
-        }
+    std::vector<ComputationalCell3D> const base_cells = cells;
+    std::vector<Conserved3D> const base_extensives = extensives;
+    auto rollback = [&cells, &extensives, &base_cells, &base_extensives]() {
+        cells = base_cells;
+        extensives = base_extensives;
     };
 
     int rank = 0;
@@ -1803,10 +1740,8 @@ bool MultigroupDiffusion::step(double const tolerance,
     pending_split_spectral_repair_event_ = SpectralRepairEvent{};
     clearStepFailure();
     {
-        if(!outer_transaction_covers_state) {
-            cells = base_cells;
-            extensives = base_extensives;
-        }
+        cells = base_cells;
+        extensives = base_extensives;
         matrix_unrecoverable_ = false;
         postcg_unrecoverable_ = false;
         compton_deferred_.assign(N, false);
@@ -1835,31 +1770,6 @@ bool MultigroupDiffusion::step(double const tolerance,
 #ifdef RICH_MPI
         MPI_exchange_data(tess, cells_cgs, true);
 #endif
-        char const* const reset_limiter_value =
-            std::getenv("RICH_MG_RESET_COMPTON_LIMITER_CANDIDATE");
-        std::string const reset_limiter_setting =
-            reset_limiter_value == nullptr ? "" :
-            std::string(reset_limiter_value);
-        bool const reset_limiter_valid = reset_limiter_setting.empty() ||
-            reset_limiter_setting == "0" ||
-            reset_limiter_setting == "false" ||
-            reset_limiter_setting == "off" ||
-            reset_limiter_setting == "no" ||
-            reset_limiter_setting == "1" ||
-            reset_limiter_setting == "true" ||
-            reset_limiter_setting == "on" ||
-            reset_limiter_setting == "yes";
-        int collectively_reset_limiter = reset_limiter_valid &&
-            (reset_limiter_setting == "1" ||
-             reset_limiter_setting == "true" ||
-             reset_limiter_setting == "on" ||
-             reset_limiter_setting == "yes") ? 1 : 0;
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, &collectively_reset_limiter, 1, MPI_INT,
-                      MPI_MIN, MPI_COMM_WORLD);
-#endif
-        if(collectively_reset_limiter != 0)
-            compton_limiter_scale_.assign(N, 1.0);
         {
             MultigroupPhaseTimer timer(
                 trace_step_phases, group_opacity_seconds);
@@ -1940,7 +1850,6 @@ bool MultigroupDiffusion::step(double const tolerance,
             // The replacement matrix has different cell-local Compton blocks.
             // Drop the first solve's retained global CSR and Krylov storage
             // before rebuilding it; otherwise both complete systems overlap.
-            invalidateDirectStructureCache(false);
             cg_workspace_.Release();
             rich_trim_after_rare_spike();
             good_end = false;
@@ -2157,7 +2066,7 @@ bool MultigroupDiffusion::prepare_compton_only_fleck(
 
     double const coupling = std::abs(best_upsilon) * inverse_cv_bar *
         CG::speed_of_light * dt_cgs;
-    if(std::isfinite(coupling) && coupling > 0.1) {
+    if(compton_planck_fallback_ && std::isfinite(coupling) && coupling > 0.1) {
         double const lte_upsilon = evaluate(
             ComptonOccupationMode::PlanckFunction);
         upsilon_lte_[cell_index] = lte_upsilon;
@@ -3142,572 +3051,6 @@ double  MultigroupDiffusion::get_doppler_slope(ComputationalCell3D const& cell, 
     return slope;
 }
 
-struct MultigroupDiffusion::ImplicitComptonCellCoefficients
-{
-    std::array<double, ENERGY_GROUPS_NUM * ENERGY_GROUPS_NUM> delta_A;
-    std::array<double, ENERGY_GROUPS_NUM> delta_b;
-};
-
-void MultigroupDiffusion::ensureComptonBulkRuntimeOptions() const
-{
-    if(compton_bulk_runtime_options_initialized_)
-        return;
-
-    bool const local_bulk =
-        mgRuntimeFlagEnabled("RICH_MG_COMPTON_BULK_COEFFICIENTS");
-    bool const local_shadow =
-        mgRuntimeFlagEnabled("RICH_MG_COMPTON_BULK_SHADOW");
-    MgStrictRuntimeFlag const local_skip_reverse_faces =
-        mgStrictRuntimeFlag("RICH_MG_SKIP_REVERSE_FACES");
-    MgStrictRuntimeFlag const local_hoist_face_mean_temperature =
-        mgStrictRuntimeFlag("RICH_MG_HOIST_FACE_MEAN_TEMPERATURE");
-    MgStrictRuntimeFlag const local_freefree_pair16 =
-        mgStrictRuntimeFlag("RICH_MG_FREEFREE_PAIR16");
-    MgStrictRuntimeFlag const local_freefree_pair16_shadow =
-        mgStrictRuntimeFlag("RICH_MG_FREEFREE_PAIR16_SHADOW");
-    MgStrictRuntimeFlag const local_postcg_face_geometry =
-        mgStrictRuntimeFlag("RICH_MG_POSTCG_FACE_GEOMETRY");
-    MgStrictRuntimeFlag const local_postcg_face_geometry_shadow =
-        mgStrictRuntimeFlag("RICH_MG_POSTCG_FACE_GEOMETRY_SHADOW");
-    unsigned int option_state =
-        (local_bulk ? 2u : 1u) | (local_shadow ? 8u : 4u) |
-        (!local_skip_reverse_faces.valid ? 64u :
-         (local_skip_reverse_faces.enabled ? 32u : 16u)) |
-        (!local_hoist_face_mean_temperature.valid ? 512u :
-         (local_hoist_face_mean_temperature.enabled ? 256u : 128u)) |
-        (!local_freefree_pair16.valid ? 4096u :
-         (local_freefree_pair16.enabled ? 2048u : 1024u)) |
-        (!local_freefree_pair16_shadow.valid ? 32768u :
-         (local_freefree_pair16_shadow.enabled ? 16384u : 8192u)) |
-        (!local_postcg_face_geometry.valid ? 262144u :
-         (local_postcg_face_geometry.enabled ? 131072u : 65536u)) |
-        (!local_postcg_face_geometry_shadow.valid ? 2097152u :
-         (local_postcg_face_geometry_shadow.enabled ? 1048576u : 524288u));
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &option_state, 1, MPI_UNSIGNED, MPI_BOR,
-                  MPI_COMM_WORLD);
-    if((option_state & 3u) == 3u)
-        throw UniversalError(
-            "RICH_MG_COMPTON_BULK_COEFFICIENTS differs between MPI ranks");
-    if((option_state & 12u) == 12u)
-        throw UniversalError(
-            "RICH_MG_COMPTON_BULK_SHADOW differs between MPI ranks");
-#endif
-    if((option_state & 64u) != 0u)
-        throw UniversalError(
-            "RICH_MG_SKIP_REVERSE_FACES must be unset or one of "
-            "0, 1, false, true, off, on, no, yes");
-    if((option_state & 512u) != 0u)
-        throw UniversalError(
-            "RICH_MG_HOIST_FACE_MEAN_TEMPERATURE must be unset or one of "
-            "0, 1, false, true, off, on, no, yes");
-    if((option_state & 4096u) != 0u)
-        throw UniversalError(
-            "RICH_MG_FREEFREE_PAIR16 must be unset or one of "
-            "0, 1, false, true, off, on, no, yes");
-    if((option_state & 32768u) != 0u)
-        throw UniversalError(
-            "RICH_MG_FREEFREE_PAIR16_SHADOW must be unset or one of "
-            "0, 1, false, true, off, on, no, yes");
-    if((option_state & 262144u) != 0u)
-        throw UniversalError(
-            "RICH_MG_POSTCG_FACE_GEOMETRY must be unset or one of "
-            "0, 1, false, true, off, on, no, yes");
-    if((option_state & 2097152u) != 0u)
-        throw UniversalError(
-            "RICH_MG_POSTCG_FACE_GEOMETRY_SHADOW must be unset or one of "
-            "0, 1, false, true, off, on, no, yes");
-    if((option_state & 48u) == 48u)
-        throw UniversalError(
-            "RICH_MG_SKIP_REVERSE_FACES differs between MPI ranks");
-    if((option_state & 384u) == 384u)
-        throw UniversalError(
-            "RICH_MG_HOIST_FACE_MEAN_TEMPERATURE differs between MPI ranks");
-    if((option_state & 3072u) == 3072u)
-        throw UniversalError(
-            "RICH_MG_FREEFREE_PAIR16 differs between MPI ranks");
-    if((option_state & 24576u) == 24576u)
-        throw UniversalError(
-            "RICH_MG_FREEFREE_PAIR16_SHADOW differs between MPI ranks");
-    if((option_state & 196608u) == 196608u)
-        throw UniversalError(
-            "RICH_MG_POSTCG_FACE_GEOMETRY differs between MPI ranks");
-    if((option_state & 1572864u) == 1572864u)
-        throw UniversalError(
-            "RICH_MG_POSTCG_FACE_GEOMETRY_SHADOW differs between MPI ranks");
-    compton_bulk_coefficients_enabled_ = (option_state & 2u) != 0;
-    compton_bulk_shadow_enabled_ = (option_state & 8u) != 0;
-    skip_reverse_faces_requested_ = (option_state & 32u) != 0;
-    hoist_face_mean_temperature_requested_ = (option_state & 256u) != 0;
-    freefree_pair16_requested_ = (option_state & 2048u) != 0;
-    freefree_pair16_shadow_requested_ = (option_state & 16384u) != 0;
-    postcg_face_geometry_requested_ = (option_state & 131072u) != 0;
-    postcg_face_geometry_shadow_requested_ =
-        (option_state & 1048576u) != 0;
-    compton_bulk_runtime_options_initialized_ = true;
-
-    if(compton_bulk_coefficients_enabled_ || compton_bulk_shadow_enabled_ ||
-       mgRuntimeFlagEnabled("RICH_INDIVIDUAL_PERF_TRACE")) {
-        int rank = 0;
-#ifdef RICH_MPI
-        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-#endif
-        if(rank == 0)
-            RuntimeTraceStream()
-                      << "MG_COMPTON_BULK_COEFFICIENTS enabled="
-                      << (compton_bulk_coefficients_enabled_ ? 1 : 0)
-                      << " shadow="
-                      << (compton_bulk_shadow_enabled_ ? 1 : 0)
-                      << std::endl;
-    }
-}
-
-void MultigroupDiffusion::invalidateDirectStructureCache(
-    bool const release_storage) const
-{
-    direct_structure_cache_valid_ = false;
-    direct_structure_cache_rows_ = 0;
-    direct_structure_cache_nnz_ = 0;
-    direct_structure_cache_bound_epoch_ = 0;
-    ++direct_structure_cache_solver_epoch_;
-    if(release_storage) {
-        release_container_memory(direct_structure_cache_key_);
-        release_container_memory(direct_structure_cache_probe_);
-    }
-}
-
-void MultigroupDiffusion::buildDirectStructureCacheKey(
-    Tessellation3D const& tess,
-    std::vector<ComputationalCell3D> const& cells) const
-{
-    std::vector<std::size_t>& key = direct_structure_cache_probe_;
-    key.clear();
-
-    // This is an exact, collision-free description of every interface that
-    // can change direct-CSR column placement. Tessellation3D does not expose a
-    // generic topology generation, so counts alone are not a safe cache key.
-    key.push_back(1); // key format version
-    key.push_back(ENERGY_GROUPS_NUM);
-    key.push_back(tess.GetPointNo());
-    key.push_back(tess.GetAllPointsNo());
-    key.push_back(tess.GetTotalFacesNumber());
-    key.push_back(cells.size());
-    key.push_back(individual_context_ == nullptr ? 1 : 0);
-    for(auto const& cell : cells)
-        key.push_back(static_cast<std::size_t>(cell.ID));
-
-    std::vector<std::size_t> neighbors;
-    for(std::size_t cell = 0; cell < tess.GetPointNo(); ++cell) {
-        key.push_back(individualCellActive(cell) ? 1 : 0);
-        appendDirectStructureSequence(key, tess.GetCellFaces(cell));
-        tess.GetNeighbors(cell, neighbors);
-        key.push_back(neighbors.size());
-        for(std::size_t const neighbor : neighbors) {
-            key.push_back(neighbor);
-            key.push_back(tess.IsPointOutsideBox(neighbor) ? 1 : 0);
-        }
-    }
-
-    Tessellation3D::AllPointsMap const& local_to_all =
-        tess.GetIndicesInAllPoints();
-    key.push_back(local_to_all.size());
-    for(auto const& mapping : local_to_all) {
-        key.push_back(mapping.first);
-        key.push_back(mapping.second);
-    }
-
-#ifdef RICH_MPI
-    int rank = 0;
-    int rank_count = 1;
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &rank_count);
-    key.push_back(static_cast<std::size_t>(rank));
-    key.push_back(static_cast<std::size_t>(rank_count));
-    appendDirectStructureSequence(key, tess.GetDuplicatedProcs());
-    appendDirectStructureNestedSequence(key, tess.GetDuplicatedPoints());
-    appendDirectStructureSequence(key, tess.GetSentProcs());
-    appendDirectStructureNestedSequence(key, tess.GetSentPoints());
-    appendDirectStructureSequence(key, tess.GetSelfIndex());
-    appendDirectStructureNestedSequence(key, tess.GetGhostIndeces());
-#else
-    key.push_back(0);
-    key.push_back(1);
-#endif
-}
-
-class MultigroupDiffusion::MatrixRows
-{
-public:
-    MatrixRows(mat& values, size_t_mat& columns)
-        : legacy_values_(&values), legacy_columns_(&columns)
-    {}
-
-    MatrixRows(std::vector<size_t>& row_offsets,
-               std::vector<size_t>& columns,
-               std::vector<double>& values,
-               bool const reuse_direct_structure = false)
-        : row_offsets_(&row_offsets), columns_(&columns), values_(&values),
-          reuse_direct_structure_(reuse_direct_structure)
-    {}
-
-    explicit MatrixRows(Fixed16BlockStencilMatrix& fixed16_block_stencil)
-        : fixed16_block_stencil_(&fixed16_block_stencil)
-    {}
-
-    bool Direct() const noexcept
-    {
-        return row_offsets_ != nullptr;
-    }
-
-    bool ReusingDirectStructure() const noexcept
-    {
-        return reuse_direct_structure_;
-    }
-
-    bool Fixed16BlockStencil() const noexcept
-    {
-        return fixed16_block_stencil_ != nullptr;
-    }
-
-    bool Fixed16BlockStencilValid() const noexcept
-    {
-        return !Fixed16BlockStencil() || fixed16_block_stencil_valid_;
-    }
-
-    void InvalidateFixed16BlockStencil() noexcept
-    {
-        fixed16_block_stencil_valid_ = false;
-    }
-
-    void InitializeFixed16BlockStencil(Tessellation3D const& tess)
-    {
-        if(!Fixed16BlockStencil())
-            throw UniversalError(
-                "Cannot initialize fixed-16 storage on another matrix sink");
-        Fixed16BlockStencilMatrix& matrix = *fixed16_block_stencil_;
-        matrix.LocalCellCount = tess.GetPointNo();
-        matrix.VectorCellCount = matrix.LocalCellCount;
-
-        std::size_t local_block_count = 0;
-        if(matrix.LocalCellCount >
-           std::numeric_limits<std::size_t>::max() /
-               (Fixed16BlockStencilMatrix::BlockSize *
-                Fixed16BlockStencilMatrix::BlockSize))
-            throw UniversalError("Fixed-16 local block size overflow");
-        local_block_count = matrix.LocalCellCount *
-            Fixed16BlockStencilMatrix::BlockSize *
-            Fixed16BlockStencilMatrix::BlockSize;
-        matrix.LocalBlockValues.resize(local_block_count);
-
-        matrix.NeighborOffsets.resize(matrix.LocalCellCount + 1);
-        matrix.NeighborOffsets[0] = 0;
-        std::vector<std::size_t> neighbors;
-        for(std::size_t cell = 0; cell < matrix.LocalCellCount; ++cell) {
-            tess.GetNeighbors(cell, neighbors);
-            std::size_t neighbor_count = 0;
-            for(std::size_t const neighbor : neighbors)
-                if(!tess.IsPointOutsideBox(neighbor)) {
-                    ++neighbor_count;
-                    if(neighbor == std::numeric_limits<std::size_t>::max())
-                        throw UniversalError(
-                            "Fixed-16 neighbor index overflow");
-                    matrix.VectorCellCount = std::max(
-                        matrix.VectorCellCount, neighbor + 1);
-                }
-            if(neighbor_count > std::numeric_limits<std::size_t>::max() -
-                                    matrix.NeighborOffsets[cell])
-                throw UniversalError("Fixed-16 neighbor count overflow");
-            matrix.NeighborOffsets[cell + 1] =
-                matrix.NeighborOffsets[cell] + neighbor_count;
-        }
-        if(matrix.VectorCellCount >
-           std::numeric_limits<std::size_t>::max() /
-               Fixed16BlockStencilMatrix::BlockSize)
-            throw UniversalError("Fixed-16 vector row count overflow");
-        matrix.NeighborCells.resize(matrix.NeighborOffsets.back());
-        if(matrix.NeighborOffsets.back() >
-           std::numeric_limits<std::size_t>::max() /
-               Fixed16BlockStencilMatrix::BlockSize)
-            throw UniversalError("Fixed-16 neighbor value size overflow");
-        matrix.NeighborValues.resize(
-            matrix.NeighborOffsets.back() *
-                Fixed16BlockStencilMatrix::BlockSize);
-        cursors_.assign(
-            matrix.LocalCellCount * Fixed16BlockStencilMatrix::BlockSize,
-            0);
-    }
-
-    void InitializeLegacy(std::size_t const row_count)
-    {
-        if(Direct() || Fixed16BlockStencil())
-            throw UniversalError("Cannot initialize direct CSR as legacy rows");
-        legacy_values_->resize(row_count);
-        legacy_columns_->resize(row_count);
-        for(std::size_t row = 0; row < row_count; ++row) {
-            (*legacy_values_)[row].clear();
-            (*legacy_columns_)[row].clear();
-        }
-    }
-
-    void ReserveLegacy(std::size_t const row, std::size_t const capacity)
-    {
-        if(Direct() || Fixed16BlockStencil())
-            throw UniversalError("Cannot reserve a direct CSR matrix row");
-        (*legacy_values_)[row].reserve(capacity);
-        (*legacy_columns_)[row].reserve(capacity);
-    }
-
-    void InitializeDirect(std::vector<size_t> const& row_sizes)
-    {
-        if(!Direct())
-            throw UniversalError("Cannot initialize legacy rows as direct CSR");
-        row_offsets_->assign(row_sizes.size() + 1, 0);
-        for(std::size_t row = 0; row < row_sizes.size(); ++row) {
-            if(row_sizes[row] >
-               std::numeric_limits<std::size_t>::max() - (*row_offsets_)[row])
-                throw UniversalError("Direct CSR matrix size overflow");
-            (*row_offsets_)[row + 1] = (*row_offsets_)[row] + row_sizes[row];
-        }
-        columns_->assign(row_offsets_->back(), max_size_t);
-        values_->assign(row_offsets_->back(), 0.0);
-        cursors_.assign(row_sizes.size(), 0);
-        for(std::size_t row = 0; row < row_sizes.size(); ++row)
-            cursors_[row] = (*row_offsets_)[row];
-    }
-
-    void InitializeDirectFromCache(std::size_t const row_count)
-    {
-        if(!Direct() || !ReusingDirectStructure())
-            throw UniversalError("Cannot initialize an uncached CSR structure");
-        if(row_offsets_->size() != row_count + 1 || row_offsets_->front() != 0 ||
-           row_offsets_->back() != columns_->size())
-            throw UniversalError("Cached direct CSR structure has invalid dimensions");
-        values_->assign(columns_->size(), 0.0);
-        cursors_.resize(row_count);
-        for(std::size_t row = 0; row < row_count; ++row)
-            cursors_[row] = (*row_offsets_)[row];
-    }
-
-    void Append(std::size_t const row,
-                std::size_t const column,
-                double const value)
-    {
-        if(Fixed16BlockStencil()) {
-            Fixed16BlockStencilMatrix& matrix = *fixed16_block_stencil_;
-            std::size_t const block_size =
-                Fixed16BlockStencilMatrix::BlockSize;
-            if(row >= cursors_.size()) {
-                fixed16_block_stencil_valid_ = false;
-                return;
-            }
-            std::size_t const cell = row / block_size;
-            std::size_t const row_group = row % block_size;
-            std::size_t const column_cell = column / block_size;
-            std::size_t const column_group = column % block_size;
-            if(column_cell >= matrix.VectorCellCount)
-                fixed16_block_stencil_valid_ = false;
-
-            std::size_t& cursor = cursors_[row];
-            if(cursor < block_size) {
-                std::size_t const expected_column_group = cursor == 0 ?
-                    row_group : (cursor <= row_group ? cursor - 1 : cursor);
-                if(column_cell != cell ||
-                   column_group != expected_column_group)
-                    fixed16_block_stencil_valid_ = false;
-                matrix.LocalBlockValues[row * block_size + cursor] = value;
-            }
-            else {
-                if(column_cell == cell || column_group != row_group)
-                    fixed16_block_stencil_valid_ = false;
-                std::size_t const neighbor_ordinal = cursor - block_size;
-                std::size_t const neighbor_slot =
-                    matrix.NeighborOffsets[cell] + neighbor_ordinal;
-                if(neighbor_slot >= matrix.NeighborOffsets[cell + 1]) {
-                    fixed16_block_stencil_valid_ = false;
-                    return;
-                }
-                matrix_index_t const neighbor_index =
-                    static_cast<matrix_index_t>(column_cell);
-                if(row_group == 0)
-                    matrix.NeighborCells[neighbor_slot] = neighbor_index;
-                else if(matrix.NeighborCells[neighbor_slot] != neighbor_index)
-                    fixed16_block_stencil_valid_ = false;
-                matrix.NeighborValues[
-                    neighbor_slot * block_size + row_group] = value;
-            }
-            ++cursor;
-            return;
-        }
-        if(!Direct()) {
-            (*legacy_values_)[row].push_back(value);
-            (*legacy_columns_)[row].push_back(column);
-            return;
-        }
-        std::size_t& cursor = cursors_[row];
-        if(cursor >= (*row_offsets_)[row + 1])
-            throw UniversalError("Direct CSR matrix row exceeded its exact size");
-        if(ReusingDirectStructure()) {
-            if((*columns_)[cursor] != column)
-                throw UniversalError(
-                    "Cached direct CSR column order changed during replay");
-        }
-        else
-            (*columns_)[cursor] = column;
-        (*values_)[cursor] = value;
-        ++cursor;
-    }
-
-    std::size_t Size(std::size_t const row) const
-    {
-        if(Fixed16BlockStencil()) {
-            if(row >= cursors_.size())
-                return 0;
-            return cursors_[row];
-        }
-        if(!Direct())
-            return (*legacy_values_)[row].size();
-        return cursors_[row] - (*row_offsets_)[row];
-    }
-
-    double& Value(std::size_t const row, std::size_t const slot)
-    {
-        if(Fixed16BlockStencil()) {
-            if(row >= cursors_.size() || slot >= Size(row)) {
-                fixed16_block_stencil_valid_ = false;
-                fixed16_discard_value_ = 0.0;
-                return fixed16_discard_value_;
-            }
-            std::size_t const block_size =
-                Fixed16BlockStencilMatrix::BlockSize;
-            if(slot < block_size)
-                return fixed16_block_stencil_->LocalBlockValues[
-                    row * block_size + slot];
-            std::size_t const cell = row / block_size;
-            std::size_t const group = row % block_size;
-            std::size_t const neighbor_slot =
-                fixed16_block_stencil_->NeighborOffsets[cell] +
-                slot - block_size;
-            return fixed16_block_stencil_->NeighborValues[
-                neighbor_slot * block_size + group];
-        }
-        if(!Direct())
-            return (*legacy_values_)[row][slot];
-        if(slot >= Size(row))
-            throw UniversalError("Direct CSR matrix slot is not initialized");
-        return (*values_)[(*row_offsets_)[row] + slot];
-    }
-
-    std::size_t Column(std::size_t const row, std::size_t const slot) const
-    {
-        if(Fixed16BlockStencil()) {
-            if(row >= cursors_.size() || slot >= Size(row))
-                return max_size_t;
-            std::size_t const block_size =
-                Fixed16BlockStencilMatrix::BlockSize;
-            std::size_t const cell = row / block_size;
-            std::size_t const group = row % block_size;
-            if(slot < block_size) {
-                std::size_t const column_group = slot == 0 ?
-                    group : (slot <= group ? slot - 1 : slot);
-                return cell * block_size + column_group;
-            }
-            std::size_t const neighbor_slot =
-                fixed16_block_stencil_->NeighborOffsets[cell] +
-                slot - block_size;
-            return static_cast<std::size_t>(
-                       fixed16_block_stencil_->NeighborCells[neighbor_slot]) *
-                       block_size +
-                group;
-        }
-        if(!Direct())
-            return (*legacy_columns_)[row][slot];
-        if(slot >= Size(row))
-            throw UniversalError("Direct CSR matrix column is not initialized");
-        return (*columns_)[(*row_offsets_)[row] + slot];
-    }
-
-    std::size_t FindColumn(std::size_t const row,
-                           std::size_t const column) const
-    {
-        for(std::size_t slot = 0; slot < Size(row); ++slot)
-            if(Column(row, slot) == column)
-                return slot;
-        return max_size_t;
-    }
-
-    void ResizeLegacy(std::size_t const row, std::size_t const size)
-    {
-        if(Direct() || Fixed16BlockStencil())
-            throw UniversalError("Cannot pad a direct CSR matrix row");
-        (*legacy_values_)[row].resize(size, 0.0);
-        (*legacy_columns_)[row].resize(size, max_size_t);
-    }
-
-    void FinishDirect()
-    {
-        if(Fixed16BlockStencil()) {
-            Fixed16BlockStencilMatrix const& matrix =
-                *fixed16_block_stencil_;
-            std::size_t const block_size =
-                Fixed16BlockStencilMatrix::BlockSize;
-            for(std::size_t row = 0; row < cursors_.size(); ++row) {
-                std::size_t const cell = row / block_size;
-                std::size_t const expected = block_size +
-                    matrix.NeighborOffsets[cell + 1] -
-                    matrix.NeighborOffsets[cell];
-                if(cursors_[row] != expected)
-                    fixed16_block_stencil_valid_ = false;
-            }
-            return;
-        }
-        if(!Direct())
-            return;
-
-        if(ReusingDirectStructure()) {
-            for(std::size_t row = 0; row < cursors_.size(); ++row)
-                if(cursors_[row] != (*row_offsets_)[row + 1])
-                    throw UniversalError(
-                        "Cached direct CSR row length changed during replay");
-            return;
-        }
-
-        // Row capacities are topology-derived upper bounds. Compact the
-        // unused boundary/passive-face slots in place after assembly. Since
-        // every destination starts at or before its source, forward copying
-        // is overlap-safe and needs no second full matrix.
-        std::vector<std::size_t> compact_offsets(cursors_.size() + 1, 0);
-        for(std::size_t row = 0; row < cursors_.size(); ++row) {
-            std::size_t const source_begin = (*row_offsets_)[row];
-            std::size_t const used = cursors_[row] - source_begin;
-            compact_offsets[row + 1] = compact_offsets[row] + used;
-            if(compact_offsets[row] != source_begin)
-                for(std::size_t slot = 0; slot < used; ++slot) {
-                    (*columns_)[compact_offsets[row] + slot] =
-                        (*columns_)[source_begin + slot];
-                    (*values_)[compact_offsets[row] + slot] =
-                        (*values_)[source_begin + slot];
-                }
-        }
-        row_offsets_->swap(compact_offsets);
-        columns_->resize(row_offsets_->back());
-        values_->resize(row_offsets_->back());
-        for(std::size_t row = 0; row < cursors_.size(); ++row)
-            cursors_[row] = (*row_offsets_)[row + 1];
-    }
-
-private:
-    mat* legacy_values_ = nullptr;
-    size_t_mat* legacy_columns_ = nullptr;
-    std::vector<size_t>* row_offsets_ = nullptr;
-    std::vector<size_t>* columns_ = nullptr;
-    std::vector<double>* values_ = nullptr;
-    Fixed16BlockStencilMatrix* fixed16_block_stencil_ = nullptr;
-    std::vector<size_t> cursors_;
-    bool reuse_direct_structure_ = false;
-    bool fixed16_block_stencil_valid_ = true;
-    double fixed16_discard_value_ = 0.0;
-};
-
 void MultigroupDiffusion::BuildMatrix(
     Tessellation3D const& tess,
     mat& A,
@@ -3716,318 +3059,15 @@ void MultigroupDiffusion::BuildMatrix(
     double const dt,
     std::vector<double>& b,
     std::vector<double>& x0,
-    double const current_time) const
-{
-    invalidateDirectStructureCache(false);
-    MatrixRows matrix_rows(A, A_indeces);
-    BuildMatrixImpl(tess, matrix_rows, cells, dt, b, x0, current_time);
-}
-
-void MultigroupDiffusion::BuildMatrixCSR(
-    Tessellation3D const& tess,
-    std::vector<size_t>& row_offsets,
-    std::vector<size_t>& column_indices,
-    std::vector<double>& values,
-    std::vector<ComputationalCell3D> const& cells,
-    double const dt,
-    std::vector<double>& b,
-    std::vector<double>& x0,
-    double const current_time) const
-{
-    bool const trace_cache =
-        mgRuntimeFlagEnabled("RICH_INDIVIDUAL_PERF_TRACE");
-    MultigroupClock::time_point const lookup_start = trace_cache ?
-        MultigroupClock::now() : MultigroupClock::time_point{};
-    bool const cache_requested =
-        mgRuntimeFlagEnabled("RICH_MG_DIRECT_STRUCTURE_CACHE");
-#ifdef RICH_MPI
-    unsigned int cache_state = cache_requested ? 2u : 1u;
-    MPI_Allreduce(MPI_IN_PLACE, &cache_state, 1, MPI_UNSIGNED, MPI_BOR,
-                  MPI_COMM_WORLD);
-    if(cache_state == 3u)
-        throw UniversalError(
-            "RICH_MG_DIRECT_STRUCTURE_CACHE differs between MPI ranks");
-#endif
-
-    if(ENERGY_GROUPS_NUM != 0 &&
-       tess.GetPointNo() >
-           std::numeric_limits<std::size_t>::max() / ENERGY_GROUPS_NUM)
-        throw UniversalError("Multigroup matrix row count overflow");
-    std::size_t const row_count = tess.GetPointNo() * ENERGY_GROUPS_NUM;
-    if(row_count == std::numeric_limits<std::size_t>::max())
-        throw UniversalError("Multigroup matrix row offset count overflow");
-
-    bool const all_active_route = individual_context_ == nullptr;
-    bool const owned_workspace =
-        &row_offsets == &cg_workspace_.A_row_ptr &&
-        &column_indices == &cg_workspace_.A_col_idx &&
-        &values == &cg_workspace_.A_values;
-    bool const cache_eligible =
-        cache_requested && all_active_route && owned_workspace;
-    char const* cache_outcome = "disabled";
-    bool cache_hit = false;
-    if(cache_eligible) {
-        buildDirectStructureCacheKey(tess, cells);
-        bool structure_shape_matches =
-            row_offsets.size() == row_count + 1 &&
-            !row_offsets.empty() && row_offsets.front() == 0 &&
-            row_offsets.back() == column_indices.size() &&
-            direct_structure_cache_rows_ == row_count &&
-            direct_structure_cache_nnz_ == column_indices.size();
-        if(structure_shape_matches)
-            for(std::size_t row = 0; row < row_count; ++row)
-                if(row_offsets[row] > row_offsets[row + 1] ||
-                   row_offsets[row + 1] > column_indices.size()) {
-                    structure_shape_matches = false;
-                    break;
-                }
-
-        if(!direct_structure_cache_valid_)
-            cache_outcome = "miss_invalid";
-        else if(direct_structure_cache_bound_epoch_ !=
-                direct_structure_cache_solver_epoch_)
-            cache_outcome = "miss_solver_epoch";
-        else if(direct_structure_cache_key_ !=
-                direct_structure_cache_probe_)
-            cache_outcome = "miss_structure_key";
-        else if(!structure_shape_matches)
-            cache_outcome = "miss_workspace_shape";
-        else {
-            cache_hit = true;
-            cache_outcome = "hit";
-        }
-
-        if(cache_hit) {
-            ++direct_structure_cache_hits_;
-            // A failed replay must not leave a reusable cache entry.
-            direct_structure_cache_valid_ = false;
-        }
-        else {
-            ++direct_structure_cache_misses_;
-            invalidateDirectStructureCache(false);
-        }
-    }
-    else {
-        if(cache_requested)
-            cache_outcome = all_active_route ?
-                "ineligible_workspace" : "ineligible_active_route";
-        invalidateDirectStructureCache(false);
-        direct_structure_cache_probe_.clear();
-    }
-
-    double const lookup_seconds = trace_cache ?
-        mgElapsedSeconds(lookup_start) : 0.0;
-    MultigroupClock::time_point const assembly_start = trace_cache ?
-        MultigroupClock::now() : MultigroupClock::time_point{};
-    MatrixRows matrix_rows(
-        row_offsets, column_indices, values, cache_hit);
-    try {
-        BuildMatrixImpl(tess, matrix_rows, cells, dt, b, x0, current_time);
-    }
-    catch(...) {
-        invalidateDirectStructureCache(false);
-        throw;
-    }
-
-    if(cache_eligible) {
-        if(!cache_hit)
-            direct_structure_cache_key_.swap(
-                direct_structure_cache_probe_);
-        direct_structure_cache_probe_.clear();
-        direct_structure_cache_rows_ = row_count;
-        direct_structure_cache_nnz_ = column_indices.size();
-        direct_structure_cache_bound_epoch_ =
-            direct_structure_cache_solver_epoch_;
-        direct_structure_cache_valid_ = true;
-    }
-
-    if(trace_cache) {
-        int cache_rank = 0;
-#ifdef RICH_MPI
-        MPI_Comm_rank(MPI_COMM_WORLD, &cache_rank);
-#endif
-        if(cache_rank == 0)
-            RuntimeTraceStream()
-                      << "MG_DIRECT_STRUCTURE_CACHE scope=rank_local"
-                      << " rank=" << cache_rank
-                      << " requested="
-                      << (cache_requested ? 1 : 0)
-                      << " eligible=" << (cache_eligible ? 1 : 0)
-                      << " outcome=" << cache_outcome
-                      << " hits=" << direct_structure_cache_hits_
-                      << " misses=" << direct_structure_cache_misses_
-                      << " solver_epoch="
-                      << direct_structure_cache_solver_epoch_
-                      << " key_words=" << direct_structure_cache_key_.size()
-                      << " rows=" << row_count
-                      << " nnz=" << column_indices.size()
-                      << " lookup_seconds=" << lookup_seconds
-                      << " assembly_seconds="
-                      << mgElapsedSeconds(assembly_start)
-                      << std::endl;
-    }
-}
-
-void MultigroupDiffusion::BuildMatrixCSRFixed16BlockStencil(
-    Tessellation3D const& tess,
-    std::vector<size_t>& row_offsets,
-    std::vector<size_t>& column_indices,
-    std::vector<double>& values,
-    std::vector<ComputationalCell3D> const& cells,
-    double const dt,
-    std::vector<double>& b,
-    std::vector<double>& x0,
-    double const current_time,
-    bool const build_csr_shadow,
-    Fixed16BlockStencilMatrix& fixed16_block_stencil) const
-{
-    if(build_csr_shadow) {
-        BuildMatrixCSR(
-            tess, row_offsets, column_indices, values, cells, dt, b, x0,
-            current_time);
-        invalidateDirectStructureCache(false);
-        std::vector<double> fixed16_b;
-        std::vector<double> fixed16_x0;
-        MatrixRows matrix_rows(fixed16_block_stencil);
-        try {
-            BuildMatrixImpl(
-                tess, matrix_rows, cells, dt, fixed16_b, fixed16_x0,
-                current_time);
-        }
-        catch(...) {
-            fixed16_block_stencil.Release();
-            throw;
-        }
-        if(!matrix_rows.Fixed16BlockStencilValid() || fixed16_b != b ||
-           fixed16_x0 != x0)
-            fixed16_block_stencil.Release();
-        return;
-    }
-
-    invalidateDirectStructureCache(false);
-    row_offsets.clear();
-    column_indices.clear();
-    values.clear();
-    MatrixRows matrix_rows(fixed16_block_stencil);
-    try {
-        BuildMatrixImpl(
-            tess, matrix_rows, cells, dt, b, x0, current_time);
-    }
-    catch(...) {
-        fixed16_block_stencil.Release();
-        throw;
-    }
-    if(!matrix_rows.Fixed16BlockStencilValid())
-        fixed16_block_stencil.Release();
-}
-
-void MultigroupDiffusion::BuildMatrixImpl(
-    Tessellation3D const& tess,
-    MatrixRows& matrix_rows,
-    std::vector<ComputationalCell3D> const& cells,
-    double const dt,
-    std::vector<double>& b,
-    std::vector<double>& x0,
     double const current_time) const {
+    (void)current_time;
     int rank = 0;
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
 
-    ensureComptonBulkRuntimeOptions();
-
-    bool const matrix_loop_option_requested =
-        skip_reverse_faces_requested_ ||
-        hoist_face_mean_temperature_requested_ ||
-        freefree_pair16_requested_ ||
-        freefree_pair16_shadow_requested_;
-    unsigned int matrix_route_state =
-        individual_context_ == nullptr ? 1u : 2u;
-#ifdef RICH_MPI
-    if(matrix_loop_option_requested)
-        MPI_Allreduce(MPI_IN_PLACE, &matrix_route_state, 1, MPI_UNSIGNED,
-                      MPI_BOR, MPI_COMM_WORLD);
-#endif
-    bool const global_matrix_route = matrix_route_state == 1u;
-    bool const skip_reverse_faces_enabled =
-        skip_reverse_faces_requested_ && global_matrix_route;
-    bool const hoist_face_mean_temperature_enabled =
-        hoist_face_mean_temperature_requested_ && global_matrix_route;
-    char const* const matrix_route = matrix_route_state == 1u ? "global" :
-        (matrix_route_state == 2u ? "individual" : "mixed");
-    unsigned long long local_face_orientations_considered = 0;
-    unsigned long long local_reverse_face_orientations_skipped = 0;
-    unsigned long long local_mean_temperature_group_uses = 0;
-    unsigned long long local_mean_temperature_evaluations = 0;
-    bool const freefree_pair16_option_requested =
-        freefree_pair16_requested_ || freefree_pair16_shadow_requested_;
-    bool local_freefree_pair16_exact_type = false;
-    FreeFreeAbsorptionOpacityMultigroup const* freefree_pair16_calculator =
-        nullptr;
-    if(freefree_pair16_option_requested &&
-       typeid(coefficient_calculator) ==
-           typeid(FreeFreeAbsorptionOpacityMultigroup)) {
-        local_freefree_pair16_exact_type = true;
-        freefree_pair16_calculator =
-            static_cast<FreeFreeAbsorptionOpacityMultigroup const*>(
-                &coefficient_calculator);
-    }
-    bool const local_freefree_pair16_groups =
-        ENERGY_GROUPS_NUM == 16 && energy_groups_center.size() == 16;
-    bool const local_freefree_pair16_options =
-        freefree_pair16_calculator != nullptr &&
-        freefree_pair16_calculator->SupportsProductionPair16();
-    int freefree_pair16_support[4] = {
-        local_freefree_pair16_exact_type ? 1 : 0,
-        local_freefree_pair16_groups ? 1 : 0,
-        local_freefree_pair16_options ? 1 : 0,
-        freefree_pair16_failed_closed_ ? 0 : 1};
-#ifdef RICH_MPI
-    if(freefree_pair16_option_requested)
-        MPI_Allreduce(MPI_IN_PLACE, freefree_pair16_support, 4, MPI_INT,
-                      MPI_MIN, MPI_COMM_WORLD);
-#endif
-    if(freefree_pair16_support[3] == 0)
-        freefree_pair16_failed_closed_ = true;
-    bool const freefree_pair16_collective_supported =
-        freefree_pair16_option_requested && global_matrix_route &&
-        freefree_pair16_support[0] != 0 &&
-        freefree_pair16_support[1] != 0 &&
-        freefree_pair16_support[2] != 0;
-    bool const freefree_pair16_batch_compute_enabled =
-        freefree_pair16_collective_supported &&
-        !freefree_pair16_failed_closed_;
-    bool const freefree_pair16_apply_enabled =
-        freefree_pair16_requested_ &&
-        freefree_pair16_batch_compute_enabled;
-    bool const freefree_pair16_shadow_enabled =
-        freefree_pair16_shadow_requested_ &&
-        freefree_pair16_batch_compute_enabled;
-    std::array<double, 16> freefree_pair16_energies;
-    if(freefree_pair16_batch_compute_enabled)
-        std::copy_n(energy_groups_center.begin(), 16,
-                    freefree_pair16_energies.begin());
-    unsigned long long local_freefree_pair16_batch_attempts = 0;
-    unsigned long long local_freefree_pair16_batch_calls = 0;
-    unsigned long long local_freefree_pair16_applied_faces = 0;
-    unsigned long long local_freefree_pair16_shadow_faces = 0;
-    unsigned long long local_freefree_pair16_mismatch_faces = 0;
-    unsigned long long local_freefree_pair16_mismatch_coefficients = 0;
-    unsigned long long local_freefree_pair16_unsupported_faces = 0;
-    unsigned long long local_freefree_pair16_fallback_faces = 0;
-    unsigned long long local_freefree_pair16_scalar_calls_avoided = 0;
-    double local_freefree_pair16_batch_seconds = 0.0;
-    double local_freefree_pair16_shadow_seconds = 0.0;
-    bool freefree_pair16_local_failed_closed = false;
-
     bool const trace_matrix_phases =
         mgRuntimeFlagEnabled("RICH_INDIVIDUAL_PERF_TRACE");
-    bool const lazy_compton_recovery_requested =
-        mgRuntimeFlagEnabled("RICH_MG_LAZY_COMPTON_RECOVERY");
-    bool const lazy_compton_recovery_enabled =
-        lazy_compton_recovery_requested &&
-        compton_bulk_coefficients_enabled_ &&
-        !compton_bulk_shadow_enabled_;
     MultigroupClock::time_point const matrix_total_start =
         trace_matrix_phases ? MultigroupClock::now() :
         MultigroupClock::time_point{};
@@ -4092,63 +3132,32 @@ void MultigroupDiffusion::BuildMatrixImpl(
        Nlocal > std::numeric_limits<std::size_t>::max() / ENERGY_GROUPS_NUM)
         throw UniversalError("Multigroup matrix row count overflow");
     std::size_t const matrix_row_count = Nlocal * ENERGY_GROUPS_NUM;
-    if(matrix_rows.Fixed16BlockStencil()) {
-        if(ENERGY_GROUPS_NUM != Fixed16BlockStencilMatrix::BlockSize)
-            throw UniversalError(
-                "Fixed-16 matrix assembly requires exactly 16 groups");
-        for(std::size_t cell = 0; cell < Nlocal; ++cell)
-            if(!individualCellActive(cell))
-                matrix_rows.InvalidateFixed16BlockStencil();
-        matrix_rows.InitializeFixed16BlockStencil(tess);
+    A.resize(matrix_row_count);
+    A_indeces.resize(matrix_row_count);
+    for(std::size_t row = 0; row < matrix_row_count; ++row) {
+        A[row].clear();
+        A_indeces[row].clear();
     }
-    else if(matrix_rows.Direct()) {
-        if(matrix_rows.ReusingDirectStructure())
-            matrix_rows.InitializeDirectFromCache(matrix_row_count);
-        else {
-            std::vector<std::size_t> row_sizes(matrix_row_count, 1);
-            for(std::size_t cell = 0; cell < Nlocal; ++cell) {
-                if(!individualCellActive(cell))
-                    continue;
-                std::size_t const face_count =
-                    tess.GetCellFaces(cell).size();
-                if(face_count > std::numeric_limits<std::size_t>::max() -
-                        ENERGY_GROUPS_NUM)
-                    throw UniversalError("Direct CSR row capacity overflow");
-                std::size_t const row_capacity =
-                    ENERGY_GROUPS_NUM + face_count;
-                for(std::size_t group = 0; group < ENERGY_GROUPS_NUM; ++group)
-                    row_sizes[cell * ENERGY_GROUPS_NUM + group] =
-                        row_capacity;
-            }
-            matrix_rows.InitializeDirect(row_sizes);
+    for(std::size_t cell = 0; cell < Nlocal; ++cell) {
+        std::size_t const row_capacity = individualCellActive(cell) ?
+            ENERGY_GROUPS_NUM + tess.GetCellFaces(cell).size() : 1;
+        for(std::size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
+            std::size_t const row = cell * ENERGY_GROUPS_NUM + group;
+            A[row].reserve(row_capacity);
+            A_indeces[row].reserve(row_capacity);
         }
     }
-    else {
-        // Preserve per-row capacity across candidates. The topology may
-        // change, so every row is still rebuilt numerically.
-        matrix_rows.InitializeLegacy(matrix_row_count);
-        for(std::size_t cell = 0; cell < Nlocal; ++cell) {
-            std::size_t const row_capacity = individualCellActive(cell) ?
-                ENERGY_GROUPS_NUM + tess.GetCellFaces(cell).size() : 1;
-            for(std::size_t group = 0; group < ENERGY_GROUPS_NUM; ++group)
-                matrix_rows.ReserveLegacy(
-                    cell * ENERGY_GROUPS_NUM + group, row_capacity);
-        }
-    }
-    std::vector<double> compton_delta_b(
-        lazy_compton_recovery_enabled ? 0 : Nlocal * ENERGY_GROUPS_NUM,
-        0.0);
+    auto const findColumn = [&A_indeces](std::size_t const row,
+                                         std::size_t const column) {
+        for(std::size_t slot = 0; slot < A_indeces[row].size(); ++slot)
+            if(A_indeces[row][slot] == column)
+                return slot;
+        return max_size_t;
+    };
+    std::vector<double> compton_delta_b(Nlocal * ENERGY_GROUPS_NUM, 0.0);
     std::vector<double> compton_delta_A(
-        lazy_compton_recovery_enabled ? 0 :
-            Nlocal * ENERGY_GROUPS_NUM * ENERGY_GROUPS_NUM,
-        0.0);
+        Nlocal * ENERGY_GROUPS_NUM * ENERGY_GROUPS_NUM, 0.0);
     std::vector<bool> has_compton_delta(Nlocal, false);
-
-    ImplicitComptonCellCoefficients bulk_compton_coefficients;
-    ImplicitComptonCellCoefficients legacy_compton_coefficients;
-    int local_compton_shadow_mismatch = 0;
-    std::size_t first_compton_shadow_mismatch_cell_id =
-        std::numeric_limits<std::size_t>::max();
 
     // Add the emission term to the matrix
     for (std::size_t i=0; i < Nlocal; ++i) {
@@ -4156,7 +3165,8 @@ void MultigroupDiffusion::BuildMatrixImpl(
             double const volume = tess.GetVolume(i) * pow<3>(length_scale_);
             for(std::size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
                 std::size_t const row = i * ENERGY_GROUPS_NUM + group;
-                matrix_rows.Append(row, row, volume);
+                A[row].push_back(volume);
+                A_indeces[row].push_back(row);
             }
             continue;
         }
@@ -4168,38 +3178,12 @@ void MultigroupDiffusion::BuildMatrixImpl(
             ++local_matrix_implicit_compton_cells;
         else if(compton_on_ && compton_deferred_[i])
             ++local_matrix_deferred_compton_cells;
-        ImplicitComptonCellCoefficients const* selected_compton_coefficients =
-            nullptr;
         if (do_compton) {
             ComptonOccupationMode const occupation_mode =
                 compton_occupation_mode_[i] != ComptonOccupationMode::Off
                     ? compton_occupation_mode_[i]
                     : (use_n_zero[i] ? ComptonOccupationMode::Zero : ComptonOccupationMode::RadiationField);
             generate_S_and_dSdUm_matrices(cells[i], i, dt_cell_cgs, occupation_mode);
-
-            if(compton_bulk_coefficients_enabled_ ||
-               compton_bulk_shadow_enabled_)
-                fillImplicitComptonCellCoefficients(
-                    tess, cells[i], i, dt_cell_cgs,
-                    bulk_compton_coefficients);
-            bool shadow_matches = true;
-            if(compton_bulk_shadow_enabled_) {
-                shadow_matches =
-                    fillLegacyImplicitComptonCellCoefficientsAndCompare(
-                        tess, cells[i], i, dt_cell_cgs,
-                        bulk_compton_coefficients,
-                        legacy_compton_coefficients, "BuildMatrixImpl");
-                if(!shadow_matches) {
-                    local_compton_shadow_mismatch = 1;
-                    if(first_compton_shadow_mismatch_cell_id ==
-                       std::numeric_limits<std::size_t>::max())
-                        first_compton_shadow_mismatch_cell_id = cells[i].ID;
-                }
-            }
-            if(compton_bulk_coefficients_enabled_ && shadow_matches)
-                selected_compton_coefficients = &bulk_compton_coefficients;
-            else if(compton_bulk_shadow_enabled_)
-                selected_compton_coefficients = &legacy_compton_coefficients;
         }
 
         double const f = fleck_factor[i];
@@ -4217,34 +3201,27 @@ void MultigroupDiffusion::BuildMatrixImpl(
 
             if (do_compton) {
                 double const implicit_compton_contribution_to_b =
-                    selected_compton_coefficients != nullptr ?
-                        selected_compton_coefficients->delta_b[group] :
-                        get_implicit_compton_contribution_to_b(
-                            tess, cells[i], i, group, dt_cell_cgs);
+                    get_implicit_compton_contribution_to_b(
+                        tess, cells[i], i, group, dt_cell_cgs);
                 b[i * ENERGY_GROUPS_NUM + group] += implicit_compton_contribution_to_b;
-                if(!lazy_compton_recovery_enabled)
-                    compton_delta_b[i * ENERGY_GROUPS_NUM + group] =
-                        implicit_compton_contribution_to_b;
+                compton_delta_b[i * ENERGY_GROUPS_NUM + group] =
+                    implicit_compton_contribution_to_b;
                 has_compton_delta[i] = true;
 
                 implicit_self_compton_contribution =
-                    selected_compton_coefficients != nullptr ?
-                        selected_compton_coefficients->delta_A[
-                            group * ENERGY_GROUPS_NUM + group] :
-                        get_implicit_compton_contribution(
-                            tess, cells[i], i, group, group, dt_cell_cgs);
-                if(!lazy_compton_recovery_enabled)
-                    compton_delta_A[
-                        (i * ENERGY_GROUPS_NUM + group) *
-                            ENERGY_GROUPS_NUM + group] =
-                        implicit_self_compton_contribution;
+                    get_implicit_compton_contribution(
+                        tess, cells[i], i, group, group, dt_cell_cgs);
+                compton_delta_A[
+                    (i * ENERGY_GROUPS_NUM + group) *
+                        ENERGY_GROUPS_NUM + group] =
+                    implicit_self_compton_contribution;
             }
 
             std::size_t const row = i * ENERGY_GROUPS_NUM + group;
-            matrix_rows.Append(
-                row, row,
+            A[row].push_back(
                 volume * (1.0 + cdtkg + implicit_self_contribution) +
                     implicit_self_compton_contribution);
+            A_indeces[row].push_back(row);
 
             for (size_t group_j=0; group_j<ENERGY_GROUPS_NUM; ++group_j) {
                 if (group_j!= group) {
@@ -4253,49 +3230,21 @@ void MultigroupDiffusion::BuildMatrixImpl(
                     double implicit_compton_contribution_group_j = 0.0;
                     if (do_compton) {
                         implicit_compton_contribution_group_j =
-                            selected_compton_coefficients != nullptr ?
-                                selected_compton_coefficients->delta_A[
-                                    group * ENERGY_GROUPS_NUM + group_j] :
-                                get_implicit_compton_contribution(
-                                    tess, cells[i], i, group, group_j,
-                                    dt_cell_cgs);
-                        if(!lazy_compton_recovery_enabled)
-                            compton_delta_A[
-                                (i * ENERGY_GROUPS_NUM + group) *
-                                    ENERGY_GROUPS_NUM + group_j] =
-                                implicit_compton_contribution_group_j;
+                            get_implicit_compton_contribution(
+                                tess, cells[i], i, group, group_j,
+                                dt_cell_cgs);
+                        compton_delta_A[
+                            (i * ENERGY_GROUPS_NUM + group) *
+                                ENERGY_GROUPS_NUM + group_j] =
+                            implicit_compton_contribution_group_j;
                     }
 
-                    matrix_rows.Append(
-                        row, i * ENERGY_GROUPS_NUM + group_j,
+                    A[row].push_back(
                         implicit_conribution_group_j +
                             implicit_compton_contribution_group_j);
+                    A_indeces[row].push_back(i * ENERGY_GROUPS_NUM + group_j);
                 }
             }
-        }
-    }
-
-    if(compton_bulk_shadow_enabled_) {
-        int global_compton_shadow_mismatch =
-            local_compton_shadow_mismatch;
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, &global_compton_shadow_mismatch, 1,
-                      MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-#endif
-        if(global_compton_shadow_mismatch != 0) {
-            matrix_unrecoverable_ = true;
-            if(local_compton_shadow_mismatch != 0) {
-                setCellLocalStepFailure(
-                    "Compton bulk coefficient shadow mismatch in BuildMatrixImpl",
-                    first_compton_shadow_mismatch_cell_id);
-            }
-            else if(getLastStepFailureReason().empty()) {
-                setStepFailure(
-                    "Compton bulk coefficient shadow mismatch on another MPI rank in BuildMatrixImpl");
-                markStepFailureRemote();
-            }
-            throw UniversalError(
-                "Compton bulk coefficient shadow mismatch in BuildMatrixImpl");
         }
     }
 
@@ -4398,13 +3347,6 @@ void MultigroupDiffusion::BuildMatrixImpl(
 
         for (std::size_t j=0; j < Nneighbors; ++j) {
             std::size_t const neighbor_j = neighbors[j];
-            if(skip_reverse_faces_enabled) {
-                ++local_face_orientations_considered;
-                if(i >= neighbor_j) {
-                    ++local_reverse_face_orientations_skipped;
-                    continue;
-                }
-            }
             double const dt_face_cgs =
                 individualFaceTimeStep(i, neighbor_j, dt) * time_scale_;
 
@@ -4416,120 +3358,6 @@ void MultigroupDiffusion::BuildMatrixImpl(
             double Eg_j = 0;
             bool const outside_point = tess.IsPointOutsideBox(neighbor_j);
             ComputationalCell3D* cell_j = outside_point ? nullptr : &cells_cgs[neighbor_j];
-            double hoisted_face_mean_temperature = 0;
-            if(hoist_face_mean_temperature_enabled && !outside_point &&
-               i < neighbor_j) {
-                double const T_i = cell_i.temperature;
-                double const T_j = cell_j->temperature;
-                hoisted_face_mean_temperature = std::pow(
-                    0.5 * (pow<4>(T_i) + pow<4>(T_j)), 0.25);
-                ++local_mean_temperature_evaluations;
-            }
-            std::array<double, 16> freefree_pair16_first;
-            std::array<double, 16> freefree_pair16_second;
-            std::array<double, 16> freefree_pair16_legacy_first;
-            std::array<double, 16> freefree_pair16_legacy_second;
-            bool freefree_pair16_face_coefficients_ready = false;
-            bool freefree_pair16_face_uses_batch = false;
-            double freefree_pair16_face_mean_temperature = 0;
-            bool const freefree_pair16_face_eligible =
-                freefree_pair16_batch_compute_enabled && !outside_point &&
-                i < neighbor_j;
-            if(freefree_pair16_face_eligible &&
-               freefree_pair16_local_failed_closed) {
-                ++local_freefree_pair16_fallback_faces;
-            }
-            if(freefree_pair16_face_eligible &&
-               !freefree_pair16_local_failed_closed) {
-                double const T_i = cell_i.temperature;
-                double const T_j = cell_j->temperature;
-                freefree_pair16_face_mean_temperature =
-                    hoist_face_mean_temperature_enabled ?
-                    hoisted_face_mean_temperature :
-                    std::pow(
-                        0.5 * (pow<4>(T_i) + pow<4>(T_j)), 0.25);
-                cell_j->temperature = freefree_pair16_face_mean_temperature;
-                cell_i.temperature = freefree_pair16_face_mean_temperature;
-
-                MultigroupClock::time_point const batch_start =
-                    MultigroupClock::now();
-                ++local_freefree_pair16_batch_attempts;
-                bool const face_batch_supported = freefree_pair16_calculator->
-                    CalcProductionDiffusionCoefficientPair16(
-                        cell_i, *cell_j, freefree_pair16_energies,
-                        freefree_pair16_first, freefree_pair16_second);
-                if(face_batch_supported) {
-                    for(std::size_t group = 0; group < 16; ++group) {
-                        freefree_pair16_first[group] =
-                            applyComptonTransportCorrection(
-                                freefree_pair16_first[group], i, group);
-                        freefree_pair16_second[group] =
-                            applyComptonTransportCorrection(
-                                freefree_pair16_second[group], neighbor_j,
-                                group);
-                    }
-                    ++local_freefree_pair16_batch_calls;
-                }
-                local_freefree_pair16_batch_seconds +=
-                    mgElapsedSeconds(batch_start);
-
-                bool shadow_mismatch = false;
-                if(face_batch_supported && freefree_pair16_shadow_enabled) {
-                    MultigroupClock::time_point const shadow_start =
-                        MultigroupClock::now();
-                    for(std::size_t group = 0; group < 16; ++group) {
-                        freefree_pair16_legacy_first[group] =
-                            calcEffectiveDiffusionCoefficient(
-                                cell_i, i, group);
-                        freefree_pair16_legacy_second[group] =
-                            calcEffectiveDiffusionCoefficient(
-                                *cell_j, neighbor_j, group);
-                    }
-                    local_freefree_pair16_shadow_seconds +=
-                        mgElapsedSeconds(shadow_start);
-                    ++local_freefree_pair16_shadow_faces;
-                    for(std::size_t group = 0; group < 16; ++group) {
-                        if(std::memcmp(&freefree_pair16_first[group],
-                                       &freefree_pair16_legacy_first[group],
-                                       sizeof(double)) != 0) {
-                            shadow_mismatch = true;
-                            ++local_freefree_pair16_mismatch_coefficients;
-                        }
-                        if(std::memcmp(&freefree_pair16_second[group],
-                                       &freefree_pair16_legacy_second[group],
-                                       sizeof(double)) != 0) {
-                            shadow_mismatch = true;
-                            ++local_freefree_pair16_mismatch_coefficients;
-                        }
-                    }
-                }
-
-                cell_i.temperature = T_i;
-                cell_j->temperature = T_j;
-
-                if(!face_batch_supported) {
-                    ++local_freefree_pair16_unsupported_faces;
-                    ++local_freefree_pair16_fallback_faces;
-                    freefree_pair16_local_failed_closed = true;
-                }
-                else if(shadow_mismatch) {
-                    ++local_freefree_pair16_mismatch_faces;
-                    ++local_freefree_pair16_fallback_faces;
-                    freefree_pair16_local_failed_closed = true;
-                    freefree_pair16_face_coefficients_ready = true;
-                }
-                else if(freefree_pair16_apply_enabled) {
-                    freefree_pair16_face_coefficients_ready = true;
-                    freefree_pair16_face_uses_batch = true;
-                    ++local_freefree_pair16_applied_faces;
-                    if(!freefree_pair16_shadow_enabled)
-                        local_freefree_pair16_scalar_calls_avoided += 32;
-                }
-                else if(freefree_pair16_shadow_enabled) {
-                    // Shadow-only mode always applies the legacy coefficients.
-                    freefree_pair16_face_coefficients_ready = true;
-                }
-            }
             for (size_t group=0; group<ENERGY_GROUPS_NUM; ++group) {
                 double const Eg_i = cell_i.Eg[group] * cell_i.density;
 
@@ -4549,34 +3377,16 @@ void MultigroupDiffusion::BuildMatrixImpl(
                         // calculate the diffusion coefficient on the boundary using the maximal temperature of the cells
                         double const T_i = cell_i.temperature;
                         double const T_j = cell_j->temperature;
-                        double const max_T =
-                            hoist_face_mean_temperature_enabled ?
-                            hoisted_face_mean_temperature :
-                            (freefree_pair16_face_coefficients_ready ?
-                             freefree_pair16_face_mean_temperature :
-                             std::pow(
-                                 0.5 * (pow<4>(T_i) + pow<4>(T_j)),
-                                 0.25));
-                        if(hoist_face_mean_temperature_enabled)
-                            ++local_mean_temperature_group_uses;
+                        double const max_T = std::pow(
+                            0.5 * (pow<4>(T_i) + pow<4>(T_j)), 0.25);
 
                         cell_j->temperature = max_T;
                         cell_i.temperature = max_T;
 
-                        double const D_i =
-                            freefree_pair16_face_coefficients_ready ?
-                            (freefree_pair16_face_uses_batch ?
-                             freefree_pair16_first[group] :
-                             freefree_pair16_legacy_first[group]) :
-                            calcEffectiveDiffusionCoefficient(
-                                cell_i, i, group);
-                        double const D_j =
-                            freefree_pair16_face_coefficients_ready ?
-                            (freefree_pair16_face_uses_batch ?
-                             freefree_pair16_second[group] :
-                             freefree_pair16_legacy_second[group]) :
-                            calcEffectiveDiffusionCoefficient(
-                                *cell_j, neighbor_j, group);
+                        double const D_i = calcEffectiveDiffusionCoefficient(
+                            cell_i, i, group);
+                        double const D_j = calcEffectiveDiffusionCoefficient(
+                            *cell_j, neighbor_j, group);
 
                         cell_i.temperature = T_i;
                         cell_j->temperature = T_j;
@@ -4614,31 +3424,29 @@ void MultigroupDiffusion::BuildMatrixImpl(
 
                         std::size_t const row =
                             i * ENERGY_GROUPS_NUM + group;
-                        matrix_rows.Value(row, 0) += flux;
-                        matrix_rows.Append(
-                            row, neighbor_j * ENERGY_GROUPS_NUM + group,
-                            -flux);
+                        A[row][0] += flux;
+                        A[row].push_back(-flux);
+                        A_indeces[row].push_back(
+                            neighbor_j * ENERGY_GROUPS_NUM + group);
 
                         if (neighbor_j < Nlocal &&
                             (individual_context_ == nullptr || neighbor_active)) {
                             std::size_t const neighbor_row =
                                 neighbor_j * ENERGY_GROUPS_NUM + group;
-                            matrix_rows.Value(neighbor_row, 0) += flux;
-                            matrix_rows.Append(
-                                neighbor_row, i * ENERGY_GROUPS_NUM + group,
-                                -flux);
+                            A[neighbor_row][0] += flux;
+                            A[neighbor_row].push_back(-flux);
+                            A_indeces[neighbor_row].push_back(
+                                i * ENERGY_GROUPS_NUM + group);
                         }
                     }
                 } else { // boundary condition
                     if (individual_context_ != nullptr || i < neighbor_j) {
-                        boundary_calculator.setBoundaryValuesGroup(group, tess, i, neighbor_j, dt_face_cgs, cells_cgs, tess.GetArea(faces[j])*pow<2>(length_scale_), matrix_rows.Value(i * ENERGY_GROUPS_NUM + group, 0), b[i * ENERGY_GROUPS_NUM + group], faces[j]);
+                        boundary_calculator.setBoundaryValuesGroup(group, tess, i, neighbor_j, dt_face_cgs, cells_cgs, tess.GetArea(faces[j])*pow<2>(length_scale_), A[i * ENERGY_GROUPS_NUM + group][0], b[i * ENERGY_GROUPS_NUM + group], faces[j]);
                     }
                 }
             }
         }
     }
-
-    matrix_rows.FinishDirect();
 
     if(trace_matrix_phases) {
         matrix_diffusion_seconds = mgElapsedSeconds(matrix_phase_start);
@@ -4674,8 +3482,7 @@ void MultigroupDiffusion::BuildMatrixImpl(
             if (hydro_on_ or doppler_on_) {
                 for (size_t group=0; group<ENERGY_GROUPS_NUM; ++group) {
                     double const velocity_diag = -0.5*ScalarProd(cells_cgs[i].velocity+velocity_j, r_ij) * A_ij * dt_cell_cgs * (0.5 - 0.5 * R2[i * ENERGY_GROUPS_NUM + group]);
-                    matrix_rows.Value(
-                        i * ENERGY_GROUPS_NUM + group, 0) += velocity_diag;
+                    A[i * ENERGY_GROUPS_NUM + group][0] += velocity_diag;
                 }
             }
         }
@@ -4689,18 +3496,16 @@ void MultigroupDiffusion::BuildMatrixImpl(
                     size_t const gm = g - 1;
                     std::size_t const row_g = i * ENERGY_GROUPS_NUM + g;
                     std::size_t const row_gm = i * ENERGY_GROUPS_NUM + gm;
-                    std::size_t const gm_index = matrix_rows.FindColumn(
-                        row_g, row_gm);
+                    std::size_t const gm_index = findColumn(row_g, row_gm);
                     if (gm_index == max_size_t) {
                         throw UniversalError("Not found [i*ENERGY_GROUPS_NUM + g - 1] in A_indeces (1)");
                     }
 
-                    if (matrix_rows.Column(row_g, gm_index) != row_gm) {
+                    if (A_indeces[row_g][gm_index] != row_gm) {
                         throw UniversalError("Not found [i*ENERGY_GROUPS_NUM + gm] in A_indeces (2)");
                     }
 
-                    std::size_t const g_index = matrix_rows.FindColumn(
-                        row_gm, row_g);
+                    std::size_t const g_index = findColumn(row_gm, row_g);
                     if (g_index == max_size_t) {
                         throw UniversalError("Not found [i*ENERGY_GROUPS_NUM + g] in A_indeces (1)");
                     }
@@ -4713,18 +3518,17 @@ void MultigroupDiffusion::BuildMatrixImpl(
                     coeff_right *= 0.5 - 0.5*R2[i * ENERGY_GROUPS_NUM + g];
                     coeff_right *= coeff * energy_groups_boundary[g];
 
-                    matrix_rows.Value(row_gm, 0) += coeff_left;
-                    matrix_rows.Value(row_g, 0) -= coeff_right;
+                    A[row_gm][0] += coeff_left;
+                    A[row_g][0] -= coeff_right;
 
-                    matrix_rows.Value(row_g, gm_index) -= coeff_left;
-                    matrix_rows.Value(row_gm, g_index) += coeff_right;
+                    A[row_g][gm_index] -= coeff_left;
+                    A[row_gm][g_index] += coeff_right;
                 } else {
                     double const slope_right = get_doppler_slope(cells_cgs[i], g, true);
                     size_t const gm = g - 1;
                     std::size_t const row_g = i * ENERGY_GROUPS_NUM + g;
                     std::size_t const row_gm = i * ENERGY_GROUPS_NUM + gm;
-                    std::size_t const g_index = matrix_rows.FindColumn(
-                        row_gm, row_g);
+                    std::size_t const g_index = findColumn(row_gm, row_g);
                     if (g_index == max_size_t) {
                         throw UniversalError("Not found [i*ENERGY_GROUPS_NUM + g] in A_indeces (1)");
                     }
@@ -4740,28 +3544,25 @@ void MultigroupDiffusion::BuildMatrixImpl(
 
                     coeff_right_right *= (g + 1) < ENERGY_GROUPS_NUM ? 0.5 - 0.5*R2[i * ENERGY_GROUPS_NUM + g + 1] : 0.5 - 0.5*R2[i * ENERGY_GROUPS_NUM + g];
 
-                    matrix_rows.Value(row_g, 0) -= coeff_right;
-                    matrix_rows.Value(row_gm, g_index) += coeff_right;
+                    A[row_g][0] -= coeff_right;
+                    A[row_gm][g_index] += coeff_right;
                     if (g + 1 < ENERGY_GROUPS_NUM) {
                         size_t const gp = g + 1;
                         std::size_t const row_gp =
                             i * ENERGY_GROUPS_NUM + gp;
-                        std::size_t gp_index = matrix_rows.FindColumn(
-                            row_g, row_gp);
+                        std::size_t gp_index = findColumn(row_g, row_gp);
                         if (gp_index == max_size_t ||
-                            matrix_rows.Column(row_g, gp_index) != row_gp) {
+                            A_indeces[row_g][gp_index] != row_gp) {
                             throw UniversalError("Not found [i*ENERGY_GROUPS_NUM + gp] in A_indeces (2)");
                         }
-                        matrix_rows.Value(row_g, gp_index) -=
-                            coeff_right_right;
+                        A[row_g][gp_index] -= coeff_right_right;
 
-                        gp_index = matrix_rows.FindColumn(row_gm, row_gp);
+                        gp_index = findColumn(row_gm, row_gp);
                         if (gp_index == max_size_t ||
-                            matrix_rows.Column(row_gm, gp_index) != row_gp) {
+                            A_indeces[row_gm][gp_index] != row_gp) {
                             throw UniversalError("Not found [i*ENERGY_GROUPS_NUM + gp] in A_indeces (2)");
                         }
-                        matrix_rows.Value(row_gm, gp_index) +=
-                            coeff_right_right;
+                        A[row_gm][gp_index] += coeff_right_right;
                     }
                 }
             }
@@ -4773,37 +3574,20 @@ void MultigroupDiffusion::BuildMatrixImpl(
             mgElapsedSeconds(matrix_phase_start);
         matrix_phase_start = MultigroupClock::now();
     }
-    char const* const ragged_value =
-        std::getenv("RICH_MG_RAGGED_MATRIX_ROWS");
-    std::string const ragged_setting = ragged_value == nullptr ? "" :
-        std::string(ragged_value);
-    bool const ragged_matrix_rows = !ragged_setting.empty() &&
-        ragged_setting != "0" && ragged_setting != "false" &&
-        ragged_setting != "off" && ragged_setting != "no";
-    static bool reported_ragged_rows = false;
-    if(rank == 0 && !reported_ragged_rows) {
-        std::clog << "MG_RAGGED_MATRIX_ROWS enabled="
-                  << (ragged_matrix_rows ? 1 : 0) << std::endl;
-        reported_ragged_rows = true;
-    }
-    if(!matrix_rows.Direct() && !ragged_matrix_rows) {
-        // Legacy non-CRS matvecs require equal row widths with a sentinel.
-        // The optimized mode skips this padding; the active CRS path already
-        // accepts variable row lengths and preserves the same entry ordering.
-        std::size_t max_neighbors = 0;
-        for (std::size_t i=0; i < Nlocal; ++i) {
-            for (size_t group=0; group<ENERGY_GROUPS_NUM; ++group) {
-                max_neighbors = std::max(max_neighbors,
-                    matrix_rows.Size(i * ENERGY_GROUPS_NUM + group));
-            }
+    std::size_t max_neighbors = 0;
+    for (std::size_t i=0; i < Nlocal; ++i) {
+        for (size_t group=0; group<ENERGY_GROUPS_NUM; ++group) {
+            max_neighbors = std::max(max_neighbors,
+                A[i * ENERGY_GROUPS_NUM + group].size());
         }
-        ++max_neighbors;
+    }
+    ++max_neighbors;
 
-        for (std::size_t i=0; i < Nlocal; ++i) {
-            for (size_t group=0; group<ENERGY_GROUPS_NUM; ++group) {
-                matrix_rows.ResizeLegacy(
-                    i * ENERGY_GROUPS_NUM + group, max_neighbors);
-            }
+    for (std::size_t i=0; i < Nlocal; ++i) {
+        for (size_t group=0; group<ENERGY_GROUPS_NUM; ++group) {
+            std::size_t const row = i * ENERGY_GROUPS_NUM + group;
+            A[row].resize(max_neighbors, 0.0);
+            A_indeces[row].resize(max_neighbors, max_size_t);
         }
     }
 
@@ -4827,31 +3611,13 @@ void MultigroupDiffusion::BuildMatrixImpl(
         example_bad_diagonal = diagonal;
         example_bad_threshold = threshold;
     };
-    ImplicitComptonCellCoefficients lazy_recovery_coefficients;
-    auto const refill_lazy_compton_recovery = [&](std::size_t const i)
-        -> ImplicitComptonCellCoefficients const& {
-        ComptonOccupationMode const occupation_mode =
-            compton_occupation_mode_[i] != ComptonOccupationMode::Off ?
-                compton_occupation_mode_[i] :
-                (use_n_zero[i] ? ComptonOccupationMode::Zero :
-                                 ComptonOccupationMode::RadiationField);
-        double const dt_cell_cgs =
-            individualCellTimeStep(i, dt) * time_scale_;
-        generate_S_and_dSdUm_matrices(
-            cells[i], i, dt_cell_cgs, occupation_mode);
-        fillImplicitComptonCellCoefficients(
-            tess, cells[i], i, dt_cell_cgs,
-            lazy_recovery_coefficients);
-        return lazy_recovery_coefficients;
-    };
     for (std::size_t i = 0; i < Nlocal; ++i) {
         double const threshold = 0.25 * tess.GetVolume(i) * pow<3>(length_scale_);
         bool bad_diagonal = false;
         size_t bad_group = 0;
         double bad_diagonal_value = 0.0;
         for (size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
-            double const diagonal = matrix_rows.Value(
-                i * ENERGY_GROUPS_NUM + group, 0);
+            double const diagonal = A[i * ENERGY_GROUPS_NUM + group][0];
             if (!std::isfinite(diagonal) || diagonal < threshold) {
                 bad_diagonal = true;
                 bad_group = group;
@@ -4863,30 +3629,16 @@ void MultigroupDiffusion::BuildMatrixImpl(
             continue;
 
         if (has_compton_delta[i] && !compton_deferred_[i]) {
-            ImplicitComptonCellCoefficients const* lazy_recovery =
-                lazy_compton_recovery_enabled ?
-                    &refill_lazy_compton_recovery(i) : nullptr;
             compton_deferred_[i] = true;
             for (std::size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
                 std::size_t const row = i * ENERGY_GROUPS_NUM + group;
-                b[row] -= lazy_recovery != nullptr ?
-                    lazy_recovery->delta_b[group] : compton_delta_b[row];
-                matrix_rows.Value(row, 0) -=
-                    lazy_recovery != nullptr ?
-                        lazy_recovery->delta_A[
-                            group * ENERGY_GROUPS_NUM + group] :
-                        compton_delta_A[
-                            row * ENERGY_GROUPS_NUM + group];
+                b[row] -= compton_delta_b[row];
+                A[row][0] -= compton_delta_A[row * ENERGY_GROUPS_NUM + group];
                 std::size_t slot = 1;
                 for (std::size_t target = 0; target < ENERGY_GROUPS_NUM; ++target) {
                     if (target == group)
                         continue;
-                    matrix_rows.Value(row, slot) -=
-                        lazy_recovery != nullptr ?
-                            lazy_recovery->delta_A[
-                                group * ENERGY_GROUPS_NUM + target] :
-                            compton_delta_A[
-                                row * ENERGY_GROUPS_NUM + target];
+                    A[row][slot] -= compton_delta_A[row * ENERGY_GROUPS_NUM + target];
                     ++slot;
                 }
             }
@@ -4896,8 +3648,7 @@ void MultigroupDiffusion::BuildMatrixImpl(
         }
         if (compton_deferred_[i]) {
             for (std::size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
-                double const diagonal = matrix_rows.Value(
-                    i * ENERGY_GROUPS_NUM + group, 0);
+                double const diagonal = A[i * ENERGY_GROUPS_NUM + group][0];
                 if (!std::isfinite(diagonal) || diagonal < threshold) {
                     local_existing_bad = 1;
                     remember_bad_diagonal(i, group, diagonal, threshold);
@@ -4928,10 +3679,7 @@ void MultigroupDiffusion::BuildMatrixImpl(
                 (1.0 + cdtkg - (1.0 - f) * cdtkg * (1.0 / gamma_safe) *
                  bg * sigma_absorption_group[i][group]);
             std::size_t const row = i * ENERGY_GROUPS_NUM + group;
-            double const compton_removed = lazy_compton_recovery_enabled ?
-                (has_compton_delta[i] ?
-                    refill_lazy_compton_recovery(i).delta_A[
-                        group * ENERGY_GROUPS_NUM + group] : 0.0) :
+            double const compton_removed =
                 compton_delta_A[row * ENERGY_GROUPS_NUM + group];
             double const compton_remaining = compton_deferred_[i] ? 0.0 : compton_removed;
 
@@ -5124,10 +3872,6 @@ void MultigroupDiffusion::BuildMatrixImpl(
                 static_cast<double>(matrix_cell_counts[0]);
         RuntimeTraceStream() << "MG_MATRIX_PHASE_TIMING scope=rank_local"
                   << " rank=" << rank
-                  << " lazy_compton_recovery_requested="
-                  << (lazy_compton_recovery_requested ? 1 : 0)
-                  << " lazy_compton_recovery_enabled="
-                  << (lazy_compton_recovery_enabled ? 1 : 0)
                   << " active_cells_global=" << matrix_cell_counts[0]
                   << " implicit_compton_cells_global="
                   << matrix_cell_counts[1]
@@ -5147,151 +3891,6 @@ void MultigroupDiffusion::BuildMatrixImpl(
                   << mgElapsedSeconds(matrix_total_start)
                   << std::endl;
     }
-
-    if(matrix_loop_option_requested) {
-        unsigned long long counters[4] = {
-            local_face_orientations_considered,
-            local_reverse_face_orientations_skipped,
-            local_mean_temperature_group_uses,
-            local_mean_temperature_evaluations};
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, counters, 4, MPI_UNSIGNED_LONG_LONG,
-                      MPI_SUM, MPI_COMM_WORLD);
-#endif
-        if(rank == 0) {
-            if(skip_reverse_faces_requested_)
-                std::clog << "MG_REVERSE_FACE_SKIP scope=aggregate"
-                          << " route=" << matrix_route
-                          << " requested=1"
-                          << " enabled="
-                          << (skip_reverse_faces_enabled ? 1 : 0)
-                          << " face_orientations_considered=" << counters[0]
-                          << " reverse_face_orientations_skipped="
-                          << counters[1]
-                          << " group_iterations_avoided="
-                          << counters[1] *
-                                 static_cast<unsigned long long>(
-                                     ENERGY_GROUPS_NUM)
-                          << std::endl;
-            if(hoist_face_mean_temperature_requested_) {
-                unsigned long long const evaluations_avoided =
-                    counters[2] >= counters[3] ?
-                    counters[2] - counters[3] : 0;
-                unsigned long long const observed_groups_per_evaluation =
-                    counters[3] == 0 ? 0 : counters[2] / counters[3];
-                std::clog << "MG_FACE_MEAN_TEMPERATURE scope=aggregate"
-                          << " route=" << matrix_route
-                          << " requested=1"
-                          << " enabled="
-                          << (hoist_face_mean_temperature_enabled ? 1 : 0)
-                          << " energy_groups=" << ENERGY_GROUPS_NUM
-                          << " group_uses=" << counters[2]
-                          << " evaluations=" << counters[3]
-                          << " evaluations_avoided=" << evaluations_avoided
-                          << " observed_groups_per_evaluation="
-                          << observed_groups_per_evaluation
-                          << std::endl;
-            }
-        }
-    }
-
-    if(freefree_pair16_option_requested) {
-        unsigned long long counters[9] = {
-            local_freefree_pair16_batch_attempts,
-            local_freefree_pair16_batch_calls,
-            local_freefree_pair16_applied_faces,
-            local_freefree_pair16_shadow_faces,
-            local_freefree_pair16_mismatch_faces,
-            local_freefree_pair16_mismatch_coefficients,
-            local_freefree_pair16_unsupported_faces,
-            local_freefree_pair16_fallback_faces,
-            local_freefree_pair16_scalar_calls_avoided};
-        double timing_sum[2] = {
-            local_freefree_pair16_batch_seconds,
-            local_freefree_pair16_shadow_seconds};
-        double timing_max[2] = {
-            local_freefree_pair16_batch_seconds,
-            local_freefree_pair16_shadow_seconds};
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, counters, 9, MPI_UNSIGNED_LONG_LONG,
-                      MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, timing_sum, 2, MPI_DOUBLE, MPI_SUM,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, timing_max, 2, MPI_DOUBLE, MPI_MAX,
-                      MPI_COMM_WORLD);
-#endif
-        if(counters[4] != 0 || counters[6] != 0)
-            freefree_pair16_failed_closed_ = true;
-        if(rank == 0) {
-            std::clog << "MG_FREEFREE_PAIR16_SUPPORT scope=aggregate"
-                      << " route=" << matrix_route
-                      << " pair_requested="
-                      << (freefree_pair16_requested_ ? 1 : 0)
-                      << " shadow_requested="
-                      << (freefree_pair16_shadow_requested_ ? 1 : 0)
-                      << " exact_type=" << freefree_pair16_support[0]
-                      << " groups16=" << freefree_pair16_support[1]
-                      << " production_options="
-                      << freefree_pair16_support[2]
-                      << " start_not_failed="
-                      << freefree_pair16_support[3]
-                      << " collective_supported="
-                      << (freefree_pair16_collective_supported ? 1 : 0)
-                      << " batch_compute_enabled="
-                      << (freefree_pair16_batch_compute_enabled ? 1 : 0)
-                      << " pair_apply_enabled="
-                      << (freefree_pair16_apply_enabled ? 1 : 0)
-                      << " shadow_enabled="
-                      << (freefree_pair16_shadow_enabled ? 1 : 0)
-                      << " next_build_enabled="
-                      << (freefree_pair16_collective_supported &&
-                          !freefree_pair16_failed_closed_ ? 1 : 0)
-                      << std::endl;
-            std::clog << "MG_FREEFREE_PAIR16_HIT scope=aggregate"
-                      << " batch_attempts=" << counters[0]
-                      << " batch_pair_calls=" << counters[1]
-                      << " batch_applied_faces=" << counters[2]
-                      << " shadow_faces=" << counters[3]
-                      << " fallback_faces=" << counters[7]
-                      << std::endl;
-            std::clog << "MG_FREEFREE_PAIR16_MISMATCH scope=aggregate"
-                      << " faces=" << counters[4]
-                      << " coefficients=" << counters[5]
-                      << " unsupported_temperature_faces=" << counters[6]
-                      << " failed_closed="
-                      << (freefree_pair16_failed_closed_ ? 1 : 0)
-                      << std::endl;
-            std::clog << "MG_FREEFREE_PAIR16_TIMING scope=aggregate"
-                      << " batch_seconds_sum=" << timing_sum[0]
-                      << " batch_seconds_max=" << timing_max[0]
-                      << " shadow_seconds_sum=" << timing_sum[1]
-                      << " shadow_seconds_max=" << timing_max[1]
-                      << std::endl;
-            std::clog << "MG_FREEFREE_PAIR16_CALL_REDUCTION scope=aggregate"
-                      << " legacy_scalar_calls_equivalent="
-                      << counters[1] * 32
-                      << " batch_pair_calls=" << counters[1]
-                      << " shadow_scalar_calls=" << counters[3] * 32
-                      << " scalar_calls_avoided=" << counters[8]
-                      << " legacy_spectral_evaluations="
-                      << counters[1] * 32
-                      << " batch_spectral_evaluations="
-                      << counters[1] * 16
-                      << " shadow_spectral_evaluations="
-                      << counters[3] * 32
-                      << " spectral_evaluations_reused_within_batch="
-                      << counters[1] * 16
-                      << " legacy_temperature_state_evaluations="
-                      << counters[1] * 32
-                      << " batch_temperature_state_evaluations="
-                      << counters[1]
-                      << " shadow_temperature_state_evaluations="
-                      << counters[3] * 32
-                      << " temperature_states_reused_within_batch="
-                      << counters[1] * 31
-                      << std::endl;
-        }
-    }
 }
 void MultigroupDiffusion::PostCG(Tessellation3D const& tess,
                                  std::vector<Conserved3D>& extensives,
@@ -5308,7 +3907,6 @@ void MultigroupDiffusion::PostCG(Tessellation3D const& tess,
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
-    ensureComptonBulkRuntimeOptions();
 
     int local_rejected_count = 0;
     int local_unrecoverable_group = 0;
@@ -5380,32 +3978,6 @@ void MultigroupDiffusion::PostCG(Tessellation3D const& tess,
 
     double min_T_E_added = 0;
     double d_Ek = 0;
-    ImplicitComptonCellCoefficients bulk_compton_coefficients;
-    ImplicitComptonCellCoefficients legacy_compton_coefficients;
-    int local_postcg_compton_shadow_mismatch = 0;
-    std::size_t first_postcg_compton_shadow_mismatch_cell_id =
-        std::numeric_limits<std::size_t>::max();
-    bool const postcg_face_geometry_option_requested =
-        postcg_face_geometry_requested_ ||
-        postcg_face_geometry_shadow_requested_;
-    unsigned long long local_postcg_face_geometry_cells = 0;
-    unsigned long long local_postcg_face_geometry_candidate_cells = 0;
-    unsigned long long local_postcg_face_geometry_selected_cells = 0;
-    unsigned long long local_postcg_face_geometry_shadow_cells = 0;
-    unsigned long long local_postcg_face_geometry_fallback_cells = 0;
-    unsigned long long local_postcg_face_geometry_unsupported_cells = 0;
-    unsigned long long local_postcg_face_geometry_faces = 0;
-    unsigned long long local_postcg_face_geometry_group_face_uses = 0;
-    unsigned long long local_postcg_face_geometry_candidate_avoided = 0;
-    unsigned long long local_postcg_face_geometry_selected_avoided = 0;
-    unsigned long long local_postcg_face_geometry_mismatch_cells = 0;
-    unsigned long long local_postcg_face_geometry_mismatch_values = 0;
-    double local_postcg_face_geometry_candidate_seconds = 0.0;
-    double local_postcg_face_geometry_legacy_shadow_seconds = 0.0;
-    bool local_postcg_face_geometry_supported = true;
-    std::vector<Vector3D> postcg_face_directions;
-    std::vector<double> postcg_face_areas;
-    std::vector<unsigned char> postcg_face_is_outside;
     for (std::size_t i=0; i < N; ++i) {
         if(!individualCellActive(i))
             continue;
@@ -5439,43 +4011,10 @@ void MultigroupDiffusion::PostCG(Tessellation3D const& tess,
                         : (use_n_zero[i] ? ComptonOccupationMode::Zero : ComptonOccupationMode::RadiationField);
                 generate_S_and_dSdUm_matrices(cells[i], i, dt_cgs, occupation_mode);
 
-                if(compton_bulk_coefficients_enabled_ ||
-                   compton_bulk_shadow_enabled_) {
-                    fillImplicitComptonCellCoefficients(
-                        tess, cells[i], i, dt_cgs,
-                        bulk_compton_coefficients);
-                }
-                bool shadow_matches = true;
-                if(compton_bulk_shadow_enabled_) {
-                    shadow_matches =
-                        fillLegacyImplicitComptonCellCoefficientsAndCompare(
-                            tess, cells[i], i, dt_cgs,
-                            bulk_compton_coefficients,
-                            legacy_compton_coefficients, "PostCG");
-                    if(!shadow_matches) {
-                        local_postcg_compton_shadow_mismatch = 1;
-                        if(first_postcg_compton_shadow_mismatch_cell_id ==
-                           std::numeric_limits<std::size_t>::max())
-                            first_postcg_compton_shadow_mismatch_cell_id =
-                                cells[i].ID;
-                    }
-                }
-                ImplicitComptonCellCoefficients const*
-                    selected_compton_coefficients = nullptr;
-                if(compton_bulk_coefficients_enabled_ && shadow_matches)
-                    selected_compton_coefficients =
-                        &bulk_compton_coefficients;
-                else if(compton_bulk_shadow_enabled_)
-                    selected_compton_coefficients =
-                        &legacy_compton_coefficients;
-
                 for (std::size_t g=0; g < ENERGY_GROUPS_NUM; ++g) {
 
-                    dE_compton -=
-                        selected_compton_coefficients != nullptr ?
-                            selected_compton_coefficients->delta_b[g] :
-                            get_implicit_compton_contribution_to_b(
-                                tess, cells[i], i, g, dt_cgs);
+                    dE_compton -= get_implicit_compton_contribution_to_b(
+                        tess, cells[i], i, g, dt_cgs);
 
                     for (std::size_t gt=0; gt < ENERGY_GROUPS_NUM; ++gt) {
                         double const CG_res_i = std::max(
@@ -5483,11 +4022,8 @@ void MultigroupDiffusion::PostCG(Tessellation3D const& tess,
                             std::numeric_limits<double>::min()*1e100);
 
                         double const implicit_compton_contribution =
-                            selected_compton_coefficients != nullptr ?
-                                selected_compton_coefficients->delta_A[
-                                    g * ENERGY_GROUPS_NUM + gt] :
-                                get_implicit_compton_contribution(
-                                    tess, cells[i], i, g, gt, dt_cgs);
+                            get_implicit_compton_contribution(
+                                tess, cells[i], i, g, gt, dt_cgs);
                         dE_compton +=
                             implicit_compton_contribution * CG_res_i;
                     }
@@ -5618,280 +4154,39 @@ void MultigroupDiffusion::PostCG(Tessellation3D const& tess,
         if (hydro_on_) {
             size_t print_id = -1;
             Vector3D dP;
-            if(postcg_face_geometry_option_requested)
-                ++local_postcg_face_geometry_cells;
-            if(!postcg_face_geometry_option_requested ||
-               postcg_face_geometry_failed_closed_) {
-                if(postcg_face_geometry_option_requested)
-                    ++local_postcg_face_geometry_fallback_cells;
-                for (size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
-                    Vector3D gradEg, gradEg_new;
-                    double Eg_j, Eg_i = cells_cgs[i].Eg[group] * cells_cgs[i].density;
-                    double Eg_j_new, Eg_i_new = std::max(
-                        CG_result[i * ENERGY_GROUPS_NUM + group],
-                        std::numeric_limits<double>::min()*1e100);
-                    for (size_t j=0; j<Nneighbors; ++j) {
-                        size_t const neighbor_j = neighbors[j];
-                        Vector3D const r_ij = normalize(r_i - tess.GetMeshPoint(neighbor_j));
-                        double const A_ij = tess.GetArea(faces[j]) * pow<2>(length_scale_);
-                        bool const is_outside = tess.IsPointOutsideBox(neighbor_j);
-                        if (!is_outside) {
-                            gradEg += A_ij * 0.5 * (Eg_i + cells_cgs[neighbor_j].Eg[group] * cells_cgs[neighbor_j].density) * r_ij;
-                            gradEg_new += A_ij * 0.5 *
-                                (Eg_i_new + std::max(
-                                    CG_result[neighbor_j * ENERGY_GROUPS_NUM + group],
-                                    std::numeric_limits<double>::min()*1e100)) * r_ij;
-                        } else {
-                            Vector3D dummy_v;
-                            boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i, Eg_j, dummy_v);
-                            gradEg += A_ij * 0.5 * (Eg_i + Eg_j) * r_ij;
-                            boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i_new, Eg_j_new, dummy_v);
-                            gradEg_new += A_ij * 0.5 * (Eg_i_new + Eg_j_new) * r_ij;
-                        }
-                    }
-                    gradEg *= 1.0 / volume;
-                    double const D = calcEffectiveDiffusionCoefficient(cells_cgs[i], i, group);
-                    double const flux_limit = CG::CalcSingleFluxLimiter(gradEg, D, Eg_i);
-                    if(cells[i].ID == print_id)
-                        std::clog<<"Group "<<group<<" flux_limit "<<flux_limit<<" sigma rossland "<<units::clight / (3 * D)<<" Eg_i "<<Eg_i<<" gradEg "<<gradEg<<std::endl;
-                    dP += (flux_limit / 3) * gradEg_new;
-                }
-                dP *= dt_cgs * time_scale_ / (length_scale_ * mass_scale_);
-            } else if(faces.size() != Nneighbors) {
-                ++local_postcg_face_geometry_fallback_cells;
-                ++local_postcg_face_geometry_unsupported_cells;
-                local_postcg_face_geometry_supported = false;
-                postcg_face_geometry_failed_closed_ = true;
-                for (size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
-                    Vector3D gradEg, gradEg_new;
-                    double Eg_j, Eg_i = cells_cgs[i].Eg[group] * cells_cgs[i].density;
-                    double Eg_j_new, Eg_i_new = std::max(
-                        CG_result[i * ENERGY_GROUPS_NUM + group],
-                        std::numeric_limits<double>::min()*1e100);
-                    for (size_t j=0; j<Nneighbors; ++j) {
-                        size_t const neighbor_j = neighbors[j];
-                        Vector3D const r_ij = normalize(r_i - tess.GetMeshPoint(neighbor_j));
-                        double const A_ij = tess.GetArea(faces[j]) * pow<2>(length_scale_);
-                        bool const is_outside = tess.IsPointOutsideBox(neighbor_j);
-                        if (!is_outside) {
-                            gradEg += A_ij * 0.5 * (Eg_i + cells_cgs[neighbor_j].Eg[group] * cells_cgs[neighbor_j].density) * r_ij;
-                            gradEg_new += A_ij * 0.5 *
-                                (Eg_i_new + std::max(
-                                    CG_result[neighbor_j * ENERGY_GROUPS_NUM + group],
-                                    std::numeric_limits<double>::min()*1e100)) * r_ij;
-                        } else {
-                            Vector3D dummy_v;
-                            boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i, Eg_j, dummy_v);
-                            gradEg += A_ij * 0.5 * (Eg_i + Eg_j) * r_ij;
-                            boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i_new, Eg_j_new, dummy_v);
-                            gradEg_new += A_ij * 0.5 * (Eg_i_new + Eg_j_new) * r_ij;
-                        }
-                    }
-                    gradEg *= 1.0 / volume;
-                    double const D = calcEffectiveDiffusionCoefficient(cells_cgs[i], i, group);
-                    double const flux_limit = CG::CalcSingleFluxLimiter(gradEg, D, Eg_i);
-                    if(cells[i].ID == print_id)
-                        std::clog<<"Group "<<group<<" flux_limit "<<flux_limit<<" sigma rossland "<<units::clight / (3 * D)<<" Eg_i "<<Eg_i<<" gradEg "<<gradEg<<std::endl;
-                    dP += (flux_limit / 3) * gradEg_new;
-                }
-                dP *= dt_cgs * time_scale_ / (length_scale_ * mass_scale_);
-            } else {
-                ++local_postcg_face_geometry_candidate_cells;
-                unsigned long long const face_count =
-                    static_cast<unsigned long long>(Nneighbors);
-                unsigned long long const group_count =
-                    static_cast<unsigned long long>(ENERGY_GROUPS_NUM);
-                local_postcg_face_geometry_faces += face_count;
-                local_postcg_face_geometry_group_face_uses +=
-                    face_count * group_count;
-                local_postcg_face_geometry_candidate_avoided +=
-                    group_count > 0 ? face_count * (group_count - 1) : 0;
-
-                auto const candidate_start = MultigroupClock::now();
-                postcg_face_directions.resize(Nneighbors);
-                postcg_face_areas.resize(Nneighbors);
-                postcg_face_is_outside.resize(Nneighbors);
-                for(size_t j = 0; j < Nneighbors; ++j) {
+            for (size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
+                Vector3D gradEg, gradEg_new;
+                double Eg_j, Eg_i = cells_cgs[i].Eg[group] * cells_cgs[i].density;
+                double Eg_j_new, Eg_i_new = std::max(
+                    CG_result[i * ENERGY_GROUPS_NUM + group],
+                    std::numeric_limits<double>::min()*1e100);
+                for (size_t j=0; j<Nneighbors; ++j) {
                     size_t const neighbor_j = neighbors[j];
-                    postcg_face_directions[j] =
-                        normalize(r_i - tess.GetMeshPoint(neighbor_j));
-                    postcg_face_areas[j] =
-                        tess.GetArea(faces[j]) * pow<2>(length_scale_);
-                    postcg_face_is_outside[j] =
-                        tess.IsPointOutsideBox(neighbor_j) ? 1 : 0;
-                }
-
-                Vector3D candidate_dP;
-                for (size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
-                    Vector3D gradEg, gradEg_new;
-                    double Eg_j, Eg_i = cells_cgs[i].Eg[group] * cells_cgs[i].density;
-                    double Eg_j_new, Eg_i_new = std::max(
-                        CG_result[i * ENERGY_GROUPS_NUM + group],
-                        std::numeric_limits<double>::min()*1e100);
-                    for (size_t j=0; j<Nneighbors; ++j) {
-                        size_t const neighbor_j = neighbors[j];
-                        Vector3D const& r_ij = postcg_face_directions[j];
-                        double const A_ij = postcg_face_areas[j];
-                        bool const is_outside =
-                            postcg_face_is_outside[j] != 0;
-                        if (!is_outside) {
-                            gradEg += A_ij * 0.5 * (Eg_i + cells_cgs[neighbor_j].Eg[group] * cells_cgs[neighbor_j].density) * r_ij;
-                            gradEg_new += A_ij * 0.5 *
-                                (Eg_i_new + std::max(
-                                    CG_result[neighbor_j * ENERGY_GROUPS_NUM + group],
-                                    std::numeric_limits<double>::min()*1e100)) * r_ij;
-                        } else {
-                            Vector3D dummy_v;
-                            boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i, Eg_j, dummy_v);
-                            gradEg += A_ij * 0.5 * (Eg_i + Eg_j) * r_ij;
-                            boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i_new, Eg_j_new, dummy_v);
-                            gradEg_new += A_ij * 0.5 * (Eg_i_new + Eg_j_new) * r_ij;
-                        }
-                    }
-                    gradEg *= 1.0 / volume;
-                    double const D = calcEffectiveDiffusionCoefficient(cells_cgs[i], i, group);
-                    double const flux_limit = CG::CalcSingleFluxLimiter(gradEg, D, Eg_i);
-                    if(cells[i].ID == print_id)
-                        std::clog<<"Group "<<group<<" flux_limit "<<flux_limit<<" sigma rossland "<<units::clight / (3 * D)<<" Eg_i "<<Eg_i<<" gradEg "<<gradEg<<std::endl;
-                    candidate_dP += (flux_limit / 3) * gradEg_new;
-                }
-                candidate_dP *=
-                    dt_cgs * time_scale_ / (length_scale_ * mass_scale_);
-                local_postcg_face_geometry_candidate_seconds +=
-                    mgElapsedSeconds(candidate_start);
-
-                if(postcg_face_geometry_shadow_requested_) {
-                    ++local_postcg_face_geometry_shadow_cells;
-                    auto const legacy_start = MultigroupClock::now();
-                    Vector3D legacy_dP;
-                    for (size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
-                        Vector3D gradEg, gradEg_new;
-                        double Eg_j, Eg_i = cells_cgs[i].Eg[group] * cells_cgs[i].density;
-                        double Eg_j_new, Eg_i_new = std::max(
-                            CG_result[i * ENERGY_GROUPS_NUM + group],
-                            std::numeric_limits<double>::min()*1e100);
-                        for (size_t j=0; j<Nneighbors; ++j) {
-                            size_t const neighbor_j = neighbors[j];
-                            Vector3D const r_ij = normalize(r_i - tess.GetMeshPoint(neighbor_j));
-                            double const A_ij = tess.GetArea(faces[j]) * pow<2>(length_scale_);
-                            bool const is_outside = tess.IsPointOutsideBox(neighbor_j);
-                            if (!is_outside) {
-                                gradEg += A_ij * 0.5 * (Eg_i + cells_cgs[neighbor_j].Eg[group] * cells_cgs[neighbor_j].density) * r_ij;
-                                gradEg_new += A_ij * 0.5 *
-                                    (Eg_i_new + std::max(
-                                        CG_result[neighbor_j * ENERGY_GROUPS_NUM + group],
-                                        std::numeric_limits<double>::min()*1e100)) * r_ij;
-                            } else {
-                                Vector3D dummy_v;
-                                boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i, Eg_j, dummy_v);
-                                gradEg += A_ij * 0.5 * (Eg_i + Eg_j) * r_ij;
-                                boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i_new, Eg_j_new, dummy_v);
-                                gradEg_new += A_ij * 0.5 * (Eg_i_new + Eg_j_new) * r_ij;
-                            }
-                        }
-                        gradEg *= 1.0 / volume;
-                        double const D = calcEffectiveDiffusionCoefficient(cells_cgs[i], i, group);
-                        double const flux_limit = CG::CalcSingleFluxLimiter(gradEg, D, Eg_i);
-                        if(cells[i].ID == print_id)
-                            std::clog<<"Group "<<group<<" flux_limit "<<flux_limit<<" sigma rossland "<<units::clight / (3 * D)<<" Eg_i "<<Eg_i<<" gradEg "<<gradEg<<std::endl;
-                        legacy_dP += (flux_limit / 3) * gradEg_new;
-                    }
-                    legacy_dP *=
-                        dt_cgs * time_scale_ / (length_scale_ * mass_scale_);
-                    local_postcg_face_geometry_legacy_shadow_seconds +=
-                        mgElapsedSeconds(legacy_start);
-
-                    struct ForceLimiterState {
-                        double delta_velocity;
-                        double acceleration;
-                        double safe_force_dt;
-                        double limited_force_dt;
-                        bool force_step_safe;
-                    };
-                    double const shadow_mass_i = extensives[i].mass;
-                    double const shadow_width_i = tess.GetWidth(i);
-                    auto const force_limiter_state =
-                        [&](Vector3D const& momentum_change) {
-                            double const delta_velocity =
-                                std::isfinite(shadow_mass_i) &&
-                                shadow_mass_i > 0.0 ?
-                                fastabs(momentum_change) / shadow_mass_i :
-                                std::numeric_limits<double>::infinity();
-                            double const acceleration =
-                                std::isfinite(dt_cell) && dt_cell > 0.0 ?
-                                delta_velocity / dt_cell :
-                                std::numeric_limits<double>::infinity();
-                            double safe_force_dt =
-                                std::numeric_limits<double>::max();
-                            if(acceleration > 0.0 &&
-                               std::isfinite(acceleration) &&
-                               shadow_width_i > 0.0 &&
-                               std::isfinite(shadow_width_i))
-                                safe_force_dt =
-                                    fastsqrt(shadow_width_i / acceleration);
-                            double const limited_force_dt = std::min(
-                                radiation_force_time_step_limits_[i],
-                                safe_force_dt);
-                            double const roundoff_guard = 1.0 + 64.0 *
-                                std::numeric_limits<double>::epsilon();
-                            bool const force_step_safe =
-                                std::isfinite(delta_velocity) &&
-                                std::isfinite(safe_force_dt) &&
-                                safe_force_dt > 0.0 &&
-                                dt_cell <= safe_force_dt * roundoff_guard;
-                            return ForceLimiterState{delta_velocity,
-                                acceleration, safe_force_dt,
-                                limited_force_dt, force_step_safe};
-                        };
-                    ForceLimiterState const candidate_state =
-                        force_limiter_state(candidate_dP);
-                    ForceLimiterState const legacy_state =
-                        force_limiter_state(legacy_dP);
-                    unsigned long long mismatch_values = 0;
-                    mismatch_values +=
-                        (mgDoubleBits(candidate_dP.x) !=
-                         mgDoubleBits(legacy_dP.x)) ? 1 : 0;
-                    mismatch_values +=
-                        (mgDoubleBits(candidate_dP.y) !=
-                         mgDoubleBits(legacy_dP.y)) ? 1 : 0;
-                    mismatch_values +=
-                        (mgDoubleBits(candidate_dP.z) !=
-                         mgDoubleBits(legacy_dP.z)) ? 1 : 0;
-                    mismatch_values +=
-                        (mgDoubleBits(candidate_state.delta_velocity) !=
-                         mgDoubleBits(legacy_state.delta_velocity)) ? 1 : 0;
-                    mismatch_values +=
-                        (mgDoubleBits(candidate_state.acceleration) !=
-                         mgDoubleBits(legacy_state.acceleration)) ? 1 : 0;
-                    mismatch_values +=
-                        (mgDoubleBits(candidate_state.safe_force_dt) !=
-                         mgDoubleBits(legacy_state.safe_force_dt)) ? 1 : 0;
-                    mismatch_values +=
-                        (mgDoubleBits(candidate_state.limited_force_dt) !=
-                         mgDoubleBits(legacy_state.limited_force_dt)) ? 1 : 0;
-                    mismatch_values +=
-                        (candidate_state.force_step_safe !=
-                         legacy_state.force_step_safe) ? 1 : 0;
-                    if(mismatch_values != 0) {
-                        ++local_postcg_face_geometry_mismatch_cells;
-                        local_postcg_face_geometry_mismatch_values +=
-                            mismatch_values;
-                        ++local_postcg_face_geometry_fallback_cells;
-                        postcg_face_geometry_failed_closed_ = true;
-                        dP = legacy_dP;
-                    } else if(postcg_face_geometry_requested_) {
-                        ++local_postcg_face_geometry_selected_cells;
-                        dP = candidate_dP;
+                    Vector3D const r_ij = normalize(r_i - tess.GetMeshPoint(neighbor_j));
+                    double const A_ij = tess.GetArea(faces[j]) * pow<2>(length_scale_);
+                    bool const is_outside = tess.IsPointOutsideBox(neighbor_j);
+                    if (!is_outside) {
+                        gradEg += A_ij * 0.5 * (Eg_i + cells_cgs[neighbor_j].Eg[group] * cells_cgs[neighbor_j].density) * r_ij;
+                        gradEg_new += A_ij * 0.5 *
+                            (Eg_i_new + std::max(
+                                CG_result[neighbor_j * ENERGY_GROUPS_NUM + group],
+                                std::numeric_limits<double>::min()*1e100)) * r_ij;
                     } else {
-                        dP = legacy_dP;
+                        Vector3D dummy_v;
+                        boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i, Eg_j, dummy_v);
+                        gradEg += A_ij * 0.5 * (Eg_i + Eg_j) * r_ij;
+                        boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i_new, Eg_j_new, dummy_v);
+                        gradEg_new += A_ij * 0.5 * (Eg_i_new + Eg_j_new) * r_ij;
                     }
-                } else {
-                    ++local_postcg_face_geometry_selected_cells;
-                    local_postcg_face_geometry_selected_avoided +=
-                        group_count > 0 ? face_count * (group_count - 1) : 0;
-                    dP = candidate_dP;
                 }
+                gradEg *= 1.0 / volume;
+                double const D = calcEffectiveDiffusionCoefficient(cells_cgs[i], i, group);
+                double const flux_limit = CG::CalcSingleFluxLimiter(gradEg, D, Eg_i);
+                if(cells[i].ID == print_id)
+                    std::clog<<"Group "<<group<<" flux_limit "<<flux_limit<<" sigma rossland "<<units::clight / (3 * D)<<" Eg_i "<<Eg_i<<" gradEg "<<gradEg<<std::endl;
+                dP += (flux_limit / 3) * gradEg_new;
             }
+            dP *= dt_cgs * time_scale_ / (length_scale_ * mass_scale_);
             double const mass_i = extensives[i].mass;
             double const width_i = tess.GetWidth(i);
             double const delta_velocity =
@@ -6106,103 +4401,6 @@ void MultigroupDiffusion::PostCG(Tessellation3D const& tess,
         }
     }
 
-    if(postcg_face_geometry_option_requested) {
-        unsigned long long counters[12] = {
-            local_postcg_face_geometry_cells,
-            local_postcg_face_geometry_candidate_cells,
-            local_postcg_face_geometry_selected_cells,
-            local_postcg_face_geometry_shadow_cells,
-            local_postcg_face_geometry_fallback_cells,
-            local_postcg_face_geometry_unsupported_cells,
-            local_postcg_face_geometry_faces,
-            local_postcg_face_geometry_group_face_uses,
-            local_postcg_face_geometry_candidate_avoided,
-            local_postcg_face_geometry_selected_avoided,
-            local_postcg_face_geometry_mismatch_cells,
-            local_postcg_face_geometry_mismatch_values};
-        double timing_sums[2] = {
-            local_postcg_face_geometry_candidate_seconds,
-            local_postcg_face_geometry_legacy_shadow_seconds};
-        double timing_maxima[2] = {
-            local_postcg_face_geometry_candidate_seconds,
-            local_postcg_face_geometry_legacy_shadow_seconds};
-        unsigned int route_state =
-            (local_postcg_face_geometry_supported ? 0u : 1u) |
-            (postcg_face_geometry_failed_closed_ ? 2u : 0u) |
-            (local_postcg_face_geometry_mismatch_cells != 0 ? 4u : 0u);
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, counters, 12,
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, timing_sums, 2, MPI_DOUBLE, MPI_SUM,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, timing_maxima, 2, MPI_DOUBLE, MPI_MAX,
-                      MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &route_state, 1, MPI_UNSIGNED, MPI_BOR,
-                      MPI_COMM_WORLD);
-#endif
-        bool const collective_supported = (route_state & 1u) == 0u;
-        bool const collective_failed_closed = (route_state & 2u) != 0u;
-        bool const collective_mismatch = (route_state & 4u) != 0u;
-        if(collective_failed_closed)
-            postcg_face_geometry_failed_closed_ = true;
-        char const* outcome = "shadow_match";
-        if(!collective_supported)
-            outcome = "unsupported_fail_closed";
-        else if(collective_mismatch)
-            outcome = "mismatch_fail_closed";
-        else if(collective_failed_closed)
-            outcome = "fail_closed";
-        else if(counters[0] == 0)
-            outcome = "no_active_hydro_cells";
-        else if(postcg_face_geometry_requested_)
-            outcome = "selected";
-        if(rank == 0)
-            std::clog
-                << "MG_POSTCG_FACE_GEOMETRY scope=global"
-                << " requested="
-                << (postcg_face_geometry_requested_ ? 1 : 0)
-                << " shadow_requested="
-                << (postcg_face_geometry_shadow_requested_ ? 1 : 0)
-                << " supported=" << (collective_supported ? 1 : 0)
-                << " enabled="
-                << (postcg_face_geometry_requested_ &&
-                    collective_supported && !collective_failed_closed ? 1 : 0)
-                << " shadow_enabled="
-                << (postcg_face_geometry_shadow_requested_ &&
-                    collective_supported && !collective_failed_closed ? 1 : 0)
-                << " outcome=" << outcome
-                << " cells_total=" << counters[0]
-                << " candidate_cells=" << counters[1]
-                << " selected_cells=" << counters[2]
-                << " shadow_cells=" << counters[3]
-                << " fallback_cells=" << counters[4]
-                << " unsupported_cells=" << counters[5]
-                << " faces_precomputed=" << counters[6]
-                << " group_face_uses=" << counters[7]
-                << " candidate_geometry_evaluations=" << counters[6]
-                << " candidate_evaluations_avoided=" << counters[8]
-                << " selected_evaluations_avoided=" << counters[9]
-                << " mismatch_cells=" << counters[10]
-                << " mismatch_values=" << counters[11]
-                << " failed_closed="
-                << (collective_failed_closed ? 1 : 0)
-                << " candidate_seconds_sum=" << timing_sums[0]
-                << " candidate_seconds_max=" << timing_maxima[0]
-                << " legacy_shadow_seconds_sum=" << timing_sums[1]
-                << " legacy_shadow_seconds_max=" << timing_maxima[1]
-                << std::endl;
-    }
-
-    if(local_postcg_compton_shadow_mismatch != 0) {
-        postcg_unrecoverable_ = true;
-        good_end = 0;
-        ++local_rejected_count;
-        if(getLastStepFailureReason().empty())
-            setCellLocalStepFailure(
-                "Compton bulk coefficient shadow mismatch in PostCG",
-                first_postcg_compton_shadow_mismatch_cell_id);
-    }
-
     int const local_good_end = good_end;
     int const local_unrecoverable = postcg_unrecoverable_ ? 1 : 0;
     int global_rejected_count = local_rejected_count;
@@ -6336,8 +4534,8 @@ void MultigroupDiffusion::calculate_fleck_factor(Tessellation3D const& tess, std
             double const coupling_opacity = std::max(sigma_planck_safe, std::abs(upsilon));
                 double const coupling = coupling_opacity * beta * CG::speed_of_light * dt_cell_cgs;
 
-            if (std::abs(upsilon) > 0.1 * sigma_planck_safe && coupling > 0.1) {
-                    generate_S_and_dSdUm_matrices(cells[i], i, dt_cell_cgs, ComptonOccupationMode::PlanckFunction);
+            if (compton_planck_fallback_ && std::abs(upsilon) > 0.1 * sigma_planck_safe && coupling > 0.1) {
+                generate_S_and_dSdUm_matrices(cells[i], i, dt_cell_cgs, ComptonOccupationMode::PlanckFunction);
                 double const upsilon_lte = calculate_Upsilon(cells[i]);
                 upsilon_lte_[i] = upsilon_lte;
 
@@ -6475,8 +4673,6 @@ void MultigroupDiffusion::calculate_fleck_factor(Tessellation3D const& tess, std
     if (compton_on_) {
         auto const Ntotal = cells.size();
         double constexpr fac_n = pow<3>(units::clight) / (8.0 * M_PI * units::planck_constant);
-        std::vector<std::vector<double>> local_tau(ENERGY_GROUPS_NUM, std::vector<double>(ENERGY_GROUPS_NUM, 0.0));
-        std::vector<std::vector<double>> local_dtau(ENERGY_GROUPS_NUM, std::vector<double>(ENERGY_GROUPS_NUM, 0.0)); // required by get_tau_matrix, unused
         std::vector<double> local_n(ENERGY_GROUPS_NUM, 0.0);
         for (std::size_t i = 0; i < Ntotal; ++i) {
             if (i < N && compton_deferred_[i])
@@ -6491,21 +4687,26 @@ void MultigroupDiffusion::calculate_fleck_factor(Tessellation3D const& tess, std
             double const raw_T = (i < N) ? old_Tm[i] : cell.temperature;
             if (!std::isfinite(raw_T) || raw_T <= 0.0)
                 continue;
-            double const T = std::clamp(raw_T,
-                compton_matrix_gen.get_minimum_temperature_grid() * 1.0001,
-                compton_matrix_gen.get_maximum_temperature_grid() * 0.9999);
+            double const T = compton_table_temperature(raw_T);
             double const rho_cgs = cell.density * mass_scale_ / pow<3>(length_scale_);
-            compton_matrix_gen.get_tau_matrix(T, rho_cgs, 1.0, 1.0, local_tau, local_dtau);
+            STORM::ComptonMatrixData local_tables = compton_tables().GetTauMatrix(T, rho_cgs, 1.0, 1.0);
 
             for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
                 double const dnu = energy_groups_width[g] / units::planck_constant;
                 double const nu = energy_groups_center[g] / units::planck_constant;
                 double const Eg = cell.Eg[g] * cell.density * mass_scale_ /
                                   (length_scale_ * pow<2>(time_scale_));
-                local_n[g] = std::min(100.0, fac_n * Eg / (pow<3>(nu) * dnu));
+                local_n[g] = Eg * (fac_n / (pow<3>(nu) * dnu));
             }
+            fill_compton_occupation_cap(cell, raw_T, compton_occupation_cap_scratch_);
+            for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+                local_n[g] = std::min(compton_occupation_cap_scratch_[g], local_n[g]);
+            // Like the rest of this pass, the throttle uses radiation-field occupations (the owner cell may have
+            // selected another occupation mode).
+            STORM::ApplyComptonPairThrottle(local_n, compton_pair_throttle_occupation_, local_tables.tau,
+                                            local_tables.dtau_dUm);
 
-            fillComptonScatteringRates(i, local_tau, local_n);
+            fillComptonScatteringRates(i, local_tables.tau, local_n);
         }
     }
 }
@@ -6757,6 +4958,54 @@ void MultigroupDiffusion::calculate_planck_absorption_coefficient(Tessellation3D
     }
 }
 
+void MultigroupDiffusion::fill_compton_occupation_cap(ComputationalCell3D const& cell,
+                                                      double const T_e,
+                                                      std::vector<double>& cap) const {
+    cap.assign(ENERGY_GROUPS_NUM, 100.0);
+    if (compton_occupation_cap_factor_ > 0.0) {
+        double constexpr fac = pow<3>(units::clight) / (8.0 * M_PI * units::planck_constant);
+        double const safe_density = (std::isfinite(cell.density) && cell.density > 0.0) ? cell.density : 0.0;
+        double radiation_density = 0.0;
+        for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+            radiation_density += std::max(0.0, cell.Eg[g]) * safe_density * mass_scale_ / (length_scale_ * pow<2>(time_scale_));
+        double const T_rad = (std::isfinite(radiation_density) && radiation_density > 0.0)
+            ? std::pow(radiation_density / CG::radiation_constant, 0.25) : 0.0;
+        double const T_cap = std::max(std::isfinite(T_e) ? T_e : 0.0, T_rad);
+        double const kT = CG::boltzmann_constant * T_cap;
+        if (kT > 1e-250 && std::isfinite(kT)) {
+            compton_planck_fraction_scratch_.assign(ENERGY_GROUPS_NUM, 0.0);
+            double total = 0.0;
+            for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+                double const a = energy_groups_boundary[g] / kT;
+                if (a >= 750.0)
+                    continue;
+                double const b = std::min(energy_groups_boundary[g + 1] / kT, 750.0);
+                if (!(b > a))
+                    continue;
+                double const mass = planck_integral::planck_integral(a, b);
+                compton_planck_fraction_scratch_[g] = (mass > 0.0 && std::isfinite(mass)) ? mass : 0.0;
+                total += compton_planck_fraction_scratch_[g];
+            }
+            if (total > 0.0 && T_cap < 1e50) {
+                double const Um_cap = CG::radiation_constant * pow<4>(T_cap);
+                double const max_unscaled =
+                    std::numeric_limits<double>::max() / std::max(1.0, compton_occupation_cap_factor_);
+                for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+                    double const dnu = energy_groups_width[g] / units::planck_constant;
+                    double const nu = energy_groups_center[g] / units::planck_constant;
+                    double const planck_occupation =
+                        Um_cap * (compton_planck_fraction_scratch_[g] / total) * (fac / (pow<3>(nu) * dnu));
+                    if (std::isfinite(planck_occupation) && planck_occupation <= max_unscaled)
+                        cap[g] = std::max(100.0, compton_occupation_cap_factor_ * planck_occupation);
+                }
+            }
+        }
+    }
+    if (compton_occupation_max_ > 0.0)
+        for (double& value : cap)
+            value = std::min(value, compton_occupation_max_);
+}
+
 void MultigroupDiffusion::generate_S_and_dSdUm_matrices(ComputationalCell3D const& cell,
                                                           std::size_t const cell_index,
                                                           double const dt_cgs,
@@ -6771,28 +5020,35 @@ void MultigroupDiffusion::generate_S_and_dSdUm_matrices(ComputationalCell3D cons
     // Below the tabulated range the redistribution kernel approaches the
     // cold-electron edge.  Clamp only the kernel lookup; keep the material
     // temperature unchanged for EOS and emission/coupling terms.
-    double const T = std::clamp(safe_T,
-        compton_matrix_gen.get_minimum_temperature_grid() * 1.0001,
-        compton_matrix_gen.get_maximum_temperature_grid() * 0.9999);
+    double const T = compton_table_temperature(safe_T);
     bool const use_planck_lte = occupation_mode == ComptonOccupationMode::PlanckFunction;
     double const T_lte = use_planck_lte ? compute_lte_temperature(cell) : safe_T;
-    double const Um_lte = CG::radiation_constant * pow<4>(T_lte);
-    std::vector<double> lte_planck_fraction(ENERGY_GROUPS_NUM, 0.0);
+    double const Um_lte = (use_planck_lte && std::isfinite(T_lte) && T_lte > 0.0 && T_lte < 1e50)
+        ? CG::radiation_constant * pow<4>(T_lte) : 0.0;
     if (use_planck_lte) {
+        compton_lte_planck_fraction_scratch_.assign(ENERGY_GROUPS_NUM, 0.0);
         double planck_integral_total = 0.0;
         double const kT = CG::boltzmann_constant * T_lte;
-        for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
-            double const a = energy_groups_boundary[g] / kT;
-            double const b = energy_groups_boundary[g + 1] / kT;
-            lte_planck_fraction[g] = planck_integral::planck_integral(a, b);
-            planck_integral_total += lte_planck_fraction[g];
+        if (kT > 1e-250 && std::isfinite(kT)) {
+            for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+                double const a = energy_groups_boundary[g] / kT;
+                if (a >= 750.0)
+                    continue;
+                double const b = std::min(energy_groups_boundary[g + 1] / kT, 750.0);
+                if (!(b > a))
+                    continue;
+                double const mass = planck_integral::planck_integral(a, b);
+                compton_lte_planck_fraction_scratch_[g] = (mass > 0.0 && std::isfinite(mass)) ? mass : 0.0;
+                planck_integral_total += compton_lte_planck_fraction_scratch_[g];
+            }
         }
         if (planck_integral_total > 0.0) {
             for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
-                lte_planck_fraction[g] /= planck_integral_total;
+                compton_lte_planck_fraction_scratch_[g] /= planck_integral_total;
         }
     }
 
+    fill_compton_occupation_cap(cell, safe_T, compton_occupation_cap_scratch_);
     for (std::size_t g=0; g < ENERGY_GROUPS_NUM; ++g) {
         if (occupation_mode == ComptonOccupationMode::RadiationField) {
             double const dnu = energy_groups_width[g]/units::planck_constant;
@@ -6800,13 +5056,13 @@ void MultigroupDiffusion::generate_S_and_dSdUm_matrices(ComputationalCell3D cons
 
             double const Eg = cell.Eg[g] * cell.density * mass_scale_ / (length_scale_ * pow<2>(time_scale_));
 
-            n[g] = std::min(100.0, fac * Eg / (pow<3>(nu)*dnu));
+            n[g] = std::min(compton_occupation_cap_scratch_[g], Eg * (fac / (pow<3>(nu) * dnu)));
         } else if (use_planck_lte) {
             double const dnu = energy_groups_width[g]/units::planck_constant;
             double const nu = energy_groups_center[g]/units::planck_constant;
-            double const Eg = Um_lte * lte_planck_fraction[g];
-            double const occupation = fac * Eg / (pow<3>(nu) * dnu);
-            n[g] = std::clamp(occupation, 0.0, 100.0);
+            double const Eg = Um_lte * compton_lte_planck_fraction_scratch_[g];
+            double const occupation = Eg * (fac / (pow<3>(nu) * dnu));
+            n[g] = std::clamp(occupation, 0.0, compton_occupation_cap_scratch_[g]);
         } else {
             n[g] = 0.0;
         }
@@ -6814,7 +5070,10 @@ void MultigroupDiffusion::generate_S_and_dSdUm_matrices(ComputationalCell3D cons
 
     double const A = 1.0;
     double const Z = 1.0;
-    compton_matrix_gen.get_tau_matrix(T, cell.density*mass_scale_/pow<3>(length_scale_), A, Z, tau, dtau_dUm);
+    STORM::ComptonMatrixData tables = compton_tables().GetTauMatrix(T, cell.density*mass_scale_/pow<3>(length_scale_), A, Z);
+    tau = std::move(tables.tau);
+    dtau_dUm = std::move(tables.dtau_dUm);
+    STORM::ApplyComptonPairThrottle(n, compton_pair_throttle_occupation_, tau, dtau_dUm);
 
     // transform dtau_dT to dtau_dUm
     // double const beta = 1.0 / (4.0*CG::radiation_constant*pow<3>(T));
@@ -6824,7 +5083,8 @@ void MultigroupDiffusion::generate_S_and_dSdUm_matrices(ComputationalCell3D cons
     //     }
     // }
 
-    auto const [up_scattering_last, down_scattering_last] = compton_matrix_gen.get_last_group_upscattering_and_downscattering(T, cell.density*mass_scale_/pow<3>(length_scale_), A, Z);
+    double const up_scattering_last = tables.lastGroupUpScatter;
+    double const down_scattering_last = tables.lastGroupDownScatter;
 
     fill_zero(S);
     fill_zero(dSdUm);
@@ -6832,10 +5092,16 @@ void MultigroupDiffusion::generate_S_and_dSdUm_matrices(ComputationalCell3D cons
     for (std::size_t g=0; g < ENERGY_GROUPS_NUM; ++g) {
         for (std::size_t gt=0; gt < ENERGY_GROUPS_NUM; ++gt) {
             if (g+1 == ENERGY_GROUPS_NUM and gt+1 == ENERGY_GROUPS_NUM) {
+                if (!compton_top_group_term_)
+                    continue;
                 S[g][g] += (up_scattering_last - down_scattering_last)*(1.0 + n[g]);
                 dSdUm[g][g] += dtau_dUm[g][g] * (1.0 + n[g]);
                 continue;
             }
+            // In-group scattering moves no energy between groups; adding and then subtracting tau_gg (1 + n_g)
+            // would only cost precision against the (possibly throttled) out rates.
+            if (g == gt)
+                continue;
 
             // in scattering
             double const in_scattering_factor = energy_groups_center[g] / energy_groups_center[gt] * (1.0 + n[g]);
@@ -6944,7 +5210,7 @@ double MultigroupDiffusion::compute_lte_temperature(ComputationalCell3D const& c
     if (e_tot <= 0.0 || !std::isfinite(e_tot))
         return std::max(cell.temperature, 1e-200);
 
-    double const T_max = compton_matrix_gen.get_maximum_temperature_grid() * 0.9999;
+    double const T_max = compton_tables().GetMaximumTemperature() * 0.9999;
     double const Trad = std::pow(
         std::max(cell.Erad, 0.0) * cell.density * mass_scale_
             / (CG::radiation_constant * length_scale_ * pow<2>(time_scale_)),
@@ -6969,137 +5235,6 @@ double MultigroupDiffusion::compute_lte_temperature(ComputationalCell3D const& c
     }
 
     return T;
-}
-
-void MultigroupDiffusion::fillImplicitComptonCellCoefficients(
-    Tessellation3D const& tess,
-    ComputationalCell3D const& cell,
-    std::size_t const cell_index,
-    double const dt_cgs,
-    ImplicitComptonCellCoefficients& coefficients) const
-{
-    assert(cell_id_of_compton_matrices == cell.ID);
-
-    double const volume =
-        tess.GetVolume(cell_index) * pow<3>(length_scale_);
-    double const cdt = CG::speed_of_light * dt_cgs;
-    double const T = old_Tm[cell_index];
-    double const cv = eos_.dT2cv(
-        cell.density, T, cell.tracers,
-        ComputationalCell3D::tracerNames) * mass_scale_ /
-        (pow<2>(time_scale_) * length_scale_);
-    double const cv_bar = cv / get_radiation_cv(T);
-    double const cdt_cv_bar = cdt / cv_bar;
-    double const f = fleck_factor[cell_index];
-    double const Um_old = get_radiation_energy_density(T);
-    double const kp = sigma_absorption_planck[cell_index];
-
-    std::array<double, ENERGY_GROUPS_NUM> sum_dSdUm_Egtt;
-    std::array<double, ENERGY_GROUPS_NUM> A;
-    for(std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
-        double sum = 0.0;
-        for(std::size_t gtt = 0; gtt < ENERGY_GROUPS_NUM; ++gtt)
-            sum += dSdUm[gtt][g] * cell.Eg[gtt] * cell.density *
-                mass_scale_ / (length_scale_ * pow<2>(time_scale_));
-        sum_dSdUm_Egtt[g] = sum;
-
-        double const kg = sigma_absorption_group[cell_index][g];
-        double const kgbg = kg * planck_integal_group[cell_index][g];
-        A[g] = volume * cdt * cdt_cv_bar * f * (kgbg + sum);
-        coefficients.delta_b[g] = volume * cdt * Um_old *
-            (kgbg * (1.0 - (1.0 + cdt_cv_bar * kp) * f)
-             - kp * cdt_cv_bar * f * sum);
-    }
-
-    for(std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
-        for(std::size_t gt = 0; gt < ENERGY_GROUPS_NUM; ++gt) {
-            double contribution = 0.0;
-            contribution -= volume * cdt * S[gt][g];
-            contribution -= volume * cdt * cdt_cv_bar * f *
-                sum_dSdUm_Egtt[g] *
-                sigma_absorption_group[cell_index][gt];
-            // Keep the original sequential multiply-add order. Factoring this
-            // into A[g] * sum(S[gt]) is algebraically equivalent but changes
-            // floating-point rounding and the legacy shadow comparison.
-            for(std::size_t gtt = 0; gtt < ENERGY_GROUPS_NUM; ++gtt)
-                contribution += A[g] * S[gt][gtt];
-            coefficients.delta_A[g * ENERGY_GROUPS_NUM + gt] = contribution;
-        }
-}
-
-bool MultigroupDiffusion::
-fillLegacyImplicitComptonCellCoefficientsAndCompare(
-    Tessellation3D const& tess,
-    ComputationalCell3D const& cell,
-    std::size_t const cell_index,
-    double const dt_cgs,
-    ImplicitComptonCellCoefficients const& bulk,
-    ImplicitComptonCellCoefficients& legacy,
-    char const* const phase) const
-{
-    bool matches = true;
-    std::size_t mismatch_count = 0;
-    bool first_is_rhs = false;
-    std::size_t first_g = 0;
-    std::size_t first_gt = 0;
-    double first_bulk = 0.0;
-    double first_legacy = 0.0;
-
-    auto const record = [&](bool const is_rhs,
-                            std::size_t const g,
-                            std::size_t const gt,
-                            double const bulk_value,
-                            double const legacy_value) {
-        if(mgDoubleBits(bulk_value) == mgDoubleBits(legacy_value))
-            return;
-        if(matches) {
-            first_is_rhs = is_rhs;
-            first_g = g;
-            first_gt = gt;
-            first_bulk = bulk_value;
-            first_legacy = legacy_value;
-        }
-        matches = false;
-        ++mismatch_count;
-    };
-
-    for(std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
-        legacy.delta_b[g] = get_implicit_compton_contribution_to_b(
-            tess, cell, cell_index, g, dt_cgs);
-        record(true, g, 0, bulk.delta_b[g], legacy.delta_b[g]);
-        for(std::size_t gt = 0; gt < ENERGY_GROUPS_NUM; ++gt) {
-            std::size_t const index = g * ENERGY_GROUPS_NUM + gt;
-            legacy.delta_A[index] = get_implicit_compton_contribution(
-                tess, cell, cell_index, g, gt, dt_cgs);
-            record(false, g, gt, bulk.delta_A[index], legacy.delta_A[index]);
-        }
-    }
-
-    if(!matches) {
-        int rank = 0;
-#ifdef RICH_MPI
-        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-#endif
-        std::clog << "MG_COMPTON_BULK_SHADOW mismatch"
-                  << " phase=" << phase
-                  << " rank=" << rank
-                  << " cell_id=" << cell.ID
-                  << " kind=" << (first_is_rhs ? "b" : "A")
-                  << " g=" << first_g;
-        if(!first_is_rhs)
-            std::clog << " gt=" << first_gt;
-        std::clog << " bulk=" << first_bulk
-                  << " legacy=" << first_legacy
-                  << " bulk_bits=" << mgDoubleBits(first_bulk)
-                  << " legacy_bits=" << mgDoubleBits(first_legacy)
-                  << " ulp_distance="
-                  << mgUlpDistance(first_bulk, first_legacy)
-                  << " mismatches=" << mismatch_count
-                  << " comparisons="
-                  << ENERGY_GROUPS_NUM * (ENERGY_GROUPS_NUM + 1)
-                  << std::endl;
-    }
-    return matches;
 }
 
 double MultigroupDiffusion::get_implicit_compton_contribution(Tessellation3D const& tess, ComputationalCell3D const& cell, std::size_t const cell_index, std::size_t const g, std::size_t const gt, double const dt_cgs) const {
@@ -7183,7 +5318,7 @@ double MultigroupDiffusion::calcEffectiveDiffusionCoefficient(
     std::size_t group) const
 {
     double D = coefficient_calculator.CalcDiffusionCoefficient(cell, energy_groups_center[group]);
-    if (compton_on_ && !coefficient_calculator.ComptonIncludedInTransport()) {
+    if (compton_on_ && !scattering_in_rosseland_.value_or(coefficient_calculator.ComptonIncludedInTransport())) {
         if (cell_index < sigma_scattering_group.size() &&
             group < sigma_scattering_group[cell_index].size() &&
             sigma_scattering_group[cell_index][group] > 1e-50)
@@ -7202,7 +5337,7 @@ double MultigroupDiffusion::applyComptonTransportCorrection(
     std::size_t group) const
 {
     double D = diffusion_coefficient;
-    if (compton_on_ && !coefficient_calculator.ComptonIncludedInTransport()) {
+    if (compton_on_ && !scattering_in_rosseland_.value_or(coefficient_calculator.ComptonIncludedInTransport())) {
         if (cell_index < sigma_scattering_group.size() &&
             group < sigma_scattering_group[cell_index].size() &&
             sigma_scattering_group[cell_index][group] > 1e-50)
@@ -7220,6 +5355,15 @@ void MultigroupDiffusion::fillComptonScatteringRates(
     std::vector<std::vector<double>> const& tau_mat,
     std::vector<double> const& occ) const
 {
-    sigma_scattering_group[cell_index] =
-        comptonTransportScatteringExtinction(tau_mat, occ);
+    if (sigma_scattering_group[cell_index].size() != ENERGY_GROUPS_NUM)
+        sigma_scattering_group[cell_index].resize(ENERGY_GROUPS_NUM, 0.0);
+    for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+        double out = 0.0;
+        for (std::size_t gt = 0; gt < ENERGY_GROUPS_NUM; ++gt)
+            if (gt != g) out += tau_mat[g][gt] * (1.0 + occ[gt]);
+        // In-group scattering only changes direction; induced scattering into and out of a direction cancel
+        // exactly for it, so it enters without the (1 + n) factor (same rate as the IMC direction-only events).
+        if (compton_in_group_transport_) out += tau_mat[g][g];
+        sigma_scattering_group[cell_index][g] = std::max(0.0, out);
+    }
 }

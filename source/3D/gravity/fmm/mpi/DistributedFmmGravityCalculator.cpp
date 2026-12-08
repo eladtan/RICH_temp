@@ -13,9 +13,7 @@
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
-#include <iostream>
 #include <set>
-#include <sstream>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -28,6 +26,7 @@
 #include "3D/gravity/fmm/mpi/FmmPatchDistributedSolver.hpp"
 #include "3D/gravity/fmm/mpi/FmmGlobalDyadicLattice.hpp"
 #include "3D/gravity/fmm/mpi/FmmPackets.hpp"
+#include "3D/gravity/fmm/mpi/FmmRecordExchange.hpp"
 #include <MeshDecomposer3D/hilbert/HilbertOrder3D.hpp>
 #include "misc/universal_error.hpp"
 
@@ -73,9 +72,9 @@ struct CompactGravityOwnerResult {
     std::uint32_t reserved = 0;
 };
 
-// 56-byte wire record for RICH_FMM_FORWARD_FAST: packs the 1-bit target flag
-// into bit 63 of the <=61-bit key, shrinks originIndex to 32-bit, and drops
-// originRank (reconstructed from ReceiveCounts[peer] on receive).
+// 56-byte wire record for compact forward redistribution: packs the 1-bit
+// target flag into bit 63 of the <=61-bit key, shrinks originIndex to 32-bit,
+// and drops originRank (reconstructed from ReceiveCounts[peer] on receive).
 struct CompactGravityOwnerParticle {
     double position[3] = {0.0, 0.0, 0.0};
     double mass = 0.0;
@@ -443,132 +442,153 @@ void MergeCompactForwardRuns(
     }
 }
 
-bool GravityOwnerParticlesBitEqual(const GravityOwnerParticle& First,
-                                   const GravityOwnerParticle& Second)
+struct GravityOwnerLoad
 {
-    return std::memcmp(First.position, Second.position, sizeof(First.position)) == 0 &&
-           std::memcmp(&First.mass, &Second.mass, sizeof(double)) == 0 &&
-           First.cellId == Second.cellId &&
-           First.originIndex == Second.originIndex &&
-           First.mortonKey == Second.mortonKey &&
-           First.originRank == Second.originRank &&
-           First.reserved == Second.reserved;
-}
-
-// Stage seconds of one forward redistribution (RICH_D2_TIMERS), accumulated with MPI_Wtime.
-struct ForwardStageSeconds
-{
-    double Keys = 0.0;
-    double Sort = 0.0;
-    double Decide = 0.0;
-    double Pack = 0.0;
-    double Wire = 0.0;
-    double Unpack = 0.0;
+    unsigned long long incoming = 0;
+    unsigned long long total = 0;
+    unsigned long long maxCount = 0;
+    int maxRank = 0;
+    double mean = 0.0;
 };
 
-// Adds the seconds since Mark to Bucket and moves Mark to now.
-void lapWtime(double& Bucket, double& Mark)
-{
-    const double Now = MPI_Wtime();
-    Bucket += Now - Mark;
-    Mark = Now;
-}
-
-// Stages (forward redistribution with RICH_D2_TIMERS only) receives the local work as Pack and the collectives as Wire.
+// Phase 1 of forward gravity-owner redistribution: validates send byte counts,
+// exchanges byte counts via MPI_Alltoall, and computes the exact collective
+// GravityOwnerLoad and ReceiveDisplacements without MPI_Reduce_scatter_block.
+// Also reduces LocalDebtTriggered into GlobalDebtTriggered in the same
+// pre-Alltoall collective so straggler-debt decisions are rank-uniform.
 template<typename T>
-std::vector<T> exchangeRecordsByRank(
-    const std::vector<std::vector<T>>& sendByRank,
-    const MPI_Comm& comm,
-    const char* context,
-    ForwardStageSeconds* Stages = nullptr)
+GravityOwnerLoad exchangeForwardCountsAndMeasureLoad(
+    const std::vector<std::size_t>& RecordCounts,
+    std::size_t LocalCount,
+    bool LocalDebtTriggered,
+    int Rank,
+    int Size,
+    std::vector<int>& SendCounts,
+    std::vector<int>& SendDisplacements,
+    std::vector<int>& ReceiveCounts,
+    std::vector<int>& ReceiveDisplacements,
+    bool& GlobalDebtTriggered,
+    const MPI_Comm& Comm,
+    const char* Context)
 {
-    double StageMark = Stages != nullptr ? MPI_Wtime() : 0.0;
-    int size = 1;
-    MPI_Comm_size(comm, &size);
-    if(sendByRank.size() != static_cast<std::size_t>(size))
-        throw UniversalError(std::string(context) + ": invalid peer table");
-    std::vector<int> sendCounts(static_cast<std::size_t>(size), 0);
-    std::vector<int> receiveCounts(static_cast<std::size_t>(size), 0);
-    std::vector<int> sendDisplacements(static_cast<std::size_t>(size), 0);
-    std::vector<int> receiveDisplacements(static_cast<std::size_t>(size), 0);
-    std::size_t totalSendRecords = 0;
-    bool localValid = true;
-    for(int peer = 0; peer < size; ++peer)
-    {
-        const std::size_t count = sendByRank[static_cast<std::size_t>(peer)].size();
-        localValid = localValid && count <= static_cast<std::size_t>(
-            std::numeric_limits<int>::max()) / sizeof(T) &&
-            totalSendRecords <= static_cast<std::size_t>(
-                std::numeric_limits<int>::max()) / sizeof(T) - count;
-        if(!localValid)
+    if(RecordCounts.size() != static_cast<std::size_t>(Size))
+        throw UniversalError(std::string(Context) + ": invalid peer table");
+    SendCounts.assign(static_cast<std::size_t>(Size), 0);
+    ReceiveCounts.assign(static_cast<std::size_t>(Size), 0);
+    SendDisplacements.assign(static_cast<std::size_t>(Size), 0);
+    ReceiveDisplacements.assign(static_cast<std::size_t>(Size), 0);
+    const std::size_t IntLimit = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    std::size_t TotalSendRecords = 0;
+    bool LocalSendValid = true;
+    for(int Peer = 0; Peer < Size; ++Peer) {
+        const std::size_t Count = RecordCounts[static_cast<std::size_t>(Peer)];
+        LocalSendValid = LocalSendValid && Count <= IntLimit / sizeof(T) &&
+            TotalSendRecords <= IntLimit / sizeof(T) - Count;
+        if(!LocalSendValid)
             break;
-        sendCounts[static_cast<std::size_t>(peer)] = static_cast<int>(
-            count * sizeof(T));
-        sendDisplacements[static_cast<std::size_t>(peer)] = static_cast<int>(
-            totalSendRecords * sizeof(T));
-        totalSendRecords += count;
+        SendCounts[static_cast<std::size_t>(Peer)] = static_cast<int>(Count * sizeof(T));
+        SendDisplacements[static_cast<std::size_t>(Peer)] = static_cast<int>(TotalSendRecords * sizeof(T));
+        TotalSendRecords += Count;
     }
-    if(Stages != nullptr)
-        lapWtime(Stages->Pack, StageMark);
-    int localValidInt = localValid ? 1 : 0;
-    int globalValidInt = 0;
-    MPI_Allreduce(&localValidInt, &globalValidInt, 1, MPI_INT, MPI_LAND, comm);
-    if(globalValidInt == 0)
-        throw UniversalError(std::string(context) +
-                             ": byte counts exceed MPI int");
-    if(Stages != nullptr)
-        lapWtime(Stages->Wire, StageMark);
 
-    std::vector<T> sendFlat;
-    sendFlat.reserve(totalSendRecords);
-    for(const std::vector<T>& peer : sendByRank)
-        sendFlat.insert(sendFlat.end(), peer.begin(), peer.end());
-    if(Stages != nullptr)
-        lapWtime(Stages->Pack, StageMark);
-    MPI_Alltoall(sendCounts.data(), 1, MPI_INT,
-                 receiveCounts.data(), 1, MPI_INT, comm);
-    std::size_t totalReceiveBytes = 0;
-    for(int peer = 0; peer < size; ++peer)
-    {
-        const int bytes = receiveCounts[static_cast<std::size_t>(peer)];
-        if(bytes < 0 || bytes % static_cast<int>(sizeof(T)) != 0 ||
-           totalReceiveBytes > static_cast<std::size_t>(
-               std::numeric_limits<int>::max()) -
-               static_cast<std::size_t>(bytes))
-            localValid = false;
-        if(localValid)
-        {
-            receiveDisplacements[static_cast<std::size_t>(peer)] =
-                static_cast<int>(totalReceiveBytes);
-            totalReceiveBytes += static_cast<std::size_t>(bytes);
+    const unsigned long long LocalPre[3] = {
+        static_cast<unsigned long long>(LocalCount),
+        LocalSendValid ? 0ull : 1ull,
+        LocalDebtTriggered ? 1ull : 0ull};
+    unsigned long long GlobalPre[3] = {0ull, 0ull, 0ull};
+    MPI_Allreduce(LocalPre, GlobalPre, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM, Comm);
+    if(GlobalPre[1] != 0ull) {
+        UniversalError error(std::string(Context) + ": send byte counts exceed MPI int");
+        error.addEntry("record_bytes", sizeof(T));
+        error.addEntry("local_rank", Rank);
+        error.addEntry("local_send_records", LocalCount);
+        error.addEntry("local_send_valid", LocalSendValid ? 1 : 0);
+        throw error;
+    }
+    GlobalDebtTriggered = GlobalPre[2] != 0ull;
+
+    MPI_Alltoall(SendCounts.data(), 1, MPI_INT,
+                 ReceiveCounts.data(), 1, MPI_INT, Comm);
+
+    // Exact power-of-two finite sentinel (2^52) above any physically possible
+    // record count, so malformed receive counts are detected collectively in
+    // the same MAXLOC reduction without risking FP exceptions.
+    constexpr double kMalformedLoadSentinel = 4503599627370496.0;
+    unsigned long long ReceiveBytes = 0;
+    bool Malformed = false;
+    for(int Peer = 0; Peer < Size; ++Peer) {
+        const int Bytes = ReceiveCounts[static_cast<std::size_t>(Peer)];
+        if(Bytes < 0 || Bytes % static_cast<int>(sizeof(T)) != 0) {
+            Malformed = true;
+            continue;
+        }
+        ReceiveBytes += static_cast<unsigned long long>(Bytes);
+    }
+    const unsigned long long IncomingRecords = ReceiveBytes / sizeof(T);
+    const bool InvalidCount = Malformed ||
+        static_cast<double>(IncomingRecords) >= kMalformedLoadSentinel;
+
+    struct {
+        double Value;
+        int Rank;
+    } LocalLoad{InvalidCount ? kMalformedLoadSentinel : static_cast<double>(IncomingRecords), Rank},
+      Worst{0.0, 0};
+    MPI_Allreduce(&LocalLoad, &Worst, 1, MPI_DOUBLE_INT, MPI_MAXLOC, Comm);
+    if(Worst.Value >= kMalformedLoadSentinel)
+        throw UniversalError(std::string(Context) + ": invalid receive byte counts");
+
+    GravityOwnerLoad Load;
+    Load.incoming = IncomingRecords;
+    Load.total = GlobalPre[0];
+    Load.maxCount = static_cast<unsigned long long>(Worst.Value);
+    Load.maxRank = Worst.Rank;
+    Load.mean = Size > 0 ? static_cast<double>(Load.total) / static_cast<double>(Size) : 0.0;
+
+    if(ReceiveBytes <= static_cast<unsigned long long>(IntLimit)) {
+        std::size_t Offset = 0;
+        for(int Peer = 0; Peer < Size; ++Peer) {
+            ReceiveDisplacements[static_cast<std::size_t>(Peer)] = static_cast<int>(Offset);
+            Offset += static_cast<std::size_t>(ReceiveCounts[static_cast<std::size_t>(Peer)]);
         }
     }
-    localValidInt = localValid ? 1 : 0;
-    MPI_Allreduce(&localValidInt, &globalValidInt, 1, MPI_INT, MPI_LAND, comm);
-    if(globalValidInt == 0)
-        throw UniversalError(std::string(context) +
-                             ": invalid receive byte counts");
-    std::vector<T> received(totalReceiveBytes / sizeof(T));
-    MPI_Alltoallv(
-        sendFlat.empty() ? nullptr : sendFlat.data(),
-        sendCounts.data(), sendDisplacements.data(), MPI_BYTE,
-        received.empty() ? nullptr : received.data(),
-        receiveCounts.data(), receiveDisplacements.data(), MPI_BYTE, comm);
-    if(Stages != nullptr)
-        lapWtime(Stages->Wire, StageMark);
-    return received;
+    return Load;
 }
 
-// The exchange of exchangeRecordsByRank for records already laid out by destination: RecordCounts[peer] consecutive
-// records of Flat go to peer. Same collectives in the same order with the same byte counts and displacements, so the
-// received records are identical; Received and the count arrays keep their capacity across calls.
+// Phase 2 of forward gravity-owner redistribution: executes MPI_Alltoallv
+// using SendCounts, ReceiveCounts, and displacements already validated by
+// Phase 1 and the collective owner-limit check.
+template<typename T>
+void completeFlatForwardExchange(
+    const T* Flat,
+    std::size_t TotalSendRecords,
+    const std::vector<int>& SendCounts,
+    const std::vector<int>& SendDisplacements,
+    const std::vector<int>& ReceiveCounts,
+    const std::vector<int>& ReceiveDisplacements,
+    unsigned long long ExpectedReceiveRecords,
+    std::vector<T>& Received,
+    const MPI_Comm& Comm,
+    const char* Context)
+{
+    const std::size_t IntLimit = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if(ExpectedReceiveRecords > IntLimit / sizeof(T))
+        throw UniversalError(std::string(Context) + ": receive total exceeds MPI int");
+    Received.resize(static_cast<std::size_t>(ExpectedReceiveRecords));
+    MPI_Alltoallv(
+        TotalSendRecords == 0 ? nullptr : Flat,
+        SendCounts.data(), SendDisplacements.data(), MPI_BYTE,
+        Received.empty() ? nullptr : Received.data(),
+        ReceiveCounts.data(), ReceiveDisplacements.data(), MPI_BYTE, Comm);
+}
+
+// Flat all-to-all record exchange for records already laid out by destination:
+// RecordCounts[peer] consecutive records of Flat go to peer; Received and the
+// count arrays retain their capacity across calls.
 template<typename T>
 void exchangeFlatRecordsByRank(const T* Flat, const std::vector<std::size_t>& RecordCounts, std::vector<T>& Received,
     std::vector<int>& SendCounts, std::vector<int>& SendDisplacements, std::vector<int>& ReceiveCounts,
-    std::vector<int>& ReceiveDisplacements, const MPI_Comm& Comm, const char* Context, ForwardStageSeconds* Stages,
-    bool AllowSingleAllreduce = false)
+    std::vector<int>& ReceiveDisplacements, const MPI_Comm& Comm, const char* Context)
 {
-    double StageMark = Stages != nullptr ? MPI_Wtime() : 0.0;
     int Size = 1;
     MPI_Comm_size(Comm, &Size);
     if(RecordCounts.size() != static_cast<std::size_t>(Size))
@@ -590,27 +610,11 @@ void exchangeFlatRecordsByRank(const T* Flat, const std::vector<std::size_t>& Re
         SendDisplacements[static_cast<std::size_t>(Peer)] = static_cast<int>(TotalSendRecords * sizeof(T));
         TotalSendRecords += Count;
     }
-    if(Stages != nullptr)
-        lapWtime(Stages->Pack, StageMark);
-    bool SkipSecondAllreduce = false;
-    if(AllowSingleAllreduce) {
-        const std::size_t SafePerRankLimit =
-            IntLimit / (sizeof(T) * static_cast<std::size_t>(std::max(1, Size)));
-        int LocalFlags[2] = {
-            LocalValid ? 1 : 0,
-            (LocalValid && TotalSendRecords <= SafePerRankLimit) ? 1 : 0};
-        int GlobalFlags[2] = {0, 0};
-        MPI_Allreduce(LocalFlags, GlobalFlags, 2, MPI_INT, MPI_LAND, Comm);
-        if(GlobalFlags[0] == 0)
-            throw UniversalError(std::string(Context) + ": byte counts exceed MPI int");
-        SkipSecondAllreduce = GlobalFlags[1] != 0;
-    } else {
-        int LocalValidInt = LocalValid ? 1 : 0;
-        int GlobalValidInt = 0;
-        MPI_Allreduce(&LocalValidInt, &GlobalValidInt, 1, MPI_INT, MPI_LAND, Comm);
-        if(GlobalValidInt == 0)
-            throw UniversalError(std::string(Context) + ": byte counts exceed MPI int");
-    }
+    int LocalValidInt = LocalValid ? 1 : 0;
+    int GlobalValidInt = 0;
+    MPI_Allreduce(&LocalValidInt, &GlobalValidInt, 1, MPI_INT, MPI_LAND, Comm);
+    if(GlobalValidInt == 0)
+        throw UniversalError(std::string(Context) + ": byte counts exceed MPI int");
     MPI_Alltoall(SendCounts.data(), 1, MPI_INT, ReceiveCounts.data(), 1, MPI_INT, Comm);
     std::size_t TotalReceiveBytes = 0;
     for(int Peer = 0; Peer < Size; ++Peer)
@@ -625,21 +629,15 @@ void exchangeFlatRecordsByRank(const T* Flat, const std::vector<std::size_t>& Re
             TotalReceiveBytes += static_cast<std::size_t>(Bytes);
         }
     }
-    if(!SkipSecondAllreduce) {
-        int LocalValidInt = LocalValid ? 1 : 0;
-        int GlobalValidInt = 0;
-        MPI_Allreduce(&LocalValidInt, &GlobalValidInt, 1, MPI_INT, MPI_LAND, Comm);
-        if(GlobalValidInt == 0)
-            throw UniversalError(std::string(Context) + ": invalid receive byte counts");
-    } else if(!LocalValid) {
+    LocalValidInt = LocalValid ? 1 : 0;
+    GlobalValidInt = 0;
+    MPI_Allreduce(&LocalValidInt, &GlobalValidInt, 1, MPI_INT, MPI_LAND, Comm);
+    if(GlobalValidInt == 0)
         throw UniversalError(std::string(Context) + ": invalid receive byte counts");
-    }
     Received.resize(TotalReceiveBytes / sizeof(T));
     MPI_Alltoallv(TotalSendRecords == 0 ? nullptr : Flat, SendCounts.data(), SendDisplacements.data(), MPI_BYTE,
         Received.empty() ? nullptr : Received.data(), ReceiveCounts.data(), ReceiveDisplacements.data(), MPI_BYTE,
         Comm);
-    if(Stages != nullptr)
-        lapWtime(Stages->Wire, StageMark);
 }
 
 // Gravity owner of each record, computed once per record: the number of splitters not above its key (the original
@@ -691,54 +689,6 @@ const GravityOwnerParticle* layoutForwardRecords(const std::vector<GravityOwnerP
     return Packed.empty() ? nullptr : Packed.data();
 }
 
-// RICH_FMM_FORWARD_DEDUP=2: the single-pass destinations, counts and send layout against the original pack
-// (std::upper_bound per record, SendParticles per destination), bit for bit. Empty when equal, else one example.
-std::string compareForwardPack(const std::vector<GravityOwnerParticle>& Records,
-    const std::vector<std::uint64_t>& Splitters, const std::vector<std::vector<GravityOwnerParticle>>& SendParticles,
-    const std::vector<int>& Destinations, const std::vector<std::size_t>& RecordCounts,
-    const GravityOwnerParticle* Flat)
-{
-    std::ostringstream Example;
-    for(std::size_t Index = 0; Index < Records.size(); ++Index)
-    {
-        const int Original = static_cast<int>(std::upper_bound(Splitters.begin(), Splitters.end(),
-            Records[Index].mortonKey) - Splitters.begin());
-        if(Original == Destinations[Index])
-            continue;
-        Example << "kind=destination record=" << Index << " key=" << Records[Index].mortonKey << " original="
-                << Original << " single_pass=" << Destinations[Index];
-        return Example.str();
-    }
-    if(SendParticles.size() != RecordCounts.size())
-    {
-        Example << "kind=peer_table original=" << SendParticles.size() << " single_pass=" << RecordCounts.size();
-        return Example.str();
-    }
-    std::size_t Offset = 0;
-    for(std::size_t Destination = 0; Destination < SendParticles.size(); ++Destination)
-    {
-        const std::vector<GravityOwnerParticle>& Original = SendParticles[Destination];
-        if(Original.size() != RecordCounts[Destination])
-        {
-            Example << "kind=count destination=" << Destination << " original=" << Original.size()
-                    << " single_pass=" << RecordCounts[Destination];
-            return Example.str();
-        }
-        for(std::size_t Position = 0; Position < Original.size(); ++Position)
-        {
-            if(std::memcmp(&Original[Position], Flat + Offset + Position, sizeof(GravityOwnerParticle)) == 0)
-                continue;
-            Example << "kind=record destination=" << Destination << " position=" << Position << " original_key="
-                    << Original[Position].mortonKey << " original_cell=" << Original[Position].cellId
-                    << " single_pass_key=" << Flat[Offset + Position].mortonKey << " single_pass_cell="
-                    << Flat[Offset + Position].cellId;
-            return Example.str();
-        }
-        Offset += Original.size();
-    }
-    return std::string();
-}
-
 double elapsed(const Clock::time_point& start)
 {
     return std::chrono::duration<double>(Clock::now() - start).count();
@@ -748,123 +698,6 @@ bool finiteVector(const Vector3D& value)
 {
     return std::isfinite(value.x) && std::isfinite(value.y) &&
            std::isfinite(value.z);
-}
-
-// Compares the node radius the admissibility test actually uses
-// (sqrt(3) * halfSize) against the tightest radius that would still enclose
-// every local particle.  The ratio is the geometric over-estimate introduced
-// by cubification, root slack, and dyadic round-up.
-void logRootGeometryDiagnostic(int rank,
-                               const std::vector<Vector3D>& positions,
-                               const FmmRootGeometry& root)
-{
-    if(positions.empty() || !root.active)
-        return;
-
-    Vector3D lower = positions.front();
-    Vector3D upper = positions.front();
-    double tightRadiusSquared = 0.0;
-    for(const Vector3D& point : positions)
-    {
-        lower.x = std::min(lower.x, point.x);
-        lower.y = std::min(lower.y, point.y);
-        lower.z = std::min(lower.z, point.z);
-        upper.x = std::max(upper.x, point.x);
-        upper.y = std::max(upper.y, point.y);
-        upper.z = std::max(upper.z, point.z);
-        const Vector3D delta = point - root.center;
-        tightRadiusSquared = std::max(tightRadiusSquared,
-            delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-    }
-    const double tightRadius = std::sqrt(tightRadiusSquared);
-    const double boxRadius = std::sqrt(3.0) * root.halfSize;
-    std::fprintf(stderr,
-        "FMMGEOM rank=%d points=%zu extent=%.6e,%.6e,%.6e halfSize=%.6e "
-        "boxRadius=%.6e tightRadius=%.6e inflation=%.3f\n",
-        rank, positions.size(),
-        upper.x - lower.x, upper.y - lower.y, upper.z - lower.z,
-        root.halfSize, boxRadius, tightRadius,
-        tightRadius > 0.0 ? boxRadius / tightRadius : -1.0);
-    std::fflush(stderr);
-}
-
-void logLeafGeometryDiagnostic(int rank, const FmmTree& tree,
-                               std::size_t particleCount,
-                               double maxLeafHalfSize)
-{
-    std::vector<double> halfSizes;
-    std::vector<double> radii;
-    std::vector<double> inflation;
-    std::size_t radiusOver10 = 0;
-    std::size_t radiusOver100 = 0;
-    std::size_t radiusOver1000 = 0;
-    for(const FmmNode& node : tree.nodes())
-    {
-        if(!node.isLeaf() || node.particleCount() == 0)
-            continue;
-        halfSizes.push_back(node.halfSize);
-        radii.push_back(node.radius);
-        const double boxRadius = std::sqrt(3.0) * node.halfSize;
-        inflation.push_back(node.radius > 0.0 ?
-            boxRadius / node.radius : std::numeric_limits<double>::infinity());
-        radiusOver10 += node.radius > 10.0 ? 1 : 0;
-        radiusOver100 += node.radius > 100.0 ? 1 : 0;
-        radiusOver1000 += node.radius > 1000.0 ? 1 : 0;
-    }
-    if(halfSizes.empty())
-        return;
-
-    auto median = [](std::vector<double>& values) {
-        const auto middle = values.begin() +
-            static_cast<std::ptrdiff_t>(values.size() / 2);
-        std::nth_element(values.begin(), middle, values.end());
-        return *middle;
-    };
-    const double minHalfSize = *std::min_element(halfSizes.begin(), halfSizes.end());
-    const double maxHalfSize = *std::max_element(halfSizes.begin(), halfSizes.end());
-    const double minRadius = *std::min_element(radii.begin(), radii.end());
-    const double maxRadius = *std::max_element(radii.begin(), radii.end());
-    const double maxInflation = *std::max_element(inflation.begin(), inflation.end());
-    const double medianHalfSize = median(halfSizes);
-    const double medianRadius = median(radii);
-    const double medianInflation = median(inflation);
-    std::fprintf(stderr,
-        "FMMLEAF rank=%d leaves=%zu nodes=%zu particles=%zu "
-        "nodesPerParticle=%.2f maxLeafHalfSize=%.6e halfSizeMin=%.6e "
-        "halfSizeMedian=%.6e halfSizeMax=%.6e radiusMin=%.6e "
-        "radiusMedian=%.6e radiusMax=%.6e inflationMedian=%.3f "
-        "inflationMax=%.3f radiusOver10=%zu radiusOver100=%zu "
-        "radiusOver1000=%zu\n",
-        rank, halfSizes.size(), tree.nodes().size(), particleCount,
-        particleCount == 0 ? 0.0 :
-            static_cast<double>(tree.nodes().size()) /
-                static_cast<double>(particleCount),
-        maxLeafHalfSize, minHalfSize, medianHalfSize, maxHalfSize,
-        minRadius, medianRadius, maxRadius, medianInflation, maxInflation,
-        radiusOver10, radiusOver100, radiusOver1000);
-    std::fflush(stderr);
-}
-
-// Integer lattice index of a point within the dyadic cell grid at `level`,
-// measured from the global root cube. Packed as a Morton-ish key; only
-// distinctness matters here, not ordering.
-std::uint64_t dyadicCellKey(const Vector3D& point,
-                            const FmmRootGeometry& globalRoot,
-                            int level)
-{
-    const double cells = std::ldexp(1.0, level);
-    const double cellSize = 2.0 * globalRoot.halfSize / cells;
-    const Vector3D lower = globalRoot.lower();
-    const auto axisIndex = [&](double value, double origin) {
-        const double scaled = (value - origin) / cellSize;
-        const double clamped = std::min(std::max(scaled, 0.0), cells - 1.0);
-        return static_cast<std::uint64_t>(clamped);
-    };
-    const std::uint64_t ix = axisIndex(point.x, lower.x);
-    const std::uint64_t iy = axisIndex(point.y, lower.y);
-    const std::uint64_t iz = axisIndex(point.z, lower.z);
-    // level <= 20 keeps each axis inside 21 bits.
-    return (ix << 42) | (iy << 21) | iz;
 }
 
 bool sameRoot(const FmmRootGeometry& first, const FmmRootGeometry& second)
@@ -937,6 +770,12 @@ std::size_t persistentMergeCapacity(std::size_t leafCapacity,
 void progressLetExchange(void* context)
 {
     static_cast<FmmLetPlan*>(context)->progressExecute();
+}
+
+// The radius the LET and process admissibility tests consume for a node.
+double planningRadius(const FmmNode& node)
+{
+    return node.radius > 0.0 ? node.radius : std::sqrt(3.0) * node.halfSize;
 }
 
 std::vector<std::uint64_t> structuralTopologySignature(const FmmTree& tree)
@@ -1302,8 +1141,8 @@ void collectiveRequire(bool localOk,
 }
 }
 
-// Storage of the forward redistribution kept across solves (RICH_FMM_FORWARD_DEDUP); every vector is cleared,
-// assigned or resized before use, so only capacity carries over from one solve to the next.
+// Persistent forward-redistribution scratch buffers; every vector is cleared,
+// assigned, or resized before use so only capacity carries across solves.
 struct DistributedFmmGravityCalculator::ForwardBuffers
 {
     std::vector<GravityOwnerParticle> Particles;
@@ -1326,8 +1165,8 @@ struct DistributedFmmGravityCalculator::ForwardBuffers
     std::vector<unsigned char> OwnedTargets;
 };
 
-// Storage of the return redistribution kept across solves (RICH_FMM_COMPACT_RETURN); every vector is assigned or
-// resized before use, so only capacity carries over from one solve to the next.
+// Persistent return-redistribution scratch buffers; every vector is assigned or
+// resized before use so only capacity carries across solves.
 struct DistributedFmmGravityCalculator::ReturnBuffers {
     std::vector<CompactGravityOwnerResult> CompactSend;
     std::vector<CompactGravityOwnerResult> CompactReceived;
@@ -1359,7 +1198,16 @@ DistributedFmmGravityCalculator::DistributedFmmGravityCalculator(
     processTopologyRebuildCount_(0),
     letTopologyRebuildCount_(0),
     solveCount_(0),
-    lastStructuralChangeSolve_(0)
+    lastSolveDomain_{0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+    lastSolveLatticeId_(0),
+    domainInitialized_(false),
+    pendingSplitterResample_(false),
+    gravityOwnerImbalanceAtSample_(1.0),
+    gravityResampleCount_(0),
+    gravitySplitterEpoch_(0),
+    letPlanAgeSolves_(0),
+    processPlanAgeSolves_(0),
+    processBuildRootRadius_(0.0)
 {
     int initialized = 0;
     MPI_Initialized(&initialized);
@@ -1466,6 +1314,16 @@ DistributedFmmGravityCalculator::DistributedFmmGravityCalculator(
         localOptionsError =
             "DistributedFmmGravityCalculator: invalid persistent merge factor";
     }
+    else if(distributedOptions_.letStalenessDiagnostics &&
+            !distributedOptions_.persistentLocalTreeTopology)
+    {
+        // The optimistic stale count takes a source's radius at build as a
+        // lower bound on its radius now, which holds only for the monotone
+        // retained envelope of a persistent tree.
+        localOptionsOk = false;
+        localOptionsError =
+            "DistributedFmmGravityCalculator: letStalenessDiagnostics requires persistentLocalTreeTopology";
+    }
     else if(distributedOptions_.minimumPatchLevel < 0 ||
             distributedOptions_.minimumPatchLevel > FMM_MAX_TREE_DEPTH ||
             distributedOptions_.maximumPatchLevel < 0 ||
@@ -1491,6 +1349,22 @@ DistributedFmmGravityCalculator::DistributedFmmGravityCalculator(
         localOptionsOk = false;
         localOptionsError =
             "DistributedFmmGravityCalculator: replicated patch descriptor budget is too small";
+    }
+    else if(!(distributedOptions_.gravityOwnerImbalanceTrigger > 1.0) ||
+            !std::isfinite(distributedOptions_.gravityOwnerImbalanceTrigger))
+    {
+        localOptionsOk = false;
+        localOptionsError =
+            "DistributedFmmGravityCalculator: gravity owner imbalance trigger must be finite and > 1";
+    }
+    else if(distributedOptions_.maxGravityOwnerBytesPerRank <
+                sizeof(GravityOwnerParticle) ||
+            distributedOptions_.maxGravityOwnerBytesPerRank >
+                FmmRecordExchange::kMaxTransportBytes)
+    {
+        localOptionsOk = false;
+        localOptionsError =
+            "DistributedFmmGravityCalculator: gravity owner byte limit must lie in [record size, INT_MAX]";
     }
     if(localOptionsOk && distributedOptions_.persistentLocalTreeTopology)
     {
@@ -1522,20 +1396,27 @@ DistributedFmmGravityCalculator::DistributedFmmGravityCalculator(
             localOptionsError);
     }
 
-    const double localDoubleOptions[6] = {
+    constexpr int doubleOptionCount = 8;
+    const double localDoubleOptions[] = {
         options_.thetaCritical, distributedOptions_.rootSlackFactor,
         distributedOptions_.persistentLeafSplitFactor,
         distributedOptions_.persistentLeafMergeFactor,
         options_.maxLeafHalfSize,
-        distributedOptions_.hilbertGravityVolumeWeight};
-    double minimumDoubleOptions[6] = {};
-    double maximumDoubleOptions[6] = {};
-    MPI_Allreduce(localDoubleOptions, minimumDoubleOptions, 6,
+        distributedOptions_.hilbertGravityVolumeWeight,
+        distributedOptions_.gravityOwnerImbalanceTrigger,
+        distributedOptions_.letParticlePayloadSlackFactor};
+    static_assert(sizeof(localDoubleOptions) / sizeof(localDoubleOptions[0]) ==
+                      doubleOptionCount,
+                  "every double option must take part in the consistency check");
+    double minimumDoubleOptions[doubleOptionCount] = {};
+    double maximumDoubleOptions[doubleOptionCount] = {};
+    MPI_Allreduce(localDoubleOptions, minimumDoubleOptions, doubleOptionCount,
                   MPI_DOUBLE, MPI_MIN, comm_);
-    MPI_Allreduce(localDoubleOptions, maximumDoubleOptions, 6,
+    MPI_Allreduce(localDoubleOptions, maximumDoubleOptions, doubleOptionCount,
                   MPI_DOUBLE, MPI_MAX, comm_);
 
-    const unsigned long long localIntegerOptions[35] = {
+    constexpr int integerOptionCount = 40;
+    const unsigned long long localIntegerOptions[] = {
         static_cast<unsigned long long>(options_.expansionOrder),
         static_cast<unsigned long long>(options_.leafCapacity),
         static_cast<unsigned long long>(options_.maxDepth),
@@ -1579,20 +1460,31 @@ DistributedFmmGravityCalculator::DistributedFmmGravityCalculator(
         static_cast<unsigned long long>(
             distributedOptions_.minSolvesBetweenStructuralChanges),
         distributedOptions_.resampleGravitySplitters ? 1ull : 0ull,
-        // The solve trace is a collective; every rank must agree on it.
-        distributedOptions_.emitSolveTrace ? 1ull : 0ull};
-    unsigned long long minimumIntegerOptions[35] = {};
-    unsigned long long maximumIntegerOptions[35] = {};
-    MPI_Allreduce(localIntegerOptions, minimumIntegerOptions, 35,
-                  MPI_UNSIGNED_LONG_LONG, MPI_MIN, comm_);
-    MPI_Allreduce(localIntegerOptions, maximumIntegerOptions, 35,
-                  MPI_UNSIGNED_LONG_LONG, MPI_MAX, comm_);
+        static_cast<unsigned long long>(
+            distributedOptions_.maxGravityOwnerBytesPerRank),
+        distributedOptions_.letStalenessDiagnostics ? 1ull : 0ull,
+        // The trace's reductions are collective, so every rank must agree.
+        distributedOptions_.emitSolveTrace ? 1ull : 0ull,
+        distributedOptions_.globallyBalanceProcessNodeOwners ? 1ull : 0ull,
+        static_cast<unsigned long long>(
+            distributedOptions_.letParticlePayloadSlackCount),
+        static_cast<unsigned long long>(
+            distributedOptions_.directErrorSamplePeriod)};
+    static_assert(sizeof(localIntegerOptions) / sizeof(localIntegerOptions[0]) ==
+                      integerOptionCount,
+                  "every integer option must take part in the consistency check");
+    unsigned long long minimumIntegerOptions[integerOptionCount] = {};
+    unsigned long long maximumIntegerOptions[integerOptionCount] = {};
+    MPI_Allreduce(localIntegerOptions, minimumIntegerOptions,
+                  integerOptionCount, MPI_UNSIGNED_LONG_LONG, MPI_MIN, comm_);
+    MPI_Allreduce(localIntegerOptions, maximumIntegerOptions,
+                  integerOptionCount, MPI_UNSIGNED_LONG_LONG, MPI_MAX, comm_);
 
     bool optionsMatch = true;
-    for(int i = 0; i < 6; ++i)
+    for(int i = 0; i < doubleOptionCount; ++i)
         optionsMatch = optionsMatch &&
             minimumDoubleOptions[i] == maximumDoubleOptions[i];
-    for(int i = 0; i < 35; ++i)
+    for(int i = 0; i < integerOptionCount; ++i)
         optionsMatch = optionsMatch &&
             minimumIntegerOptions[i] == maximumIntegerOptions[i];
     if(!optionsMatch)
@@ -1613,20 +1505,15 @@ void DistributedFmmGravityCalculator::readRuntimeSettings()
 {
     enum Field
     {
-        fError, fTrace, fResplit, fWindow, fSamples, fEvery, fGeomLog,
-        fTargetPrune, fTargetOwned, fD2Timers, fForwardDedup,
-        fStructuralAllActiveOnly, fLocalPlanSlack, fParticleTargetMask,
-        fCompactReturn, fPartialDirectTraversal, fLetM2LFast,
-        fOrder2DirectM2L, fForwardFast, fSimdP2P, fFieldCount
+        fError, fTrace, fResplit, fWindow, fSamples, fEvery,
+        fFieldCount
     };
     unsigned long long values[fFieldCount] = {
         0ull, 0ull,
         distributedOptions_.resampleGravitySplitters ? 1ull : 0ull,
         static_cast<unsigned long long>(
             distributedOptions_.minSolvesBetweenStructuralChanges),
-        0ull, 0ull, 0ull, 1ull, 0ull, 0ull, 0ull,
-        0ull, 0ull, 0ull, 0ull,
-        0ull, 0ull, 0ull, 0ull, 0ull};
+        0ull, 0ull};
     if(rank_ == 0)
     {
         const auto set = [](const char* text) {
@@ -1635,9 +1522,6 @@ void DistributedFmmGravityCalculator::readRuntimeSettings()
         const char* const trace = std::getenv("RICH_FMM_TRACE");
         values[fTrace] = set(trace) &&
             !(trace[0] == '0' && trace[1] == '\0') ? 1ull : 0ull;
-        const char* const geometry = std::getenv("RICH_FMM_GEOM_LOG");
-        values[fGeomLog] = set(geometry) &&
-            !(geometry[0] == '0' && geometry[1] == '\0') ? 1ull : 0ull;
         const char* const resplit = std::getenv("RICH_FMM_GRAVITY_RESPLIT");
         if(set(resplit))
         {
@@ -1677,70 +1561,18 @@ void DistributedFmmGravityCalculator::readRuntimeSettings()
         if(values[fError] == 0ull && values[fSamples] != 0ull &&
            values[fEvery] == 0ull)
             values[fError] = 5ull;
-        // Strict 0/1 switches for solves given a target mask.
-        const auto readSwitch = [&](const char* name, Field field,
-                                    unsigned long long code)
-        {
-            const char* const text = std::getenv(name);
-            if(values[fError] != 0ull || !set(text))
-                return;
-            if(text[0] == '0' && text[1] == '\0')
-                values[field] = 0ull;
-            else if(text[0] == '1' && text[1] == '\0')
-                values[field] = 1ull;
-            else
-                values[fError] = code;
-        };
-        const auto ReadTernarySwitch = [&](const char* Name, Field TargetField,
-                                           unsigned long long Code) {
-            const char* const Text = std::getenv(Name);
-            if(values[fError] != 0ull || !set(Text))
-                return;
-            if(Text[0] >= '0' && Text[0] <= '2' && Text[1] == '\0')
-                values[TargetField] = static_cast<unsigned long long>(Text[0] - '0');
-            else
-                values[fError] = Code;
-        };
-        readSwitch("RICH_FMM_TARGET_PRUNE", fTargetPrune, 6ull);
-        readSwitch("RICH_FMM_TARGET_OWNED", fTargetOwned, 7ull);
-        // D2 stage timers of the forward redistribution (0/1).
-        readSwitch("RICH_D2_TIMERS", fD2Timers, 8ull);
-        // Forward destinations computed once with buffers kept across solves: 0 off, 1 on, 2 run both and compare.
-        ReadTernarySwitch("RICH_FMM_FORWARD_DEDUP", fForwardDedup, 9ull);
-        readSwitch("RICH_FMM_STRUCTURAL_ALL_ACTIVE_ONLY", fStructuralAllActiveOnly, 10ull);
-        readSwitch("RICH_FMM_LOCAL_PLAN_SLACK", fLocalPlanSlack, 11ull);
-        ReadTernarySwitch("RICH_FMM_PARTICLE_TARGET_MASK", fParticleTargetMask, 12ull);
-        ReadTernarySwitch("RICH_FMM_COMPACT_RETURN", fCompactReturn, 13ull);
-        ReadTernarySwitch("RICH_FMM_PARTIAL_DIRECT_TRAVERSAL", fPartialDirectTraversal, 14ull);
-        ReadTernarySwitch("RICH_FMM_LET_M2L_FAST", fLetM2LFast, 15ull);
-        ReadTernarySwitch("RICH_FMM_ORDER2_DIRECT_M2L", fOrder2DirectM2L, 16ull);
-        ReadTernarySwitch("RICH_FMM_FORWARD_FAST", fForwardFast, 17ull);
-        ReadTernarySwitch("RICH_FMM_SIMD_P2P", fSimdP2P, 18ull);
     }
     MPI_Bcast(values, fFieldCount, MPI_UNSIGNED_LONG_LONG, 0, comm_);
     if(values[fError] != 0ull)
     {
-        const char* const messages[19] = {
+        const char* const messages[6] = {
             "",
             "RICH_FMM_GRAVITY_RESPLIT must be 0 or 1",
             "RICH_FMM_STRUCTURAL_INTERVAL must be an unsigned decimal integer",
             "RICH_FMM_DIRECT_ERROR_SAMPLES must be an unsigned decimal integer",
             "RICH_FMM_DIRECT_ERROR_EVERY must be an unsigned decimal integer",
-            "RICH_FMM_DIRECT_ERROR_SAMPLES > 0 requires RICH_FMM_DIRECT_ERROR_EVERY >= 1",
-            "RICH_FMM_TARGET_PRUNE must be 0 or 1",
-            "RICH_FMM_TARGET_OWNED must be 0 or 1",
-            "RICH_D2_TIMERS must be 0 or 1",
-            "RICH_FMM_FORWARD_DEDUP must be 0, 1 or 2",
-            "RICH_FMM_STRUCTURAL_ALL_ACTIVE_ONLY must be 0 or 1",
-            "RICH_FMM_LOCAL_PLAN_SLACK must be 0 or 1",
-            "RICH_FMM_PARTICLE_TARGET_MASK must be 0, 1 or 2",
-            "RICH_FMM_COMPACT_RETURN must be 0, 1 or 2",
-            "RICH_FMM_PARTIAL_DIRECT_TRAVERSAL must be 0, 1 or 2",
-            "RICH_FMM_LET_M2L_FAST must be 0, 1 or 2",
-            "RICH_FMM_ORDER2_DIRECT_M2L must be 0, 1 or 2",
-            "RICH_FMM_FORWARD_FAST must be 0, 1 or 2",
-            "RICH_FMM_SIMD_P2P must be 0, 1 or 2"};
-        const unsigned long long code = std::min(values[fError], 18ull);
+            "RICH_FMM_DIRECT_ERROR_SAMPLES > 0 requires RICH_FMM_DIRECT_ERROR_EVERY >= 1"};
+        const unsigned long long code = std::min(values[fError], 5ull);
         MPI_Comm doomed = comm_;
         comm_ = MPI_COMM_NULL;
         MPI_Comm_free(&doomed);
@@ -1754,22 +1586,6 @@ void DistributedFmmGravityCalculator::readRuntimeSettings()
         static_cast<std::uint64_t>(values[fWindow]);
     runtime_.directErrorSamples = static_cast<std::uint64_t>(values[fSamples]);
     runtime_.directErrorEvery = static_cast<std::uint64_t>(values[fEvery]);
-    runtime_.geometryLog = values[fGeomLog] != 0ull;
-    runtime_.targetPrune = values[fTargetPrune] != 0ull;
-    runtime_.maskedOwned = values[fTargetOwned] != 0ull;
-    runtime_.D2Timers = values[fD2Timers] != 0ull;
-    runtime_.ForwardDedup = static_cast<int>(values[fForwardDedup]);
-    runtime_.StructuralAllActiveOnly = values[fStructuralAllActiveOnly] != 0ull;
-    runtime_.LocalPlanSlack = values[fLocalPlanSlack] != 0ull;
-    runtime_.ParticleTargetMask = static_cast<int>(values[fParticleTargetMask]);
-    runtime_.CompactReturn = static_cast<int>(values[fCompactReturn]);
-    runtime_.PartialDirectTraversal = static_cast<int>(values[fPartialDirectTraversal]);
-    runtime_.LetM2LFast = static_cast<int>(values[fLetM2LFast]);
-    runtime_.Order2DirectM2L = static_cast<int>(values[fOrder2DirectM2L]);
-    runtime_.ForwardFast = static_cast<int>(values[fForwardFast]);
-    runtime_.SimdP2P = static_cast<int>(values[fSimdP2P]);
-    letPlan_.setExecutionModes(FmmLetExecutionModes{
-        runtime_.LetM2LFast, runtime_.Order2DirectM2L, runtime_.SimdP2P});
 }
 
 DistributedFmmGravityCalculator::~DistributedFmmGravityCalculator()
@@ -1824,62 +1640,6 @@ void DistributedFmmGravityCalculator::validateInputs(
     }
 }
 
-// Collective on comm_: every rank must call this. Reports, for a range of
-// candidate patch levels, how many process-tree leaves a patch forest would
-// create and what the replicated descriptor storage would cost. This decides
-// whether a replicated patch process tree is viable before any is built.
-void DistributedFmmGravityCalculator::logPatchCountSurvey(
-    const std::vector<Vector3D>& positions,
-    const Vector3D& domainLower,
-    const Vector3D& domainUpper) const
-{
-    const FmmRootGeometry globalRoot =
-        FmmRootGeometry::fromDomain(domainLower, domainUpper, true);
-
-    constexpr int kFirstLevel = 5;
-    constexpr int kLastLevel = 10;
-    constexpr int kLevelCount = kLastLevel - kFirstLevel + 1;
-
-    unsigned long long localCounts[kLevelCount] = {};
-    std::unordered_set<std::uint64_t> cells;
-    for(int level = kFirstLevel; level <= kLastLevel; ++level)
-    {
-        cells.clear();
-        for(const Vector3D& point : positions)
-            cells.insert(dyadicCellKey(point, globalRoot, level));
-        localCounts[level - kFirstLevel] =
-            static_cast<unsigned long long>(cells.size());
-    }
-
-    unsigned long long totalCounts[kLevelCount] = {};
-    unsigned long long maxCounts[kLevelCount] = {};
-    MPI_Allreduce(localCounts, totalCounts, kLevelCount,
-                  MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
-    MPI_Allreduce(localCounts, maxCounts, kLevelCount,
-                  MPI_UNSIGNED_LONG_LONG, MPI_MAX, comm_);
-
-    if(rank_ != 0)
-        return;
-
-    // Ranks per node is not known here; report per-rank bytes and let the
-    // reader multiply by the actual packing.
-    const std::size_t descriptorBytes = 128;
-    for(int level = kFirstLevel; level <= kLastLevel; ++level)
-    {
-        const int index = level - kFirstLevel;
-        const double halfSize = std::ldexp(globalRoot.halfSize, -level);
-        std::fprintf(stderr,
-            "FMMPATCHSURVEY level=%d patchHalfSize=%.6e totalPatches=%llu "
-            "maxLocalPatches=%llu descriptorMiBPerRank=%.2f "
-            "globalRootHalfSize=%.6e\n",
-            level, halfSize, totalCounts[index], maxCounts[index],
-            static_cast<double>(totalCounts[index]) *
-                static_cast<double>(descriptorBytes) / 1048576.0,
-            globalRoot.halfSize);
-    }
-    std::fflush(stderr);
-}
-
 // The bound has to be one global length rather than a per-rank one, because
 // admissibility compares local nodes against descriptors from every other rank.
 double DistributedFmmGravityCalculator::effectiveMaxLeafHalfSize(
@@ -1899,9 +1659,6 @@ double DistributedFmmGravityCalculator::effectiveMaxLeafHalfSize(
 
 bool DistributedFmmGravityCalculator::structuralWindowOpen() const {
     const std::uint64_t Window = runtime_.structuralChangeWindow;
-    if(!runtime_.StructuralAllActiveOnly)
-        return Window == 0 ||
-            solveCount_ - lastStructuralChangeSolve_ >= Window;
     return currentSolveFullTargets_ &&
         (Window == 0 ||
          allActiveSolveCount_ - lastAllActiveStructuralChangeSolve_ >= Window);
@@ -1974,12 +1731,12 @@ DistributedFmmGravityCalculator::prepareLocalTree(
             persistentMergeCapacity(options_.leafCapacity,
                 distributedOptions_.persistentLeafMergeFactor) :
             static_cast<std::size_t>(0);
-        // mergeCapacity 0 still lets an internal node that has emptied
-        // completely merge inside the window unless StructuralAllActiveOnly is
-        // active (in which case empty internal nodes are retained until an
-        // open all-active window and accepted by FmmLetPlan::build).
+        // On all-active solves inside a closed structural window, mergeCapacity
+        // 0 still merges completely emptied internal subtrees. On masked
+        // partial solves, retain empty internal nodes until an open all-active
+        // window so partial substeps do not force merge-only LET rebuilds.
         const bool allowEmptyInternalNodes =
-            runtime_.StructuralAllActiveOnly && !structuralChangeAllowed;
+            !currentSolveFullTargets_ && !structuralChangeAllowed;
         localTree_.buildPersistent(
             positions, nextRoot, treeOptions,
             splitCapacity, mergeCapacity,
@@ -2031,12 +1788,6 @@ DistributedFmmGravityCalculator::prepareLocalTree(
     lastLocalStructuralSignature_.swap(structuralSignature);
     lastLocalOccupancySignature_.swap(occupancySignature);
     rootInitialized_ = true;
-    if(change.rootGeometryChanged && runtime_.geometryLog)
-    {
-        logRootGeometryDiagnostic(rank_, positions, localRoot_);
-        logLeafGeometryDiagnostic(rank_, localTree_, positions.size(),
-                                  treeOptions.maxLeafHalfSize);
-    }
     return change;
 }
 
@@ -2066,6 +1817,53 @@ FmmPatchRootDescriptor DistributedFmmGravityCalculator::localRootDescriptor() co
         result.childMask = static_cast<int>(root.childMask);
     }
     return result;
+}
+
+void DistributedFmmGravityCalculator::updateLetReuseDiagnostics(
+    bool letRebuilt,
+    bool processRebuilt)
+{
+    const std::vector<FmmNode>& nodes = localTree_.nodes();
+    if(processRebuilt)
+        processBuildRootRadius_ = nodes.empty() ? 0.0 : planningRadius(nodes[0]);
+    // -1 marks a rank that holds no tree now or held none at the last
+    // process rebuild.
+    stats_.rootRadiusGrowthRatio =
+        nodes.empty() || !(processBuildRootRadius_ > 0.0) ? -1.0 :
+        planningRadius(nodes[0]) / processBuildRootRadius_;
+    // On a rebuild the growth flags stay false: nothing is retained yet, so
+    // they read "not measured" (let_plan_age_solves is then 0).
+    if(letRebuilt)
+    {
+        letBuildPlanningRadius_.resize(nodes.size());
+        for(std::size_t i = 0; i < nodes.size(); ++i)
+            letBuildPlanningRadius_[i] = planningRadius(nodes[i]);
+        return;
+    }
+    // Without a LET rebuild the local tree keeps its structure, and with it
+    // the node order the retained plan indexes.
+    // Throwing would leave the other ranks waiting in the next collective, so
+    // abort with a printed reason, as for the leaf half-size bound.
+    if(nodes.size() != letBuildPlanningRadius_.size())
+    {
+        std::fprintf(stderr,
+            "DistributedFmmGravityCalculator abort on MPI rank %d: local tree "
+            "changed under a retained LET plan\nnodes=%zu snapshot=%zu\n",
+            rank_, nodes.size(), letBuildPlanningRadius_.size());
+        std::fflush(stderr);
+        MPI_Abort(comm_, 95);
+        // Should MPI_Abort return, never read past the snapshot below.
+        throw UniversalError("DistributedFmmGravityCalculator: local tree "
+                             "changed under a retained LET plan");
+    }
+    const double growthLimits[4] = {1.0, 1.1, 1.3, 1.6};
+    for(std::size_t i = 0; i < nodes.size(); ++i)
+    {
+        const double current = planningRadius(nodes[i]);
+        for(int e = 0; e < 4; ++e)
+            if(current > growthLimits[e] * letBuildPlanningRadius_[i])
+                stats_.planningRadiusGrowthBeyond[e] = true;
+    }
 }
 
 void DistributedFmmGravityCalculator::rebuildTopology(
@@ -2143,20 +1941,19 @@ void DistributedFmmGravityCalculator::rebuildTopology(
         stats_.processCommunicatorsReused = true;
     }
 
-    if(runtime_.Order2DirectM2L != 0)
-        operatorCache_.clear();
+    operatorCache_.clear();
 
     letPlan_.build(localTree_, positions, rootDescriptors_, processPlan_,
                    options_.thetaCritical, topologyEpoch_, comm_,
                    !rebuildProcessTopology,
                    distributedOptions_.enableLeafM2P,
+                   distributedOptions_.letStalenessDiagnostics,
                    distributedOptions_.compactLetParticlePayload,
                    distributedOptions_.quantizedLetParticlePayload,
                    distributedOptions_.compactLetMultipolePayload,
                    distributedOptions_.maxLetWaveBytes,
                    fmmTaylorCoefficientCount(options_.expansionOrder),
-                   runtime_.geometryLog, stats_,
-                   runtime_.StructuralAllActiveOnly);
+                   stats_, true);
     stats_.topologyRebuildSeconds = elapsed(topologyStart);
 }
 
@@ -2172,19 +1969,10 @@ void DistributedFmmGravityCalculator::solveRedistributed(
 {
     const Clock::time_point fullStart = Clock::now();
     const Clock::time_point redistributionStart = Clock::now();
-    // RICH_D2_TIMERS: stage seconds of this solve's forward redistribution (null when off).
-    ForwardStageSeconds StageStorage;
-    ForwardStageSeconds* const Stages = runtime_.D2Timers ? &StageStorage : nullptr;
-    double StageMark = Stages != nullptr ? MPI_Wtime() : 0.0;
-    // RICH_FMM_FORWARD_DEDUP / RICH_FMM_FORWARD_FAST (broadcast, same on every rank).
-    const int ForwardDedup = runtime_.ForwardDedup;
-    const int ForwardFast = runtime_.ForwardFast;
-    if((ForwardDedup != 0 || ForwardFast != 0) && !ForwardBuffers_)
+    if(!ForwardBuffers_)
         ForwardBuffers_.reset(new ForwardBuffers());
-    const bool UseKeepParticles = ForwardDedup == 1 || ForwardFast != 0;
-    std::vector<GravityOwnerParticle> LocalParticleStorage;
-    std::vector<GravityOwnerParticle>& localParticles = UseKeepParticles ? ForwardBuffers_->Particles :
-        LocalParticleStorage;
+    ForwardBuffers& Buffers = *ForwardBuffers_;
+    std::vector<GravityOwnerParticle>& localParticles = Buffers.Particles;
     localParticles.clear();
     const FmmGlobalDyadicLattice lattice =
         FmmGlobalDyadicLattice::fromDomain(domainLower, domainUpper);
@@ -2194,7 +1982,7 @@ void DistributedFmmGravityCalculator::solveRedistributed(
     const int keyLevel = std::min(20, FMM_MAX_TREE_DEPTH);
     const Vector3D domainExtent = domainUpper - domainLower;
     const bool UseCompactForward =
-        ForwardFast != 0 && currentSolveCompactReturnEligible_ && keyLevel <= 20;
+        currentSolveCompactReturnEligible_ && keyLevel <= 20;
 
     const double currentDomain[6] = {
         domainLower.x, domainLower.y, domainLower.z,
@@ -2202,27 +1990,106 @@ void DistributedFmmGravityCalculator::solveRedistributed(
     const bool resplitEnabled = runtime_.gravityResplit;
     const bool splittersMissing = gravityRedistributionSplitters_.size() !=
         static_cast<std::size_t>(std::max(0, size_ - 1));
-    const bool domainChanged = resplitEnabled && !splittersMissing &&
-        !std::equal(currentDomain, currentDomain + 6, gravitySplitterDomain_);
-    const bool imbalancePaidFor = resplitEnabled &&
+    const bool domainChangedSinceSplitters = !splittersMissing &&
+        (pendingSplitterResample_ ||
+         !std::equal(currentDomain, currentDomain + 6, gravitySplitterDomain_));
+    const bool localDebtTriggered = resplitEnabled &&
         gravityRebuildCostSeconds_ > 0.0 &&
         gravityImbalanceDebtSeconds_ >= gravityRebuildCostSeconds_;
-    const int localResampleReason =
-        (splittersMissing ? FmmSolveStats::gravityResampleMissing : 0) |
-        (domainChanged ? FmmSolveStats::gravityResampleDomain : 0) |
-        (imbalancePaidFor ? FmmSolveStats::gravityResampleImbalance : 0);
-    int resampleReason = 0;
-    bool splittersSampled = false;
     const double splitterVolumeWeight =
         distributedOptions_.useHilbertGravityRedistribution ?
         distributedOptions_.hilbertGravityVolumeWeight : 0.0;
     const bool balanceTrace = runtime_.balanceTrace;
+    const unsigned long long ownerLimitRecords =
+        static_cast<unsigned long long>(
+            distributedOptions_.maxGravityOwnerBytesPerRank /
+            sizeof(GravityOwnerParticle));
+    const auto imbalanceOf = [](const GravityOwnerLoad& measured) {
+        return measured.mean > 0.0 ?
+            static_cast<double>(measured.maxCount) / measured.mean : 0.0;
+    };
+    const auto DecideResample = [&](const GravityOwnerLoad& measured,
+                                    bool globalDebtTriggered,
+                                    const char*& reasonLabel,
+                                    int& reasonMask) {
+        reasonLabel = nullptr;
+        reasonMask = 0;
+        if(size_ <= 1)
+            return;
+        if(resplitEnabled && domainChangedSinceSplitters) {
+            reasonLabel = "domain-change";
+            reasonMask = FmmSolveStats::gravityResampleDomain;
+        } else if(measured.maxCount > ownerLimitRecords) {
+            reasonLabel = "owner-limit";
+            reasonMask = FmmSolveStats::gravityResampleOwnerLimit;
+        } else if(resplitEnabled &&
+                  (imbalanceOf(measured) >
+                       distributedOptions_.gravityOwnerImbalanceTrigger *
+                       gravityOwnerImbalanceAtSample_ ||
+                   globalDebtTriggered)) {
+            reasonLabel = "imbalance";
+            reasonMask = FmmSolveStats::gravityResampleImbalance;
+        }
+    };
+    const auto LogResample = [&](const char* reasonLabel,
+                                 const GravityOwnerLoad& before,
+                                 const GravityOwnerLoad& after) {
+        if(rank_ != 0)
+            return;
+        std::printf(
+            "FMM gravity splitters resampled: reason=%s epoch=%llu "
+            "resamples=%llu owner_max_before=%llu (%.2fx mean, rank %d) "
+            "owner_max_after=%llu (%.2fx mean, rank %d) mean=%.1f "
+            "particles=%llu ranks=%d\n",
+            reasonLabel,
+            static_cast<unsigned long long>(gravitySplitterEpoch_),
+            static_cast<unsigned long long>(gravityResampleCount_),
+            before.maxCount, imbalanceOf(before), before.maxRank,
+            after.maxCount, imbalanceOf(after), after.maxRank,
+            after.mean, after.total, size_);
+        std::fflush(stdout);
+    };
+    const auto LogInitialSample = [&](const GravityOwnerLoad& measured) {
+        if(rank_ != 0)
+            return;
+        std::printf(
+            "FMM gravity splitters sampled: epoch=%llu owner_max=%llu "
+            "(%.2fx mean, rank %d) mean=%.1f particles=%llu ranks=%d\n",
+            static_cast<unsigned long long>(gravitySplitterEpoch_),
+            measured.maxCount, imbalanceOf(measured), measured.maxRank,
+            measured.mean, measured.total, size_);
+        std::fflush(stdout);
+    };
+    const auto CheckOwnerLimit = [&](const GravityOwnerLoad& measured,
+                                     const GravityOwnerLoad& before,
+                                     bool resampled) {
+        if(measured.maxCount <= ownerLimitRecords)
+            return;
+        UniversalError error(
+            "DistributedFmmGravityCalculator: a gravity owner exceeds its byte limit");
+        error.addEntry("worst_rank", measured.maxRank);
+        error.addEntry("worst_owner_records", measured.maxCount);
+        error.addEntry("mean_owner_records", measured.mean);
+        error.addEntry("imbalance_max_over_mean", imbalanceOf(measured));
+        error.addEntry("global_particle_total", measured.total);
+        error.addEntry("record_bytes", sizeof(GravityOwnerParticle));
+        error.addEntry("limit_bytes",
+                       distributedOptions_.maxGravityOwnerBytesPerRank);
+        error.addEntry("worst_owner_records_before_resample", before.maxCount);
+        error.addEntry("resampled_this_solve", resampled ? 1 : 0);
+        error.addEntry("splitter_epoch", gravitySplitterEpoch_);
+        throw error;
+    };
+
+    bool resampledThisSolve = false;
+    int resampleReason = 0;
+    GravityOwnerLoad load;
+    GravityOwnerLoad loadBefore;
     unsigned long long diagFreshMin = 0;
     unsigned long long diagFreshMax = 0;
     double diagSeconds = 0.0;
 
     if(UseCompactForward) {
-        ForwardBuffers& Buffers = *ForwardBuffers_;
         std::vector<ForwardSortKey>& SortKeys = Buffers.SortKeys;
         SortKeys.resize(positions.size());
         if(distributedOptions_.useHilbertGravityRedistribution) {
@@ -2252,33 +2119,91 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                 SortKeys[index].reserved = 0;
             }
         }
-        if(Stages != nullptr)
-            lapWtime(Stages->Keys, StageMark);
 
         SortForwardKeysRadix(SortKeys, Buffers.SortScratch, cellIds);
-        if(Stages != nullptr)
-            lapWtime(Stages->Sort, StageMark);
 
-        MPI_Allreduce(&localResampleReason, &resampleReason, 1, MPI_INT, MPI_BOR,
-                      comm_);
-        splittersSampled = resampleReason != 0;
-        if(splittersSampled) {
+        const auto PackCompact = [&](const std::vector<std::uint64_t>& Splitters) {
+            Buffers.RecordCounts.assign(static_cast<std::size_t>(size_), 0);
+            Buffers.CompactSend.resize(SortKeys.size());
+            std::size_t Cursor = 0;
+            for(std::size_t i = 0; i < SortKeys.size(); ++i) {
+                const std::uint64_t Key = SortKeys[i].mortonKey;
+                while(Cursor < Splitters.size() && Splitters[Cursor] <= Key)
+                    ++Cursor;
+                ++Buffers.RecordCounts[Cursor];
+                const std::uint32_t Idx = SortKeys[i].localIndex;
+                CompactGravityOwnerParticle& Out = Buffers.CompactSend[i];
+                Out.position[0] = positions[Idx].x;
+                Out.position[1] = positions[Idx].y;
+                Out.position[2] = positions[Idx].z;
+                Out.mass = masses[Idx];
+                Out.cellId = cellIds[Idx];
+                const bool IsTarget =
+                    targetMask != nullptr && (*targetMask)[Idx] != 0;
+                Out.mortonKeyAndTarget = Key | (IsTarget ? kForwardTargetBit : 0ull);
+                Out.originIndex = Idx;
+                Out.reserved = 0;
+            }
+        };
+
+        if(splittersMissing) {
             std::copy(currentDomain, currentDomain + 6, gravitySplitterDomain_);
             gravityImbalanceDebtSeconds_ = 0.0;
             gravityBaselinePending_ = true;
-            ++gravityResampleCount_;
             gravityRedistributionSplitters_ = sampleGravitySplitters(
                 SortKeys, rank_, size_, comm_, splitterVolumeWeight, keyLevel);
+            ++gravitySplitterEpoch_;
             gravitySplitterSolve_ = solveCount_;
+            resampledThisSolve = true;
+            resampleReason = FmmSolveStats::gravityResampleMissing;
         }
-        const std::vector<std::uint64_t>& splitters =
-            gravityRedistributionSplitters_;
-        if(Stages != nullptr)
-            lapWtime(Stages->Decide, StageMark);
+
+        PackCompact(gravityRedistributionSplitters_);
+
+        bool globalDebtTriggered = false;
+        load = exchangeForwardCountsAndMeasureLoad<CompactGravityOwnerParticle>(
+            Buffers.RecordCounts, SortKeys.size(), localDebtTriggered,
+            rank_, size_, Buffers.SendCounts, Buffers.SendDisplacements,
+            Buffers.ReceiveCounts, Buffers.ReceiveDisplacements,
+            globalDebtTriggered, comm_,
+            "DistributedFmmGravityCalculator gravity-owner exchange");
+        loadBefore = load;
+        if(resampledThisSolve)
+            gravityOwnerImbalanceAtSample_ = std::max(1.0, imbalanceOf(load));
+
+        const char* resampleReasonLabel = nullptr;
+        if(!resampledThisSolve)
+            DecideResample(load, globalDebtTriggered, resampleReasonLabel,
+                           resampleReason);
+        pendingSplitterResample_ = false;
+        if(resampleReasonLabel != nullptr && !resampledThisSolve && size_ > 1) {
+            std::copy(currentDomain, currentDomain + 6, gravitySplitterDomain_);
+            gravityImbalanceDebtSeconds_ = 0.0;
+            gravityBaselinePending_ = true;
+            gravityRedistributionSplitters_ = sampleGravitySplitters(
+                SortKeys, rank_, size_, comm_, splitterVolumeWeight, keyLevel);
+            ++gravitySplitterEpoch_;
+            ++gravityResampleCount_;
+            gravitySplitterSolve_ = solveCount_;
+            resampledThisSolve = true;
+            PackCompact(gravityRedistributionSplitters_);
+            bool ignoredDebt = false;
+            load = exchangeForwardCountsAndMeasureLoad<CompactGravityOwnerParticle>(
+                Buffers.RecordCounts, SortKeys.size(), false,
+                rank_, size_, Buffers.SendCounts, Buffers.SendDisplacements,
+                Buffers.ReceiveCounts, Buffers.ReceiveDisplacements,
+                ignoredDebt, comm_,
+                "DistributedFmmGravityCalculator gravity-owner exchange");
+            gravityOwnerImbalanceAtSample_ = std::max(1.0, imbalanceOf(load));
+            LogResample(resampleReasonLabel, loadBefore, load);
+        } else if(resampledThisSolve) {
+            LogInitialSample(load);
+        }
+        CheckOwnerLimit(load, loadBefore, resampledThisSolve);
 
         const Clock::time_point diagStart = Clock::now();
         if(balanceTrace && size_ > 1) {
-            const std::vector<std::uint64_t> freshSplitters = splittersSampled ?
+            const std::vector<std::uint64_t> freshSplitters = resampledThisSolve ?
                 gravityRedistributionSplitters_ :
                 sampleGravitySplitters(SortKeys, rank_, size_, comm_,
                                        splitterVolumeWeight, keyLevel);
@@ -2301,152 +2226,18 @@ void DistributedFmmGravityCalculator::solveRedistributed(
             }
         }
         diagSeconds = balanceTrace ? elapsed(diagStart) : 0.0;
-        if(Stages != nullptr)
-            StageMark = MPI_Wtime();
 
-        Buffers.RecordCounts.assign(static_cast<std::size_t>(size_), 0);
-        Buffers.CompactSend.resize(SortKeys.size());
-        std::size_t Cursor = 0;
-        for(std::size_t i = 0; i < SortKeys.size(); ++i) {
-            const std::uint64_t Key = SortKeys[i].mortonKey;
-            while(Cursor < splitters.size() && splitters[Cursor] <= Key)
-                ++Cursor;
-            ++Buffers.RecordCounts[Cursor];
-            const std::uint32_t Idx = SortKeys[i].localIndex;
-            CompactGravityOwnerParticle& Out = Buffers.CompactSend[i];
-            Out.position[0] = positions[Idx].x;
-            Out.position[1] = positions[Idx].y;
-            Out.position[2] = positions[Idx].z;
-            Out.mass = masses[Idx];
-            Out.cellId = cellIds[Idx];
-            const bool IsTarget =
-                targetMask != nullptr && (*targetMask)[Idx] != 0;
-            Out.mortonKeyAndTarget = Key | (IsTarget ? kForwardTargetBit : 0ull);
-            Out.originIndex = Idx;
-            Out.reserved = 0;
-        }
-        if(Stages != nullptr)
-            lapWtime(Stages->Pack, StageMark);
-
-        exchangeFlatRecordsByRank(
+        completeFlatForwardExchange<CompactGravityOwnerParticle>(
             Buffers.CompactSend.empty() ? nullptr : Buffers.CompactSend.data(),
-            Buffers.RecordCounts, Buffers.CompactReceived, Buffers.SendCounts,
+            Buffers.CompactSend.size(), Buffers.SendCounts,
             Buffers.SendDisplacements, Buffers.ReceiveCounts,
-            Buffers.ReceiveDisplacements, comm_,
-            "DistributedFmmGravityCalculator gravity-owner exchange", Stages,
-            true);
-        if(Stages != nullptr)
-            StageMark = MPI_Wtime();
+            Buffers.ReceiveDisplacements, load.incoming,
+            Buffers.CompactReceived, comm_,
+            "DistributedFmmGravityCalculator gravity-owner exchange");
 
         MergeCompactForwardRuns(
             Buffers.CompactReceived, Buffers.ReceiveCounts,
             Buffers.ReceiveDisplacements, size_, localParticles);
-
-        if(ForwardFast == 2) {
-            // Verify mode: run original 64B Hilbert+sort+Alltoallv+sort path
-            // using the exact same splitters and compare every particle bit-for-bit.
-            std::vector<GravityOwnerParticle> RefLocal;
-            RefLocal.reserve(positions.size());
-            HilbertCurve3D<Vector3D> RefHilbert;
-            for(std::size_t index = 0; index < positions.size(); ++index) {
-                GravityOwnerParticle particle;
-                particle.position[0] = positions[index].x;
-                particle.position[1] = positions[index].y;
-                particle.position[2] = positions[index].z;
-                particle.mass = masses[index];
-                particle.cellId = cellIds[index];
-                particle.originIndex = static_cast<std::uint64_t>(index);
-                if(distributedOptions_.useHilbertGravityRedistribution) {
-                    const Vector3D unitPoint(
-                        std::max(0.0, std::min(1.0,
-                            (positions[index].x - domainLower.x) / domainExtent.x)),
-                        std::max(0.0, std::min(1.0,
-                            (positions[index].y - domainLower.y) / domainExtent.y)),
-                        std::max(0.0, std::min(1.0,
-                            (positions[index].z - domainLower.z) / domainExtent.z)));
-                    particle.mortonKey =
-                        RefHilbert.Hilbert3D_xyz2d(unitPoint, keyLevel);
-                } else {
-                    particle.mortonKey =
-                        lattice.patchIdAtLevel(positions[index], keyLevel);
-                }
-                particle.originRank = rank_;
-                particle.reserved =
-                    targetMask != nullptr && (*targetMask)[index] != 0 ? 1 : 0;
-                RefLocal.push_back(particle);
-            }
-            std::sort(RefLocal.begin(), RefLocal.end(),
-                [](const GravityOwnerParticle& first,
-                   const GravityOwnerParticle& second) {
-                    return std::tie(first.mortonKey, first.cellId,
-                                    first.originRank, first.originIndex) <
-                           std::tie(second.mortonKey, second.cellId,
-                                    second.originRank, second.originIndex);
-                });
-            std::vector<std::vector<GravityOwnerParticle>> RefSend(
-                static_cast<std::size_t>(size_));
-            for(const GravityOwnerParticle& particle : RefLocal) {
-                const int destination = static_cast<int>(std::upper_bound(
-                    splitters.begin(), splitters.end(), particle.mortonKey) -
-                    splitters.begin());
-                RefSend[static_cast<std::size_t>(destination)].push_back(particle);
-            }
-            std::vector<GravityOwnerParticle> RefReceived = exchangeRecordsByRank(
-                RefSend, comm_,
-                "DistributedFmmGravityCalculator gravity-owner verify exchange");
-            std::sort(RefReceived.begin(), RefReceived.end(),
-                [](const GravityOwnerParticle& first,
-                   const GravityOwnerParticle& second) {
-                    return std::tie(first.mortonKey, first.cellId,
-                                    first.originRank, first.originIndex) <
-                           std::tie(second.mortonKey, second.cellId,
-                                    second.originRank, second.originIndex);
-                });
-
-            unsigned long long LocalMismatches = 0;
-            std::size_t FirstMismatchIndex = 0;
-            if(localParticles.size() != RefReceived.size()) {
-                LocalMismatches = 1;
-            } else {
-                for(std::size_t i = 0; i < localParticles.size(); ++i) {
-                    if(!GravityOwnerParticlesBitEqual(localParticles[i],
-                                                      RefReceived[i])) {
-                        if(LocalMismatches == 0)
-                            FirstMismatchIndex = i;
-                        ++LocalMismatches;
-                    }
-                }
-            }
-            unsigned long long GlobalMismatches = 0;
-            MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
-                          MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
-            ++ForwardFastVerifyChecks_;
-            if(GlobalMismatches != 0) {
-                if(LocalMismatches != 0) {
-                    std::fprintf(stderr,
-                        "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_FORWARD_FAST "
-                        "rank=%d solve=%llu checks=%llu fastSize=%zu refSize=%zu "
-                        "localMismatches=%llu globalMismatches=%llu firstIndex=%zu\n",
-                        rank_, static_cast<unsigned long long>(solveCount_),
-                        static_cast<unsigned long long>(ForwardFastVerifyChecks_),
-                        localParticles.size(), RefReceived.size(),
-                        LocalMismatches, GlobalMismatches, FirstMismatchIndex);
-                    std::fflush(stderr);
-                }
-                MPI_Barrier(comm_);
-                MPI_Abort(comm_, 96);
-            }
-            if(rank_ == 0 && (ForwardFastVerifyChecks_ == 1 ||
-                              ForwardFastVerifyChecks_ % 100 == 0)) {
-                std::printf(
-                    "RICH_FMM_VERIFY switch=RICH_FMM_FORWARD_FAST "
-                    "checks=%llu mismatches=0\n",
-                    static_cast<unsigned long long>(ForwardFastVerifyChecks_));
-                std::fflush(stdout);
-            }
-            if(Stages != nullptr)
-                StageMark = MPI_Wtime();
-        }
     } else {
         HilbertCurve3D<Vector3D> hilbertCurve;
         localParticles.reserve(positions.size());
@@ -2482,8 +2273,6 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                 (*targetMask)[index] != 0 ? 1 : 0;
             localParticles.push_back(particle);
         }
-        if(Stages != nullptr)
-            lapWtime(Stages->Keys, StageMark);
         std::sort(localParticles.begin(), localParticles.end(),
             [](const GravityOwnerParticle& first,
                const GravityOwnerParticle& second) {
@@ -2492,32 +2281,78 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                        std::tie(second.mortonKey, second.cellId,
                                 second.originRank, second.originIndex);
             });
-        if(Stages != nullptr)
-            lapWtime(Stages->Sort, StageMark);
 
-        MPI_Allreduce(&localResampleReason, &resampleReason, 1, MPI_INT, MPI_BOR,
-                      comm_);
-        splittersSampled = resampleReason != 0;
-        if(splittersSampled)
-        {
+        const auto PackFull = [&](const std::vector<std::uint64_t>& Splitters)
+            -> const GravityOwnerParticle* {
+            const bool Ordered = computeForwardDestinations(
+                localParticles, Splitters, size_, Buffers.Destinations,
+                Buffers.RecordCounts);
+            return layoutForwardRecords(
+                localParticles, Ordered, Buffers.Destinations,
+                Buffers.RecordCounts, Buffers.Offsets, Buffers.Packed);
+        };
+
+        if(splittersMissing) {
             std::copy(currentDomain, currentDomain + 6, gravitySplitterDomain_);
             gravityImbalanceDebtSeconds_ = 0.0;
             gravityBaselinePending_ = true;
-            ++gravityResampleCount_;
             gravityRedistributionSplitters_ = sampleGravitySplitters(
                 localParticles, rank_, size_, comm_, splitterVolumeWeight,
                 keyLevel);
+            ++gravitySplitterEpoch_;
             gravitySplitterSolve_ = solveCount_;
+            resampledThisSolve = true;
+            resampleReason = FmmSolveStats::gravityResampleMissing;
         }
-        const std::vector<std::uint64_t>& splitters =
-            gravityRedistributionSplitters_;
-        if(Stages != nullptr)
-            lapWtime(Stages->Decide, StageMark);
+
+        const GravityOwnerParticle* FlatSend =
+            PackFull(gravityRedistributionSplitters_);
+
+        bool globalDebtTriggered = false;
+        load = exchangeForwardCountsAndMeasureLoad<GravityOwnerParticle>(
+            Buffers.RecordCounts, localParticles.size(), localDebtTriggered,
+            rank_, size_, Buffers.SendCounts, Buffers.SendDisplacements,
+            Buffers.ReceiveCounts, Buffers.ReceiveDisplacements,
+            globalDebtTriggered, comm_,
+            "DistributedFmmGravityCalculator gravity-owner exchange");
+        loadBefore = load;
+        if(resampledThisSolve)
+            gravityOwnerImbalanceAtSample_ = std::max(1.0, imbalanceOf(load));
+
+        const char* resampleReasonLabel = nullptr;
+        if(!resampledThisSolve)
+            DecideResample(load, globalDebtTriggered, resampleReasonLabel,
+                           resampleReason);
+        pendingSplitterResample_ = false;
+        if(resampleReasonLabel != nullptr && !resampledThisSolve && size_ > 1) {
+            std::copy(currentDomain, currentDomain + 6, gravitySplitterDomain_);
+            gravityImbalanceDebtSeconds_ = 0.0;
+            gravityBaselinePending_ = true;
+            gravityRedistributionSplitters_ = sampleGravitySplitters(
+                localParticles, rank_, size_, comm_, splitterVolumeWeight,
+                keyLevel);
+            ++gravitySplitterEpoch_;
+            ++gravityResampleCount_;
+            gravitySplitterSolve_ = solveCount_;
+            resampledThisSolve = true;
+            FlatSend = PackFull(gravityRedistributionSplitters_);
+            bool ignoredDebt = false;
+            load = exchangeForwardCountsAndMeasureLoad<GravityOwnerParticle>(
+                Buffers.RecordCounts, localParticles.size(), false,
+                rank_, size_, Buffers.SendCounts, Buffers.SendDisplacements,
+                Buffers.ReceiveCounts, Buffers.ReceiveDisplacements,
+                ignoredDebt, comm_,
+                "DistributedFmmGravityCalculator gravity-owner exchange");
+            gravityOwnerImbalanceAtSample_ = std::max(1.0, imbalanceOf(load));
+            LogResample(resampleReasonLabel, loadBefore, load);
+        } else if(resampledThisSolve) {
+            LogInitialSample(load);
+        }
+        CheckOwnerLimit(load, loadBefore, resampledThisSolve);
 
         const Clock::time_point diagStart = Clock::now();
-        if(balanceTrace && size_ > 1)
-        {
-            const std::vector<std::uint64_t> freshSplitters = splittersSampled ?
+        if(balanceTrace && size_ > 1) {
+            const std::vector<std::uint64_t> freshSplitters = resampledThisSolve ?
                 gravityRedistributionSplitters_ :
                 sampleGravitySplitters(localParticles, rank_, size_, comm_,
                                        splitterVolumeWeight, keyLevel);
@@ -2532,8 +2367,7 @@ void DistributedFmmGravityCalculator::solveRedistributed(
             MPI_Reduce(diagHistogram.data(), diagTotals.data(),
                        static_cast<int>(diagHistogram.size()),
                        MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, comm_);
-            if(rank_ == 0)
-            {
+            if(rank_ == 0) {
                 diagFreshMin = *std::min_element(diagTotals.begin(),
                                                  diagTotals.end());
                 diagFreshMax = *std::max_element(diagTotals.begin(),
@@ -2542,81 +2376,13 @@ void DistributedFmmGravityCalculator::solveRedistributed(
         }
         // Keep the redistribution/total timers measuring the same work as before.
         diagSeconds = balanceTrace ? elapsed(diagStart) : 0.0;
-        if(Stages != nullptr)
-            StageMark = MPI_Wtime(); // the print-only balance diagnostic above is not a stage
 
-        if(ForwardDedup == 1)
-        {
-            // The keys are sorted, so the destinations do not decrease and the sorted records are the send buffer.
-            ForwardBuffers& Buffers = *ForwardBuffers_;
-            const bool Ordered = computeForwardDestinations(localParticles, splitters, size_, Buffers.Destinations,
-                Buffers.RecordCounts);
-            if(!Ordered)
-                ++ForwardDedupUnorderedSolves_;
-            const GravityOwnerParticle* const Flat = layoutForwardRecords(localParticles, Ordered, Buffers.Destinations,
-                Buffers.RecordCounts, Buffers.Offsets, Buffers.Packed);
-            if(Stages != nullptr)
-                lapWtime(Stages->Pack, StageMark);
-            exchangeFlatRecordsByRank(Flat, Buffers.RecordCounts, Buffers.Received, Buffers.SendCounts,
-                Buffers.SendDisplacements, Buffers.ReceiveCounts, Buffers.ReceiveDisplacements, comm_,
-                "DistributedFmmGravityCalculator gravity-owner exchange", Stages);
-            localParticles.swap(Buffers.Received);
-        }
-        else
-        {
-            std::vector<std::vector<GravityOwnerParticle>> sendParticles(
-                static_cast<std::size_t>(size_));
-            std::vector<std::size_t> destinationCounts(
-                static_cast<std::size_t>(size_), 0);
-            for(const GravityOwnerParticle& particle : localParticles)
-            {
-                const int destination = static_cast<int>(std::upper_bound(
-                    splitters.begin(), splitters.end(), particle.mortonKey) -
-                    splitters.begin());
-                ++destinationCounts[static_cast<std::size_t>(destination)];
-            }
-            for(int destination = 0; destination < size_; ++destination)
-                sendParticles[static_cast<std::size_t>(destination)].reserve(
-                    destinationCounts[static_cast<std::size_t>(destination)]);
-            for(const GravityOwnerParticle& particle : localParticles)
-            {
-                const int destination = static_cast<int>(std::upper_bound(
-                    splitters.begin(), splitters.end(), particle.mortonKey) -
-                    splitters.begin());
-                sendParticles[static_cast<std::size_t>(destination)].push_back(
-                    particle);
-            }
-            if(Stages != nullptr)
-                lapWtime(Stages->Pack, StageMark);
-            if(ForwardDedup == 2)
-            {
-                // Verify mode: the original pack is sent; the single-pass pack must match it bit for bit.
-                ForwardBuffers& Buffers = *ForwardBuffers_;
-                const bool Ordered = computeForwardDestinations(localParticles, splitters, size_, Buffers.Destinations,
-                    Buffers.RecordCounts);
-                if(!Ordered)
-                    ++ForwardDedupUnorderedSolves_;
-                const GravityOwnerParticle* const Flat = layoutForwardRecords(localParticles, Ordered,
-                    Buffers.Destinations, Buffers.RecordCounts, Buffers.Offsets, Buffers.Packed);
-                const std::string Mismatch = compareForwardPack(localParticles, splitters, sendParticles,
-                    Buffers.Destinations, Buffers.RecordCounts, Flat);
-                if(!Mismatch.empty())
-                {
-                    std::cerr << "RICH_FMM_FORWARD_DEDUP_MISMATCH rank=" << rank_ << " solve=" << solveCount_
-                              << " records=" << localParticles.size() << " ordered=" << (Ordered ? 1 : 0) << ' '
-                              << Mismatch << std::endl;
-                    MPI_Abort(comm_, 1);
-                }
-                ++ForwardDedupVerifiedSolves_;
-                if(Stages != nullptr)
-                    StageMark = MPI_Wtime(); // the comparison is not a stage
-            }
-            localParticles = exchangeRecordsByRank(
-                sendParticles, comm_,
-                "DistributedFmmGravityCalculator gravity-owner exchange", Stages);
-        }
-        if(Stages != nullptr)
-            StageMark = MPI_Wtime();
+        completeFlatForwardExchange<GravityOwnerParticle>(
+            FlatSend, localParticles.size(), Buffers.SendCounts,
+            Buffers.SendDisplacements, Buffers.ReceiveCounts,
+            Buffers.ReceiveDisplacements, load.incoming, Buffers.Received, comm_,
+            "DistributedFmmGravityCalculator gravity-owner exchange");
+        localParticles.swap(Buffers.Received);
         std::sort(localParticles.begin(), localParticles.end(),
             [](const GravityOwnerParticle& first,
                const GravityOwnerParticle& second) {
@@ -2640,16 +2406,10 @@ void DistributedFmmGravityCalculator::solveRedistributed(
         mixed = (mixed ^ (mixed >> 27)) * 0x94d049bb133111ebull;
         ownershipChecksum += mixed ^ (mixed >> 31);
     }
-    // Mode 1 of RICH_FMM_FORWARD_DEDUP (or RICH_FMM_FORWARD_FAST) fills the kept buffers.
-    std::vector<Vector3D> OwnedPositionsStorage;
-    std::vector<double> OwnedMassesStorage;
-    std::vector<std::uint64_t> OwnedCellIdsStorage;
-    std::vector<unsigned char> OwnedTargetsStorage;
-    const bool KeepBuffers = UseKeepParticles;
-    std::vector<Vector3D>& ownedPositions = KeepBuffers ? ForwardBuffers_->OwnedPositions : OwnedPositionsStorage;
-    std::vector<double>& ownedMasses = KeepBuffers ? ForwardBuffers_->OwnedMasses : OwnedMassesStorage;
-    std::vector<std::uint64_t>& ownedCellIds = KeepBuffers ? ForwardBuffers_->OwnedCellIds : OwnedCellIdsStorage;
-    std::vector<unsigned char>& ownedTargets = KeepBuffers ? ForwardBuffers_->OwnedTargets : OwnedTargetsStorage;
+    std::vector<Vector3D>& ownedPositions = Buffers.OwnedPositions;
+    std::vector<double>& ownedMasses = Buffers.OwnedMasses;
+    std::vector<std::uint64_t>& ownedCellIds = Buffers.OwnedCellIds;
+    std::vector<unsigned char>& ownedTargets = Buffers.OwnedTargets;
     ownedPositions.clear();
     ownedMasses.clear();
     ownedCellIds.clear();
@@ -2668,20 +2428,26 @@ void DistributedFmmGravityCalculator::solveRedistributed(
         if(targetMask != nullptr)
             ownedTargets.push_back(particle.reserved != 0 ? 1u : 0u);
     }
-    if(Stages != nullptr)
-        lapWtime(Stages->Unpack, StageMark);
     const double beforeSolveRedistributionSeconds = elapsed(
         redistributionStart) - diagSeconds;
     std::vector<Vector3D> ownedAcceleration;
     std::vector<double> ownedPotential;
-    // splittersSampled is OR-reduced and the ownership mode agreed, so every
-    // rank rebuilds together.
-    forceFreshLocalTree_ = splittersSampled || ownershipModeChanged_;
+    // resampledThisSolve derives from collective decisions, so every rank
+    // rebuilds together.
+    forceFreshLocalTree_ = resampledThisSolve;
     solveOwned(ownedPositions, ownedMasses, ownedCellIds,
                domainLower, domainUpper, ownedAcceleration,
                positiveKernelPotential == nullptr ? nullptr : &ownedPotential,
                targetMask == nullptr ? nullptr : &ownedTargets);
     forceFreshLocalTree_ = false;
+    // solveOwned starts from fresh stats, so the redistribution figures are
+    // recorded after it.
+    stats_.gravitySplittersResampled = resampledThisSolve;
+    stats_.gravityParticleTotal = load.total;
+    stats_.gravityOwnerMaxCount = load.maxCount;
+    stats_.gravityOwnerMaxCountBeforeResample = loadBefore.maxCount;
+    stats_.gravityOwnerMeanCount = load.mean;
+    stats_.gravitySplitterEpoch = gravitySplitterEpoch_;
     if(balanceTrace)
     {
         stats_.diagInputParticleCount = positions.size();
@@ -2759,7 +2525,6 @@ void DistributedFmmGravityCalculator::solveRedistributed(
     // every rank and the exchange below is the same collective sequence with
     // or without it; only the record counts shrink.
     const bool SparseReturn = targetMask != nullptr;
-    const int CompactReturnMode = runtime_.CompactReturn;
     const auto OmitReturnParticle = [&](std::size_t Index) {
         return SparseReturn && localParticles[Index].reserved == 0 &&
             IsPositiveZero(ownedAcceleration[Index].x) &&
@@ -2768,254 +2533,116 @@ void DistributedFmmGravityCalculator::solveRedistributed(
             (positiveKernelPotential == nullptr ||
              IsPositiveZero(ownedPotential[Index]));
     };
-    const auto RunOriginalReturn = [&](std::vector<Vector3D>& OutAcceleration,
-                                       std::vector<double>* OutPotential) {
-        std::vector<std::vector<GravityOwnerResult>> sendResults(
-            static_cast<std::size_t>(size_));
-        for(std::size_t index = 0; index < localParticles.size(); ++index) {
-            const GravityOwnerParticle& particle = localParticles[index];
-            // A non-target is omitted only when its result is exactly +0 (pruned
-            // subtrees), which the receiver reproduces; a non-target sharing a
-            // leaf with a target keeps its computed value, so every value the
-            // caller scales and validates is the same as without the mask.
-            if(OmitReturnParticle(index))
-                continue;
-            GravityOwnerResult result;
-            result.acceleration[0] = ownedAcceleration[index].x;
-            result.acceleration[1] = ownedAcceleration[index].y;
-            result.acceleration[2] = ownedAcceleration[index].z;
-            result.potential = positiveKernelPotential == nullptr ? 0.0 :
-                ownedPotential[index];
-            result.originIndex = particle.originIndex;
-            result.originRank = particle.originRank;
-            sendResults[static_cast<std::size_t>(particle.originRank)].push_back(
-                result);
-        }
-        const std::vector<GravityOwnerResult> returned = exchangeRecordsByRank(
-            sendResults, comm_,
-            "DistributedFmmGravityCalculator gravity-result exchange");
-        OutAcceleration.assign(positions.size(), Vector3D());
-        if(OutPotential != nullptr)
-            OutPotential->assign(positions.size(), 0.0);
-        std::vector<unsigned char> filled(positions.size(), 0);
-        for(const GravityOwnerResult& result : returned) {
-            if(result.originRank != rank_ ||
-               result.originIndex >= positions.size() ||
-               filled[static_cast<std::size_t>(result.originIndex)] != 0)
-                throw UniversalError(
-                    "DistributedFmmGravityCalculator: invalid returned gravity result");
-            const std::size_t index = static_cast<std::size_t>(
-                result.originIndex);
-            OutAcceleration[index] = Vector3D(
-                result.acceleration[0], result.acceleration[1],
-                result.acceleration[2]);
-            if(OutPotential != nullptr)
-                (*OutPotential)[index] = result.potential;
-            filled[index] = 1;
-        }
-        // Every target (every particle without a mask) must have been returned;
-        // an omitted non-target is exactly the +0 assigned above.
-        bool MissingResult = false;
-        for(std::size_t Index = 0; Index < filled.size() && !MissingResult; ++Index)
-            MissingResult = filled[Index] == 0 && (!SparseReturn || (*targetMask)[Index] != 0);
-        if(MissingResult)
+    if(!ReturnBuffers_)
+        ReturnBuffers_.reset(new ReturnBuffers());
+    ReturnBuffers& RetBuf = *ReturnBuffers_;
+    RetBuf.RecordCounts.assign(static_cast<std::size_t>(size_), 0);
+    std::size_t TotalSendCount = 0;
+    for(std::size_t Index = 0; Index < localParticles.size(); ++Index) {
+        if(OmitReturnParticle(Index))
+            continue;
+        const int OriginRank = localParticles[Index].originRank;
+        if(OriginRank < 0 || OriginRank >= size_)
             throw UniversalError(
-                "DistributedFmmGravityCalculator: missing returned gravity result");
-        return returned.size();
-    };
-    const auto RunCompactReturn = [&](std::vector<Vector3D>& OutAcceleration,
-                                      std::vector<double>* OutPotential) {
-        if(!ReturnBuffers_)
-            ReturnBuffers_.reset(new ReturnBuffers());
-        ReturnBuffers& Buffers = *ReturnBuffers_;
-        Buffers.RecordCounts.assign(static_cast<std::size_t>(size_), 0);
-        std::size_t TotalSendCount = 0;
+                "DistributedFmmGravityCalculator: invalid origin rank in gravity-result exchange");
+        ++RetBuf.RecordCounts[static_cast<std::size_t>(OriginRank)];
+        ++TotalSendCount;
+    }
+    RetBuf.Offsets.assign(static_cast<std::size_t>(size_), 0);
+    std::size_t RunningOffset = 0;
+    for(int Peer = 0; Peer < size_; ++Peer) {
+        RetBuf.Offsets[static_cast<std::size_t>(Peer)] = RunningOffset;
+        RunningOffset += RetBuf.RecordCounts[static_cast<std::size_t>(Peer)];
+    }
+    const bool UseCompactRecord =
+        positiveKernelPotential == nullptr && currentSolveCompactReturnEligible_;
+    std::size_t ReturnedCount = 0;
+    acceleration.assign(positions.size(), Vector3D());
+    if(positiveKernelPotential != nullptr)
+        positiveKernelPotential->assign(positions.size(), 0.0);
+    RetBuf.Filled.assign(positions.size(), 0);
+    if(UseCompactRecord) {
+        RetBuf.CompactSend.resize(TotalSendCount);
         for(std::size_t Index = 0; Index < localParticles.size(); ++Index) {
             if(OmitReturnParticle(Index))
                 continue;
-            const int OriginRank = localParticles[Index].originRank;
-            if(OriginRank < 0 || OriginRank >= size_)
+            const GravityOwnerParticle& Particle = localParticles[Index];
+            if(Particle.originIndex > static_cast<std::uint64_t>(
+                   std::numeric_limits<std::uint32_t>::max()))
                 throw UniversalError(
-                    "DistributedFmmGravityCalculator: invalid origin rank in gravity-result exchange");
-            ++Buffers.RecordCounts[static_cast<std::size_t>(OriginRank)];
-            ++TotalSendCount;
+                    "DistributedFmmGravityCalculator: compact return origin index overflow");
+            CompactGravityOwnerResult& Slot =
+                RetBuf.CompactSend[RetBuf.Offsets[
+                    static_cast<std::size_t>(Particle.originRank)]++];
+            Slot.acceleration[0] = ownedAcceleration[Index].x;
+            Slot.acceleration[1] = ownedAcceleration[Index].y;
+            Slot.acceleration[2] = ownedAcceleration[Index].z;
+            Slot.originIndex = static_cast<std::uint32_t>(Particle.originIndex);
+            Slot.reserved = 0;
         }
-        Buffers.Offsets.assign(static_cast<std::size_t>(size_), 0);
-        std::size_t RunningOffset = 0;
-        for(int Peer = 0; Peer < size_; ++Peer) {
-            Buffers.Offsets[static_cast<std::size_t>(Peer)] = RunningOffset;
-            RunningOffset += Buffers.RecordCounts[static_cast<std::size_t>(Peer)];
+        exchangeFlatRecordsByRank(
+            RetBuf.CompactSend.empty() ? nullptr : RetBuf.CompactSend.data(),
+            RetBuf.RecordCounts, RetBuf.CompactReceived,
+            RetBuf.SendCounts, RetBuf.SendDisplacements,
+            RetBuf.ReceiveCounts, RetBuf.ReceiveDisplacements,
+            comm_, "DistributedFmmGravityCalculator gravity-result exchange");
+        for(const CompactGravityOwnerResult& Result : RetBuf.CompactReceived) {
+            const std::size_t Index = static_cast<std::size_t>(Result.originIndex);
+            if(Index >= positions.size() || RetBuf.Filled[Index] != 0)
+                throw UniversalError(
+                    "DistributedFmmGravityCalculator: invalid returned gravity result");
+            acceleration[Index] = Vector3D(
+                Result.acceleration[0], Result.acceleration[1],
+                Result.acceleration[2]);
+            RetBuf.Filled[Index] = 1;
         }
-        const bool UseCompactRecord =
-            positiveKernelPotential == nullptr && currentSolveCompactReturnEligible_;
-        std::size_t ReturnedCount = 0;
-        OutAcceleration.assign(positions.size(), Vector3D());
-        if(OutPotential != nullptr)
-            OutPotential->assign(positions.size(), 0.0);
-        Buffers.Filled.assign(positions.size(), 0);
-        if(UseCompactRecord) {
-            Buffers.CompactSend.resize(TotalSendCount);
-            for(std::size_t Index = 0; Index < localParticles.size(); ++Index) {
-                if(OmitReturnParticle(Index))
-                    continue;
-                const GravityOwnerParticle& Particle = localParticles[Index];
-                if(Particle.originIndex > static_cast<std::uint64_t>(
-                       std::numeric_limits<std::uint32_t>::max()))
-                    throw UniversalError(
-                        "DistributedFmmGravityCalculator: compact return origin index overflow");
-                CompactGravityOwnerResult& Slot =
-                    Buffers.CompactSend[Buffers.Offsets[
-                        static_cast<std::size_t>(Particle.originRank)]++];
-                Slot.acceleration[0] = ownedAcceleration[Index].x;
-                Slot.acceleration[1] = ownedAcceleration[Index].y;
-                Slot.acceleration[2] = ownedAcceleration[Index].z;
-                Slot.originIndex = static_cast<std::uint32_t>(Particle.originIndex);
-                Slot.reserved = 0;
-            }
-            exchangeFlatRecordsByRank(
-                Buffers.CompactSend.empty() ? nullptr : Buffers.CompactSend.data(),
-                Buffers.RecordCounts, Buffers.CompactReceived,
-                Buffers.SendCounts, Buffers.SendDisplacements,
-                Buffers.ReceiveCounts, Buffers.ReceiveDisplacements,
-                comm_, "DistributedFmmGravityCalculator gravity-result exchange",
-                nullptr);
-            for(const CompactGravityOwnerResult& Result : Buffers.CompactReceived) {
-                const std::size_t Index = static_cast<std::size_t>(Result.originIndex);
-                if(Index >= positions.size() || Buffers.Filled[Index] != 0)
-                    throw UniversalError(
-                        "DistributedFmmGravityCalculator: invalid returned gravity result");
-                OutAcceleration[Index] = Vector3D(
-                    Result.acceleration[0], Result.acceleration[1],
-                    Result.acceleration[2]);
-                Buffers.Filled[Index] = 1;
-            }
-            ReturnedCount = Buffers.CompactReceived.size();
-        } else {
-            Buffers.FullSend.resize(TotalSendCount);
-            for(std::size_t Index = 0; Index < localParticles.size(); ++Index) {
-                if(OmitReturnParticle(Index))
-                    continue;
-                const GravityOwnerParticle& Particle = localParticles[Index];
-                GravityOwnerResult& Slot =
-                    Buffers.FullSend[Buffers.Offsets[
-                        static_cast<std::size_t>(Particle.originRank)]++];
-                Slot.acceleration[0] = ownedAcceleration[Index].x;
-                Slot.acceleration[1] = ownedAcceleration[Index].y;
-                Slot.acceleration[2] = ownedAcceleration[Index].z;
-                Slot.potential = positiveKernelPotential == nullptr ? 0.0 :
-                    ownedPotential[Index];
-                Slot.originIndex = Particle.originIndex;
-                Slot.originRank = Particle.originRank;
-                Slot.reserved = 0;
-            }
-            exchangeFlatRecordsByRank(
-                Buffers.FullSend.empty() ? nullptr : Buffers.FullSend.data(),
-                Buffers.RecordCounts, Buffers.FullReceived,
-                Buffers.SendCounts, Buffers.SendDisplacements,
-                Buffers.ReceiveCounts, Buffers.ReceiveDisplacements,
-                comm_, "DistributedFmmGravityCalculator gravity-result exchange",
-                nullptr);
-            for(const GravityOwnerResult& Result : Buffers.FullReceived) {
-                if(Result.originRank != rank_ ||
-                   Result.originIndex >= positions.size() ||
-                   Buffers.Filled[static_cast<std::size_t>(Result.originIndex)] != 0)
-                    throw UniversalError(
-                        "DistributedFmmGravityCalculator: invalid returned gravity result");
-                const std::size_t Index = static_cast<std::size_t>(Result.originIndex);
-                OutAcceleration[Index] = Vector3D(
-                    Result.acceleration[0], Result.acceleration[1],
-                    Result.acceleration[2]);
-                if(OutPotential != nullptr)
-                    (*OutPotential)[Index] = Result.potential;
-                Buffers.Filled[Index] = 1;
-            }
-            ReturnedCount = Buffers.FullReceived.size();
-        }
-        bool MissingResult = false;
-        for(std::size_t Index = 0; Index < Buffers.Filled.size() && !MissingResult; ++Index)
-            MissingResult = Buffers.Filled[Index] == 0 && (!SparseReturn || (*targetMask)[Index] != 0);
-        if(MissingResult)
-            throw UniversalError(
-                "DistributedFmmGravityCalculator: missing returned gravity result");
-        return ReturnedCount;
-    };
-
-    std::size_t ReturnedCount = 0;
-    if(CompactReturnMode == 1) {
-        ReturnedCount = RunCompactReturn(acceleration, positiveKernelPotential);
+        ReturnedCount = RetBuf.CompactReceived.size();
     } else {
-        ReturnedCount = RunOriginalReturn(acceleration, positiveKernelPotential);
-        if(CompactReturnMode == 2) {
-            std::vector<Vector3D> VerifyAcc;
-            std::vector<double> VerifyPot;
-            std::vector<double>* const VerifyPotPtr =
-                positiveKernelPotential == nullptr ? nullptr : &VerifyPot;
-            const std::size_t CompactCount = RunCompactReturn(VerifyAcc, VerifyPotPtr);
-            unsigned long long LocalMismatches = 0;
-            std::size_t FirstMismatchIndex = 0;
-            const char* FirstMismatchKind = "";
-            if(CompactCount != ReturnedCount) {
-                FirstMismatchKind = "record_count";
-                ++LocalMismatches;
-            }
-            if(VerifyAcc.size() != acceleration.size() ||
-               (VerifyPotPtr != nullptr &&
-                VerifyPot.size() != positiveKernelPotential->size())) {
-                if(LocalMismatches == 0)
-                    FirstMismatchKind = "output_size";
-                ++LocalMismatches;
-            } else {
-                for(std::size_t Index = 0; Index < acceleration.size(); ++Index) {
-                    const bool AccEqual =
-                        std::memcmp(&acceleration[Index].x, &VerifyAcc[Index].x,
-                                    sizeof(double)) == 0 &&
-                        std::memcmp(&acceleration[Index].y, &VerifyAcc[Index].y,
-                                    sizeof(double)) == 0 &&
-                        std::memcmp(&acceleration[Index].z, &VerifyAcc[Index].z,
-                                    sizeof(double)) == 0;
-                    const bool PotEqual = VerifyPotPtr == nullptr ||
-                        std::memcmp(&(*positiveKernelPotential)[Index],
-                                    &VerifyPot[Index], sizeof(double)) == 0;
-                    if(!AccEqual || !PotEqual) {
-                        if(LocalMismatches == 0) {
-                            FirstMismatchIndex = Index;
-                            FirstMismatchKind = !AccEqual ? "acc" : "pot";
-                        }
-                        ++LocalMismatches;
-                    }
-                }
-            }
-            unsigned long long GlobalMismatches = 0;
-            MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
-                          MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
-            ++CompactReturnVerifyChecks_;
-            if(GlobalMismatches != 0) {
-                if(LocalMismatches != 0) {
-                    std::fprintf(stderr,
-                        "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_COMPACT_RETURN "
-                        "rank=%d solve=%llu checks=%llu localMismatches=%llu "
-                        "globalMismatches=%llu origCount=%zu compactCount=%zu "
-                        "firstIndex=%zu kind=%s\n",
-                        rank_, static_cast<unsigned long long>(solveCount_),
-                        static_cast<unsigned long long>(CompactReturnVerifyChecks_),
-                        LocalMismatches, GlobalMismatches,
-                        ReturnedCount, CompactCount,
-                        FirstMismatchIndex, FirstMismatchKind);
-                    std::fflush(stderr);
-                }
-                MPI_Barrier(comm_);
-                MPI_Abort(comm_, 96);
-            }
-            if(rank_ == 0 && (CompactReturnVerifyChecks_ == 1 ||
-                              CompactReturnVerifyChecks_ % 100 == 0)) {
-                std::printf(
-                    "RICH_FMM_VERIFY switch=RICH_FMM_COMPACT_RETURN "
-                    "checks=%llu mismatches=0\n",
-                    static_cast<unsigned long long>(CompactReturnVerifyChecks_));
-                std::fflush(stdout);
-            }
+        RetBuf.FullSend.resize(TotalSendCount);
+        for(std::size_t Index = 0; Index < localParticles.size(); ++Index) {
+            if(OmitReturnParticle(Index))
+                continue;
+            const GravityOwnerParticle& Particle = localParticles[Index];
+            GravityOwnerResult& Slot =
+                RetBuf.FullSend[RetBuf.Offsets[
+                    static_cast<std::size_t>(Particle.originRank)]++];
+            Slot.acceleration[0] = ownedAcceleration[Index].x;
+            Slot.acceleration[1] = ownedAcceleration[Index].y;
+            Slot.acceleration[2] = ownedAcceleration[Index].z;
+            Slot.potential = positiveKernelPotential == nullptr ? 0.0 :
+                ownedPotential[Index];
+            Slot.originIndex = Particle.originIndex;
+            Slot.originRank = Particle.originRank;
+            Slot.reserved = 0;
         }
+        exchangeFlatRecordsByRank(
+            RetBuf.FullSend.empty() ? nullptr : RetBuf.FullSend.data(),
+            RetBuf.RecordCounts, RetBuf.FullReceived,
+            RetBuf.SendCounts, RetBuf.SendDisplacements,
+            RetBuf.ReceiveCounts, RetBuf.ReceiveDisplacements,
+            comm_, "DistributedFmmGravityCalculator gravity-result exchange");
+        for(const GravityOwnerResult& Result : RetBuf.FullReceived) {
+            if(Result.originRank != rank_ ||
+               Result.originIndex >= positions.size() ||
+               RetBuf.Filled[static_cast<std::size_t>(Result.originIndex)] != 0)
+                throw UniversalError(
+                    "DistributedFmmGravityCalculator: invalid returned gravity result");
+            const std::size_t Index = static_cast<std::size_t>(Result.originIndex);
+            acceleration[Index] = Vector3D(
+                Result.acceleration[0], Result.acceleration[1],
+                Result.acceleration[2]);
+            if(positiveKernelPotential != nullptr)
+                (*positiveKernelPotential)[Index] = Result.potential;
+            RetBuf.Filled[Index] = 1;
+        }
+        ReturnedCount = RetBuf.FullReceived.size();
     }
+    bool MissingResult = false;
+    for(std::size_t Index = 0; Index < RetBuf.Filled.size() && !MissingResult; ++Index)
+        MissingResult = RetBuf.Filled[Index] == 0 && (!SparseReturn || (*targetMask)[Index] != 0);
+    if(MissingResult)
+        throw UniversalError(
+            "DistributedFmmGravityCalculator: missing returned gravity result");
     const double ReturnSeconds = elapsed(returnStart);
     stats_.gravityRedistributionForwardSeconds = beforeSolveRedistributionSeconds;
     stats_.gravityRedistributionReturnSeconds = ReturnSeconds;
@@ -3025,15 +2652,6 @@ void DistributedFmmGravityCalculator::solveRedistributed(
     stats_.totalSeconds = elapsed(fullStart) - diagSeconds -
         stats_.diagSeconds;
     stats_.diagSeconds += diagSeconds;
-    if(Stages != nullptr)
-    {
-        stats_.D2ForwardKeysSeconds = Stages->Keys;
-        stats_.D2ForwardSortSeconds = Stages->Sort;
-        stats_.D2ForwardDecideSeconds = Stages->Decide;
-        stats_.D2ForwardPackSeconds = Stages->Pack;
-        stats_.D2ForwardWireSeconds = Stages->Wire;
-        stats_.D2ForwardUnpackSeconds = Stages->Unpack;
-    }
 }
 
 void DistributedFmmGravityCalculator::solve(
@@ -3118,42 +2736,62 @@ void DistributedFmmGravityCalculator::solve(
     if(currentSolveFullTargets_)
         ++allActiveSolveCount_;
 
+    // The reduced domain is bit-identical on every rank, so comparing it with
+    // the previous solve's is a rank-uniform decision without a collective.
+    // A resize (UpdateBox) moves every redistribution key, so the splitters
+    // are marked stale; solveRedistributed measures the stale partition before
+    // replacing them. When the global dyadic lattice also changes, retained
+    // local roots would stay on the old lattice while rebuilt ones snap to the
+    // new lattice and the LET plan rejects that mix, so every rank rebuilds its
+    // root.
+    const std::uint64_t currentLatticeId =
+        FmmRootGeometry::fromDomain(domainLower, domainUpper, true).latticeId;
+    bool domainChanged = false;
+    for(int i = 0; i < 6; ++i)
+        domainChanged = domainChanged ||
+            globalValidation[1 + i] != lastSolveDomain_[i];
+    domainChanged = domainChanged && domainInitialized_;
+    const bool latticeChanged = domainChanged &&
+        currentLatticeId != lastSolveLatticeId_;
+    if(domainChanged)
+    {
+        if(distributedOptions_.spatiallyRedistributeForGravity)
+            pendingSplitterResample_ = true;
+        if(latticeChanged)
+            rootInitialized_ = false;
+    }
+    std::copy(globalValidation + 1, globalValidation + 7, lastSolveDomain_);
+    lastSolveLatticeId_ = currentLatticeId;
+    domainInitialized_ = true;
+
     // A solve given a target mask (the individual-timestep caller) skips
     // every interaction and leaf evaluation whose target subtree holds no
-    // target (RICH_FMM_TARGET_PRUNE, default 1; 0 solves every target), and
-    // may solve on the callers'
-    // ownership instead of the gravity-owner redistribution
-    // (RICH_FMM_TARGET_OWNED=1).  Both switches are broadcast from rank 0 and
-    // the mask is agreed above, so every rank takes the same branch.  A solve
-    // without a mask (global stepping) is unchanged.  The direct-sum error
-    // sample reads accelerations of arbitrary particles, so its solves are
-    // never pruned; the patch-forest solver has no pruning.
+    // target, and masks out non-target particles within active leaves. A solve
+    // without a mask (global stepping) evaluates all particles. The direct-sum
+    // error sample reads accelerations of arbitrary particles, so its solves
+    // are never pruned; the patch-forest solver has no pruning.
+    const std::uint64_t firstSample = distributedOptions_.directErrorSampleSolve;
+    const std::uint64_t samplePeriod =
+        distributedOptions_.directErrorSamplePeriod;
+    const bool configuredDirectSampleSolve =
+        distributedOptions_.directErrorSampleCount != 0 &&
+        (solveCount_ == firstSample ||
+         (samplePeriod != 0 && solveCount_ > firstSample &&
+          (solveCount_ - firstSample) % samplePeriod == 0));
     const bool directSampleSolve = runtime_.directErrorSamples != 0 ?
         solveCount_ % runtime_.directErrorEvery == 0 :
-        distributedOptions_.directErrorSampleCount != 0 &&
-        solveCount_ == distributedOptions_.directErrorSampleSolve;
+        configuredDirectSampleSolve;
     const std::vector<unsigned char>* const pruneMask =
-        targetMask != nullptr && runtime_.targetPrune && !directSampleSolve &&
+        targetMask != nullptr && !directSampleSolve &&
         !distributedOptions_.enablePatchForest ? targetMask : nullptr;
-    const bool redistribute = targetMask != nullptr && runtime_.maskedOwned ?
-        false : distributedOptions_.spatiallyRedistributeForGravity;
-    // Agreed on every rank: the mask and both switches are.
-    const int ownershipMode = redistribute ? 0 : 1;
-    ownershipModeChanged_ = lastOwnershipMode_ >= 0 &&
-        lastOwnershipMode_ != ownershipMode;
-    lastOwnershipMode_ = ownershipMode;
-    if(redistribute)
+    if(distributedOptions_.spatiallyRedistributeForGravity)
         solveRedistributed(positions, masses, cellIds, domainLower,
                            domainUpper, acceleration,
                            positiveKernelPotential, pruneMask);
     else
-    {
-        forceFreshLocalTree_ = ownershipModeChanged_;
         solveOwned(positions, masses, cellIds, domainLower, domainUpper,
                    acceleration, positiveKernelPotential, pruneMask);
-        forceFreshLocalTree_ = false;
-    }
-    ownershipModeChanged_ = false;
+    stats_.gravityDomainChanged = domainChanged;
 
     // RICH_FMM_DIRECT_ERROR_SAMPLES=n with RICH_FMM_DIRECT_ERROR_EVERY=k
     // (read and validated at construction) samples n targets against a
@@ -3171,14 +2809,8 @@ void DistributedFmmGravityCalculator::solve(
             distributedOptions_.directErrorSampleCount = configured;
         }
     }
-    else if(distributedOptions_.directErrorSampleCount != 0 &&
-       solveCount_ == distributedOptions_.directErrorSampleSolve)
+    else if(configuredDirectSampleSolve)
         sampleDirectAccelerationError(positions, masses, acceleration);
-    // Broadcast settings, so the same on every rank (the trace printer may reduce on them).
-    stats_.D2ForwardTimersActive = runtime_.D2Timers;
-    stats_.ForwardDedupMode = runtime_.ForwardDedup;
-    stats_.ForwardDedupVerifiedSolves = ForwardDedupVerifiedSolves_;
-    stats_.ForwardDedupUnorderedSolves = ForwardDedupUnorderedSolves_;
 }
 
 void DistributedFmmGravityCalculator::sampleDirectAccelerationError(
@@ -3445,11 +3077,7 @@ void DistributedFmmGravityCalculator::solveOwned(
         nodeTargets = &nodeTargetMask_;
         stats_.targetMaskSeconds = elapsed(maskStart);
     }
-    const std::vector<unsigned char>* const ParticleTargets =
-        targetMask != nullptr && runtime_.ParticleTargetMask != 0 ?
-        targetMask : nullptr;
-    const bool VerifyParticleMask =
-        targetMask != nullptr && runtime_.ParticleTargetMask == 2;
+    const std::vector<unsigned char>* const ParticleTargets = targetMask;
     // The LET plan holds the masks only for this solve's executions.
     struct LetTargetMaskScope
     {
@@ -3472,18 +3100,6 @@ void DistributedFmmGravityCalculator::solveOwned(
     acceleration.assign(positions.size(), Vector3D());
     if(positiveKernelPotential != nullptr)
         positiveKernelPotential->assign(positions.size(), 0.0);
-    std::vector<Vector3D> VerifyAcc;
-    std::vector<double> VerifyPot;
-    std::vector<Vector3D>* VerifyAccPtr = nullptr;
-    std::vector<double>* VerifyPotPtr = nullptr;
-    if(VerifyParticleMask) {
-        VerifyAcc.assign(positions.size(), Vector3D());
-        VerifyAccPtr = &VerifyAcc;
-        if(positiveKernelPotential != nullptr) {
-            VerifyPot.assign(positions.size(), 0.0);
-            VerifyPotPtr = &VerifyPot;
-        }
-    }
 
     const FmmTaylorExpansion layout(options_.expansionOrder);
     if(!localTree_.nodes().empty())
@@ -3512,13 +3128,6 @@ void DistributedFmmGravityCalculator::solveOwned(
         static_cast<double>(localAbsoluteMassExtended)};
     double globalMassTerms[2] = {0.0, 0.0};
     MPI_Allreduce(localMassTerms, globalMassTerms, 2, MPI_DOUBLE, MPI_SUM, comm_);
-
-    // Phase 0 sizing for a patch forest. The process tree gets one leaf per
-    // (ownerRank, patchId), so the descriptor count is the sum over ranks of
-    // each rank's distinct occupied cells -- a plain SUM, no global set needed.
-    // The survey is collective; runtime_.geometryLog is agreed on comm_.
-    if(runtime_.geometryLog)
-        logPatchCountSurvey(positions, domainLower, domainUpper);
 
     const unsigned long long localTopologyTerms[9] = {
         static_cast<unsigned long long>(positions.size()),
@@ -3581,18 +3190,25 @@ void DistributedFmmGravityCalculator::solveOwned(
         // is closed (a changed root, a re-sampling, or an internal node that
         // emptied completely and merged) must not postpone the next window,
         // or repeated forced rebuilds could defer capacity splits forever.
-        if(WindowOpen) {
-            if(runtime_.StructuralAllActiveOnly)
-                lastAllActiveStructuralChangeSolve_ = allActiveSolveCount_;
-            else
-                lastStructuralChangeSolve_ = solveCount_;
-        }
+        if(WindowOpen)
+            lastAllActiveStructuralChangeSolve_ = allActiveSolveCount_;
     }
     else
     {
         stats_.processCommunicatorsReused = true;
         stats_.letCommunicatorReused = true;
     }
+    letPlanAgeSolves_ = letTopologyChanged ? 0 : letPlanAgeSolves_ + 1;
+    processPlanAgeSolves_ = processTopologyChanged ? 0 :
+        processPlanAgeSolves_ + 1;
+    stats_.letPlanAgeSolves = letPlanAgeSolves_;
+    stats_.processPlanAgeSolves = processPlanAgeSolves_;
+    stats_.letM2LSourceCount = letPlan_.m2lSourceCount();
+    stats_.letP2PSourceCount = letPlan_.p2pSourceCount();
+    // The stale-interaction counts are taken later, in FmmLetPlan's
+    // finishExecute, where only interactions that actually run are seen.
+    if(distributedOptions_.letStalenessDiagnostics)
+        updateLetReuseDiagnostics(letTopologyChanged, processTopologyChanged);
 
     stats_.topologyEpoch = topologyEpoch_;
     stats_.topologyRebuildCount = topologyRebuildCount_;
@@ -3901,61 +3517,21 @@ void DistributedFmmGravityCalculator::solveOwned(
                           distributedOptions_.maxRemoteBytes, stats_);
     const double letBeginSeconds = elapsed(letBeginStart);
 
-    const bool UsePartialDirect = runtime_.PartialDirectTraversal != 0;
-    const bool VerifyPartialDirect = runtime_.PartialDirectTraversal == 2;
-    const bool UseOrder2DirectM2L = runtime_.Order2DirectM2L != 0;
-    const bool VerifyOrder2DirectM2L = runtime_.Order2DirectM2L == 2;
-    const bool UseSimdP2P = runtime_.SimdP2P != 0;
-    const bool VerifySimdP2P = runtime_.SimdP2P == 2;
-    const bool VerifyLetM2LFast = runtime_.LetM2LFast == 2;
-
-    std::vector<double> VerifyDirectM2LLocals;
-    if(VerifyOrder2DirectM2L)
-        VerifyDirectM2LLocals = localLocals_;
-    std::vector<double>* const VerifyDirectM2LLocalsPtr =
-        VerifyOrder2DirectM2L ? &VerifyDirectM2LLocals : nullptr;
-
-    std::vector<Vector3D> VerifySimdAcc;
-    std::vector<double> VerifySimdPot;
-    if(VerifySimdP2P) {
-        VerifySimdAcc = acceleration;
-        if(positiveKernelPotential != nullptr)
-            VerifySimdPot = *positiveKernelPotential;
-    }
-    std::vector<Vector3D>* const VerifySimdAccPtr =
-        VerifySimdP2P ? &VerifySimdAcc : nullptr;
-    std::vector<double>* const VerifySimdPotPtr =
-        (VerifySimdP2P && positiveKernelPotential != nullptr) ?
-            &VerifySimdPot : nullptr;
-
-    std::vector<double> PreLocalLocals;
-    std::vector<Vector3D> PreLocalAcc;
-    std::vector<double> PreLocalPot;
-    if(VerifyPartialDirect) {
-        PreLocalLocals = localLocals_;
-        PreLocalAcc = acceleration;
-        if(positiveKernelPotential != nullptr)
-            PreLocalPot = *positiveKernelPotential;
-    }
-
     // Populate the shared operator cache with the small, balanced local M2L
     // operator set before rank-dependent LET interactions consume the remaining
     // byte budget.  This ordering is intentional: when the cache is saturated,
     // local misses otherwise become repeated uncached operator generations.
     const Clock::time_point localTraversalStart = Clock::now();
-    bool localPlanWasReused = false;
     if(!localTree_.nodes().empty())
     {
-        bool planReused = false;
         const bool localPlanMustRebuild = localTreeTopologyChanged ||
             distributedOptions_.rebuildTopologyEverySolve;
         const bool ZeroTargetsOnRank =
             nodeTargets != nullptr && stats_.targetNodeCount == 0;
         const bool PlanReusable = !localPlanMustRebuild &&
             FmmDualTreeTraversal::localPlanReusable(localTree_, localInteractionPlan_);
-        localPlanWasReused = PlanReusable;
 
-        if(UsePartialDirect && ZeroTargetsOnRank) {
+        if(ZeroTargetsOnRank) {
             if(localPlanMustRebuild)
                 localInteractionPlan_.clear();
             letPlan_.progressExecute();
@@ -3967,7 +3543,7 @@ void DistributedFmmGravityCalculator::solveOwned(
                 static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
             stats_.localPlannedP2PBlockCount =
                 static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
-        } else if(UsePartialDirect && !currentSolveFullTargets_ && !PlanReusable) {
+        } else if(!currentSolveFullTargets_ && !PlanReusable) {
             if(localPlanMustRebuild)
                 localInteractionPlan_.clear();
             const std::uint64_t diagPairsBefore = stats_.p2pPairCount;
@@ -3978,10 +3554,7 @@ void DistributedFmmGravityCalculator::solveOwned(
                 localLocals_, options_.thetaCritical, acceleration,
                 positiveKernelPotential, operatorCache_,
                 options_.maxOperatorCacheBytes, stats_,
-                progressLetExchange, &letPlan_, nodeTargets, ParticleTargets,
-                VerifyAccPtr, VerifyPotPtr, UseOrder2DirectM2L,
-                UseOrder2DirectM2L, UseSimdP2P, VerifyDirectM2LLocalsPtr,
-                VerifySimdAccPtr, VerifySimdPotPtr);
+                progressLetExchange, &letPlan_, nodeTargets, ParticleTargets);
             stats_.diagLocalP2PPairCount = stats_.p2pPairCount - diagPairsBefore;
             stats_.diagLocalM2LCount = stats_.m2lCount - diagM2LBefore;
             stats_.diagLocalP2PBlockCount = stats_.p2pBlockCount - diagBlocksBefore;
@@ -3991,13 +3564,12 @@ void DistributedFmmGravityCalculator::solveOwned(
             stats_.localPlannedP2PBlockCount =
                 static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
         } else {
+            bool planReused = false;
             if(PlanReusable) {
                 planReused = true;
             } else {
                 FmmDualTreeTraversal::buildLocalPlan(
-                    localTree_, options_.thetaCritical, localInteractionPlan_,
-                    runtime_.LocalPlanSlack,
-                    UsePartialDirect && !runtime_.LocalPlanSlack);
+                    localTree_, options_.thetaCritical, localInteractionPlan_);
             }
             const std::uint64_t diagPairsBefore = stats_.p2pPairCount;
             const std::uint64_t diagM2LBefore = stats_.m2lCount;
@@ -4007,10 +3579,7 @@ void DistributedFmmGravityCalculator::solveOwned(
                 localMultipoles_, localLocals_, acceleration,
                 positiveKernelPotential, operatorCache_,
                 options_.maxOperatorCacheBytes, stats_,
-                progressLetExchange, &letPlan_, nodeTargets,
-                ParticleTargets, VerifyAccPtr, VerifyPotPtr,
-                UseOrder2DirectM2L, UseOrder2DirectM2L, UseSimdP2P,
-                VerifyDirectM2LLocalsPtr, VerifySimdAccPtr, VerifySimdPotPtr);
+                progressLetExchange, &letPlan_, nodeTargets, ParticleTargets);
             stats_.diagLocalP2PPairCount = stats_.p2pPairCount - diagPairsBefore;
             stats_.diagLocalM2LCount = stats_.m2lCount - diagM2LBefore;
             stats_.diagLocalP2PBlockCount =
@@ -4030,101 +3599,11 @@ void DistributedFmmGravityCalculator::solveOwned(
     stats_.localInteractionPlanBytes = localInteractionPlan_.bytesOwned();
     stats_.localTraversalSeconds = elapsed(localTraversalStart);
 
-    if(VerifyPartialDirect) {
-        unsigned long long LocalMismatches = 0;
-        std::size_t FirstMismatchIndex = 0;
-        const char* FirstMismatchKind = "";
-        if(!localTree_.nodes().empty()) {
-            FmmLocalInteractionPlan RefPlan;
-            if(localPlanWasReused) {
-                RefPlan = localInteractionPlan_;
-                RefPlan.m2lTargetRanges.clear();
-                RefPlan.p2pTargetRanges.clear();
-            } else {
-                FmmDualTreeTraversal::buildLocalPlan(
-                    localTree_, options_.thetaCritical, RefPlan,
-                    runtime_.LocalPlanSlack, false);
-            }
-            FmmSolveStats RefStats;
-            FmmDualTreeTraversal::runLocalPlan(
-                localTree_, RefPlan, positions, masses, layout,
-                localMultipoles_, PreLocalLocals, PreLocalAcc,
-                positiveKernelPotential == nullptr ? nullptr : &PreLocalPot,
-                operatorCache_, options_.maxOperatorCacheBytes, RefStats,
-                nullptr, nullptr, nodeTargets, ParticleTargets,
-                nullptr, nullptr, UseOrder2DirectM2L, UseOrder2DirectM2L,
-                UseSimdP2P);
-            for(std::size_t k = 0; k < localLocals_.size(); ++k) {
-                if(std::memcmp(&localLocals_[k], &PreLocalLocals[k],
-                               sizeof(double)) != 0) {
-                    if(LocalMismatches == 0) {
-                        FirstMismatchIndex = k;
-                        FirstMismatchKind = "locals";
-                    }
-                    ++LocalMismatches;
-                }
-            }
-            for(std::size_t i = 0; i < acceleration.size(); ++i) {
-                const bool AccEq =
-                    std::memcmp(&acceleration[i].x, &PreLocalAcc[i].x,
-                                sizeof(double)) == 0 &&
-                    std::memcmp(&acceleration[i].y, &PreLocalAcc[i].y,
-                                sizeof(double)) == 0 &&
-                    std::memcmp(&acceleration[i].z, &PreLocalAcc[i].z,
-                                sizeof(double)) == 0;
-                const bool PotEq = positiveKernelPotential == nullptr ||
-                    std::memcmp(&(*positiveKernelPotential)[i], &PreLocalPot[i],
-                                sizeof(double)) == 0;
-                if(!AccEq || !PotEq) {
-                    if(LocalMismatches == 0) {
-                        FirstMismatchIndex = i;
-                        FirstMismatchKind = !AccEq ? "acc" : "pot";
-                    }
-                    ++LocalMismatches;
-                }
-            }
-        }
-        unsigned long long GlobalMismatches = 0;
-        MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
-        ++PartialDirectTraversalVerifyChecks_;
-        if(GlobalMismatches != 0) {
-            if(LocalMismatches != 0) {
-                std::fprintf(stderr,
-                    "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_PARTIAL_DIRECT_TRAVERSAL "
-                    "rank=%d solve=%llu checks=%llu localMismatches=%llu "
-                    "globalMismatches=%llu firstIndex=%zu kind=%s\n",
-                    rank_, static_cast<unsigned long long>(solveCount_),
-                    static_cast<unsigned long long>(PartialDirectTraversalVerifyChecks_),
-                    LocalMismatches, GlobalMismatches,
-                    FirstMismatchIndex, FirstMismatchKind);
-                std::fflush(stderr);
-            }
-            MPI_Barrier(comm_);
-            MPI_Abort(comm_, 97);
-        }
-        if(rank_ == 0 && (PartialDirectTraversalVerifyChecks_ == 1 ||
-                          PartialDirectTraversalVerifyChecks_ % 100 == 0)) {
-            std::printf(
-                "RICH_FMM_VERIFY switch=RICH_FMM_PARTIAL_DIRECT_TRAVERSAL "
-                "checks=%llu mismatches=0\n",
-                static_cast<unsigned long long>(PartialDirectTraversalVerifyChecks_));
-            std::fflush(stdout);
-        }
-    }
-
-    std::uint64_t LocalLetM2LFastMismatches = 0;
-    std::uint64_t* const VerifyLetM2LFastPtr =
-        VerifyLetM2LFast ? &LocalLetM2LFastMismatches : nullptr;
-
     const Clock::time_point letFinishStart = Clock::now();
     letPlan_.finishExecute(0, localTree_, positions, layout, localLocals_,
                            acceleration, positiveKernelPotential,
                            operatorCache_, distributedOptions_.maxRemoteBytes,
-                           options_.maxOperatorCacheBytes, stats_,
-                           VerifyAccPtr, VerifyPotPtr,
-                           VerifyDirectM2LLocalsPtr, VerifySimdAccPtr,
-                           VerifySimdPotPtr, VerifyLetM2LFastPtr);
+                           options_.maxOperatorCacheBytes, stats_);
     // Only wave 0 can be overlapped with local traversal. Remaining waves run
     // back to back; every rank must participate because the payload exchange is
     // a neighborhood collective, even when its own groups are empty.
@@ -4138,253 +3617,13 @@ void DistributedFmmGravityCalculator::solveOwned(
                                localLocals_, acceleration,
                                positiveKernelPotential, operatorCache_,
                                distributedOptions_.maxRemoteBytes,
-                               options_.maxOperatorCacheBytes, stats_,
-                               VerifyAccPtr, VerifyPotPtr,
-                               VerifyDirectM2LLocalsPtr, VerifySimdAccPtr,
-                               VerifySimdPotPtr, VerifyLetM2LFastPtr);
+                               options_.maxOperatorCacheBytes, stats_);
     }
     stats_.letExecuteSeconds = letBeginSeconds + elapsed(letFinishStart);
     stats_.diagLetP2PPairCount = stats_.p2pPairCount -
         stats_.diagLocalP2PPairCount;
     if(stats_.peakRemoteBytes > distributedOptions_.maxRemoteBytes)
         throw UniversalError("DistributedFmmGravityCalculator::solve: LET memory budget exceeded");
-
-    if(VerifyLetM2LFast) {
-        unsigned long long LocalMismatches =
-            static_cast<unsigned long long>(LocalLetM2LFastMismatches);
-        unsigned long long GlobalMismatches = 0;
-        MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
-        ++LetM2LFastVerifyChecks_;
-        if(GlobalMismatches != 0) {
-            if(LocalMismatches != 0) {
-                std::fprintf(stderr,
-                    "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_LET_M2L_FAST "
-                    "rank=%d solve=%llu checks=%llu localMismatches=%llu "
-                    "globalMismatches=%llu\n",
-                    rank_, static_cast<unsigned long long>(solveCount_),
-                    static_cast<unsigned long long>(LetM2LFastVerifyChecks_),
-                    LocalMismatches, GlobalMismatches);
-                std::fflush(stderr);
-            }
-            MPI_Barrier(comm_);
-            MPI_Abort(comm_, 98);
-        }
-        if(rank_ == 0 && (LetM2LFastVerifyChecks_ == 1 ||
-                          LetM2LFastVerifyChecks_ % 100 == 0)) {
-            std::printf(
-                "RICH_FMM_VERIFY switch=RICH_FMM_LET_M2L_FAST "
-                "checks=%llu mismatches=0\n",
-                static_cast<unsigned long long>(LetM2LFastVerifyChecks_));
-            std::fflush(stdout);
-        }
-    }
-
-    if(VerifyOrder2DirectM2L) {
-        unsigned long long LocalMismatches = 0;
-        double LocalMaxRel = 0.0;
-        std::size_t FirstMismatchIndex = 0;
-        if(layout.order() == 2) {
-            const std::size_t CoeffCount = layout.coefficientCount();
-            double LocalDegreeMax[3] = {0.0, 0.0, 0.0};
-            for(std::size_t off = 0; off + CoeffCount <= localLocals_.size();
-                off += CoeffCount) {
-                for(std::size_t c = 0; c < CoeffCount; ++c) {
-                    const int Deg = c == 0 ? 0 : (c <= 3 ? 1 : 2);
-                    const double A = localLocals_[off + c];
-                    const double B = VerifyDirectM2LLocals[off + c];
-                    if(std::isfinite(A))
-                        LocalDegreeMax[Deg] = std::max(LocalDegreeMax[Deg], std::abs(A));
-                    if(std::isfinite(B))
-                        LocalDegreeMax[Deg] = std::max(LocalDegreeMax[Deg], std::abs(B));
-                }
-            }
-            double GlobalDegreeMax[3] = {0.0, 0.0, 0.0};
-            MPI_Allreduce(LocalDegreeMax, GlobalDegreeMax, 3, MPI_DOUBLE,
-                          MPI_MAX, comm_);
-            for(std::size_t off = 0; off + CoeffCount <= localLocals_.size();
-                off += CoeffCount) {
-                for(std::size_t c = 0; c < CoeffCount; ++c) {
-                    const int Deg = c == 0 ? 0 : (c <= 3 ? 1 : 2);
-                    const double A = localLocals_[off + c];
-                    const double B = VerifyDirectM2LLocals[off + c];
-                    if(!std::isfinite(A) || !std::isfinite(B)) {
-                        if(LocalMismatches == 0)
-                            FirstMismatchIndex = off + c;
-                        ++LocalMismatches;
-                        continue;
-                    }
-                    if(GlobalDegreeMax[Deg] == 0.0) {
-                        if(A != 0.0 || B != 0.0) {
-                            if(LocalMismatches == 0)
-                                FirstMismatchIndex = off + c;
-                            ++LocalMismatches;
-                        }
-                        continue;
-                    }
-                    const double Denom = std::max(
-                        std::max(std::abs(A), std::abs(B)),
-                        1e-3 * GlobalDegreeMax[Deg]);
-                    const double SafeDenom = Denom > 0.0 ? Denom : 1.0;
-                    const double SafeDiff = Denom > 0.0 ? std::abs(A - B) : 0.0;
-                    const double Rel = SafeDiff / SafeDenom;
-                    LocalMaxRel = std::max(LocalMaxRel, Rel);
-                    if(Denom == 0.0 ? (A != 0.0 || B != 0.0) : !(Rel < 1e-12)) {
-                        if(LocalMismatches == 0)
-                            FirstMismatchIndex = off + c;
-                        ++LocalMismatches;
-                    }
-                }
-            }
-        } else {
-            for(std::size_t k = 0; k < localLocals_.size(); ++k) {
-                if(std::memcmp(&localLocals_[k], &VerifyDirectM2LLocals[k],
-                               sizeof(double)) != 0) {
-                    if(LocalMismatches == 0)
-                        FirstMismatchIndex = k;
-                    ++LocalMismatches;
-                }
-            }
-        }
-        unsigned long long GlobalMismatches = 0;
-        double GlobalMaxRel = 0.0;
-        MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
-        MPI_Allreduce(&LocalMaxRel, &GlobalMaxRel, 1, MPI_DOUBLE, MPI_MAX, comm_);
-        ++Order2DirectM2LVerifyChecks_;
-        if(GlobalMismatches != 0) {
-            if(LocalMismatches != 0) {
-                std::fprintf(stderr,
-                    "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_ORDER2_DIRECT_M2L "
-                    "rank=%d solve=%llu checks=%llu localMismatches=%llu "
-                    "globalMismatches=%llu firstIndex=%zu maxRelDiff=%.3e\n",
-                    rank_, static_cast<unsigned long long>(solveCount_),
-                    static_cast<unsigned long long>(Order2DirectM2LVerifyChecks_),
-                    LocalMismatches, GlobalMismatches,
-                    FirstMismatchIndex, LocalMaxRel);
-                std::fflush(stderr);
-            }
-            MPI_Barrier(comm_);
-            MPI_Abort(comm_, 99);
-        }
-        if(rank_ == 0 && (Order2DirectM2LVerifyChecks_ == 1 ||
-                          Order2DirectM2LVerifyChecks_ % 100 == 0)) {
-            std::printf(
-                "RICH_FMM_VERIFY switch=RICH_FMM_ORDER2_DIRECT_M2L "
-                "checks=%llu mismatches=0 maxRelDiff=%.3e\n",
-                static_cast<unsigned long long>(Order2DirectM2LVerifyChecks_),
-                GlobalMaxRel);
-            std::fflush(stdout);
-        }
-    }
-
-    if(VerifySimdP2P) {
-        double LocalMaxScale[2] = {0.0, 0.0};
-        for(std::size_t i = 0; i < acceleration.size(); ++i) {
-            if(finiteVector(acceleration[i])) {
-                LocalMaxScale[0] = std::max(LocalMaxScale[0],
-                    std::max(std::abs(acceleration[i].x),
-                             std::max(std::abs(acceleration[i].y),
-                                      std::abs(acceleration[i].z))));
-            }
-            if(finiteVector(VerifySimdAcc[i])) {
-                LocalMaxScale[0] = std::max(LocalMaxScale[0],
-                    std::max(std::abs(VerifySimdAcc[i].x),
-                             std::max(std::abs(VerifySimdAcc[i].y),
-                                      std::abs(VerifySimdAcc[i].z))));
-            }
-            if(positiveKernelPotential != nullptr) {
-                if(std::isfinite((*positiveKernelPotential)[i]))
-                    LocalMaxScale[1] = std::max(LocalMaxScale[1],
-                        std::abs((*positiveKernelPotential)[i]));
-                if(std::isfinite(VerifySimdPot[i]))
-                    LocalMaxScale[1] = std::max(LocalMaxScale[1],
-                        std::abs(VerifySimdPot[i]));
-            }
-        }
-        double GlobalMaxScale[2] = {0.0, 0.0};
-        MPI_Allreduce(LocalMaxScale, GlobalMaxScale, 2, MPI_DOUBLE, MPI_MAX, comm_);
-
-        unsigned long long LocalMismatches = 0;
-        double LocalMaxRel = 0.0;
-        std::size_t FirstMismatchIndex = 0;
-        const char* FirstMismatchKind = "";
-        const auto CheckRel = [&](double A, double B, double ScaleMax) {
-            if(!std::isfinite(A) || !std::isfinite(B))
-                return false;
-            if(ScaleMax == 0.0)
-                return A == 0.0 && B == 0.0;
-            const double Denom = std::max(
-                std::max(std::abs(A), std::abs(B)), 1e-3 * ScaleMax);
-            const double SafeDenom = Denom > 0.0 ? Denom : 1.0;
-            const double SafeDiff = Denom > 0.0 ? std::abs(A - B) : 0.0;
-            const double Rel = SafeDiff / SafeDenom;
-            LocalMaxRel = std::max(LocalMaxRel, Rel);
-            return Denom == 0.0 ? (A == 0.0 && B == 0.0) : (Rel < 1e-12);
-        };
-        for(std::size_t i = 0; i < acceleration.size(); ++i) {
-            if(ParticleTargets != nullptr && (*ParticleTargets)[i] == 0) {
-                const bool ZeroAcc =
-                    IsPositiveZero(acceleration[i].x) &&
-                    IsPositiveZero(acceleration[i].y) &&
-                    IsPositiveZero(acceleration[i].z);
-                const bool ZeroPot = positiveKernelPotential == nullptr ||
-                    IsPositiveZero((*positiveKernelPotential)[i]);
-                if(!ZeroAcc || !ZeroPot) {
-                    if(LocalMismatches == 0) {
-                        FirstMismatchIndex = i;
-                        FirstMismatchKind = !ZeroAcc ? "nontarget_acc" : "nontarget_pot";
-                    }
-                    ++LocalMismatches;
-                }
-                continue;
-            }
-            const bool AccOk =
-                CheckRel(acceleration[i].x, VerifySimdAcc[i].x, GlobalMaxScale[0]) &&
-                CheckRel(acceleration[i].y, VerifySimdAcc[i].y, GlobalMaxScale[0]) &&
-                CheckRel(acceleration[i].z, VerifySimdAcc[i].z, GlobalMaxScale[0]);
-            const bool PotOk = positiveKernelPotential == nullptr ||
-                CheckRel((*positiveKernelPotential)[i], VerifySimdPot[i],
-                         GlobalMaxScale[1]);
-            if(!AccOk || !PotOk) {
-                if(LocalMismatches == 0) {
-                    FirstMismatchIndex = i;
-                    FirstMismatchKind = !AccOk ? "target_acc" : "target_pot";
-                }
-                ++LocalMismatches;
-            }
-        }
-        unsigned long long GlobalMismatches = 0;
-        double GlobalMaxRel = 0.0;
-        MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
-        MPI_Allreduce(&LocalMaxRel, &GlobalMaxRel, 1, MPI_DOUBLE, MPI_MAX, comm_);
-        ++SimdP2PVerifyChecks_;
-        if(GlobalMismatches != 0) {
-            if(LocalMismatches != 0) {
-                std::fprintf(stderr,
-                    "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_SIMD_P2P "
-                    "rank=%d solve=%llu checks=%llu localMismatches=%llu "
-                    "globalMismatches=%llu firstIndex=%zu kind=%s maxRelDiff=%.3e\n",
-                    rank_, static_cast<unsigned long long>(solveCount_),
-                    static_cast<unsigned long long>(SimdP2PVerifyChecks_),
-                    LocalMismatches, GlobalMismatches,
-                    FirstMismatchIndex, FirstMismatchKind, LocalMaxRel);
-                std::fflush(stderr);
-            }
-            MPI_Barrier(comm_);
-            MPI_Abort(comm_, 100);
-        }
-        if(rank_ == 0 && (SimdP2PVerifyChecks_ == 1 ||
-                          SimdP2PVerifyChecks_ % 100 == 0)) {
-            std::printf(
-                "RICH_FMM_VERIFY switch=RICH_FMM_SIMD_P2P "
-                "checks=%llu mismatches=0 maxRelDiff=%.3e\n",
-                static_cast<unsigned long long>(SimdP2PVerifyChecks_),
-                GlobalMaxRel);
-            std::fflush(stdout);
-        }
-    }
 
     stats_.interactionSeconds = elapsed(interactionStart);
 
@@ -4393,76 +3632,8 @@ void DistributedFmmGravityCalculator::solveOwned(
         FmmPasses::downward(localTree_, positions, layout, localLocals_,
                             acceleration, positiveKernelPotential, nodeTargets,
                             &stats_.downwardTargetPrunedLeafCount,
-                            ParticleTargets, VerifyAccPtr, VerifyPotPtr);
+                            ParticleTargets);
     stats_.downwardSeconds = elapsed(downwardStart);
-
-    if(VerifyParticleMask) {
-        unsigned long long LocalMismatches = 0;
-        std::size_t FirstMismatchIndex = 0;
-        const char* FirstMismatchKind = "";
-        for(std::size_t Index = 0; Index < positions.size(); ++Index) {
-            if((*targetMask)[Index] != 0) {
-                const bool AccEqual =
-                    std::memcmp(&acceleration[Index].x, &VerifyAcc[Index].x,
-                                sizeof(double)) == 0 &&
-                    std::memcmp(&acceleration[Index].y, &VerifyAcc[Index].y,
-                                sizeof(double)) == 0 &&
-                    std::memcmp(&acceleration[Index].z, &VerifyAcc[Index].z,
-                                sizeof(double)) == 0;
-                const bool PotEqual = positiveKernelPotential == nullptr ||
-                    std::memcmp(&(*positiveKernelPotential)[Index],
-                                &VerifyPot[Index], sizeof(double)) == 0;
-                if(!AccEqual || !PotEqual) {
-                    if(LocalMismatches == 0) {
-                        FirstMismatchIndex = Index;
-                        FirstMismatchKind = !AccEqual ? "target_acc" : "target_pot";
-                    }
-                    ++LocalMismatches;
-                }
-            } else {
-                const bool AccZero =
-                    IsPositiveZero(acceleration[Index].x) &&
-                    IsPositiveZero(acceleration[Index].y) &&
-                    IsPositiveZero(acceleration[Index].z);
-                const bool PotZero = positiveKernelPotential == nullptr ||
-                    IsPositiveZero((*positiveKernelPotential)[Index]);
-                if(!AccZero || !PotZero) {
-                    if(LocalMismatches == 0) {
-                        FirstMismatchIndex = Index;
-                        FirstMismatchKind = !AccZero ? "nontarget_acc" : "nontarget_pot";
-                    }
-                    ++LocalMismatches;
-                }
-            }
-        }
-        unsigned long long GlobalMismatches = 0;
-        MPI_Allreduce(&LocalMismatches, &GlobalMismatches, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
-        ++ParticleTargetMaskVerifyChecks_;
-        if(GlobalMismatches != 0) {
-            if(LocalMismatches != 0) {
-                std::fprintf(stderr,
-                    "RICH_FMM_VERIFY_MISMATCH switch=RICH_FMM_PARTICLE_TARGET_MASK "
-                    "rank=%d solve=%llu checks=%llu localMismatches=%llu "
-                    "globalMismatches=%llu firstIndex=%zu kind=%s\n",
-                    rank_, static_cast<unsigned long long>(solveCount_),
-                    static_cast<unsigned long long>(ParticleTargetMaskVerifyChecks_),
-                    LocalMismatches, GlobalMismatches,
-                    FirstMismatchIndex, FirstMismatchKind);
-                std::fflush(stderr);
-            }
-            MPI_Barrier(comm_);
-            MPI_Abort(comm_, 95);
-        }
-        if(rank_ == 0 && (ParticleTargetMaskVerifyChecks_ == 1 ||
-                          ParticleTargetMaskVerifyChecks_ % 100 == 0)) {
-            std::printf(
-                "RICH_FMM_VERIFY switch=RICH_FMM_PARTICLE_TARGET_MASK "
-                "checks=%llu mismatches=0\n",
-                static_cast<unsigned long long>(ParticleTargetMaskVerifyChecks_));
-            std::fflush(stdout);
-        }
-    }
 
     stats_.localTreeBytes = localTree_.bytesOwned();
     stats_.localMultipoleBytes =
@@ -4480,7 +3651,8 @@ void DistributedFmmGravityCalculator::solveOwned(
         lastLocalOccupancySignature_.capacity() * sizeof(std::uint64_t) +
         processTree_.bytesOwned() + processPlan_.bytesOwned() +
         stats_.letPlanBytes + processUpExchange_.bytesOwned() +
-        processM2LExchange_.bytesOwned() + processDownExchange_.bytesOwned();
+        processM2LExchange_.bytesOwned() + processDownExchange_.bytesOwned() +
+        letBuildPlanningRadius_.capacity() * sizeof(double);
 
     if(options_.validateFinite)
     {
@@ -4505,8 +3677,7 @@ void DistributedFmmGravityCalculator::solveOwned(
             "DistributedFmmGravityCalculator::solve output validation", comm_);
     }
 #ifdef __GLIBC__
-    if(runtime_.CompactReturn == 0 ||
-       stats_.letTopologyRebuilt || stats_.processTopologyRebuilt)
+    if(stats_.letTopologyRebuilt || stats_.processTopologyRebuilt)
         malloc_trim(0);
 #endif
     stats_.totalSeconds = elapsed(totalStart);

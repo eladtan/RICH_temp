@@ -18,7 +18,7 @@
 class OpacityCalculator
 {
 public:
-    using MCParticle = MonteCarloParticle<Vector3D, Tessellation3D>;
+    using MCParticle = MonteCarloParticle<Vector3D>;
 
     OpacityCalculator()
     {
@@ -33,8 +33,21 @@ public:
     virtual double CalcPlanckOpacity(ComputationalCell3D const& cell) const
     { throw UniversalError("CalcPlanckOpacity not implemented"); }
 
+    // Evaluate at an explicit temperature without copying or modifying the cell.
+    // Models must override the temperature-dependent laws; ordinary entry points
+    // should delegate with cell.temperature. The base scattering law is zero.
+    virtual double CalcPlanckOpacityAtTemperature(ComputationalCell3D const & /*cell*/, double /*temperature*/) const
+    {
+        throw UniversalError("CalcPlanckOpacityAtTemperature not implemented");
+    }
+
     virtual double CalcScatteringOpacity(ComputationalCell3D const& cell) const
     { return 0.0; }
+
+    virtual double CalcScatteringOpacityAtTemperature(ComputationalCell3D const & /*cell*/, double /*temperature*/) const
+    {
+        return 0.0;
+    }
 
     virtual double CalcDiffusionCoefficient(ComputationalCell3D const& cell) const
     { throw UniversalError("CalcDiffusionCoefficient not implemented"); }
@@ -42,8 +55,18 @@ public:
     virtual double CalcAbsorptionOpacity(ComputationalCell3D const& cell, double energy) const
     { throw UniversalError("CalcAbsorptionOpacity not implemented"); }
 
+    virtual double CalcAbsorptionOpacityAtTemperature(ComputationalCell3D const & /*cell*/, double /*energy*/, double /*temperature*/) const
+    {
+        throw UniversalError("CalcAbsorptionOpacityAtTemperature not implemented");
+    }
+
     virtual double CalcScatteringOpacity(ComputationalCell3D const& cell, double /*energy*/) const
     { return CalcScatteringOpacity(cell); }
+
+    virtual double CalcScatteringOpacityAtTemperature(ComputationalCell3D const &cell, double /*energy*/, double temperature) const
+    {
+        return CalcScatteringOpacityAtTemperature(cell, temperature);
+    }
 
     virtual bool ComptonIncludedInTransport() const { return false; }
 
@@ -64,9 +87,30 @@ public:
                         mu) * units::clight;
     }
 
+    virtual Vector3D getRandomVelocity(ComputationalCell3D const& /*cell*/,
+                                       double directionRandom1,
+                                       double directionRandom2) const
+    {
+        double const mu = 1.0 - 2.0 * directionRandom1;
+        double const phi = 2.0 * std::acos(-1.0) * directionRandom2;
+        double const sinTheta = std::sqrt(std::max(0.0, 1.0 - mu * mu));
+        return Vector3D(sinTheta * std::cos(phi),
+                        sinTheta * std::sin(phi), mu) * units::clight;
+    }
+
     virtual Vector3D getNewScatterVelocity(ComputationalCell3D const& cell, MCParticle& particle) const
     {
         return getRandomVelocity(cell);
+    }
+
+    virtual Vector3D getNewScatterVelocity(ComputationalCell3D const& cell,
+                                           MCParticle& particle,
+                                           double directionRandom1,
+                                           double directionRandom2) const
+    {
+        (void) particle;
+        return getRandomVelocity(
+            cell, directionRandom1, directionRandom2);
     }
 
     std::size_t findGroup(double energy) const

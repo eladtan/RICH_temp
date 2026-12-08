@@ -1,4 +1,5 @@
 #include "newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "newtonian/three_dimensional/conserved_3d.hpp"
 #include "3D/output/cellData.hpp"
 #include <filesystem>
 #include <thread>
@@ -16,6 +17,7 @@
     #include <mpi.h>
     #include "mpi/mpi_commands_3d.hpp"
     #include "3D/tessellation/io/load_balancing/HilbertLoadBalancerIOHandler.hpp"
+    #include "3D/tessellation/io/load_balancing/OneDimensionalLoadBalancerIOHandler.hpp"
     #include "3D/tessellation/io/load_balancing/LoadBalancerIOHandlerFactory.hpp"
     #include "3D/tessellation/Voronoi3D.hpp"
     #include "3D/tessellation/io/points_manager/HilbertPointsManagerIOHandler.hpp"
@@ -511,8 +513,9 @@ namespace
             Voronoi3D *voronoi = dynamic_cast<Voronoi3D *>(&tess);
             if(voronoi)
             {
-                auto coords = tess.GetBoxCoordinates();
-                auto pm = PointsManagerIO::readPointsManager(reader, prefix + "/points_manager", coords.first, coords.second);
+                std::pair<Vector3D, Vector3D> coords = tess.GetBoxCoordinates();
+                std::shared_ptr<PointsManagerIO::PointsManager> pm =
+                    PointsManagerIO::readPointsManager(reader, prefix + "/points_manager", coords.first, coords.second);
                 voronoi->SetPointsManager(pm);
                 if(restart_load)
                     tess.PresetLoadBalancer(restart_load);
@@ -548,11 +551,11 @@ namespace
         }
     }
 
-    void readPrivateInfo(const HDF5Reader &reader, const std::string &prefix, Simulation &sim)
+    bool readPrivateInfo(const HDF5Reader &reader, const std::string &prefix, Simulation &sim)
     {
         if(!reader.Exists(prefix + "/cells"))
         {
-            return;
+            return false;
         }
         std::vector<ComputationalCell3D> cells;
         reader.ReadElement(prefix + "/cells", cells);
@@ -567,7 +570,42 @@ namespace
             for(std::size_t i = 0; i < records.size(); ++i)
                 extensives[i] = HDF5Utils::UnpackConserved3D(records[i]);
             sim.getExtensives() = std::move(extensives);
+            return true;
         }
+        return false;
+    }
+
+    void syncRestartState(Simulation &sim, bool loaded_extensives
+                          #ifdef RICH_MPI
+                              , bool parallel
+                          #endif
+                          )
+    {
+        Tessellation3D &tess = sim.getTessellation();
+        std::vector<ComputationalCell3D> &cells = sim.getCells();
+        std::vector<Conserved3D> &extensives = sim.getExtensives();
+        const std::size_t ownedCells = tess.GetPointNo();
+        if(!loaded_extensives && cells.size() >= ownedCells)
+        {
+            extensives.resize(ownedCells);
+            for(std::size_t cellIndex = 0; cellIndex < ownedCells; ++cellIndex)
+            {
+                PrimitiveToConserved(cells[cellIndex], tess.GetVolume(cellIndex), extensives[cellIndex]);
+            }
+        }
+
+        #ifdef RICH_MPI
+            bool const individual =
+                sim.GetTimeIntegrationMode() == TimeIntegrationMode::Individual;
+            if(parallel && !individual)
+            {
+                sim.buildDataTransfer();
+                for(const std::shared_ptr<PhysicsStep> &step : sim.getPhysicsSteps())
+                {
+                    step->afterLB();
+                }
+            }
+        #endif
     }
 }
 
@@ -649,12 +687,10 @@ void ReadSimulation(const std::string &filename,
     #endif
 
     readPhysicsGroups(*dataReader, "", sim);
-    readPrivateInfo(*dataReader, "", sim);
+    bool const loaded_extensives = readPrivateInfo(*dataReader, "", sim);
 #ifdef RICH_MPI
     bool const rank_local_individual = parallel &&
         dataReader->Exists("/individual_time_steps/version");
-    if(parallel && !rank_local_individual)
-        MPI_exchange_data(sim.getTessellation(), sim.getCells(), true);
     // Parallel snapshots store canonical scheduler state beside each rank's
     // owned cells.  Fall back to the top-level group for serial and legacy
     // files written before rank-local scheduler persistence was added.
@@ -664,4 +700,9 @@ void ReadSimulation(const std::string &filename,
 #endif
         readIndividualTimeSteps(globalReader, sim);
     sim.recomputeMaxID();
+    syncRestartState(sim, loaded_extensives
+                     #ifdef RICH_MPI
+                         , parallel
+                     #endif
+                     );
 }

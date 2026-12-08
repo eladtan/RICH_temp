@@ -3,7 +3,6 @@
 #include "../../misc/utils.hpp"
 #include <iostream>
 #include <cfloat>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -19,15 +18,6 @@
 
 namespace
 {
-double ConditionUpdaterWallTime(void)
-{
-#ifdef RICH_MPI
-    return MPI_Wtime();
-#else
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-#endif
-}
-
 std::size_t diagnostic_cell_id(const vector<ComputationalCell3D>& cells,
 	std::size_t index)
 {
@@ -209,8 +199,7 @@ bool ConditionExtensiveUpdater3D::ForwardsCanonicalWrites(void) const
 {
     // A derived class may write canonical cells after this class returns.  The type is the same on every rank, so
     // either every rank or none reaches the agreement.
-    return IndividualExtensiveLogForwardMode() != 0 && typeid(*this) == typeid(ConditionExtensiveUpdater3D) &&
-        SequenceEmptyOnEveryRank();
+    return typeid(*this) == typeid(ConditionExtensiveUpdater3D) && SequenceEmptyOnEveryRank();
 }
 
 std::vector<IndividualCanonicalWrite> const* ConditionExtensiveUpdater3D::LastForwardedCanonicalWrites(void) const
@@ -233,34 +222,15 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
 	const vector<ComputationalCell3D>* canonical_cells,
 	vector<Conserved3D>* canonical_extensives) const
 {
-    // RICH_INDIVIDUAL_EXTENSIVE_LOG_FORWARD (B1) and RICH_D2_TIMERS: agreed on every rank (collective on first use).
-    int const LogForwardMode = IndividualExtensiveLogForwardMode();
-    bool const Timers = HydroD2TimersEnabled();
     LastCallForwarded_ = false;
-    LastValidationSeconds_ = 0;
-    bool const SequenceEmpty = LogForwardMode != 0 && SequenceEmptyOnEveryRank();
-    if(LogForwardMode == 0)
-    {
-		DefaultExtensiveUpdater regular_update;
-        regular_update.SetAllActiveIdentity(AllActiveIdentity_);
-		regular_update.UpdateIndividual(fluxes, tess, context, cells, extensives,
-			time, edge_velocities, point_velocities, interp_values,
-			canonical_cells, canonical_extensives);
-    }
-    else {
-        RegularUpdate_.SetAllActiveIdentity(AllActiveIdentity_);
-        RegularUpdate_.UpdateIndividual(fluxes, tess, context, cells, extensives, time, edge_velocities,
-            point_velocities, interp_values, canonical_cells, canonical_extensives);
-    }
+    bool const SequenceEmpty = SequenceEmptyOnEveryRank();
+    RegularUpdate_.SetAllActiveIdentity(AllActiveIdentity_);
+    RegularUpdate_.UpdateIndividual(fluxes, tess, context, cells, extensives, time, edge_velocities,
+        point_velocities, interp_values, canonical_cells, canonical_extensives);
 
-    if(LogForwardMode == 1 && SequenceEmpty)
+    if(SequenceEmpty)
     {
-        // No action can run.  The inner updater returned normally, so it has validated, collectively, every owned
-        // work state and every canonical state the scan below would read: the owned and appended work states before
-        // and after its writes with this same mask, the canonical cells outside its transaction in place, and the
-        // canonical copies of untouched owned targets through their work copies (gathered from the canonical array).
-        // The scan and its reduction are skipped.  The range check of the action loop stays; here it is rank-local,
-        // like the inner updater's own size checks.
+        // No action can run; the inner updater has already validated owned work and canonical states collectively.
         for(std::size_t index : context.active_indices)
             if(index >= tess.GetPointNo() || index >= cells.size() || index >= extensives.size())
                 throw std::out_of_range("Condition extensive individual cell is out of range");
@@ -291,7 +261,6 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
 		action_exception = std::current_exception();
 	}
 
-    double const ValidationStart = Timers ? ConditionUpdaterWallTime() : 0.0;
 	const std::size_t owned_count = tess.GetPointNo();
 	std::size_t invalid_index = owned_count;
 	std::uint64_t invalid_component_mask = 0;
@@ -328,22 +297,8 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
 	MPI_Allreduce(MPI_IN_PLACE, &first_failing_rank, 1, MPI_INT, MPI_MIN,
 		MPI_COMM_WORLD);
 #endif
-    if(Timers) {
-        LastValidationSeconds_ = ConditionUpdaterWallTime() - ValidationStart;
-    }
 	if(first_failing_rank == std::numeric_limits<int>::max())
-    {
-        LastCallForwarded_ = SequenceEmpty && RegularUpdate_.LastCanonicalWritesComplete();
-        return;
-    }
-    // Mode 2: mode 1 would have skipped this scan; finding an invalid state here that the inner updater passed is a
-    // mismatch.  Every rank throws below, as without verification; the first failing rank prints one example.
-    if(LogForwardMode == 2 && SequenceEmpty && rank == first_failing_rank && !action_exception &&
-        invalid_component_mask != 0) {
-        std::cerr << "RICH_B1_VERIFY_MISMATCH kind=skipped_validation rank=" << rank << " event_tick="
-            << context.event_tick << " canonical=" << (invalid_canonical ? 1 : 0) << " index=" << invalid_index
-            << " component_mask=" << invalid_component_mask << std::endl;
-    }
+		return;
 
 	std::string failure_message = action_exception ?
 		"Individual condition action failed" :

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -16,10 +17,17 @@
 #include <utility>
 #include <vector>
 
+#include <H5Cpp.h>
+
 #include "source/3D/output/read3D.hpp"
 #include "source/3D/output/Snapshot3D.hpp"
 #include "source/3D/tessellation/voronoi/Voronoi3D.hpp"
 #include "source/3D/monte/MonteCarloManager3D.hpp"
+#include "PostProcessCommunication.hpp"
+#include "NearestCellOwner.hpp"
+#ifdef RICH_MPI
+#include "source/monte/manager/communication/RDMACommunicationEngine.hpp"
+#endif // RICH_MPI
 #include "source/3D/radiation/RadiationIMC.hpp"
 #include "source/3D/radiation/SphericalObserver.hpp"
 #include "source/monte/boundary/Vacuum.hpp"
@@ -51,12 +59,15 @@
 #include "PostProcessCommandLine.hpp"
 #include "PostProcessConfig.hpp"
 #include "PostProcessResultWriter.hpp"
+#include "PostProcessRestart.hpp"
 #include "PostProcessRuntime.hpp"
 #include "AdaptiveStatistics.hpp"
 #include "PhotosphereCalculation.hpp"
 #include "ForwardCalculation.hpp"
 #include "GreyCalculation.hpp"
 #include "FluxSourceCalculation.hpp"
+#include "CoolingLimit.hpp"
+#include "SnapshotRadiation.hpp"
 
 using namespace imc_postprocess_tde;
 
@@ -82,6 +93,14 @@ PostProcessIMC::PostProcessPassResult ToPublicResult(
     result.luminosityWeightedPolarizationDegree =
         value.luminosityWeightedPolarizationDegree;
     result.polarizedObserverCount = value.polarizedObserverCount;
+    result.splitCopies = value.splitCopies;
+    result.splitRefusals = value.splitRefusals;
+    result.groupSplitCopies = value.groupSplitCopies;
+    result.weightCapExtraPhotons = value.weightCapExtraPhotons;
+    result.weightCappedCells = value.weightCappedCells;
+    result.allocatedCells = value.allocatedCells;
+    result.probePredictedPackets = value.probePredictedPackets;
+    result.probePackets = value.probePackets;
     return result;
 }
 
@@ -137,6 +156,9 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.opacityDir = publicConfig.input.multigroupOpacityDirectory;
     cfg.greyOpacityDir = publicConfig.input.greyOpacityDirectory;
     cfg.eosDir = publicConfig.input.eosDirectory;
+    cfg.inputMissingRadiation = publicConfig.input.missingRadiation;
+    cfg.restartFrom = publicConfig.restart.from;
+    cfg.restartInPlace = publicConfig.restart.inPlace;
     cfg.radius = publicConfig.observer.radius;
     cfg.nObservers = publicConfig.observer.count;
     cfg.sourceDt = publicConfig.transport.sourceDt;
@@ -149,13 +171,73 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.nGenerations = publicConfig.transport.generations;
     cfg.ddmc = publicConfig.transport.ddmc;
     cfg.randomWalk = publicConfig.transport.randomWalk;
+    cfg.ddmcMinCellOpticalDepth = publicConfig.transport.ddmcMinCellOpticalDepth;
+    cfg.weightCutoffFraction = publicConfig.transport.weightCutoffFraction;
+    cfg.ddmcMovingInterfaceCorrection = publicConfig.transport.ddmcMovingInterfaceCorrection;
+    cfg.ddmcAdvection = publicConfig.transport.ddmcAdvection;
+    cfg.ddmcMaxCellAdvectionPeclet = publicConfig.transport.ddmcMaxCellAdvectionPeclet;
+    cfg.ddmcCompressionMaxDynamicalTimes = publicConfig.transport.ddmcCompressionMaxDynamicalTimes;
+    cfg.splitObserverFraction = publicConfig.transport.splitObserverFraction;
+    cfg.splitEscapeReference = publicConfig.transport.splitEscapeReference;
+    cfg.splitMaxCopies = publicConfig.transport.splitMaxCopies;
+    cfg.splitCopyBudget = publicConfig.transport.splitCopyBudget;
+    cfg.generationBatchPackets = publicConfig.transport.generationBatchPackets;
+    cfg.splitPerGroup = publicConfig.transport.splitPerGroup;
+    cfg.splitGroupScale = publicConfig.transport.splitGroupScale;
+    cfg.splitGroupFloor = publicConfig.transport.splitGroupFloor;
+    cfg.splitImportanceFloor = publicConfig.transport.splitImportanceFloor;
+    cfg.seedOffset = static_cast<uint64_t>(publicConfig.transport.seedOffset);
+    cfg.packetProvenance = publicConfig.diagnostics.packetProvenance;
+    cfg.generationStokes = publicConfig.diagnostics.generationStokes;
+    cfg.bandReports = publicConfig.diagnostics.bandReports;
     cfg.useCellVelocities = publicConfig.transport.useCellVelocities;
+    switch (publicConfig.transport.communication) {
+    case PostProcessIMC::MonteCarloCommunication::Rdma:
+        cfg.communication = CommunicationMode::Rdma; break;
+    case PostProcessIMC::MonteCarloCommunication::TwoSided:
+        cfg.communication = CommunicationMode::TwoSided; break;
+    default:
+        cfg.communication = CommunicationMode::Auto; break;
+    }
     cfg.polarization = publicConfig.polarization.enabled;
     cfg.photosphere = publicConfig.photosphere.enabled;
     cfg.fluxSourceCompare = publicConfig.fluxSource.enabled;
     cfg.fluxSourceThermalizationTau = publicConfig.fluxSource.thermalizationTau;
     cfg.fluxSourceRays = publicConfig.fluxSource.constructionRays;
     cfg.fluxSourceDDMCFaceOpticalDepth = publicConfig.fluxSource.ddmcFaceOpticalDepth;
+    cfg.fluxSourceSurfaceMode = publicConfig.fluxSource.surfaceMode;
+    cfg.fluxSourceRemoveEnclosedOutside = publicConfig.fluxSource.removeEnclosedOutside;
+    cfg.fluxSourceSmoothingFloor = publicConfig.fluxSource.smoothingFloor;
+    cfg.fluxSourceSmoothingPhotosphereCap = publicConfig.fluxSource.smoothingPhotosphereCap;
+    cfg.fluxSourceMappingNeighbours = publicConfig.fluxSource.mappingNeighbours;
+    cfg.fluxSourceMappingMaxDepthFactor = publicConfig.fluxSource.mappingMaxDepthFactor;
+    cfg.fluxSourceSpectrumTemperature = publicConfig.fluxSource.spectrumTemperature;
+    cfg.fluxSourceFaceFlux = publicConfig.fluxSource.faceFlux;
+    // Volume emission is the flux-source mode's outside emission: without
+    // the flux source it has no surface to be outside of.
+    cfg.volumeEmissionEnabled = publicConfig.volumeEmission.enabled && publicConfig.fluxSource.enabled;
+    cfg.volumeEmissionCutoffFraction = publicConfig.volumeEmission.cutoffFraction;
+    cfg.volumeEmissionBurninPacketsTarget = publicConfig.volumeEmission.burninPacketsTarget;
+    cfg.volumeEmissionGateGroups = publicConfig.volumeEmission.gateGroups;
+    cfg.volumeEmissionBurninExact = publicConfig.volumeEmission.burninExact;
+    cfg.volumeEmissionExplorationWeightFraction = publicConfig.volumeEmission.explorationWeightFraction;
+    if (!(cfg.volumeEmissionExplorationWeightFraction >= 0.0))
+        throw UniversalError("volume-emission.exploration-weight-fraction must be >= 0");
+    if (std::isnan(publicConfig.volumeEmission.explorationWeightFractionGrey))
+        throw UniversalError("volume-emission.exploration-weight-fraction-grey must be a number (negative = same as MG)");
+    cfg.volumeEmissionExplorationWeightFractionGrey = publicConfig.volumeEmission.explorationWeightFractionGrey < 0.0
+        ? cfg.volumeEmissionExplorationWeightFraction
+        : publicConfig.volumeEmission.explorationWeightFractionGrey;
+    cfg.volumeEmissionCapLearnedWeight = publicConfig.volumeEmission.capLearnedWeight;
+    cfg.volumeEmissionLearnedPhotonsPerCellBudget = publicConfig.volumeEmission.learnedPhotonsPerCellBudget;
+    cfg.volumeEmissionLearnedPhotonsPerCellBudgetGrey = publicConfig.volumeEmission.learnedPhotonsPerCellBudgetGrey;
+    cfg.volumeEmissionLearnedMinPhotons = publicConfig.volumeEmission.learnedMinPhotons;
+    cfg.volumeEmissionLearnedMaxPhotons = publicConfig.volumeEmission.learnedMaxPhotons;
+    cfg.volumeEmissionCoolingLimit = publicConfig.volumeEmission.coolingLimit;
+    cfg.volumeEmissionCoolingLimitCfl = publicConfig.volumeEmission.coolingLimitCfl;
+    cfg.volumeEmissionCoolingLimitDt = publicConfig.volumeEmission.coolingLimitDt;
+    cfg.volumeEmissionCoolingLimitMode = publicConfig.volumeEmission.coolingLimitMode;
+    cfg.volumeEmissionCoolingLimitPerPass = publicConfig.volumeEmission.coolingLimitPerPass;
     cfg.polarizationManualScatterings =
         publicConfig.polarization.manualScatteringsAfterAcceleration;
     cfg.polarizationDepolarizationScatterings =
@@ -172,7 +254,15 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     case PostProcessIMC::OpacityScaleMode::Planck:
         cfg.opacityScaleMode = OpacityScaleMode::Planck;
         break;
+    case PostProcessIMC::OpacityScaleMode::Auto:
+        cfg.opacityScaleMode = OpacityScaleMode::Auto;
+        break;
     }
+    cfg.opacityScaleAlphaMin = publicConfig.opacityScaling.alphaMin;
+    cfg.opacityScaleAlphaMax = publicConfig.opacityScaling.alphaMax;
+    if (cfg.opacityScaleAlphaMin < 0.0 || cfg.opacityScaleAlphaMax < 0.0 ||
+        (cfg.opacityScaleAlphaMax > 0.0 && cfg.opacityScaleAlphaMin > cfg.opacityScaleAlphaMax))
+        throw UniversalError("opacity-scaling.alpha-min/alpha-max must be >= 0 with min <= max");
     cfg.adaptiveSourceCells = publicConfig.adaptive.source.enabled;
     cfg.adaptiveSourceBurnin = publicConfig.adaptive.source.burninGenerations;
     cfg.adaptiveSourceStrength = publicConfig.adaptive.source.strength;
@@ -186,8 +276,12 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.adaptiveSourceLearnedMinFactor = publicConfig.adaptive.source.learnedMinFactor;
     cfg.adaptiveSourceLearnedMinPhotons = publicConfig.adaptive.source.learnedMinPhotons;
     cfg.adaptiveSourceLearnedMaxPhotons = publicConfig.adaptive.source.learnedMaxPhotons;
+    cfg.adaptiveSourceLearnedPhotonsPerCellBudget =
+        publicConfig.adaptive.source.learnedPhotonsPerCellBudget;
     cfg.adaptiveSourceScorePower = publicConfig.adaptive.source.scorePower;
     cfg.adaptiveSourceWeightScoreFrac = publicConfig.adaptive.source.weightScoreFraction;
+    cfg.adaptiveSourceRampStartPhotons = publicConfig.adaptive.source.rampStartPhotons;
+    cfg.adaptiveSourceRampFactor = publicConfig.adaptive.source.rampFactor;
     cfg.adaptiveObserverEquity = publicConfig.adaptive.observer.equity;
     cfg.adaptiveObserverExtraBudgetFrac =
         publicConfig.adaptive.observer.extraBudgetFraction;
@@ -195,12 +289,19 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
         publicConfig.adaptive.observer.targetEffectivePackets;
     cfg.adaptiveObserverTargetPolSnr =
         publicConfig.adaptive.observer.targetPolarizationSnr;
+    cfg.adaptiveObserverTargetPolSigma =
+        publicConfig.adaptive.observer.targetPolarizationSigma;
+    cfg.adaptiveObserverNormalizeDeficits =
+        publicConfig.adaptive.observer.normalizeDeficits;
     cfg.adaptiveObserverDeficitMax = publicConfig.adaptive.observer.maxDeficit;
     cfg.adaptiveObserverDeficitEma = publicConfig.adaptive.observer.deficitEma;
     cfg.measuredLBWeightCompression = publicConfig.loadBalance.weightCompression;
     cfg.adaptiveLBImbalanceThreshold = publicConfig.loadBalance.imbalanceThreshold;
     cfg.adaptiveLBCooldownGenerations = publicConfig.loadBalance.cooldownGenerations;
     cfg.adaptiveLBMaxRebalances = publicConfig.loadBalance.maxRebalances;
+    cfg.measuredLBFinalPeriod = publicConfig.loadBalance.finalPeriod;
+    cfg.measuredLBClampToActiveMean = publicConfig.loadBalance.clampToActiveMean;
+    cfg.measuredLBClampFactor = publicConfig.loadBalance.clampFactor;
     cfg.adaptiveGroupQuality = publicConfig.adaptive.group.quality;
     cfg.adaptiveGroupSourceCells = publicConfig.adaptive.group.sourceCells;
     cfg.adaptiveGroupFrequencySampling = publicConfig.adaptive.group.frequencySampling;
@@ -225,9 +326,6 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.adaptiveGroupPolarizationWeight = publicConfig.adaptive.group.polarizationWeight;
     cfg.adaptiveGroupPolarizationFloor = publicConfig.adaptive.group.polarizationFloor;
     cfg.adaptiveGroupHistoryEma = publicConfig.adaptive.group.historyEma;
-    cfg.adaptiveGroupLatestWeight = publicConfig.adaptive.group.latestWeight;
-    cfg.adaptiveGroupCumulativeWeight = publicConfig.adaptive.group.cumulativeWeight;
-    cfg.adaptiveGroupEmaWeight = publicConfig.adaptive.group.emaWeight;
     cfg.adaptiveGroupScoreEma = publicConfig.adaptive.group.scoreEma;
     cfg.adaptiveGroupStrength = publicConfig.adaptive.group.strength;
     cfg.adaptiveGroupPdfFloor = publicConfig.adaptive.group.pdfFloor;
@@ -254,15 +352,11 @@ std::vector<double> IntegrateFldFluxOverObserverPatches(
 
     if (fldFlux.size() < nCells)
         throw UniversalError("FLD surface integration received too few cell fluxes");
-    if (nCells == 0 || nObservers == 0)
-        throw UniversalError("FLD surface integration requires cells and observers");
-    if (nObservers > static_cast<size_t>(INT_MAX))
-        throw UniversalError("Too many FLD observer bins for MPI reduction");
-    if (nObservers > std::numeric_limits<size_t>::max() / samplesPerObserver)
-        throw UniversalError("FLD surface quadrature sample count overflow");
-
+    if (nObservers == 0)
+        throw UniversalError("FLD surface integration requires observers");
 #ifndef RICH_MPI
-    (void)rank;
+    if (nCells == 0)
+        throw UniversalError("FLD surface integration requires cells");
 #endif
 
     size_t const sampleCount = samplesPerObserver * nObservers;
@@ -280,7 +374,22 @@ std::vector<double> IntegrateFldFluxOverObserverPatches(
     // piecewise-constant value in each Voronoi cell. Sub-sampling each angular
     // bin removes nearest-generator aliasing without smoothing across shocks,
     // opacity jumps, or resolution transitions.
-    for (Vector3D const& direction : sampleDirections) {
+    //
+    // A sample belongs to the cell of its nearest generator, which can live on
+    // a rank other than the one whose domain holds the point; NearestLocalCells
+    // hands each sample to the rank owning that cell, so the integral does not
+    // depend on the domain decomposition or the MPI size. Every sample is
+    // evaluated, including any outside the box.
+    std::vector<Vector3D> samplePoints(sampleCount);
+    for (size_t s = 0; s < sampleCount; ++s)
+        samplePoints[s] = observer.getCenter() + sampleDirections[s] * radius;
+    std::vector<size_t> const localCell =
+        NearestLocalCells(tess, samplePoints, rank, true);
+
+    for (size_t s = 0; s < sampleCount; ++s) {
+        if (localCell[s] >= nCells)
+            continue;
+        Vector3D const& direction = sampleDirections[s];
         size_t observerIndex = 0;
         double bestAlignment = -std::numeric_limits<double>::infinity();
         for (size_t p = 0; p < nObservers; ++p) {
@@ -291,20 +400,7 @@ std::vector<double> IntegrateFldFluxOverObserverPatches(
             }
         }
 
-        Vector3D const point = observer.getCenter() + direction * radius;
-#ifdef RICH_MPI
-        if (tess.GetOwner(point) != rank)
-            continue;
-#endif
-        size_t const cell = tess.GetContainingCell(point);
-        if (cell >= fldFlux.size()) {
-            UniversalError eo("FLD quadrature point did not map to an available cell");
-            eo.addEntry("Cell index", cell);
-            eo.addEntry("Available flux entries", fldFlux.size());
-            throw eo;
-        }
-
-        double const radialFlux = ScalarProd(fldFlux[cell], direction);
+        double const radialFlux = ScalarProd(fldFlux[localCell[s]], direction);
         luminosity[observerIndex] += std::max(0.0, radialFlux) * sampleArea;
         ++localEvaluated;
     }
@@ -524,15 +620,84 @@ int PostProcessIMC::RunPostProcessMain(
                       << "Photons/cell:    " << cfg.photonsPerCell << "\n"
                       << "Center:          (" << cfg.center.x << ", " << cfg.center.y << ", " << cfg.center.z << ")\n"
                       << "Compton:         " << (cfg.compton ? "yes" : "no") << "\n"
+                      << "DDMC min cell tau: " << cfg.ddmcMinCellOpticalDepth << "\n"
+                      << "Weight cutoff:   " << cfg.weightCutoffFraction << " of the emission weight\n"
+                      << "DDMC moving-interface correction: " << (cfg.ddmcMovingInterfaceCorrection ? "yes" : "no") << "\n"
+                      << "DDMC advection:  " << (cfg.ddmcAdvection ? "yes" : "no") << "\n"
                       << "DDMC:            "
                       << (cfg.ddmc ? "yes" : "no")
                       << (cfg.fluxSourceCompare && cfg.ddmc
                           ? " (native thermalizing CER boundary)" : "") << "\n"
+                      << "Communication:   "
+                      << CommunicationModeName(cfg.communication) << "\n"
                       << "Cell velocities: " << (cfg.useCellVelocities ? "yes" : "no") << "\n"
+                      << "DDMC compression: at most " << cfg.ddmcCompressionMaxDynamicalTimes
+                      << " local dynamical times per packet\n"
                       << "Polarization:    " << (cfg.polarization ? "yes" : "no") << "\n"
                       << "Photosphere:     " << (cfg.photosphere ? "yes" : "no") << "\n"
                       << "Flux source test:" << (cfg.fluxSourceCompare ? " yes" : " no") << "\n"
                       << "Flux source tau: " << cfg.fluxSourceThermalizationTau << "\n"
+                      << "Volume emission:  " << (cfg.volumeEmissionEnabled
+                          ? "yes (fixed-T, Fleck 1, cutoff " + std::to_string(cfg.volumeEmissionCutoffFraction) +
+                            " of total, burn-in target " + std::to_string(cfg.volumeEmissionBurninPacketsTarget) +
+                            " packets, learned budget " + std::to_string(cfg.volumeEmissionLearnedPhotonsPerCellBudget) +
+                            "/cell, exploration weight fraction MG " + std::to_string(cfg.volumeEmissionExplorationWeightFraction) +
+                            " grey " + std::to_string(cfg.volumeEmissionExplorationWeightFractionGrey) +
+                            (cfg.volumeEmissionCapLearnedWeight ? ", also for learned cells" : "") + ")"
+                          : std::string("no")) << "\n"
+                      << "Weight window:    " << (cfg.splitObserverFraction > 0.0
+                          ? "yes (" + std::to_string(cfg.splitObserverFraction) + " of the average observer energy, escape reference "
+                            + std::to_string(cfg.splitEscapeReference) + ", at most " + std::to_string(cfg.splitMaxCopies) + " copies)"
+                          : std::string("no")) << "\n"
+                      << "Group window:     " << (cfg.splitPerGroup
+                          ? "yes (multigroup pass; scale " + std::to_string(cfg.splitGroupScale) + ", share floor "
+                            + std::to_string(cfg.splitGroupFloor) + ", importance floor " + std::to_string(cfg.splitImportanceFloor) + ")"
+                          : std::string("no")) << "\n"
+                      << "Provenance:       " << (cfg.packetProvenance ? "yes" : "no")
+                      << ", generation Stokes records: " << (cfg.generationStokes ? "yes" : "no")
+                      << ", band reports: " << (cfg.bandReports ? "yes" : "no") << "\n"
+                      << "Generation batches: " << (cfg.generationBatchPackets > 0
+                          ? "about " + std::to_string(cfg.generationBatchPackets) + " packets per rank per batch"
+                          : std::string("off (whole generation at once)")) << "\n"
+                      << "Seed offset:      " << cfg.seedOffset << "\n"
+                      << "Cooling limit:    " << (!cfg.volumeEmissionEnabled || !cfg.volumeEmissionCoolingLimit
+                          ? std::string("no")
+                          : cfg.volumeEmissionCoolingLimitDt > 0.0
+                              ? "yes (hydro dt " + std::to_string(cfg.volumeEmissionCoolingLimitDt) + " s)"
+                              : "yes (Courant hydro dt, CFL " + std::to_string(cfg.volumeEmissionCoolingLimitCfl) + ")")
+                      << (cfg.volumeEmissionEnabled && cfg.volumeEmissionCoolingLimit
+                          ? (cfg.volumeEmissionCoolingLimitMode == CoolingLimitMode::Emission
+                             ? ", hot cells keep their temperature, emission scaled"
+                             : ", hot cells cooled")
+                            + std::string(cfg.volumeEmissionCoolingLimitPerPass
+                             ? ", each pass with its own Planck mean"
+                             : ", grey pass inherits the multigroup limit")
+                          : std::string()) << "\n"
+                      << "Flux source surface: "
+                      << (cfg.fluxSourceSurfaceMode == FluxSourceSurfaceMode::MultigroupInnermost
+                          ? "innermost per-group thermalization radius (mg-innermost)"
+                          : "grey thermalization radius") << "\n"
+                      << "Flux source shape: smoothing floor " << cfg.fluxSourceSmoothingFloor
+                      << (cfg.fluxSourceSmoothingPhotosphereCap ? " (never above the ray's photosphere)" : "")
+                      << ", cells below their nearest ray"
+                      << (cfg.fluxSourceMappingNeighbours > 0
+                          ? " and its " + std::to_string(cfg.fluxSourceMappingNeighbours) + " nearest neighbours" +
+                            (cfg.fluxSourceMappingMaxDepthFactor > 0.0
+                                ? ", never deeper than tau_eff = " +
+                                  std::to_string(cfg.fluxSourceMappingMaxDepthFactor * cfg.fluxSourceThermalizationTau)
+                                : std::string(", no depth floor"))
+                          : std::string(" only")) << "\n"
+                      << "Flux source faces: "
+                      << (cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::Auto
+                          ? std::string("auto (from the snapshot, SNAPSHOT_RADIATION below); Planck spectrum at the outer cell's ")
+                          : cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::HydroMultigroup
+                          ? std::string("hydro multigroup FLD face flux per group (luminosity and spectrum; "
+                                        "log-uniform within a group), re-emission Planck at the outer cell's ")
+                          : std::string(cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::Hydro
+                                        ? "hydro FLD face flux" : "mean of cell FLD fluxes") +
+                            ", spectrum at the outer cell's ")
+                      << (cfg.fluxSourceSpectrumTemperature == FluxSourceSpectrumTemperature::Radiation
+                          ? "radiation temperature" : "gas temperature") << "\n"
                       << "Flux source DDMC face tau: "
                       << cfg.fluxSourceDDMCFaceOpticalDepth << "\n"
                       << "Flux source transport: "
@@ -544,13 +709,24 @@ int PostProcessIMC::RunPostProcessMain(
                       << "Measured LB:     " << (cfg.measuredLoadBalance ? "requested" : "disabled") << "\n"
                       << "  weight compression: " << EffectiveMeasuredLBWeightCompression(cfg) << "\n"
                       << "  max cell imbalance: " << MEASURED_LB_MAX_CELL_IMBALANCE << "\n"
-                      << "  adaptive cadence: learned-only probe LB, then every 10 learned-final steps before the last\n"
+                      << "  adaptive cadence: on predicted probe packets before the probe, after the probe and every ramp generation"
+                      << " (on the next generation's planned packets when ramping), then after final steps 1 and 2 and every "
+                      << (cfg.measuredLBFinalPeriod > 0 ? cfg.measuredLBFinalPeriod : 10) << " final steps before the last\n"
                       << "Opacity scale:   " << (cfg.opacityScaleMode == imc_postprocess_tde::OpacityScaleMode::Planck ? "planck" :
-                                                  cfg.opacityScaleMode == imc_postprocess_tde::OpacityScaleMode::Rosseland ? "rosseland" : "disabled") << "\n"
+                                                  cfg.opacityScaleMode == imc_postprocess_tde::OpacityScaleMode::Rosseland ? "rosseland" :
+                                                  cfg.opacityScaleMode == imc_postprocess_tde::OpacityScaleMode::Auto
+                                                      ? "auto (from the snapshot, SNAPSHOT_RADIATION below)" : "disabled")
+                      << " alpha bounds [" << cfg.opacityScaleAlphaMin << ", "
+                      << (cfg.opacityScaleAlphaMax > 0.0 ? std::to_string(cfg.opacityScaleAlphaMax) : std::string("inf")) << "]\n"
                       << "Adaptive source: " << (cfg.adaptiveSourceCells ? "enabled" : "disabled") << "\n"
-                      << "  MG schedule:   1 exact-1 burn-in, 19 exact-3 burn-in, learned-only exact-75 probe, LB, "
-                      << cfg.nGenerations << " learned-only final steps (min=500 max=2000)\n"
-                      << "  final LB cadence: every 10 learned-final steps before the last\n"
+                      << "  MG schedule:   1 exact-1 burn-in, 19 exact-3 burn-in, learned-only exact-"
+                      << (cfg.volumeEmissionEnabled ? 10 : 75) << " probe, "
+                      << (cfg.adaptiveSourceRampStartPhotons > 0.0
+                          ? "final-budget ramp from " + std::to_string(cfg.adaptiveSourceRampStartPhotons) +
+                            " packets per learned cell x" + std::to_string(cfg.adaptiveSourceRampFactor) +
+                            " per generation (not in the result), "
+                          : std::string())
+                      << cfg.nGenerations << " Neyman-allocated final steps\n"
                       << "  min esc frac:  " << cfg.adaptiveSourceMinEscapedFrac << "\n"
                       << "  strength:      " << cfg.adaptiveSourceStrength << "\n"
                       << "  EMA:           " << cfg.adaptiveSourceEma << "\n"
@@ -559,11 +735,17 @@ int PostProcessIMC::RunPostProcessMain(
                       << "  learned min factor:        " << cfg.adaptiveSourceLearnedMinFactor << "\n"
                       << "  learned photons/cell min:  " << cfg.adaptiveSourceLearnedMinPhotons << "\n"
                       << "  learned photons/cell max:  " << cfg.adaptiveSourceLearnedMaxPhotons << "\n"
-                      << "  learned score power:       " << cfg.adaptiveSourceScorePower << "\n"
+                      << "  learned photons/cell budget: " << cfg.adaptiveSourceLearnedPhotonsPerCellBudget << "\n"
+                      << "  learned score power:       " << cfg.adaptiveSourceScorePower
+                      << (cfg.adaptiveSourceScorePower == 0.5 ? " (Neyman)" : "") << "\n"
                       << "  weight score fraction:     " << cfg.adaptiveSourceWeightScoreFrac << "\n"
                       << "  observer equity:           " << ((cfg.adaptiveSourceCells && cfg.adaptiveObserverEquity) ? "enabled" : "disabled") << "\n"
                       << "  observer target neff:      " << cfg.adaptiveObserverTargetNeff << "\n"
-                      << "  observer target pol SNR:   " << cfg.adaptiveObserverTargetPolSnr << "\n"
+                      << "  observer target pol SNR:   " << cfg.adaptiveObserverTargetPolSnr
+                      << (cfg.adaptiveObserverTargetPolSigma > 0.0 ? " (overridden by sigma target)" : "") << "\n"
+                      << "  observer target pol sigma: " << cfg.adaptiveObserverTargetPolSigma
+                      << (cfg.adaptiveObserverTargetPolSigma > 0.0 ? "" : " (disabled)") << "\n"
+                      << "  observer deficit normalize: " << (cfg.adaptiveObserverNormalizeDeficits ? "median" : "off") << "\n"
                       << "  polarization SNR scoring:  "
                       << ((cfg.adaptiveSourceCells && cfg.adaptiveObserverEquity && cfg.polarization)
                               ? "enabled" : "disabled") << "\n"
@@ -571,6 +753,10 @@ int PostProcessIMC::RunPostProcessMain(
                       << "  observer extra budget max: " << cfg.adaptiveObserverExtraBudgetFrac << "\n"
                       << "  burnin/adapt LB: " << ((cfg.adaptiveSourceCells && cfg.measuredLoadBalance) ? "requested" : "disabled") << "\n"
                       << "Requested generations: " << cfg.nGenerations << "\n"
+                      << "Restart from:    "
+                      << (cfg.restartFrom.empty() ? std::string("no (fresh run)")
+                          : cfg.restartFrom + " (adds the requested generations; burn-in skipped)")
+                      << "\n"
                       << "MPI ranks:       " << mpiSize << "\n"
                       << std::endl;
         }
@@ -640,7 +826,17 @@ int PostProcessIMC::RunPostProcessMain(
         Snapshot3D snapshot =
             scenario.factories.loadSnapshot(effectiveInput, parallel);
 
-        if (snapshot.mesh_points.empty()) {
+        // Ranks beyond the count that wrote the snapshot legitimately hold no
+        // points, so only a globally empty snapshot is an error. Deciding this
+        // per rank would make those ranks return while the rest went on to the
+        // collectives in the tessellation build.
+        unsigned long long localMeshPoints = snapshot.mesh_points.size();
+        unsigned long long globalMeshPoints = localMeshPoints;
+#ifdef RICH_MPI
+        MPI_Allreduce(&localMeshPoints, &globalMeshPoints, 1,
+                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+        if (globalMeshPoints == 0) {
             if (rank == 0) std::cerr << "Empty snapshot\n";
 #ifdef RICH_MPI
             if (ownsMpi) MPI_Finalize();
@@ -655,6 +851,68 @@ int PostProcessIMC::RunPostProcessMain(
 
         if (rank == 0)
             std::cout << "Converted snapshot to CGS." << std::endl;
+
+        // The snapshot's radiation decides the opacity treatment and the
+        // face flux (auto settings), and a snapshot without any gets LTE
+        // radiation, before anything reads E_rad. The resolved values go into
+        // the effective configuration, so restarts and the result file see
+        // them rather than "auto".
+        {
+            size_t const tableGroups = opacity->energy_groups_boundary.size() - 1;
+            SnapshotRadiationInfo const radiationInfo = ClassifySnapshotRadiation(
+                snapshot.cells, CountSnapshotGroupDatasets(cfg.inputPath, rank), tableGroups);
+            SnapshotRadiationRequest request;
+            request.scaling = cfg.opacityScaleMode;
+            request.faceFlux = cfg.fluxSourceFaceFlux;
+            request.missingRadiation = cfg.inputMissingRadiation;
+            request.fluxSource = cfg.fluxSourceCompare;
+            SnapshotRadiationResolution const resolved = ResolveSnapshotRadiation(radiationInfo, request);
+            std::ostringstream line;
+            line << "SNAPSHOT_RADIATION type=" << SnapshotRadiationTypeName(radiationInfo.type)
+                 << " snapshot_groups=" << radiationInfo.snapshotGroups
+                 << " table_groups=" << radiationInfo.tableGroups
+                 << " from_file=" << (radiationInfo.fromFile ? 1 : 0)
+                 << " max_erad_vs_sum_eg=" << radiationInfo.groupSumMismatch;
+            if (resolved.lteRadiation != MissingRadiation::Auto) {
+                LteRadiationSummary local = BuildLteRadiation(
+                    snapshot.cells, *eos, resolved.lteRadiation,
+                    tableGroups > 1 ? opacity->energy_groups_boundary : std::vector<double>());
+                double sums[2] = {static_cast<double>(local.cells), local.sumRelativeChange};
+                double extremes[3] = {-local.minRelativeChange, local.maxRelativeChange, local.maxEnergyError};
+                if (local.cells == 0)
+                    extremes[0] = extremes[1] = -std::numeric_limits<double>::max();
+#ifdef RICH_MPI
+                MPI_Allreduce(MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE, extremes, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+#endif
+                line << " lte=" << PostProcessIMC::OptionValueName(resolved.lteRadiation)
+                     << " lte_cells=" << sums[0]
+                     << " dT_over_T_min/mean/max=" << -extremes[0] << "/"
+                     << (sums[0] > 0.0 ? sums[1] / sums[0] : 0.0) << "/" << extremes[1]
+                     << " max_energy_error=" << extremes[2];
+            }
+            line << " opacity_scaling=" << PostProcessIMC::OptionValueName(resolved.scaling)
+                 << (cfg.opacityScaleMode == OpacityScaleMode::Auto ? "(auto)" : "")
+                 << " face_flux=" << PostProcessIMC::OptionValueName(resolved.faceFlux)
+                 << (cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::Auto ? "(auto)" : "")
+                 << " group_energy_usable=" << (resolved.groupEnergyUsable ? 1 : 0);
+            cfg.opacityScaleMode = resolved.scaling;
+            cfg.fluxSourceFaceFlux = resolved.faceFlux;
+            cfg.snapshotGroupEnergyUsable = resolved.groupEnergyUsable;
+            scenario.defaults.opacityScaling.mode = resolved.scaling;
+            scenario.defaults.fluxSource.faceFlux = resolved.faceFlux;
+            if (resolved.lteRadiation != MissingRadiation::Auto)
+                scenario.defaults.input.missingRadiation = resolved.lteRadiation;
+            if (rank == 0)
+                std::cout << line.str() << std::endl;
+        }
+
+        if (!cfg.restartFrom.empty()) {
+            CheckRestartCompatibility(
+                cfg.restartFrom, scenario.defaults, snapshot.time, snapshot.cycle, rank);
+            if (rank == 0)
+                std::cout << "Restart: settings match " << cfg.restartFrom << std::endl;
+        }
 
         // ============================================================
         // Rebuild tessellation (two-pass for weighted load balancing)
@@ -682,7 +940,10 @@ int PostProcessIMC::RunPostProcessMain(
             MPI_exchange_data(tempTess, tauScatVec, true);
             size_t Ntot = tauScatVec.size();
 
-            lbWeights.resize(N);
+            // Floor every weight at 1: the branch below only assigns cells above
+            // the scattering threshold, and a default of 0 tells the rebalancer a
+            // thin cell is free, letting one rank absorb unbounded points.
+            lbWeights.assign(N, 1.0);
             localPoints.resize(N);
             for (size_t i = 0; i < N; ++i)
             {
@@ -718,6 +979,9 @@ int PostProcessIMC::RunPostProcessMain(
 
         Voronoi3D tess(snapshot.ll, snapshot.ur);
         tess.BuildParallel(localPoints, lbWeights);
+        // Containers keep the capacity of the largest mesh ever built on this
+        // rank (the weighted build above can put 3x the average here); shrink.
+        tess.ShrinkToFit();
 
         localPoints.clear();
         localPoints.shrink_to_fit();
@@ -725,6 +989,7 @@ int PostProcessIMC::RunPostProcessMain(
         lbWeights.shrink_to_fit();
 
         MPI_exchange_data(tess, snapshot.cells, false, 1, &dummyCell);
+        snapshot.cells.shrink_to_fit();
 #else
         Voronoi3D tess(snapshot.ll, snapshot.ur);
         tess.Build(snapshot.mesh_points);
@@ -772,6 +1037,7 @@ int PostProcessIMC::RunPostProcessMain(
             RecomputeOpacityScaleFactors(
                 *opacity, *greyOpacity, cells, Ncells, rank,
                 cfg.opacityScaleMode,
+                cfg.opacityScaleAlphaMin, cfg.opacityScaleAlphaMax,
                 [&](std::unordered_map<size_t, double> factors) {
                     scenario.factories.applyOpacityScaleFactors(
                         *opacity, std::move(factors));
@@ -893,17 +1159,22 @@ int PostProcessIMC::RunPostProcessMain(
         // Construct RadiationIMC
         // ============================================================
         RadiationIMCParameters params;
-        size_t genPhotonsPerCell = std::max<size_t>(1, cfg.photonsPerCell / cfg.nGenerations);
+        size_t genPhotonsPerCell = std::max<size_t>(
+            1, cfg.photonsPerCell / std::max<size_t>(1, cfg.nGenerations));
         params.newPhotonsPerCell = genPhotonsPerCell;
         params.withHydro = false;
         params.noHydroFeedback = true;
         params.withRandomWalk = cfg.randomWalk && !cfg.fluxSourceCompare;
         params.rwMinCellOpticalDepth = 15;
         params.withDDMC = cfg.ddmc;
-        params.ddmcMinCellOpticalDepth = 15;
+        params.ddmcMinCellOpticalDepth = cfg.ddmcMinCellOpticalDepth;
+        params.weightCutoffFraction = cfg.weightCutoffFraction;
+        params.ddmcUseMovingInterfaceCorrection = cfg.ddmcMovingInterfaceCorrection;
+        params.ddmcAdvection = cfg.ddmcAdvection;
+        params.ddmcMaxCellAdvectionPeclet = cfg.ddmcMaxCellAdvectionPeclet;
         params.ddmcExternalSourceMinFaceOpticalDepth =
             cfg.fluxSourceDDMCFaceOpticalDepth;
-        params.ddmcUseMultigroupPGRW = true;
+        params.withMultigroupDDMC = true;
         params.MMC = false;
         params.diffusionPressureGradient = false;
 #if ENERGY_GROUPS_NUM > 1
@@ -912,11 +1183,16 @@ int PostProcessIMC::RunPostProcessMain(
         params.withMultigroupOpacity = false;
 #endif
         params.withCompton = cfg.compton;
+        // Post-processing runs no end-of-step correction or settlement, so the Thinned machinery does not apply
+        // and its grids need not be log-uniform: keep the Mean events.
+        params.comptonEventMode = STORM::ComptonEventMode::Mean;
         params.comptonMatrixSamples = cfg.comptonSamples;
         params.comptonAngleDependent = cfg.comptonAngleDependent;
 
         params.postProcess.enabled = true;
         params.postProcess.sourceDt = cfg.sourceDt;
+        params.postProcess.compressionMaxDynamicalTimes = cfg.ddmcCompressionMaxDynamicalTimes;
+        params.postProcess.compressionCenter = {cfg.center.x, cfg.center.y, cfg.center.z};
         params.postProcess.transportTime = cfg.transportTime;
         params.postProcess.useCellVelocities = cfg.useCellVelocities;
         params.postProcess.polarization.enabled = cfg.polarization;
@@ -939,11 +1215,18 @@ int PostProcessIMC::RunPostProcessMain(
         // ============================================================
         std::shared_ptr<MonteCarloManager3D> manager;
 #ifdef RICH_MPI
-        manager = std::make_shared<RDMAMonteCarloManager3D>(
-            tess, physics, popControl, boundary);
+        MonteCarloConfig monteCarloConfig;
+        monteCarloConfig.maxGeneratedParticlesPerRank = cfg.generationBatchPackets;
+        std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine =
+            MakeCommunicationEngine(
+                tess, monteCarloConfig, cfg.communication, MPI_COMM_WORLD);
+        manager = std::make_shared<MonteCarloManager3D>(
+            tess, physics, popControl, boundary, monteCarloConfig, std::move(engine));
 #else
-        manager = std::make_shared<MonteCarloManagerSerial3D>(
-            tess, physics, popControl, boundary);
+        MonteCarloConfig monteCarloConfig;
+        monteCarloConfig.maxGeneratedParticlesPerRank = cfg.generationBatchPackets;
+        manager = std::make_shared<MonteCarloManager3D>(
+            tess, physics, popControl, boundary, monteCarloConfig);
 #endif
 
         if (rank == 0)
@@ -975,9 +1258,15 @@ int PostProcessIMC::RunPostProcessMain(
             std::cerr << std::flush;
         }
 
+        // The session owns the manager. Passing a copy would leave this
+        // local shared_ptr keeping the original manager alive after the
+        // measured-LB repartition replaces runtime.manager; the stale
+        // manager's P2P engine then still has particle receives posted on
+        // the old neighbour list and silently swallows the first message
+        // from every old neighbour in the next generation.
         PostProcessSession runtime{
             rank, mpiSize, tess, cells, extensives, eos, opacity, greyOpacity,
-            observer, boundary, popControl, physics, manager, params, Ncells,
+            observer, boundary, popControl, physics, std::move(manager), params, Ncells,
             snapshot.time, snapshot.cycle, dummyCell, fldLuminosity,
             totalFldLum,
             [&](std::unordered_map<size_t, double> factors) {
@@ -998,12 +1287,65 @@ int PostProcessIMC::RunPostProcessMain(
 
         if (cfg.fluxSourceCompare) {
             InitializeFluxSourceSurface(cfg, runtime);
-            ConfigureFluxSourceForCurrentDecomposition(cfg, runtime, *physics);
+            AttachEmissionSurfaceToObserver(cfg, runtime);
+            ReportVolumeSourceGroups(cfg, runtime, *opacity, "snapshot");
+            // The face fluxes of the first source setup use the snapshot
+            // temperatures, not the limited ones.
+            runtime.fluxSourceSnapshotTemperature.resize(Ncells);
+            for (size_t i = 0; i < Ncells; ++i)
+                runtime.fluxSourceSnapshotTemperature[i] = cells[i].temperature;
+            // After the surface, the FLD luminosity and the photospheres
+            // (all from the snapshot temperatures), before any source setup.
+            ApplyVolumeEmissionCoolingLimit(cfg, runtime);
+#if ENERGY_GROUPS_NUM > 1
+            // alpha is a function of each cell's temperature: rebuild it for
+            // the limited temperatures before any source setup or transport
+            // (the surface and FLD above keep the snapshot-temperature alpha).
+            // The counts are global, so every rank takes the same branch.
+            // Rosseland scaling clears the factors for the limit (it
+            // evaluates them at the limited temperatures itself).
+            if (cfg.opacityScaleMode != imc_postprocess_tde::OpacityScaleMode::None &&
+                (runtime.coolingLimit.hotLimitedCells + runtime.coolingLimit.coldLimitedCells > 0 ||
+                 (cfg.opacityScaleMode == imc_postprocess_tde::OpacityScaleMode::Rosseland &&
+                  runtime.coolingLimit.applied))) {
+                RecomputeOpacityScaleFactors(
+                    *opacity, *greyOpacity, cells, Ncells, rank,
+                    cfg.opacityScaleMode,
+                    cfg.opacityScaleAlphaMin, cfg.opacityScaleAlphaMax,
+                    runtime.applyOpacityScaleFactors,
+                    "after cooling limit");
+            }
+#endif
+            if (runtime.coolingLimit.applied)
+                ReportVolumeSourceGroups(cfg, runtime, *opacity, "cooling_limited");
+            ConfigureFluxSourceForCurrentDecomposition(cfg, runtime, *physics, *opacity, true);
+            if (cfg.volumeEmissionEnabled) {
+                // After the first source setup (it fills fluxSourceCellIDs).
+                BuildEscapeOriginHotCells(cfg, runtime);
+                observer->setEscapeOriginClassification(
+                    &runtime.fluxSourceCellIDs, &runtime.escapeOriginHotCells);
+            }
         }
+        if (!cfg.restartFrom.empty())
+            CheckRestartSourceSurface(cfg.restartFrom, runtime, rank);
 
         Config const passConfig = MakePassOutputConfig(cfg);
+#ifdef RICH_MPI
+        MPI_Barrier(MPI_COMM_WORLD);
+#endif
+        auto const MultigroupStart = std::chrono::steady_clock::now();
         ForwardPostprocessResult forwardResult =
             RunForwardPostprocess(passConfig, runtime);
+        double MultigroupSeconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - MultigroupStart).count();
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &MultigroupSeconds, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+#endif
+        if (rank == 0) {
+            std::cout << "MG_BENCHMARK seconds=" << std::setprecision(12) << MultigroupSeconds
+                      << " ranks=" << mpiSize << " rank_hours=" << MultigroupSeconds * mpiSize / 3600.0
+                      << std::endl;
+        }
         ForwardPostprocessResult greyResult =
             RunGreyPostprocess(passConfig, runtime, forwardResult);
         BroadcastPassResult(forwardResult);
@@ -1014,6 +1356,20 @@ int PostProcessIMC::RunPostProcessMain(
         if (embeddedResultSink != nullptr) {
             embeddedResultSink->forward = ToPublicResult(forwardResult);
             embeddedResultSink->grey = ToPublicResult(greyResult);
+            auto toPublic = [](PostprocessRuntime::CoolingLimitSummary const& limit) {
+                PostProcessIMC::PostProcessCoolingLimitResult out;
+                out.applied = limit.applied;
+                out.hydroTime = limit.hydroTime;
+                out.hydroTimeFromCourant = limit.hydroTimeFromCourant;
+                out.outsideCells = limit.outsideCells;
+                out.hotLimitedCells = limit.hotLimitedCells;
+                out.coldLimitedCells = limit.coldLimitedCells;
+                out.netEmissionBefore = limit.netEmissionBefore;
+                out.netEmissionAfter = limit.netEmissionAfter;
+                return out;
+            };
+            embeddedResultSink->coolingLimit = toPublic(runtime.coolingLimit);
+            embeddedResultSink->greyCoolingLimit = toPublic(runtime.greyCoolingLimit);
             embeddedResultSink->hdf5Path = cfg.outputPath;
             embeddedResultSink->vtkPath = BaseVtkOutputPath(cfg);
         }
@@ -1023,6 +1379,20 @@ int PostProcessIMC::RunPostProcessMain(
         } else {
             std::cerr << "UniversalError on rank " << rank << ":\n";
             reportError(eo, std::cerr);
+#ifdef RICH_MPI
+            MPI_Abort(MPI_COMM_WORLD, 1);
+#endif
+            return 1;
+        }
+    } catch (H5::Exception const& e) {
+        // HDF5's C++ exceptions do not derive from std::exception; report
+        // them like any other failure instead of letting them terminate.
+        std::string const message =
+            "HDF5 error in " + e.getFuncName() + ": " + e.getDetailMsg();
+        if (embeddedResultSink != nullptr) {
+            embeddedFailure = std::make_exception_ptr(UniversalError(message));
+        } else {
+            std::cerr << "Exception on rank " << rank << ": " << message << "\n";
 #ifdef RICH_MPI
             MPI_Abort(MPI_COMM_WORLD, 1);
 #endif

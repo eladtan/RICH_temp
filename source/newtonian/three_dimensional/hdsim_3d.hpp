@@ -48,7 +48,7 @@ struct IndividualClosureTestProbe
 {
     std::vector<size_t> depth_one_seed;
     std::vector<size_t> depth_two_seed;
-    // -1: the environment settings; 0 or 1 overrides them (same value on every rank).
+    // -1: default (closure_reexpand=true, reexpand_verify=false); 0 or 1 overrides them (same value on every rank).
     int closure_reexpand = -1;
     int reexpand_verify = -1;
     // Outputs, rank-local.
@@ -252,8 +252,8 @@ public:
 
   /*! \brief The hydro part of the step a global step would take, as of the
     latest individual time-step suggestion: the guard floor's cached smallest
-    CFL/source limit over all cells (see RICH_INDIVIDUAL_GUARD_FLOOR).  Zero
-    before the first suggestion or with the floor off.  Identical on every rank.
+    CFL/source limit over all cells.  Zero before the first suggestion.
+    Identical on every rank.
   */
   double GetIndividualGlobalStepReference(void) const
   {return individual_global_step_reference_;}
@@ -308,7 +308,7 @@ public:
     // a record, and three builds per partial mesh).
     individual_adjacency_realign_pending_ = true;
     individual_mesh_restore_pending_ = false;
-    individual_event_mesh_reusable_ = false;
+    InvalidateIndividualStaticCanonicalMesh();
   }
 
   /*! \brief Replaces the partial-build adjacency cache with records captured
@@ -337,15 +337,6 @@ public:
     individual_adjacency_.swap(records);
     individual_adjacency_realign_pending_ = false;
     return true;
-  }
-
-  /*! \brief Builds the next individual event mesh in full instead of
-    partially (RICH_INDIVIDUAL_FULL_MESH_AFTER_MIGRATION), so the adjacency
-    recorder refreshes every owned cell.  Must be requested on every rank.
-  */
-  void RequestIndividualFullEventMesh(void)
-  {
-    individual_full_event_mesh_requested_ = true;
   }
 
   void ReleaseIndividualPartialMeshScratch(void) noexcept
@@ -380,7 +371,8 @@ public:
     // Stable-ID lookup shared with the extensive updater; rebuilt on next use.
     SharedCanonicalIdIndex().Release();
     individual_mesh_restore_pending_ = false;
-    individual_event_mesh_reusable_ = false;
+    InvalidateIndividualStaticCanonicalMesh();
+    vector<size_t>().swap(individual_static_canonical_mesh_ids_);
   }
 
   const vector<Vector3D>& GetIndividualGeneratorPoints(void) const
@@ -402,6 +394,7 @@ public:
   {
     individual_mesh_target_ids_ = target_ids;
     individual_mesh_restore_pending_ = true;
+    InvalidateIndividualStaticCanonicalMesh();
   }
 
   #ifdef RICH_MPI
@@ -472,16 +465,16 @@ private:
 	  // activation: 1 CFL/source, 2 mesh drift, 3 mass loss, 4 thermal loss.
 	  mutable std::vector<unsigned char> individual_limit_reason_;
 	  // Hydro/source limit of each cell at its latest activation or
-	  // synchronized evaluation on this rank, by cell ID, for the guard floor
-	  // (RICH_INDIVIDUAL_GUARD_FLOOR).  Keyed by ID so it survives AMR, which
+	  // synchronized evaluation on this rank, by cell ID, for the guard floor.
+	  // Keyed by ID so it survives AMR, which
 	  // runs ResetIndividualMeshState (that keeps it).  Entries do not follow a
 	  // cell that migrates to another rank; the cell counts again from its next
 	  // activation there (the floor's report gives the coverage, not the age).
 	  mutable std::unordered_map<size_t, double> individual_hydro_limit_by_id_;
-	  // Indexed mirror of individual_hydro_limit_by_id_ aligned with cells_
-	  // (RICH_INDIVIDUAL_HYDRO_SYNC_FAST): avoids per-event hash lookups while
-	  // keeping individual_hydro_limit_by_id_ exact across AMR, migration and
-	  // synchronized evaluations via FlushIndividualHydroLimitCache().
+	  // Indexed mirror of individual_hydro_limit_by_id_ aligned with cells_:
+	  // avoids per-event hash lookups while keeping individual_hydro_limit_by_id_
+	  // exact across AMR, migration and synchronized evaluations via
+	  // FlushIndividualHydroLimitCache().
 	  mutable std::vector<size_t> IndividualHydroLimitIds_;
 	  mutable std::vector<double> IndividualHydroLimitValues_;
 	  mutable bool IndividualHydroLimitIndexedValid_ = false;
@@ -500,22 +493,6 @@ private:
 	    IndividualHydroLimitIndexedValid_ = false;
 	  }
 	  mutable double individual_global_step_reference_ = 0;
-	  /*! \brief Measured costs of individual event-mesh builds, for the
-	    adaptive per-rank closure threshold (RICH_INDIVIDUAL_PARTIAL_THRESHOLD_ADAPTIVE):
-	    exponentially weighted sums of the per-attempt partial-build time
-	    (max over ranks) against the largest per-rank target fraction, of the
-	    attempts per partial build, and of the full-build time.  Updated from
-	    reduced values after every build, so identical on every rank.
-	  */
-	  struct IndividualPartialBuildCostModel
-	  {
-	    double w = 0, x = 0, xx = 0, y = 0, xy = 0;  // per-attempt fit
-	    double attempts = 0, attempts_w = 0;
-	    double full = 0, full_w = 0;
-	    std::size_t partial_samples = 0, full_samples = 0;
-	    double fraction = 0;  // 0 until enough samples
-	  };
-	  mutable IndividualPartialBuildCostModel individual_partial_cost_;
 	  // Pre-flux values the conserved-change accounting compares (timeAdvanceIndividual).
 	  struct IndividualPreFluxState
 	  {
@@ -524,7 +501,24 @@ private:
 	    double InternalEnergy;
 	  };
 	  vector<IndividualPreFluxState> individual_pre_flux_extensives_scratch_;
-	  bool individual_event_mesh_reusable_ = false;
+	  // Static-mesh reuse (!pm_.MovedPoints()): valid after a canonical full build
+	  // on current generators; invalidated on reset, partial build, restore,
+	  // or any tess_ build-generation change.
+	  bool individual_static_canonical_mesh_valid_ = false;
+	  size_t individual_static_canonical_mesh_generation_ = kNoFaceVelocityGeneration;
+	  size_t individual_static_canonical_mesh_epoch_ = 0;
+	  size_t individual_static_canonical_mesh_cached_epoch_ = std::numeric_limits<size_t>::max();
+	  size_t individual_static_canonical_mesh_count_ = 0;
+	  vector<size_t> individual_static_canonical_mesh_ids_;
+	  void InvalidateIndividualStaticCanonicalMesh(void) noexcept
+	  {
+	    ++individual_static_canonical_mesh_epoch_;
+	    individual_static_canonical_mesh_valid_ = false;
+	    individual_static_canonical_mesh_generation_ = kNoFaceVelocityGeneration;
+	    individual_static_canonical_mesh_cached_epoch_ = std::numeric_limits<size_t>::max();
+	    individual_static_canonical_mesh_count_ = 0;
+	    individual_static_canonical_mesh_ids_.clear();
+	  }
 	  vector<size_t> individual_mesh_target_ids_;
 	  bool individual_mesh_restore_pending_ = false;
 	  /*! \brief Face neighbours of a canonical cell as of the last event mesh
@@ -538,15 +532,11 @@ private:
 	    size_t cell_id = std::numeric_limits<size_t>::max();
 	    vector<size_t> neighbor_ids;
 	    vector<int> neighbor_owners;
-	    // Diagnostics only (RICH_INDIVIDUAL_MESH_TRACE >= 1): why an empty record is empty; never read otherwise.
-	    unsigned char MissingReason = 0;
 	  };
 	  vector<IndividualAdjacencyRecord> individual_adjacency_;
 	  // Set when cell order may have changed (ResetIndividualMeshState): the
 	  // cache is realigned by ID before its next use.
 	  bool individual_adjacency_realign_pending_ = false;
-	  // RequestIndividualFullEventMesh: consumed by the next event mesh, which is then full.
-	  bool individual_full_event_mesh_requested_ = false;
 	  vector<Vector3D> oldpoints_scratch_;
   vector<Vector3D> tessellation_points_scratch_;
   vector<Conserved3D> fluxes_scratch_;

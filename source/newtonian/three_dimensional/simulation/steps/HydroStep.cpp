@@ -1,7 +1,5 @@
 #include "HydroStep.hpp"
 
-void InvalidateIndividualEventMeshReuseValidation(HDSim3D const& simulation);
-
 HydroStep::HydroStep(HDSim3D &sim, StepType stepType,
                      const ComputationalCell3D* left_ext,
                      const ComputationalCell3D* right_ext)
@@ -85,18 +83,12 @@ bool HydroStep::getIndividualCellCentroids(
 
 void HydroStep::afterIndividualAMR(void)
 {
-    InvalidateIndividualEventMeshReuseValidation(this->sim);
     this->sim.ResetIndividualMeshState();
 }
 
 bool HydroStep::installIndividualAMRAdjacency(std::vector<IndividualAMRChangeSet::AdjacencyEntry>& entries)
 {
     return this->sim.InstallIndividualAMRAdjacency(entries);
-}
-
-void HydroStep::requestIndividualFullEventMesh(void)
-{
-    this->sim.RequestIndividualFullEventMesh();
 }
 
 void HydroStep::onIndividualForceAllActiveLatch(void) noexcept
@@ -132,7 +124,6 @@ void HydroStep::beforeIndividualRebalance(void) noexcept
 
     void HydroStep::afterLB(void)
     {
-        InvalidateIndividualEventMeshReuseValidation(this->sim);
         this->sim.ResetIndividualMeshState();
     }
 

@@ -35,8 +35,7 @@ public:
     using IndividualPostPhysicsCallback =
         std::function<void(IndividualStepContext const&)>;
 
-    // RICH_INDIVIDUAL_WAKE_FAST (1, 2): per-Simulation self-verifying sound-speed cache and persistent flat
-    // passive-target BVH (leaf capacity 32).  Empty and unused at 0.
+    // Per-Simulation self-verifying sound-speed cache and persistent flat passive-target BVH (leaf capacity 32).
     struct IndividualWakeFastCache
     {
         struct BvhNode
@@ -148,21 +147,6 @@ public:
      * any rank cannot supply them.
      */
     std::vector<Vector3D> CommittedGeneratorPoints(void) const;
-
-    /** Limit probe of the re-anchor shadow (RICH_INDIVIDUAL_REANCHOR=2).
-     * Called collectively at a synchronized individual boundary (full mesh,
-     * owned cells in mesh order) with every owned cell's committed point
-     * velocity and cached acceleration (zero where the cache is invalid).  It
-     * fills `Limits` with each owned cell's wave-speed CFL limit and source
-     * limit times the source factor, without the mesh-drift guard, without a
-     * new gravity solve and without changing any state, and returns false on
-     * every rank when it cannot.
-     */
-    using IndividualReanchorLimitProbe = std::function<bool(std::vector<Vector3D> const&,
-                                                            std::vector<Vector3D> const&, std::vector<double>&)>;
-
-    void SetIndividualReanchorLimitProbe(IndividualReanchorLimitProbe Probe)
-    {this->IndividualReanchorProbe = std::move(Probe);};
 
     /** Collective totals of one domain growth, see
      * GrowDomainAtSynchronizedIndividualState. */
@@ -338,7 +322,6 @@ private:
     // dwell bookkeeping, and the potential-gain bound.  Every value is
     // derived from collectively reduced quantities so all ranks decide alike.
     double individualEntryReference(void) const;
-    double adaptiveGlobalAnchorSuggestion(void) const;
     double individualAnchorReference(void) const;
 
     struct AdaptiveModeState
@@ -365,12 +348,11 @@ private:
         // cap (radiation's grid-wide limit), logged beside gainBound.
         double gainBoundUniformCaps = std::numeric_limits<double>::quiet_NaN();
         // The latest global step's CFL/source suggestion (MPI minimum), taken
-        // before its post-step callback, the reference of
-        // RICH_INDIVIDUAL_BIN_ANCHOR_MARGIN; 0 before any or when unavailable.
-        // The same on every rank.
+        // before its post-step callback, the reference of bin_anchor_margin;
+        // 0 before any or when unavailable.  The same on every rank.
         double anchorReferenceStep = 0;
         // An individual probe was judged faster and adopted this run
-        // (RICH_ADAPTIVE_STAY_INDIVIDUAL keeps individual mode from then on).
+        // (adaptive_stay_individual keeps individual mode from then on).
         bool individualAdopted = false;
         // A due gain bound was skipped (stale per-cell limits): the next
         // global step retries it.  Replicated, as is the count of
@@ -389,15 +371,6 @@ private:
         double StaleBlockWall = 0;
         double StaleBlockSim = 0;
         std::size_t StaleBlockSteps = 0;
-        // RICH_ADAPTIVE_DWELL_FAST=1: recorded global-dwell CFL/source
-        // suggestions (identical on every rank) for the median anchor
-        // reference, and rolling two-block throughput tracker for early exit.
-        std::vector<double> GlobalDwellCflSteps;
-        int EarlyGlobalBlocks = 0;
-        double EarlyGlobalBlockTau[2] = {0, 0};
-        double EarlyGlobalBlockWall = 0;
-        double EarlyGlobalBlockSim = 0;
-        std::size_t EarlyGlobalBlockSteps = 0;
     };
     AdaptiveModeState adaptiveMode;
     bool adaptiveDecisionsDeferred = false;
@@ -445,9 +418,8 @@ private:
         std::vector<double> explicitWeights = std::vector<double>(),
         std::shared_ptr<LoadBalancer<Vector3D>> exactLoadBalance = nullptr);
 
-    // Collective, after afterLB() of an applied migration: the adjacency capture on the migrated mesh
-    // (RICH_INDIVIDUAL_LB_ADJACENCY_CAPTURE) and the full-event-mesh request
-    // (RICH_INDIVIDUAL_FULL_MESH_AFTER_MIGRATION).  Both off by default.
+    // Collective, after afterLB() of an applied migration: captures face
+    // adjacency on the migrated mesh and installs it as the partial-build cache.
     void afterAppliedIndividualMigration(void);
 
     // Collective: migrates segmented Hilbert ownership back to one
@@ -461,18 +433,8 @@ private:
     void maybeRebalanceBeforeFirstIndividualEvent(
         bool activeHilbertBalance);
 
-    void reportPhaseBusyTimes(std::string const& mode, std::size_t cycle,
-        double step_seconds, double step_mpi_seconds);
     void maybeBalanceIndividualEventByActiveBins(
         IndividualStepContext& context, std::uint64_t eventTick);
-
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN (1, 2).  Local, no communication: restarts the target counts when
-    // the ownership epoch changed, and otherwise keeps each count with its cell by stable ID after AMR changed the
-    // owned cells (new cells start at zero, removed cells drop).
-    void AlignIndividualTargetCounts(void);
-    // Adds the event's final event-mesh targets (IndividualEventTargets) to the counts.  Local; its inputs are the
-    // same on every rank, so the event counters stay replicated.
-    void ObserveIndividualEventTargets(bool AllActiveEvent);
 #endif
 
     int rank, size;
@@ -490,31 +452,10 @@ private:
     std::unique_ptr<IndividualTimeStepScheduler> individualScheduler;
     IndividualAMRCallback individualAMR;
     IndividualPostPhysicsCallback individualPostPhysics;
-    // Re-anchor shadow (RICH_INDIVIDUAL_REANCHOR=2): its probe, and its state,
-    // derived from reduced values only, so identical on every rank.
-    IndividualReanchorLimitProbe IndividualReanchorProbe;
-    struct IndividualReanchorShadowState
-    {
-        // The last event left every cell at the current tick (the scheduler's
-        // start counts as one): only then can the state be synchronized.
-        bool PreviousEventAllActive = true;
-        int UpStreak = 0;
-        int DownStreak = 0;
-        double UpStreakMinimum = 0;
-        double DownStreakMinimum = 0;
-        std::uint64_t Boundaries = 0;
-    };
-    IndividualReanchorShadowState IndividualReanchorShadow;
-    // Evaluates and prints the shadow at a synchronized individual boundary.
-    // Collective.
-    void ReportIndividualReanchorShadow(void);
     bool individualEventInProgress = false;
     bool individualSynchronizedEventRequested = false;
     std::map<std::string, double> lastPhysicsTimes;
     std::map<std::string, double> lastLocalPhysicsTimes;
-    // Per-rank seconds inside MPI calls for the phases in lastLocalPhysicsTimes
-    // that are timed for busy-time reports (RICH_MPI_WAIT_PROFILE).
-    std::map<std::string, double> lastLocalPhysicsMpiTimes;
 
 #ifdef RICH_MPI
     std::shared_ptr<LoadBalancer<Vector3D>> currentLoad;
@@ -554,7 +495,7 @@ private:
     // active-Hilbert decision (the segmented-ownership ledger's measure).
     double lastIndividualEventLedgerLocalSeconds = 0;
     // Segmented-ownership decision state (maybeBalanceIndividualEventByActiveBins,
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENTS > 1); every field is derived
+    // active_hilbert_segments_per_rank > 1); every field is derived
     // from reduced quantities, so it is identical on every rank.  Events are
     // compared within classes of their active fraction (see
     // IndividualSegmentEventClass), so a partition is judged against
@@ -623,49 +564,12 @@ private:
         std::array<std::uint64_t, classes> age_base_count{};
         double age_debt = 0;
         // Consecutive events a non-safety segmented-aging replan was deferred
-        // while waiting for a canonical mesh (RICH_INDIVIDUAL_ACTIVE_HILBERT_AGING_MODE=1).
+        // while waiting for a canonical mesh.
         std::uint64_t age_defer_events = 0;
         std::uint64_t measure_deadline_event = 0;
         // Planning seconds of a proposal awaiting its migration.
         double pending_planning_seconds = 0;
-        // Ledger-selected segment work weight (RICH_INDIVIDUAL_ACTIVE_HILBERT_SEGMENT_WORK_AUTO): per candidate
-        // beta (SegmentWorkCandidates), the ledger seconds of the measured segmented events run on its plans, by
-        // class, with their counts and events, the migration plus planning seconds of its plans, its plan count
-        // and the event its latest plan started.  Sums and counts halve when a new plan of the same candidate
-        // starts, so recent plans dominate.  Kept through reverts, reset with the rest of this state (domain
-        // changes, mode switches), so every candidate is measured again on a new domain.
-        static constexpr int WorkCandidates = 3;
-        std::array<std::array<double, classes>, WorkCandidates> WorkSum{};
-        std::array<std::array<double, classes>, WorkCandidates> WorkCount{};
-        std::array<double, WorkCandidates> WorkEvents{};
-        std::array<double, WorkCandidates> WorkCharges{};
-        std::array<std::uint64_t, WorkCandidates> WorkPlans{};
-        std::array<std::uint64_t, WorkCandidates> WorkLastPlanEvent{};
-        // Candidate of the current segmented plan (-1: positional, or a plan made without the selection), and the
-        // candidate of an accepted proposal awaiting its migration.
-        int CurrentWork = -1;
-        int PendingWork = -1;
     } individualSegmentDecision;
-    // RICH_INDIVIDUAL_ACTIVE_HILBERT_TARGET_PLAN (1, 2): for each owned cell (in the order of cells), how many
-    // partial events since the last ownership migration had it in their final event-mesh target set, active or
-    // passive; a partial event whose event mesh was full counts every owned cell (its target set is the owned
-    // population).  Ids holds the stable ID each count belongs to.  The counts restart when individualOwnershipEpoch
-    // changes (every migration) and with the decision state (domain growth, mode switches).  The event counters, per
-    // class, are replicated: every input that sets them is collective.  Empty and unused at 0.
-    struct IndividualTargetObservationState
-    {
-        std::vector<std::uint32_t> Counts;
-        std::vector<std::size_t> Ids;
-        std::uint64_t Epoch = std::numeric_limits<std::uint64_t>::max();
-        // Partial events on a partial event mesh, partial events on a full event mesh, all-active events (counted,
-        // add no target demand), and partial events the hydro step did not record (not counted).
-        std::uint64_t PartialEvents = 0;
-        std::uint64_t FullMeshEvents = 0;
-        std::uint64_t AllActiveEvents = 0;
-        std::uint64_t UnrecordedEvents = 0;
-    } IndividualTargetObservation;
-    // Filled by the hydro step through IndividualStepContext::event_target_record (set only at 1 and 2).
-    IndividualEventTargetRecord IndividualEventTargets;
     // Cleared (collectively) if a built rebuild ever contradicts the bound;
     // no rebuild is skipped after that.
     bool individualActiveHilbertBoundTrusted = true;
@@ -679,7 +583,38 @@ private:
     {
         MigrationBuffer buff;
         buff.ref = std::ref(buffer);
-        buff.transfer = [&buffer, this](void){MPI_exchange_data<T>(tess, buffer, false);};
+        buff.transfer = [&buffer, this](void)
+        {
+            // A restart can register per-cell buffers before the tessellation is
+            // restored, leaving them empty until the first data transfer.
+            if(buffer.empty())
+            {
+                size_t originalSize = 0;
+                for(size_t index : this->tess.GetSelfIndex())
+                {
+                    if(index >= originalSize)
+                    {
+                        originalSize = index + 1;
+                    }
+                }
+                const std::vector<std::vector<size_t>> &sentPoints = this->tess.GetSentPoints();
+                for(const std::vector<size_t> &indices : sentPoints)
+                {
+                    for(size_t index : indices)
+                    {
+                        if(index >= originalSize)
+                        {
+                            originalSize = index + 1;
+                        }
+                    }
+                }
+                if(originalSize > 0)
+                {
+                    buffer.resize(originalSize);
+                }
+            }
+            MPI_exchange_data<T>(this->tess, buffer, false);
+        };
         buff.transferChain = [&buffer, this](const ExchangeChain &chain){MPI_exchange_data<T>(chain, buffer);};
         this->migrationBuffers.push_back(buff);
     }

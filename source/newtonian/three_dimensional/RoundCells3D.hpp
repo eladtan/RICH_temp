@@ -6,6 +6,7 @@
 #ifndef ROUND_CELLS3D_HPP
 #define ROUND_CELLS3D_HPP 1
 
+#include <functional>
 #include "point_motion_3d.hpp"
 #include "../common/equation_of_state.hpp"
 #include "../two_dimensional/computational_cell_2d.hpp"
@@ -44,30 +45,37 @@ public:
 		vector<Vector3D>& velocities,
 		vector<Vector3D>& all_velocities) const override;
 
-    /*! \brief RICH_INDIVIDUAL_HYDRO_TARGET_PASSES (B10): the active targets (mesh-local indices, ascending) of the
-      individual event whose next ApplyFix or ApplyFixIndividual call follows; nullptr (the default) fixes every
-      target.  With a list, mode 1 runs the RoundCells kick, SlowDown and overshoot passes only where they can reach
-      an active target's velocity on this rank or, through the velocity sync, on a peer; mode 2 runs both and compares
-      the active targets' velocities bit for bit.  Set on every rank or on none.
+    /*! \brief The active targets (mesh-local indices, ascending) of the next individual event's ApplyFix or
+      ApplyFixIndividual call; nullptr (the default) fixes every target.  With a list, the RoundCells kick, SlowDown
+      and overshoot passes run only where they can reach an active target's velocity on this rank or, through the
+      velocity sync, on a peer.  Set on every rank or on none.
     */
     void SetIndividualActiveTargets(std::vector<size_t> const* ActiveTargets) const {ActiveTargets_ = ActiveTargets;}
 
-    //! \brief Per-rank sizes of the last fix with an active list (D2 timers): targets, active, kicked, slowed, sent.
-    struct TargetPassCounts {
-        size_t Targets = 0;
-        size_t Active = 0;
-        size_t Kicked = 0;
-        size_t Slowed = 0;
-        size_t Sent = 0;
-    };
+	/*! \brief Extra speed scale per cell for boundaries the tessellation does not represent with a ghost,
+	e.g. the axis of a wedge, where the walls meet along a line. It gets the cell, its gas velocity
+	and its mesh-point velocity before the correction; the correction speed is the maximum of it and the other scales.
+	\param boundary_speed The function (empty: none)
+	*/
+	void SetBoundarySpeed(std::function<double(Tessellation3D const&, size_t, Vector3D const&, Vector3D const&)> boundary_speed)
+	{
+		boundary_speed_ = std::move(boundary_speed);
+	}
 
-    TargetPassCounts const& LastTargetPassCounts(void) const {return LastTargetPassCounts_;}
+	/*! \brief Switch between bulk-velocity rounding (false, default, matching pre-merge RICH) and
+	Galilean-invariant relative neighbor/box-wall rounding (true, for star-disk / wedge drivers).
+	\param enabled True to use relative-velocity speed scaling; false for bulk-velocity scaling
+	*/
+	void SetRelativeVelocitySpeed(bool enabled)
+	{
+		relative_velocity_speed_ = enabled;
+	}
+
+	bool GetRelativeVelocitySpeed(void) const
+	{
+		return relative_velocity_speed_;
+	}
 private:
-    // The s48 body of ApplyFix(Individual); with Active, the passes are restricted as SetIndividualActiveTargets says.
-    void ApplyFixPasses(Tessellation3D const& tess, vector<ComputationalCell3D> const& cells,
-        vector<ComputationalCell3D> const* all_cells, double time, double dt, vector<Vector3D>& velocities,
-        vector<Vector3D>* all_velocities, std::vector<size_t> const* Active, bool UseCsCache = false) const;
-
 	void ApplyFixImpl(Tessellation3D const& tess,
 		vector<ComputationalCell3D> const& cells,
 		vector<ComputationalCell3D> const* all_cells, double time, double dt,
@@ -80,10 +88,10 @@ private:
 		const vector<Vector3D> & velocities, vector<char> const& nomove) const;
 
 	void calc_dw(Vector3D &velocty, size_t i, const Tessellation3D& tess, double dt, vector<ComputationalCell3D> const& cells,
-		vector<Vector3D> & velocities, vector<char> const& nomove)const;
+		vector<Vector3D> const& velocities, vector<char> const& nomove)const;
 
-    // True when no rank configures a no-move sticker (RICH_ROUNDCELLS_SKIP_EMPTY_STICKERS).  Agreed in one reduction
-    // on its first call, which must be collective; the sticker configuration is fixed at setup.
+    // True when no rank configures a no-move sticker.  Agreed in one reduction on its first call, which must be
+    // collective; the sticker configuration is fixed at setup.
     bool NoMoveStickerOnNoRank(size_t LocalStickerCount) const;
 
 	const PointMotion3D& pm_;
@@ -98,28 +106,17 @@ private:
 	mutable vector<size_t> slowdown_neigh_buf_;
 	mutable vector<size_t> calc_dw_neigh_buf_;
 	mutable vector<size_t> calc_dw2_neigh_buf_;
+	mutable vector<Vector3D> base_velocities_buf_;
     // NoMoveStickerOnNoRank: -1 not agreed yet, 0 some rank has a no-move sticker, 1 no rank has one; and this
     // rank's sticker count when it was agreed.
     mutable int NoStickerAgreed_ = -1;
     mutable size_t AgreedLocalStickerCount_ = 0;
     mutable std::vector<size_t> const* ActiveTargets_ = nullptr;
-    mutable TargetPassCounts LastTargetPassCounts_;
     mutable vector<double> CachedCs_;
     mutable vector<std::uint32_t> CachedCsStamp_;
     mutable std::uint32_t CachedCsGeneration_ = 0;
-    mutable bool UseCsCache_ = false;
+	std::function<double(Tessellation3D const&, size_t, Vector3D const&, Vector3D const&)> boundary_speed_;
+	bool relative_velocity_speed_ = false;
 };
-
-/*! \brief RICH_INDIVIDUAL_HYDRO_TARGET_PASSES (B10; unset, 0, 1 or 2; default 0): 0 the s48 passes over every target;
-  1 restricted passes (see RoundCells3D::SetIndividualActiveTargets); 2 both, compared bit for bit.  Read once and
-  agreed across ranks: collective on first use.
-*/
-int IndividualHydroTargetPassesMode(void);
-
-/*! \brief RICH_ROUND_CELLS_CS_CACHE (unset, 0, 1 or 2; default 0): lazy per-call memoization of eos_.dp2c across
-  RoundCells3D::calc_dw neighbor lookups.  0 uncached; 1 cached; 2 both, compared bit for bit.  Read once and agreed
-  across ranks: collective on first use.
-*/
-int RoundCellsCsCacheMode(void);
 
 #endif // ROUND_CELLS3D_HPP

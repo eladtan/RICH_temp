@@ -220,26 +220,28 @@ public:
 
     double GetLengthScale() const override {return length_scale_;}
 
-    bool supportsIndividualTimeSteps() const override { return true; }
+    double GetConvergenceFloorFactor() const override { return convergence_floor_factor_; }
 
-    bool supportsAllActiveIndividualGlobalStep() const override { return true; }
+    bool supportsIndividualTimeSteps() const override { return !implicit_enthalpy_advection_; }
 
-	    bool prestep(Tessellation3D const& tess,
-	                 std::vector<ComputationalCell3D> const& cells) const override;
+    bool supportsAllActiveIndividualGlobalStep() const override { return !implicit_enthalpy_advection_; }
 
-	    // Uses the base stepIndividual, whose single canonical write is journalled.
-	    // Exact type only: a subclass may override stepIndividual and must opt in itself.
-	    bool JournalsAllCanonicalWrites() const override { return typeid(*this) == typeid(Diffusion); }
-	    // Diffusion::PostCG skips every inactive row (individualCellActive) and writes only row i.
-	    bool PostCGWritesActiveRowsOnly() const override { return typeid(*this) == typeid(Diffusion); }
-	    bool prestepIndividual(
-	        Tessellation3D const& tess,
-	        std::vector<ComputationalCell3D> const& cells,
-	        IndividualStepContext const& context) const override;
+    bool prestep(Tessellation3D const& tess,
+                 std::vector<ComputationalCell3D> const& cells) const override;
 
-	    void prepareIndividualCandidate(
-	        Tessellation3D const& tess,
-	        std::vector<ComputationalCell3D> const& cells) const override;
+    // Uses the base stepIndividual, whose single canonical write is journalled.
+    // Exact type only: a subclass may override stepIndividual and must opt in itself.
+    bool JournalsAllCanonicalWrites() const override { return typeid(*this) == typeid(Diffusion); }
+    // Diffusion::PostCG skips every inactive row (individualCellActive) and writes only row i.
+    bool PostCGWritesActiveRowsOnly() const override { return typeid(*this) == typeid(Diffusion); }
+    bool prestepIndividual(
+        Tessellation3D const& tess,
+        std::vector<ComputationalCell3D> const& cells,
+        IndividualStepContext const& context) const override;
+
+    void prepareIndividualCandidate(
+        Tessellation3D const& tess,
+        std::vector<ComputationalCell3D> const& cells) const override;
 
     bool step(double const tolerance, 
               int& total_iters, 
@@ -323,9 +325,6 @@ public:
 	    // accepted cells for every candidate.
 	    mutable std::vector<double> individual_event_old_Er;
 	    mutable std::vector<double> individual_event_old_T;
-	    // Event-start internal energy per volume, the baseline of the relative-increment
-	    // limit (RICH_INDIVIDUAL_RADIATION_INCREMENT_LIMIT).
-	    mutable std::vector<double> individual_event_old_Eint;
 	    // calculate_dt's limit per owned cell, dt * 0.15 / diff (lastCellTimeStepLimits).
 	    mutable std::vector<double> last_cell_dt_limits_;
     mutable std::vector<ComputationalCell3D> cells_temp;
@@ -333,6 +332,25 @@ public:
     mutable CG::BiCGSTABWorkspace cg_workspace_;
     bool const cooling_time_limiter_on_;
     double const max_planck_opacity_factor_;
+    //! \brief Solver convergence floor (see CG::MatrixBuilder::GetConvergenceFloorFactor); 4e-5 keeps the old behavior
+    double convergence_floor_factor_ = 4e-5;
+    /*! \brief Off by default. When set, a negative conservative solution (new_Er_full = x + r/V) whose magnitude is
+        below the solver's floor (convergence_floor_factor_ * max E_rad, i.e. a value the solve does not resolve) is
+        replaced by the clamped solver value new_Er. Such cells otherwise get a negative stored E_rad, which PostCG
+        rejects at every retry. One rank-0 line per step reports the number of cells and the summed change.
+    */
+    bool clamp_conservative_negative_ = false;
+    /*! \brief Tracer index that must exceed 0.5 for the implicit Compton term in the matrix ("prevented compton cooling on
+    fluff", 2024: tracer 1 was the fluff flag of those runs); -1 applies it in every cell. The energy update after the solve
+    applies Compton in every cell either way, so a run whose tracer 1 is not such a flag should set -1.
+    */
+    int compton_tracer_gate_ = 1;
+    /*! \brief Off by default (global-step opt-in only; throws if enabled with individual time steps). When set, the
+    radiation enthalpy flux (the isotropic radiation pressure carried by the gas, (1 - R2) / 2 E v.n per face, upwind,
+    with the lab-frame gas velocity; the hydro step already advects E with the mass) is part of the implicit solve in
+    BuildMatrix, and DiffusionForce does not apply its explicit version.
+    */
+    bool implicit_enthalpy_advection_ = false;
 
     void ReleaseDormantGlobalSolverStorage() const override;
 
@@ -396,7 +414,7 @@ private:
 
     void BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
         std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b,
-        std::vector<double>& x0, double const current_time, bool const SuppressMomentumLog = false) const;
+        std::vector<double>& x0, double const current_time) const;
 
     void BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
         std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b,
@@ -417,6 +435,7 @@ public:
     double CalcDiffusionCoefficient(ComputationalCell3D const& cell) const override;
 
     double CalcPlanckOpacity(ComputationalCell3D const& cell) const override;
+    double CalcPlanckOpacityAtTemperature(ComputationalCell3D const& cell, double temperature) const override;
 };
 //! \brief Class with constant states on the x sides and zero flux on other sides
 class DiffusionXInflowBoundary : public DiffusionBoundaryCalculator

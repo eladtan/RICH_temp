@@ -11,7 +11,6 @@
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -22,16 +21,8 @@
 #include <tuple>
 #include <utility>
 
-#if defined(__linux__)
-#include <malloc.h>
-#include <sys/resource.h>
-#endif
-#include <cerrno>
-#include <sys/stat.h>
-#include <sys/types.h>
-
-#include "misc/mpi_wait_profiler.hpp"
 #include "misc/universal_error.hpp"
+#include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #ifdef RICH_MPI
 #include "mpi/mpi_commands.hpp"
 #endif
@@ -448,11 +439,6 @@ struct ActiveBiCGSTABTiming
     unsigned long long dot_reductions = 0;
     unsigned long long true_residual_reductions = 0;
     unsigned long long report_identity_reductions = 0;
-    // Collective calls and blocking waits of the historical metrics, and matvec validity flags carried by a dot
-    // reduction (two-stage path); accounting only.
-    unsigned long long measure_collective_calls = 0;
-    unsigned long long measure_causal_rounds = 0;
-    unsigned long long fused_validity_flags = 0;
 };
 
 using ActiveBiCGSTABMetrics = CG::HistoricalMGMetrics;
@@ -1230,12 +1216,14 @@ bool solveLocalBiCGSTAB(double tolerance,
         for(std::size_t i = 0; i < size; ++i)
             physical_solution[i] = base_solution[i] + solution[i];
     };
+    double const ConvergenceFloorFactor = matrix_builder.GetConvergenceFloorFactor();
     auto const measure_current = [&](std::vector<double> const& values)
     {
         refresh_physical_solution();
         return CG::MeasureHistoricalMG(
             physical_solution, previous_physical_solution, values,
-            verification_rhs, diagonal, unknowns_per_cell);
+            verification_rhs, diagonal, unknowns_per_cell, nullptr,
+            ConvergenceFloorFactor);
     };
     auto const measure_update = [&](std::vector<double> const& values,
                                     std::vector<double> const& first_update,
@@ -1255,7 +1243,8 @@ bool solveLocalBiCGSTAB(double tolerance,
         }
         return CG::MeasureHistoricalMG(
             physical_solution, previous_physical_solution, values,
-            verification_rhs, diagonal, unknowns_per_cell);
+            verification_rhs, diagonal, unknowns_per_cell, nullptr,
+            ConvergenceFloorFactor);
     };
 
     std::vector<double> product;
@@ -1728,35 +1717,6 @@ bool solveLocalBiCGSTAB(double tolerance,
                   maximum_iterations, last_error, last_metrics);
 }
 
-bool parseDistributedActiveToggle(std::string const& setting,
-                                  bool& value)
-{
-    if(setting == "1" || setting == "true" || setting == "TRUE" ||
-       setting == "on" || setting == "ON" || setting == "yes" ||
-       setting == "YES") {
-        value = true;
-        return true;
-    }
-    if(setting == "0" || setting == "false" || setting == "FALSE" ||
-       setting == "off" || setting == "OFF" || setting == "no" ||
-       setting == "NO") {
-        value = false;
-        return true;
-    }
-    return false;
-}
-
-bool environmentToggle(char const* const name, bool const fallback,
-                       bool& valid)
-{
-    char const* const value = std::getenv(name);
-    if(value == nullptr || value[0] == '\0')
-        return fallback;
-    bool parsed_value = fallback;
-    valid = parseDistributedActiveToggle(value, parsed_value) && valid;
-    return parsed_value;
-}
-
 enum class IndividualPassiveRadiationPolicy
 {
     ImmediateConservativeLegacy = 0,
@@ -1826,15 +1786,14 @@ struct IndividualPassiveRadiationRuntimeOption
     IndividualPassiveRadiationPolicy policy =
         individual_passive_radiation_default;
     bool valid = true;
-    bool deprecated_alias_present = false;
 };
 
 IndividualPassiveRadiationRuntimeOption const&
 individualPassiveRadiationRuntimeOption()
 {
-    // Both selectors alter the transaction's commit semantics.  Resolve them
-    // once, reject an invalid or conflicting launch collectively, and cache
-    // the agreed policy for all later candidates.
+    // The passive policy alters the transaction's commit semantics.  Resolve it
+    // once, reject an invalid or differing launch collectively, and cache the
+    // agreed policy for all later candidates.
     static IndividualPassiveRadiationRuntimeOption const option = []()
     {
         IndividualPassiveRadiationRuntimeOption result;
@@ -1845,28 +1804,6 @@ individualPassiveRadiationRuntimeOption()
         if(selector_present)
             result.valid = parseIndividualPassiveRadiationPolicy(
                 selector, result.policy);
-
-        char const* const alias = std::getenv(
-            "RICH_MG_INDIVIDUAL_SHADOW_RESERVOIRS");
-        result.deprecated_alias_present =
-            alias != nullptr && alias[0] != '\0';
-        if(result.deprecated_alias_present) {
-            bool alias_valid = true;
-            bool const alias_enabled = environmentToggle(
-                "RICH_MG_INDIVIDUAL_SHADOW_RESERVOIRS", false,
-                alias_valid);
-            IndividualPassiveRadiationPolicy const alias_policy =
-                alias_enabled ?
-                IndividualPassiveRadiationPolicy::
-                    ShadowReservoirExperimental :
-                IndividualPassiveRadiationPolicy::
-                    ImmediateConservativeLegacy;
-            if(selector_present && result.policy != alias_policy)
-                result.valid = false;
-            else if(!selector_present)
-                result.policy = alias_policy;
-            result.valid = alias_valid && result.valid;
-        }
 
         int local_state = result.valid ? static_cast<int>(result.policy) : 3;
 #ifdef RICH_MPI
@@ -1891,216 +1828,6 @@ individualPassiveRadiationRuntimeOption()
         return result;
     }();
     return option;
-}
-
-double D2Now()
-{
-#ifdef RICH_MPI
-    return MPI_Wtime();
-#else
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-#endif
-}
-
-// Per-rank D2 radiation sums over the current individual radiation event (RICH_D2_TIMERS=1).  Distributed-path rows
-// do not add up: matvec, exchange, reduction, preconditioner and acceptance overlap inside the solver (the true
-// residual's matvec and the metrics' reductions appear in both the acceptance column and their own column).
-struct RadiationD2Totals
-{
-    double CandidateSeconds = 0;      // own wall of driver candidates, both paths (nested retries excluded)
-    double SetupSeconds = 0;          // candidate start to solver call: snapshot, matrix, mapping, CSR, halo setup
-    double SolverSeconds = 0;         // solver wall of the solve whose result is used
-    double SolverBusySeconds = 0;     // solver wall minus MPI time inside it (equals SolverSeconds without profiling)
-    double MatvecSeconds = 0;         // local and remote row products
-    double ExchangeSeconds = 0;       // halo pack, start, wait and unpack
-    double ReductionSeconds = 0;      // blocking reductions inside the solver
-    double PreconditionerSeconds = 0; // block-Jacobi setup and application
-    double AcceptanceSeconds = 0;     // historical metrics, true residuals and final corrections
-    double PostSeconds = 0;           // solver return to candidate return, without capture and shadow
-    double FastSeconds = 0;           // all-active equal-interval global path
-    double ShadowSeconds = 0;         // second solves of the two-stage shadow
-    double CaptureSeconds = 0;        // system capture
-    // Setup parts (from the driver's phase clocks): snapshot and candidate preparation, matrix build, active
-    // mapping and CSR extraction, halo setup and fixed-cell scales.
-    double SetupPrepareSeconds = 0;
-    double SetupMatrixSeconds = 0;
-    double SetupMappingSeconds = 0;
-    double SetupExchangeSeconds = 0;
-    // Post parts: solution and PostCG; passive faces, defect ledger and restore; limiter, corrections and the
-    // radiation maximum; final validation, canonical commit and accounting.
-    double PostSolveSeconds = 0;
-    double PostPassiveSeconds = 0;
-    double PostCorrectionSeconds = 0;
-    double PostCommitSeconds = 0;
-    unsigned long long DistributedSolves = 0;
-    unsigned long long FastSolves = 0;
-    unsigned long long Iterations = 0;
-    unsigned long long ReductionCalls = 0;
-    unsigned long long ReductionRounds = 0;
-    unsigned long long LocalRows = 0;
-};
-
-RadiationD2Totals& RadiationD2EventTotals()
-{
-    static RadiationD2Totals Totals;
-    return Totals;
-}
-
-// Mode-2 checks of the B4 switches: checks run and mismatches found (a mismatch aborts, so it stays 0 in a log).
-struct RadiationVerifyCounters
-{
-    unsigned long long SkipPassiveChecks = 0;
-    unsigned long long RemapChecks = 0;
-    unsigned long long PartialSetupIndexChecks = 0;
-    unsigned long long PartialSetupRowChecks = 0;
-    unsigned long long MatrixFastChecks = 0;
-    unsigned long long PostWrapperFastChecks = 0;
-    unsigned long long SolverFastChecks = 0;
-};
-
-RadiationVerifyCounters& RadiationVerifyTotals()
-{
-    static RadiationVerifyCounters Counters;
-    return Counters;
-}
-
-// Rank 0 confirms the first clean check and every 100th; any mismatch has aborted before.
-void ReportRadiationVerifyProgress(char const* const Switch, unsigned long long const Checks)
-{
-    int Rank = 0;
-#ifdef RICH_MPI
-    MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
-#endif
-    if(Rank == 0 && (Checks == 1 || Checks % 100 == 0))
-        std::clog << "RICH_RAD_VERIFY switch=" << Switch << " checks=" << Checks << " mismatches=0" << std::endl;
-}
-
-bool SameDoubleBits(double const Left, double const Right)
-{
-    return std::memcmp(&Left, &Right, sizeof(double)) == 0;
-}
-
-// Bitwise equality of every stored field.
-bool SameCellBits(ComputationalCell3D const& Left, ComputationalCell3D const& Right)
-{
-    bool Same = SameDoubleBits(Left.density, Right.density) && SameDoubleBits(Left.pressure, Right.pressure) &&
-        SameDoubleBits(Left.internal_energy, Right.internal_energy) &&
-        SameDoubleBits(Left.temperature, Right.temperature) && Left.ID == Right.ID &&
-        SameDoubleBits(Left.velocity.x, Right.velocity.x) && SameDoubleBits(Left.velocity.y, Right.velocity.y) &&
-        SameDoubleBits(Left.velocity.z, Right.velocity.z) && SameDoubleBits(Left.dt, Right.dt) &&
-        SameDoubleBits(Left.Erad, Right.Erad) && SameDoubleBits(Left.Erad_dt, Right.Erad_dt) &&
-        SameDoubleBits(Left.Erad_dt_dt, Right.Erad_dt_dt) && SameDoubleBits(Left.cs, Right.cs) &&
-        Left.Eg.size() == Right.Eg.size() && Left.stickers == Right.stickers;
-    for(std::size_t Group = 0; Same && Group < Left.Eg.size(); ++Group)
-        Same = SameDoubleBits(Left.Eg[Group], Right.Eg[Group]);
-    for(std::size_t Tracer = 0; Same && Tracer < Left.tracers.size(); ++Tracer)
-        Same = SameDoubleBits(Left.tracers[Tracer], Right.tracers[Tracer]);
-    return Same;
-}
-
-bool SameExtensiveBits(Conserved3D const& Left, Conserved3D const& Right)
-{
-    bool Same = SameDoubleBits(Left.mass, Right.mass) && SameDoubleBits(Left.momentum.x, Right.momentum.x) &&
-        SameDoubleBits(Left.momentum.y, Right.momentum.y) && SameDoubleBits(Left.momentum.z, Right.momentum.z) &&
-        SameDoubleBits(Left.energy, Right.energy) && SameDoubleBits(Left.internal_energy, Right.internal_energy) &&
-        SameDoubleBits(Left.Erad, Right.Erad) && SameDoubleBits(Left.Erad_dt, Right.Erad_dt) &&
-        SameDoubleBits(Left.Erad_dt_dt, Right.Erad_dt_dt) && Left.Eg.size() == Right.Eg.size();
-    for(std::size_t Group = 0; Same && Group < Left.Eg.size(); ++Group)
-        Same = SameDoubleBits(Left.Eg[Group], Right.Eg[Group]);
-    for(std::size_t Tracer = 0; Same && Tracer < Left.tracers.size(); ++Tracer)
-        Same = SameDoubleBits(Left.tracers[Tracer], Right.tracers[Tracer]);
-    return Same;
-}
-
-[[noreturn]] void AbortRadiationS49(std::string const& Message)
-{
-    std::cerr << Message << std::endl;
-#ifdef RICH_MPI
-    MPI_Abort(MPI_COMM_WORLD, 1);
-#endif
-    std::abort();
-}
-
-// Parses one s49 switch: unset or empty is 0; otherwise exactly one decimal digit in [0, MaximumValue].
-long long ParseRadiationS49Digit(char const* const Name, int const MaximumValue)
-{
-    char const* const Text = std::getenv(Name);
-    if(Text == nullptr || Text[0] == '\0')
-        return 0;
-    if(Text[1] == '\0' && Text[0] >= '0' && Text[0] <= '0' + MaximumValue)
-        return Text[0] - '0';
-    return -1;
-}
-
-// Parses a non-negative decimal count (at most nine digits); unset or empty is 0, anything else is -1.
-long long ParseRadiationS49Count(char const* const Name)
-{
-    char const* const Text = std::getenv(Name);
-    if(Text == nullptr || Text[0] == '\0')
-        return 0;
-    long long Value = 0;
-    std::size_t Digits = 0;
-    for(char const* Character = Text; *Character != '\0'; ++Character, ++Digits) {
-        if(*Character < '0' || *Character > '9' || Digits >= 9)
-            return -1;
-        Value = 10 * Value + (*Character - '0');
-    }
-    return Value;
-}
-
-RadiationS49Switches ReadRadiationS49Switches()
-{
-    RadiationS49Switches Result;
-    int constexpr NamedCount = 10;
-    char const* const Names[NamedCount] = {"RICH_D2_TIMERS", "RICH_MG_DISTRIBUTED_ACTIVE_TWO_STAGE",
-        "RICH_RADIATION_ALL_ACTIVE_SKIP_PASSIVE", "RICH_RADIATION_REMAP_MINIMAL", "RICH_MG_CAPTURE_SYSTEMS",
-        "RICH_RADIATION_PARTIAL_SETUP_FAST", "RICH_MG_DISTRIBUTED_SYMMETRIC_SCALING", "RICH_RADIATION_MATRIX_FAST",
-        "RICH_RADIATION_POST_WRAPPER_FAST", "RICH_MG_SOLVER_FAST"};
-    char const* const Allowed[NamedCount] = {"0 or 1", "0, 1 or 2", "0, 1 or 2", "0, 1 or 2", "a non-negative integer",
-        "0, 1 or 2", "0 or 1", "0, 1 or 2", "0, 1 or 2", "0, 1 or 2"};
-    char const* const DirectoryText = std::getenv("RICH_MG_CAPTURE_DIR");
-    std::string const Directory = DirectoryText == nullptr ? std::string() : std::string(DirectoryText);
-    // FNV-1a of the directory, split into two non-negative halves so the max/min agreement below covers it.
-    std::uint64_t Hash = 1469598103934665603ULL;
-    for(char const Character : Directory)
-        Hash = (Hash ^ static_cast<unsigned char>(Character)) * 1099511628211ULL;
-    int constexpr FieldCount = NamedCount + 2;
-    long long Local[FieldCount] = {ParseRadiationS49Digit(Names[0], 1), ParseRadiationS49Digit(Names[1], 2),
-        ParseRadiationS49Digit(Names[2], 2), ParseRadiationS49Digit(Names[3], 2), ParseRadiationS49Count(Names[4]),
-        ParseRadiationS49Digit(Names[5], 2), ParseRadiationS49Digit(Names[6], 1), ParseRadiationS49Digit(Names[7], 2),
-        ParseRadiationS49Digit(Names[8], 2), ParseRadiationS49Digit(Names[9], 2), static_cast<long long>(Hash >> 33),
-        static_cast<long long>(Hash & 0x1ffffffffULL)};
-    // Maximum of each value and of its negation gives the maximum and minimum in one reduction.
-    long long Extrema[2 * FieldCount];
-    for(int Field = 0; Field < FieldCount; ++Field) {
-        Extrema[2 * Field] = Local[Field];
-        Extrema[2 * Field + 1] = -Local[Field];
-    }
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, Extrema, 2 * FieldCount, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-#endif
-    for(int Field = 0; Field < FieldCount; ++Field) {
-        bool const Agreed = Extrema[2 * Field] == -Extrema[2 * Field + 1];
-        char const* const Name = Field < NamedCount ? Names[Field] : "RICH_MG_CAPTURE_DIR";
-        if(!Agreed)
-            AbortRadiationS49(std::string(Name) + " differs across MPI ranks");
-        if(Field < NamedCount && Extrema[2 * Field] < 0)
-            AbortRadiationS49(std::string(Name) + " must be unset or " + Allowed[Field]);
-    }
-    Result.Timers = static_cast<int>(Extrema[0]);
-    Result.TwoStage = static_cast<int>(Extrema[2]);
-    Result.SkipPassive = static_cast<int>(Extrema[4]);
-    Result.RemapMinimal = static_cast<int>(Extrema[6]);
-    Result.CaptureSystems = Extrema[8];
-    Result.PartialSetupFast = static_cast<int>(Extrema[10]);
-    Result.SymmetricScaling = static_cast<int>(Extrema[12]);
-    Result.MatrixFast = static_cast<int>(Extrema[14]);
-    Result.PostWrapperFast = static_cast<int>(Extrema[16]);
-    Result.SolverFast = static_cast<int>(Extrema[18]);
-    Result.CaptureDirectory = Directory;
-    if(Result.CaptureSystems > 0 && Directory.empty())
-        AbortRadiationS49("RICH_MG_CAPTURE_SYSTEMS > 0 requires RICH_MG_CAPTURE_DIR");
-    return Result;
 }
 
 #ifdef RICH_MPI
@@ -2437,8 +2164,6 @@ struct DistributedActivePeerTransfer
     int count = 0;
 };
 
-constexpr bool distributed_active_overlap_default = false;
-
 bool appendDistributedActiveTransferRange(
     int const peer, std::size_t const begin, std::size_t const end,
     std::vector<DistributedActivePeerTransfer>& transfers)
@@ -2490,11 +2215,6 @@ struct DistributedActiveExchange
     std::vector<DistributedActivePeerTransfer> send_transfers;
     std::vector<DistributedActivePeerTransfer> receive_transfers;
     std::vector<MPI_Request> requests;
-    std::size_t request_send_chunks = 0;
-    std::size_t request_receive_chunks = 0;
-    bool overlap_local_rows = distributed_active_overlap_default;
-    bool pair_omega_reduction = true;
-    bool rank_profile_enabled = false;
     bool in_flight = false;
 };
 
@@ -2534,12 +2254,6 @@ bool collectiveDistributedTagIsValid(int const local_tag)
 
 struct DistributedActiveRuntimeOptions
 {
-    bool profile = false;
-    // Stage-4 AB timing found no benefit from overlap (off was 0.266% faster,
-    // within noise).  Keep it reversible, but prefer the simpler default.
-    bool overlap_local_rows = distributed_active_overlap_default;
-    bool pair_omega_reduction = true;
-    bool fixed_16_remote_slots = false;
     IndividualPassiveRadiationPolicy passive_policy =
         individual_passive_radiation_default;
 
@@ -2569,27 +2283,11 @@ bool loadDistributedActiveRuntimeOptions(
     static CachedOptions const cached = []()
     {
         CachedOptions result;
-        bool locally_valid = true;
-        result.values.profile = environmentToggle(
-            "RICH_MG_DISTRIBUTED_ACTIVE_PROFILE", false, locally_valid);
-        result.values.overlap_local_rows = environmentToggle(
-            "RICH_MG_DISTRIBUTED_ACTIVE_OVERLAP",
-            distributed_active_overlap_default, locally_valid);
-        result.values.pair_omega_reduction = environmentToggle(
-            "RICH_MG_DISTRIBUTED_ACTIVE_PAIRED_OMEGA", true,
-            locally_valid);
-        result.values.fixed_16_remote_slots = environmentToggle(
-            "RICH_MG_DISTRIBUTED_ACTIVE_FIXED16_REMOTE_SLOTS", false,
-            locally_valid);
         IndividualPassiveRadiationRuntimeOption const& passive_option =
             individualPassiveRadiationRuntimeOption();
         result.values.passive_policy = passive_option.policy;
-        locally_valid = passive_option.valid && locally_valid;
-        int const local_mask = (result.values.profile ? 1 : 0) |
-            (result.values.overlap_local_rows ? 2 : 0) |
-            (result.values.pair_omega_reduction ? 4 : 0) |
-            (result.values.fixed_16_remote_slots ? 8 : 0) |
-            (static_cast<int>(result.values.passive_policy) << 4);
+        bool const locally_valid = passive_option.valid;
+        int const local_mask = static_cast<int>(result.values.passive_policy);
         int minimum_mask = local_mask;
         int maximum_mask = local_mask;
         requireDistributedMpiSuccess(
@@ -2606,372 +2304,6 @@ bool loadDistributedActiveRuntimeOptions(
     }();
     options = cached.values;
     return cached.consistent;
-}
-
-template<class T>
-void appendRankDistribution(
-    std::ostream& stream,
-    char const* const label,
-    std::vector<std::pair<T, int> > samples)
-{
-    stream << ' ' << label << "_available_ranks=" << samples.size();
-    if(samples.empty())
-        return;
-    std::sort(samples.begin(), samples.end(),
-              [](std::pair<T, int> const& left,
-                 std::pair<T, int> const& right)
-              {
-                  return left.first < right.first ||
-                      (left.first == right.first &&
-                       left.second < right.second);
-              });
-    std::size_t const median_index = samples.size() / 2;
-    std::size_t const p95_index = std::min(
-        samples.size() - 1,
-        (95 * samples.size() + 99) / 100 - 1);
-    std::pair<T, int> const& minimum = samples.front();
-    std::pair<T, int> const& median = samples[median_index];
-    std::pair<T, int> const& p95 = samples[p95_index];
-    std::pair<T, int> const& maximum = samples.back();
-    stream << ' ' << label << "_min=" << minimum.first
-           << ' ' << label << "_min_rank=" << minimum.second
-           << ' ' << label << "_median=" << median.first
-           << ' ' << label << "_median_rank=" << median.second
-           << ' ' << label << "_p95=" << p95.first
-           << ' ' << label << "_p95_rank=" << p95.second
-           << ' ' << label << "_max=" << maximum.first
-           << ' ' << label << "_max_rank=" << maximum.second;
-}
-
-void reportDistributedActivePhaseTiming(
-    std::array<double, 11> const& local_seconds)
-{
-    int rank = 0;
-    int rank_count = 1;
-    requireDistributedMpiSuccess(
-        MPI_Comm_rank(MPI_COMM_WORLD, &rank),
-        "MPI_Comm_rank(distributed phase timing)");
-    requireDistributedMpiSuccess(
-        MPI_Comm_size(MPI_COMM_WORLD, &rank_count),
-        "MPI_Comm_size(distributed phase timing)");
-    std::vector<double> gathered;
-    if(rank == 0) {
-        std::size_t gathered_size = 0;
-        if(!checkedDistributedSizeMultiply(
-               static_cast<std::size_t>(rank_count), local_seconds.size(),
-               gathered_size))
-            abortDistributedActiveFailure(
-                "distributed phase timing size overflow", MPI_ERR_OTHER);
-        try {
-            gathered.resize(gathered_size);
-        }
-        catch(std::exception const& error) {
-            abortDistributedActiveFailure(
-                "distributed phase timing storage", MPI_ERR_OTHER,
-                error.what());
-        }
-        catch(...) {
-            abortDistributedActiveFailure(
-                "distributed phase timing storage", MPI_ERR_OTHER,
-                "unknown allocation exception");
-        }
-    }
-    requireDistributedMpiSuccess(
-        MPI_Gather(local_seconds.data(),
-                   static_cast<int>(local_seconds.size()), MPI_DOUBLE,
-                   gathered.data(), static_cast<int>(local_seconds.size()),
-                   MPI_DOUBLE, 0, MPI_COMM_WORLD),
-        "MPI_Gather(distributed phase timing)");
-    if(rank != 0)
-        return;
-    char const* const labels[11] = {
-        "snapshot", "candidate", "matrix_build", "active_mapping",
-        "csr_extract", "exchange_setup", "solver", "postprocess",
-        "profile_overhead", "accounted", "wall"};
-    std::clog << std::setprecision(17)
-              << "MG_DISTRIBUTED_ACTIVE_PHASE_TIMING"
-              << " ranks=" << rank_count;
-    for(std::size_t field = 0; field < local_seconds.size(); ++field) {
-        std::vector<std::pair<double, int> > samples;
-        samples.reserve(static_cast<std::size_t>(rank_count));
-        for(int peer = 0; peer < rank_count; ++peer)
-            samples.emplace_back(
-                gathered[static_cast<std::size_t>(peer) *
-                             local_seconds.size() + field],
-                peer);
-        appendRankDistribution(std::clog, labels[field], samples);
-    }
-    std::clog << std::endl;
-}
-
-bool readProcKilobytes(
-    char const* const path,
-    char const* const field,
-    unsigned long long& value)
-{
-    std::ifstream input(path);
-    if(!input)
-        return false;
-    std::string line;
-    while(std::getline(input, line)) {
-        std::istringstream parser(line);
-        std::string label;
-        unsigned long long candidate = 0;
-        if(parser >> label >> candidate && label == field) {
-            value = candidate;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool readUnsignedFile(
-    char const* const path,
-    unsigned long long& value)
-{
-    std::ifstream input(path);
-    std::string token;
-    if(!(input >> token) || token == "max")
-        return false;
-    try {
-        std::size_t consumed = 0;
-        unsigned long long const candidate = std::stoull(token, &consumed);
-        if(consumed != token.size())
-            return false;
-        value = candidate;
-        return true;
-    }
-    catch(...) {
-        return false;
-    }
-}
-
-struct DistributedProcessMemorySample
-{
-    static std::size_t constexpr field_count = 7;
-    unsigned long long values[field_count] = {};
-    unsigned long long valid_mask = 0;
-};
-
-DistributedProcessMemorySample captureDistributedProcessMemory()
-{
-    DistributedProcessMemorySample sample;
-#if defined(__linux__)
-    rusage usage{};
-    if(getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss >= 0) {
-        sample.values[0] = static_cast<unsigned long long>(usage.ru_maxrss);
-        sample.valid_mask |= 1ULL << 0;
-    }
-    if(readProcKilobytes("/proc/self/status", "VmRSS:",
-                         sample.values[1]))
-        sample.valid_mask |= 1ULL << 1;
-    if(readProcKilobytes("/proc/self/status", "VmHWM:",
-                         sample.values[2]))
-        sample.valid_mask |= 1ULL << 2;
-    if(readProcKilobytes("/proc/self/smaps_rollup", "Rss:",
-                         sample.values[3]))
-        sample.valid_mask |= 1ULL << 3;
-#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
-#if __GLIBC_PREREQ(2, 33)
-    struct mallinfo2 const allocator = ::mallinfo2();
-    sample.values[4] = static_cast<unsigned long long>(allocator.uordblks) +
-        static_cast<unsigned long long>(allocator.hblkhd);
-    sample.values[5] = static_cast<unsigned long long>(allocator.arena) +
-        static_cast<unsigned long long>(allocator.hblkhd);
-    sample.valid_mask |= (1ULL << 4) | (1ULL << 5);
-#endif
-#endif
-    if(readUnsignedFile("/sys/fs/cgroup/memory.peak", sample.values[6]) ||
-       readUnsignedFile(
-           "/sys/fs/cgroup/memory/memory.max_usage_in_bytes",
-           sample.values[6]))
-        sample.valid_mask |= 1ULL << 6;
-#endif
-    return sample;
-}
-
-void reportDistributedMemoryPhase(char const* const phase)
-{
-    int rank = 0;
-    int rank_count = 1;
-    requireDistributedMpiSuccess(
-        MPI_Comm_rank(MPI_COMM_WORLD, &rank),
-        "MPI_Comm_rank(distributed memory report)");
-    requireDistributedMpiSuccess(
-        MPI_Comm_size(MPI_COMM_WORLD, &rank_count),
-        "MPI_Comm_size(distributed memory report)");
-    DistributedProcessMemorySample const local =
-        captureDistributedProcessMemory();
-    unsigned long long packed[DistributedProcessMemorySample::field_count + 1]
-        = {};
-    for(std::size_t field = 0;
-        field < DistributedProcessMemorySample::field_count; ++field)
-        packed[field] = local.values[field];
-    packed[DistributedProcessMemorySample::field_count] = local.valid_mask;
-    std::vector<unsigned long long> gathered;
-    if(rank == 0) {
-        std::size_t gathered_size = 0;
-        if(!checkedDistributedSizeMultiply(
-               static_cast<std::size_t>(rank_count),
-               DistributedProcessMemorySample::field_count + 1,
-               gathered_size))
-            abortDistributedActiveFailure(
-                "distributed memory profile size overflow", MPI_ERR_OTHER);
-        try {
-            gathered.resize(gathered_size);
-        }
-        catch(std::exception const& error) {
-            abortDistributedActiveFailure(
-                "distributed memory profile storage", MPI_ERR_OTHER,
-                error.what());
-        }
-        catch(...) {
-            abortDistributedActiveFailure(
-                "distributed memory profile storage", MPI_ERR_OTHER,
-                "unknown allocation exception");
-        }
-    }
-    requireDistributedMpiSuccess(
-        MPI_Gather(
-            packed,
-            static_cast<int>(DistributedProcessMemorySample::field_count + 1),
-            MPI_UNSIGNED_LONG_LONG, gathered.data(),
-            static_cast<int>(DistributedProcessMemorySample::field_count + 1),
-            MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD),
-        "MPI_Gather(distributed memory report)");
-    if(rank != 0)
-        return;
-    char const* const labels[DistributedProcessMemorySample::field_count] = {
-        "ru_maxrss_kib", "vmrss_kib", "vmhwm_kib", "smaps_rss_kib",
-        "allocator_live_bytes", "allocator_reserved_bytes",
-        "cgroup_peak_bytes"};
-    std::clog << std::setprecision(17)
-              << "MG_DISTRIBUTED_ACTIVE_MEMORY phase=" << phase
-              << " ranks=" << rank_count;
-    std::size_t const stride =
-        DistributedProcessMemorySample::field_count + 1;
-    for(std::size_t field = 0;
-        field < DistributedProcessMemorySample::field_count; ++field) {
-        std::vector<std::pair<unsigned long long, int> > samples;
-        for(int peer = 0; peer < rank_count; ++peer) {
-            std::size_t const base = static_cast<std::size_t>(peer) * stride;
-            unsigned long long const mask = gathered[base +
-                DistributedProcessMemorySample::field_count];
-            if((mask & (1ULL << field)) != 0)
-                samples.emplace_back(gathered[base + field], peer);
-        }
-        appendRankDistribution(std::clog, labels[field], std::move(samples));
-    }
-    std::clog << std::endl;
-}
-
-void reportDistributedActiveRankProfile(
-    ActiveBiCGSTABTiming const& timing,
-    DistributedActiveCSR const& matrix,
-    DistributedActiveExchange const& exchange,
-    unsigned long long const preconditioner_storage_bytes)
-{
-    int rank = 0;
-    int rank_count = 1;
-    requireDistributedMpiSuccess(
-        MPI_Comm_rank(MPI_COMM_WORLD, &rank),
-        "MPI_Comm_rank(distributed rank profile)");
-    requireDistributedMpiSuccess(
-        MPI_Comm_size(MPI_COMM_WORLD, &rank_count),
-        "MPI_Comm_size(distributed rank profile)");
-    double const local_times[5] = {
-        timing.local_matvec_seconds, timing.remote_matvec_seconds,
-        timing.exchange_wait_seconds, timing.reduction_seconds,
-        timing.preconditioner_apply_seconds};
-    unsigned long long const local_counts[8] = {
-        static_cast<unsigned long long>(matrix.local_rows.size()),
-        static_cast<unsigned long long>(matrix.remote_rows.size()),
-        static_cast<unsigned long long>(exchange.send_values.size()) *
-            sizeof(double),
-        static_cast<unsigned long long>(exchange.receive_values.size()) *
-            sizeof(double),
-        static_cast<unsigned long long>(matrix.values.size()),
-        preconditioner_storage_bytes,
-        static_cast<unsigned long long>(exchange.remote_size),
-        matrix.uses_narrow_columns ? 32ULL :
-            8ULL * sizeof(CG::matrix_index_t)};
-    std::vector<double> gathered_times;
-    std::vector<unsigned long long> gathered_counts;
-    if(rank == 0) {
-        std::size_t gathered_time_count = 0;
-        std::size_t gathered_value_count = 0;
-        if(!checkedDistributedSizeMultiply(
-               static_cast<std::size_t>(rank_count), 5,
-               gathered_time_count) ||
-           !checkedDistributedSizeMultiply(
-               static_cast<std::size_t>(rank_count), 8,
-               gathered_value_count))
-            abortDistributedActiveFailure(
-                "distributed rank profile size overflow", MPI_ERR_OTHER);
-        try {
-            gathered_times.resize(gathered_time_count);
-            gathered_counts.resize(gathered_value_count);
-        }
-        catch(std::exception const& error) {
-            abortDistributedActiveFailure(
-                "distributed rank profile storage", MPI_ERR_OTHER,
-                error.what());
-        }
-        catch(...) {
-            abortDistributedActiveFailure(
-                "distributed rank profile storage", MPI_ERR_OTHER,
-                "unknown allocation exception");
-        }
-    }
-    requireDistributedMpiSuccess(
-        MPI_Gather(local_times, 5, MPI_DOUBLE, gathered_times.data(), 5,
-                   MPI_DOUBLE, 0, MPI_COMM_WORLD),
-        "MPI_Gather(distributed rank profile times)");
-    requireDistributedMpiSuccess(
-        MPI_Gather(local_counts, 8, MPI_UNSIGNED_LONG_LONG,
-                   gathered_counts.data(), 8, MPI_UNSIGNED_LONG_LONG, 0,
-                   MPI_COMM_WORLD),
-        "MPI_Gather(distributed rank profile counts)");
-    if(rank != 0)
-        return;
-    char const* const time_labels[5] = {
-        "local_matvec_seconds", "remote_matvec_seconds",
-        "exchange_wait_seconds", "reduction_seconds",
-        "preconditioner_apply_seconds"};
-    char const* const count_labels[8] = {
-        "local_rows", "remote_rows", "send_payload_bytes",
-        "receive_payload_bytes", "csr_nonzeros",
-        "preconditioner_storage_bytes", "remote_unknowns",
-        "csr_column_slot_bits"};
-    std::clog << std::setprecision(17)
-              << "MG_DISTRIBUTED_ACTIVE_RANK_PROFILE ranks=" << rank_count
-              << " overlap=" << (exchange.overlap_local_rows ? 1 : 0)
-              << " paired_omega="
-              << (exchange.pair_omega_reduction ? 1 : 0)
-              << " request_send_chunks=" << exchange.request_send_chunks
-              << " request_receive_chunks="
-              << exchange.request_receive_chunks;
-    for(std::size_t field = 0; field < 5; ++field) {
-        std::vector<std::pair<double, int> > samples;
-        samples.reserve(static_cast<std::size_t>(rank_count));
-        for(int peer = 0; peer < rank_count; ++peer)
-            samples.emplace_back(
-                gathered_times[static_cast<std::size_t>(peer) * 5 + field],
-                peer);
-        appendRankDistribution(std::clog, time_labels[field],
-                               std::move(samples));
-    }
-    for(std::size_t field = 0; field < 8; ++field) {
-        std::vector<std::pair<unsigned long long, int> > samples;
-        samples.reserve(static_cast<std::size_t>(rank_count));
-        for(int peer = 0; peer < rank_count; ++peer)
-            samples.emplace_back(
-                gathered_counts[static_cast<std::size_t>(peer) * 8 + field],
-                peer);
-        appendRankDistribution(std::clog, count_labels[field],
-                               std::move(samples));
-    }
-    std::clog << std::endl;
 }
 
 struct IndividualActiveRequestExchangeStats
@@ -3335,9 +2667,6 @@ bool initializeDistributedExchangeWithLookup(
            outgoing, request_chunk_limit, incoming, request_tag,
            effective_request_stats))
         return false;
-    exchange.request_send_chunks = effective_request_stats->send_chunks;
-    exchange.request_receive_chunks =
-        effective_request_stats->receive_chunks;
     valid = incoming.size() == static_cast<std::size_t>(rank_count);
     for(int peer = 0; peer < rank_count && peer < static_cast<int>(incoming.size()); ++peer)
         for(IndividualActiveUnknownRequest const& request : incoming[peer]) {
@@ -3778,36 +3107,26 @@ bool multiplyDistributed(
     ActiveBiCGSTABTiming& timing,
     bool const accurately = false,
     bool const reduce_validity = true,
-    int const SolverFast = 0,
     bool const FastRowsVerified = false)
 {
-    bool const UseFastSpMV = SolverFast != 0 && !accurately && FastRowsVerified;
+    bool const UseFastSpMV = !accurately && FastRowsVerified;
     if(UseFastSpMV)
         output.resize(input.size());
     else
         output.assign(input.size(), 0);
     bool valid = startRemoteActiveValues(exchange, input, timing);
-    bool LocalOk = true;
-
-    auto const multiply_local_rows = [&]()
-    {
-        auto const local_start = std::chrono::steady_clock::now();
-        LocalOk = UseFastSpMV ?
-            MultiplyDistributedRowsFast<true>(matrix, matrix.local_rows, input, exchange.remote_values, output) :
-            multiplyDistributedRows(matrix, matrix.local_rows, input, exchange.remote_values, output, accurately);
-        valid = LocalOk && valid;
-        double const local_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - local_start).count();
-        timing.local_matvec_seconds += local_seconds;
-        timing.matvec_seconds += local_seconds;
-    };
-    if(exchange.overlap_local_rows)
-        multiply_local_rows();
-
     valid = finishRemoteActiveValues(
         exchange, exchange.remote_values, timing) && valid;
-    if(!exchange.overlap_local_rows)
-        multiply_local_rows();
+
+    auto const local_start = std::chrono::steady_clock::now();
+    bool const LocalOk = UseFastSpMV ?
+        MultiplyDistributedRowsFast<true>(matrix, matrix.local_rows, input, exchange.remote_values, output) :
+        multiplyDistributedRows(matrix, matrix.local_rows, input, exchange.remote_values, output, accurately);
+    valid = LocalOk && valid;
+    double const local_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - local_start).count();
+    timing.local_matvec_seconds += local_seconds;
+    timing.matvec_seconds += local_seconds;
 
     auto const remote_start = std::chrono::steady_clock::now();
     bool const RemoteOk = UseFastSpMV ?
@@ -3818,36 +3137,6 @@ bool multiplyDistributed(
         std::chrono::steady_clock::now() - remote_start).count();
     timing.remote_matvec_seconds += remote_seconds;
     timing.matvec_seconds += remote_seconds;
-
-    if(SolverFast == 2 && !accurately) {
-        bool VerifyOk = true;
-        std::ostringstream VerifyMessage;
-        if(UseFastSpMV) {
-            std::vector<double> RefOutput(input.size(), 0.0);
-            bool const RefLocal = multiplyDistributedRows(
-                matrix, matrix.local_rows, input, exchange.remote_values, RefOutput, false);
-            bool const RefRemote = multiplyDistributedRows(
-                matrix, matrix.remote_rows, input, exchange.remote_values, RefOutput, false);
-            bool const FastRowsOk = LocalOk && RemoteOk;
-            bool const RefRowsOk = RefLocal && RefRemote;
-            if(FastRowsOk != RefRowsOk) {
-                VerifyOk = false;
-                VerifyMessage << "RICH_MG_SOLVER_FAST verify mismatch: check=spmv_valid fast="
-                              << (FastRowsOk ? 1 : 0) << " ref=" << (RefRowsOk ? 1 : 0);
-            }
-            for(std::size_t Index = 0; VerifyOk && Index < output.size(); ++Index) {
-                bool const BothNaN = std::isnan(output[Index]) && std::isnan(RefOutput[Index]);
-                if(!BothNaN && !SameDoubleBits(output[Index], RefOutput[Index])) {
-                    VerifyOk = false;
-                    VerifyMessage << std::setprecision(17)
-                                  << "RICH_MG_SOLVER_FAST verify mismatch: check=spmv row=" << Index
-                                  << " fast=" << output[Index] << " ref=" << RefOutput[Index];
-                    break;
-                }
-            }
-        }
-        RequireRadiationVerifyCollective(VerifyOk, VerifyMessage.str());
-    }
 
     // Two-stage path: the caller carries this rank's validity in its next dot reduction instead.
     if(!reduce_validity) {
@@ -4098,31 +3387,6 @@ double distributedDot(
     return global;
 }
 
-std::pair<double, double> distributedDotPair(
-    std::vector<double> const& shared_left,
-    std::vector<double> const& first_right,
-    std::vector<double> const& second_right,
-    ActiveBiCGSTABTiming& timing,
-    bool const paired_reduction)
-{
-    if(!paired_reduction)
-        return std::make_pair(
-            distributedDot(shared_left, first_right, timing),
-            distributedDot(shared_left, second_right, timing));
-    double local[2] = {
-        dot(shared_left, first_right),
-        dot(shared_left, second_right)};
-    double global[2] = {0, 0};
-    auto const reduction_start = std::chrono::steady_clock::now();
-    requireDistributedMpiSuccess(
-        MPI_Allreduce(local, global, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD),
-        "MPI_Allreduce(paired distributed dot product)");
-    timing.reduction_seconds += std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - reduction_start).count();
-    ++timing.dot_reductions;
-    return std::make_pair(global[0], global[1]);
-}
-
 // Two-stage path: one or two dot products and the preceding matvec's validity in one sum.  The flag is the number of
 // ranks whose matvec failed, summed as a double (exact for any rank count), so InvalidRanks > 0 exactly when the
 // separate validity reduction would have reported failure.  Callers test it before the dots' finiteness.
@@ -4147,7 +3411,6 @@ std::pair<double, double> distributedDotsWithValidity(
     timing.reduction_seconds += std::chrono::duration<double>(
         std::chrono::steady_clock::now() - reduction_start).count();
     ++timing.dot_reductions;
-    ++timing.fused_validity_flags;
     InvalidRanks = second_right != nullptr ? global[2] : global[1];
     return std::make_pair(global[0], second_right != nullptr ? global[1] : 0.0);
 }
@@ -4437,91 +3700,6 @@ DistributedGMRESResult recoverDistributedActiveWithGMRES(
 }
 #endif
 
-// Own wall time of one distributed candidate for the D2 timers: setup before the solver call, post after it, with
-// nested retries (recursive candidates) and system capture excluded.  Records on every exit path.
-class RadiationD2CandidateScope
-{
-public:
-    explicit RadiationD2CandidateScope(bool const Enabled) : Enabled_(Enabled)
-    {
-        if(!Enabled_)
-            return;
-        Start_ = D2Now();
-        NestedAtStart_ = RadiationD2EventTotals().CandidateSeconds;
-    }
-
-    void ExcludeFromSetup(double const Seconds)
-    {
-        Excluded_ += Seconds;
-    }
-
-    void SolverStarted()
-    {
-        if(Enabled_)
-            SolverStart_ = D2Now();
-    }
-
-    void SolverFinished()
-    {
-        if(!Enabled_)
-            return;
-        SolverEnd_ = D2Now();
-        SolverSeen_ = true;
-    }
-
-    ~RadiationD2CandidateScope()
-    {
-        if(!Enabled_)
-            return;
-        RadiationD2Totals& Totals = RadiationD2EventTotals();
-        double const End = D2Now();
-        double const Nested = Totals.CandidateSeconds - NestedAtStart_;
-        double const Own = End - Start_ - Nested - Excluded_;
-        if(SolverSeen_) {
-            Totals.SetupSeconds += SolverStart_ - Start_ - Excluded_;
-            Totals.PostSeconds += End - SolverEnd_ - Nested;
-        }
-        else
-            Totals.SetupSeconds += Own;
-        Totals.CandidateSeconds += Own;
-    }
-
-    RadiationD2CandidateScope(RadiationD2CandidateScope const&) = delete;
-    RadiationD2CandidateScope& operator=(RadiationD2CandidateScope const&) = delete;
-
-private:
-    bool Enabled_ = false;
-    bool SolverSeen_ = false;
-    double Start_ = 0;
-    double NestedAtStart_ = 0;
-    double Excluded_ = 0;
-    double SolverStart_ = 0;
-    double SolverEnd_ = 0;
-};
-
-// Optional outputs of one distributed-active solve: the D2 timer sample and, for the two-stage shadow, the outcome and
-// the solver's accept/reject/restart decisions as (iteration << 8) | code.  Filling it changes no arithmetic.
-struct DistributedSolveRecord
-{
-    bool CollectTimers = false;
-    bool CollectDecisions = false;
-    double MatvecSeconds = 0;
-    double ExchangeSeconds = 0;
-    double ReductionSeconds = 0;
-    double PreconditionerSeconds = 0;
-    double AcceptanceSeconds = 0;
-    unsigned long long ReductionCalls = 0;
-    unsigned long long ReductionRounds = 0;
-    std::vector<std::uint64_t> Decisions;
-    bool Result = false;
-    std::string Outcome;
-    std::string Reason;
-    std::size_t Iterations = 0;
-    // Set by the two-stage shadow for the solve whose result is used: its wall and MPI time.
-    double WallSeconds = 0;
-    double MpiSeconds = 0;
-};
-
 bool solveDistributedActiveBiCGSTAB(
     double tolerance,
     int& total_iters,
@@ -4540,38 +3718,12 @@ bool solveDistributedActiveBiCGSTAB(
     CG::PreconditionerKind const preconditioner_kind,
     std::vector<std::size_t> const& block_cell_ids,
     CG::MatrixBuilder const& matrix_builder,
-    CG::HistoricalMGResidualCorrectionDiagnostics& correction_diagnostics,
-    bool const TwoStage = false,
-    bool const Quiet = false,
-    DistributedSolveRecord* const Record = nullptr,
-    bool const SymmetricScaling = false,
-    int const SolverFast = 0)
+    CG::HistoricalMGResidualCorrectionDiagnostics& correction_diagnostics)
 {
     auto const total_start = std::chrono::steady_clock::now();
     ActiveBiCGSTABTiming timing;
-    bool const UseSymmetricScaling = SymmetricScaling && unknowns_per_cell == 1 &&
+    bool const UseSymmetricScaling = unknowns_per_cell == 1 &&
         preconditioner_kind == CG::PreconditionerKind::ScalarJacobi;
-    // D2 timers and the shadow's decision trace; both only record.
-    bool const CollectTimers = Record != nullptr && Record->CollectTimers;
-    double AcceptanceSeconds = 0;
-    int AcceptanceDepth = 0;
-    auto const RecordDecision = [&](std::size_t const Iteration, std::uint64_t const Code)
-    {
-        if(Record != nullptr && Record->CollectDecisions)
-            Record->Decisions.push_back((static_cast<std::uint64_t>(Iteration) << 8) | Code);
-    };
-    // Times the outermost acceptance call only; nested calls run inside it.
-    auto const TimedAcceptance = [&](auto&& Body)
-    {
-        if(!CollectTimers || AcceptanceDepth > 0)
-            return Body();
-        ++AcceptanceDepth;
-        double const Start = D2Now();
-        auto Result = Body();
-        AcceptanceSeconds += D2Now() - Start;
-        --AcceptanceDepth;
-        return Result;
-    };
     std::size_t const size = rhs.size();
     int rank = 0;
     requireDistributedMpiSuccess(
@@ -4581,6 +3733,7 @@ bool solveDistributedActiveBiCGSTAB(
         CG::HistoricalMGResidualCorrectionDiagnostics{};
     CG::CellBlockJacobiPreconditioner direction_preconditioner;
     bool preconditioner_ready = false;
+    bool detailed_logging = false;
     unsigned long long preconditioner_applications = 0;
     double SymmetricPreconditionerApplySeconds = 0;
     unsigned long long neighbor_correction_matvec_calls = 0;
@@ -4628,34 +3781,14 @@ bool solveDistributedActiveBiCGSTAB(
             CG::ReportHistoricalMGPositivityContinuationClose(
                 "distributed_active", positivity_continuation,
                 positivity_continuation.LastNegativity, "solver_failure",
-                rank == 0 && !Quiet);
+                rank == 0);
             CG::RecordHistoricalMGPositivityContinuation(
                 positivity_continuation, correction_diagnostics);
         }
         total_iters = static_cast<int>(std::min<std::size_t>(
             iterations, static_cast<std::size_t>(
                 std::numeric_limits<int>::max())));
-        if(Record != nullptr) {
-            Record->Result = result;
-            Record->Outcome = outcome != nullptr ? outcome : "";
-            Record->Reason = reason != nullptr ? reason : "";
-            Record->Iterations = iterations;
-            if(CollectTimers) {
-                Record->MatvecSeconds = timing.matvec_seconds;
-                Record->ExchangeSeconds = timing.exchange_seconds;
-                Record->ReductionSeconds = timing.reduction_seconds;
-                Record->PreconditionerSeconds = timing.preconditioner_setup_seconds +
-                    (preconditioner_ready ? direction_preconditioner.ApplySeconds() : 0.0) +
-                    SymmetricPreconditionerApplySeconds;
-                Record->AcceptanceSeconds = AcceptanceSeconds;
-                Record->ReductionCalls = timing.dot_reductions + timing.exchange_validity_reductions +
-                    timing.measure_collective_calls + timing.true_residual_reductions;
-                Record->ReductionRounds = timing.dot_reductions + timing.exchange_validity_reductions +
-                    timing.measure_causal_rounds + timing.true_residual_reductions;
-            }
-        }
-        // A quiet (shadow) solve skips every report on every rank, so the reports' collectives stay matched.
-        bool const detailed_report = !Quiet && (exchange.rank_profile_enabled || !result);
+        bool const detailed_report = detailed_logging || !result;
         if(detailed_report)
             ReportDistributedActiveBiCGSTAB(
                 "MG_BICGSTAB_CONVERGENCE", outcome, reason, iterations,
@@ -4796,10 +3929,6 @@ bool solveDistributedActiveBiCGSTAB(
         if(rank == 0)
             std::clog << "MG_BICGSTAB_TIMING scope=distributed_active outcome="
                       << outcome << " iterations=" << iterations
-                      << " overlap="
-                      << (exchange.overlap_local_rows ? 1 : 0)
-                      << " paired_omega="
-                      << (exchange.pair_omega_reduction ? 1 : 0)
                       << " matvec_seconds_max=" << values[0]
                       << " local_matvec_seconds_max=" << values[1]
                       << " remote_matvec_seconds_max=" << values[2]
@@ -4828,13 +3957,6 @@ bool solveDistributedActiveBiCGSTAB(
                       << " true_residual_reductions_max=" << counts[10]
                       << " report_identity_reductions_max=" << counts[11]
                       << std::endl;
-        if(exchange.rank_profile_enabled && !Quiet) {
-            reportDistributedActiveRankProfile(
-                timing, matrix, exchange,
-                static_cast<unsigned long long>(
-                    direction_preconditioner.StorageBytes()));
-            reportDistributedMemoryPhase("solve_complete");
-        }
         }
         direction_preconditioner.Release();
         return result;
@@ -4883,24 +4005,31 @@ bool solveDistributedActiveBiCGSTAB(
     if(!globally_valid)
         return finish(false, "breakdown", "invalid_diagonal", 0,
                       last_error, last_metrics);
-    bool const FastRowsVerified = SolverFast != 0 &&
+    bool const FastRowsVerified =
         VerifyDistributedActiveCSRForFastSpMV(matrix, size, exchange.remote_size);
     bool PrecomputedRhsValid = false;
     double PrecomputedWeightedRhsSquared = 0;
-    if(SolverFast != 0) {
+    {
         int LocalRhsValid = verification_rhs.size() == size && diagonal.size() == size ? 1 : 0;
         double LocalRhsSum = 0;
         for(std::size_t Row = 0; LocalRhsValid != 0 && Row < size; ++Row) {
             double const RhsVal = verification_rhs[Row];
-            if(!std::isfinite(RhsVal)) {
+            if(!std::isfinite(RhsVal) || std::abs(RhsVal) > 1e145) {
                 LocalRhsValid = 0;
                 break;
             }
-            LocalRhsSum += RhsVal * RhsVal / diagonal[Row];
-            if(!std::isfinite(LocalRhsSum)) {
+            double const RhsSquared = RhsVal * RhsVal;
+            double const RowDiag = diagonal[Row];
+            if(RowDiag < 1.0 && RhsSquared * 1e-290 > RowDiag) {
                 LocalRhsValid = 0;
                 break;
             }
+            double const Term = RhsSquared / RowDiag;
+            if(!std::isfinite(Term) || Term > 1e290 - LocalRhsSum) {
+                LocalRhsValid = 0;
+                break;
+            }
+            LocalRhsSum += Term;
         }
         auto const RhsReductionStart = std::chrono::steady_clock::now();
         double RhsValues[2] = {LocalRhsSum, LocalRhsValid != 0 ? 0.0 : 1.0};
@@ -4949,27 +4078,27 @@ bool solveDistributedActiveBiCGSTAB(
         direction_preconditioner.SetupSeconds();
     reduction_start = std::chrono::steady_clock::now();
     int setup_state = (valid ? 0 : 1) |
-        (direction_preconditioner.FallbackBlockCount() > 0 ? 2 : 0);
+        (direction_preconditioner.FallbackBlockCount() > 0 ? 2 : 0) |
+        (RuntimeLogDetailed() ? 0 : 4);
     requireDistributedMpiSuccess(
         MPI_Allreduce(MPI_IN_PLACE, &setup_state, 1, MPI_INT, MPI_BOR,
                       MPI_COMM_WORLD),
         "MPI_Allreduce(distributed preconditioner setup state)");
     bool const setup_valid = (setup_state & 1) == 0;
+    detailed_logging = (setup_state & 4) == 0;
     timing.reduction_seconds += std::chrono::duration<double>(
         std::chrono::steady_clock::now() - reduction_start).count();
     if(!setup_valid)
         return finish(false, "breakdown", "preconditioner_setup", 0,
                       last_error, last_metrics);
     preconditioner_ready = true;
-    if(!Quiet && (exchange.rank_profile_enabled || (setup_state & 2) != 0)) {
+    if(detailed_logging || (setup_state & 2) != 0) {
         auto const setup_report_start = std::chrono::steady_clock::now();
         ReportDistributedPreconditionerSetup(direction_preconditioner,
                                              block_cell_ids);
         timing.reduction_seconds += std::chrono::duration<double>(
             std::chrono::steady_clock::now() - setup_report_start).count();
     }
-    if(exchange.rank_profile_enabled && !Quiet)
-        reportDistributedMemoryPhase("preconditioner_setup");
     if(exchange.global_size == 0) {
         last_true_assessment.backward_error = 0;
         last_true_assessment.maximum_row_nonzeros = maximum_row_nonzeros;
@@ -4979,7 +4108,7 @@ bool solveDistributedActiveBiCGSTAB(
                       0, last_metrics);
     }
 
-    if(exchange.rank_profile_enabled && rank == 0 && !Quiet)
+    if(detailed_logging && rank == 0)
         std::clog << "MG_BICGSTAB_TOLERANCE scope=distributed_active"
                   << " requested=" << tolerance
                   << " squared_scaled_tolerance=" << tolerance
@@ -5000,21 +4129,17 @@ bool solveDistributedActiveBiCGSTAB(
         for(std::size_t i = 0; i < size; ++i)
             physical_solution[i] = base_solution[i] + solution[i];
     };
-    // TwoStage: two waits of nonblocking reductions instead of six blocking ones.  Otherwise the same function as
-    // CG::MeasureHistoricalMG with the reductions counted.
+    double const ConvergenceFloorFactor = matrix_builder.GetConvergenceFloorFactor();
     auto const measure_metrics = [&](std::vector<double> const& values)
     {
         return CG::MeasureHistoricalMGCounted(physical_solution, previous_physical_solution, values,
-            verification_rhs, diagonal, unknowns_per_cell, &timing.reduction_seconds, TwoStage,
-            &timing.measure_collective_calls, &timing.measure_causal_rounds);
+            verification_rhs, diagonal, unknowns_per_cell, &timing.reduction_seconds,
+            nullptr, nullptr, ConvergenceFloorFactor);
     };
     auto const measure_current = [&](std::vector<double> const& values)
     {
-        return TimedAcceptance([&]()
-        {
-            refresh_physical_solution();
-            return measure_metrics(values);
-        });
+        refresh_physical_solution();
+        return measure_metrics(values);
     };
     std::vector<double> scaled_values(size);
     auto const measure_update = [&](std::vector<double> const& values,
@@ -5026,122 +4151,60 @@ bool solveDistributedActiveBiCGSTAB(
                                     bool const AllowSkipPhaseB = false,
                                     double* const CompanionSum = nullptr)
     {
-        return TimedAcceptance([&]()
-        {
-            if(SolverFast != 0) {
-                double const* __restrict__ const BasePtr = base_solution.data();
-                double const* __restrict__ const SolPtr = solution.data();
-                double* __restrict__ const PhysPtr = physical_solution.data();
-                double* __restrict__ const PrevPtr = previous_physical_solution.data();
-                std::size_t const FirstSize = first_update.size();
-                std::size_t const SecondSize = second_update.size();
-                double const* __restrict__ const FirstPtr = first_update.data();
-                double const* __restrict__ const SecondPtr = second_update.data();
-                if(FirstSize == size && SecondSize == size) {
-                    for(std::size_t Index = 0; Index < size; ++Index) {
-                        double const X = BasePtr[Index] + SolPtr[Index];
-                        PhysPtr[Index] = X;
-                        PrevPtr[Index] = (X - first_scale * FirstPtr[Index]) - second_scale * SecondPtr[Index];
-                    }
-                }
-                else if(FirstSize == size && SecondSize == 0) {
-                    for(std::size_t Index = 0; Index < size; ++Index) {
-                        double const X = BasePtr[Index] + SolPtr[Index];
-                        PhysPtr[Index] = X;
-                        PrevPtr[Index] = X - first_scale * FirstPtr[Index];
-                    }
-                }
-                else if(FirstSize == 0 && SecondSize == 0) {
-                    for(std::size_t Index = 0; Index < size; ++Index) {
-                        double const X = BasePtr[Index] + SolPtr[Index];
-                        PhysPtr[Index] = X;
-                        PrevPtr[Index] = X;
-                    }
-                }
-                else {
-                    for(std::size_t Index = 0; Index < size; ++Index) {
-                        double const X = BasePtr[Index] + SolPtr[Index];
-                        PhysPtr[Index] = X;
-                        PrevPtr[Index] = X;
-                    }
-                    std::size_t const FirstCount = std::min(size, FirstSize);
-                    for(std::size_t Index = 0; Index < FirstCount; ++Index)
-                        PrevPtr[Index] -= first_scale * FirstPtr[Index];
-                    std::size_t const SecondCount = std::min(size, SecondSize);
-                    for(std::size_t Index = 0; Index < SecondCount; ++Index)
-                        PrevPtr[Index] -= second_scale * SecondPtr[Index];
-                }
-                CG::HistoricalMGFastOptions Options;
-                Options.PrecomputedRhsValid = PrecomputedRhsValid;
-                Options.PrecomputedWeightedRhsSquared = PrecomputedWeightedRhsSquared;
-                Options.ResidualScale = UseSymmetricScaling ? &SqrtDiagonal : nullptr;
-                Options.AllowSkipPhaseB = AllowSkipPhaseB;
-                Options.ZeroBasedIteration = ZeroBasedIteration;
-                Options.SquaredTolerance = tolerance;
-                Options.CompanionSum = CompanionSum;
-                ActiveBiCGSTABMetrics const FastMetrics = CG::MeasureHistoricalMGFast(
-                    physical_solution, previous_physical_solution, values, verification_rhs, diagonal,
-                    unknowns_per_cell, &timing.reduction_seconds, TwoStage,
-                    &timing.measure_collective_calls, &timing.measure_causal_rounds, Options);
-                if(SolverFast == 2) {
-                    ActiveBiCGSTABMetrics RefMetrics;
-                    if(UseSymmetricScaling) {
-                        for(std::size_t Index = 0; Index < size; ++Index)
-                            scaled_values[Index] = SqrtDiagonal[Index] * values[Index];
-                        RefMetrics = measure_metrics(scaled_values);
-                    }
-                    else
-                        RefMetrics = measure_metrics(values);
-                    CG::HistoricalMGDecision const FastDecision =
-                        CG::ClassifyHistoricalMGCorrectionCandidate(FastMetrics, ZeroBasedIteration, tolerance);
-                    CG::HistoricalMGDecision const RefDecision =
-                        CG::ClassifyHistoricalMGCorrectionCandidate(RefMetrics, ZeroBasedIteration, tolerance);
-                    bool Match = FastMetrics.finite == RefMetrics.finite &&
-                        FastDecision.accept == RefDecision.accept && FastDecision.reject == RefDecision.reject &&
-                        FastDecision.branch == RefDecision.branch;
-                    if(Match && FastMetrics.finite)
-                        Match = SameDoubleBits(FastMetrics.historical_error, RefMetrics.historical_error);
-                    if(Match && !Options.PhaseBSkipped)
-                        Match = SameDoubleBits(FastMetrics.max0, RefMetrics.max0) &&
-                            SameDoubleBits(FastMetrics.max1, RefMetrics.max1) &&
-                            FastMetrics.negative == RefMetrics.negative &&
-                            FastMetrics.max0_rank == RefMetrics.max0_rank &&
-                            FastMetrics.max1_rank == RefMetrics.max1_rank &&
-                            FastMetrics.negative_rank == RefMetrics.negative_rank;
-                    std::ostringstream VerifyMessage;
-                    if(!Match)
-                        VerifyMessage << std::setprecision(17) << "RICH_MG_SOLVER_FAST verify mismatch: rank=" << rank
-                                      << " check=measure_update iter=" << ZeroBasedIteration
-                                      << " skipped_b=" << (Options.PhaseBSkipped ? 1 : 0)
-                                      << " fast_err=" << FastMetrics.historical_error
-                                      << " ref_err=" << RefMetrics.historical_error
-                                      << " fast_fin=" << (FastMetrics.finite ? 1 : 0)
-                                      << " ref_fin=" << (RefMetrics.finite ? 1 : 0)
-                                      << " fast_max0=" << FastMetrics.max0 << " ref_max0=" << RefMetrics.max0
-                                      << " fast_max1=" << FastMetrics.max1 << " ref_max1=" << RefMetrics.max1
-                                      << " fast_neg=" << FastMetrics.negative << " ref_neg=" << RefMetrics.negative;
-                    RequireRadiationVerifyCollective(Match, VerifyMessage.str());
-                    RecordRadiationSolverFastCheck();
-                }
-                return FastMetrics;
+        double const* __restrict__ const BasePtr = base_solution.data();
+        double const* __restrict__ const SolPtr = solution.data();
+        double* __restrict__ const PhysPtr = physical_solution.data();
+        double* __restrict__ const PrevPtr = previous_physical_solution.data();
+        std::size_t const FirstSize = first_update.size();
+        std::size_t const SecondSize = second_update.size();
+        double const* __restrict__ const FirstPtr = first_update.data();
+        double const* __restrict__ const SecondPtr = second_update.data();
+        if(FirstSize == size && SecondSize == size) {
+            for(std::size_t Index = 0; Index < size; ++Index) {
+                double const X = BasePtr[Index] + SolPtr[Index];
+                PhysPtr[Index] = X;
+                PrevPtr[Index] = (X - first_scale * FirstPtr[Index]) - second_scale * SecondPtr[Index];
             }
-            refresh_physical_solution();
-            previous_physical_solution = physical_solution;
-            for(std::size_t i = 0; i < previous_physical_solution.size(); ++i) {
-                if(i < first_update.size())
-                    previous_physical_solution[i] -=
-                        first_scale * first_update[i];
-                if(i < second_update.size())
-                    previous_physical_solution[i] -=
-                        second_scale * second_update[i];
+        }
+        else if(FirstSize == size && SecondSize == 0) {
+            for(std::size_t Index = 0; Index < size; ++Index) {
+                double const X = BasePtr[Index] + SolPtr[Index];
+                PhysPtr[Index] = X;
+                PrevPtr[Index] = X - first_scale * FirstPtr[Index];
             }
-            if(UseSymmetricScaling) {
-                for(std::size_t Index = 0; Index < size; ++Index)
-                    scaled_values[Index] = SqrtDiagonal[Index] * values[Index];
-                return measure_metrics(scaled_values);
+        }
+        else if(FirstSize == 0 && SecondSize == 0) {
+            for(std::size_t Index = 0; Index < size; ++Index) {
+                double const X = BasePtr[Index] + SolPtr[Index];
+                PhysPtr[Index] = X;
+                PrevPtr[Index] = X;
             }
-            return measure_metrics(values);
-        });
+        }
+        else {
+            for(std::size_t Index = 0; Index < size; ++Index) {
+                double const X = BasePtr[Index] + SolPtr[Index];
+                PhysPtr[Index] = X;
+                PrevPtr[Index] = X;
+            }
+            std::size_t const FirstCount = std::min(size, FirstSize);
+            for(std::size_t Index = 0; Index < FirstCount; ++Index)
+                PrevPtr[Index] -= first_scale * FirstPtr[Index];
+            std::size_t const SecondCount = std::min(size, SecondSize);
+            for(std::size_t Index = 0; Index < SecondCount; ++Index)
+                PrevPtr[Index] -= second_scale * SecondPtr[Index];
+        }
+        CG::HistoricalMGFastOptions Options;
+        Options.PrecomputedRhsValid = PrecomputedRhsValid;
+        Options.PrecomputedWeightedRhsSquared = PrecomputedWeightedRhsSquared;
+        Options.ResidualScale = UseSymmetricScaling ? &SqrtDiagonal : nullptr;
+        Options.AllowSkipPhaseB = AllowSkipPhaseB;
+        Options.ZeroBasedIteration = ZeroBasedIteration;
+        Options.SquaredTolerance = tolerance;
+        Options.ConvergenceFloorFactor = ConvergenceFloorFactor;
+        Options.CompanionSum = CompanionSum;
+        return CG::MeasureHistoricalMGFast(
+            physical_solution, previous_physical_solution, values, verification_rhs, diagonal,
+            unknowns_per_cell, &timing.reduction_seconds, nullptr, nullptr, Options);
     };
 
     std::vector<double> product;
@@ -5198,7 +4261,7 @@ bool solveDistributedActiveBiCGSTAB(
     };
     std::vector<double> sampled_true_residual;
     std::size_t requested_true_eta_iteration = 0;
-    auto const recompute_true_residual_body = [&]()
+    auto const recompute_true_residual = [&]()
     {
         refresh_physical_solution();
         bool const valid = computeDistributedResidualAccurately(
@@ -5211,10 +4274,6 @@ bool solveDistributedActiveBiCGSTAB(
         last_true_eta_iteration = requested_true_eta_iteration;
         return last_true_assessment.finite &&
             std::isfinite(scaled_norm(sampled_true_residual));
-    };
-    auto const recompute_true_residual = [&]()
-    {
-        return TimedAcceptance(recompute_true_residual_body);
     };
     if(!recompute_true_residual())
         return finish(false, "breakdown", "true_initial_residual_matvec",
@@ -5231,7 +4290,7 @@ bool solveDistributedActiveBiCGSTAB(
     last_metrics = measure_current(sampled_true_residual);
     last_error = last_metrics.historical_error;
 
-    auto const attempt_historical_final_correction_body =
+    auto const attempt_historical_final_correction =
         [&](std::size_t const iterations)
     {
         pre_correction_eta_inf = last_true_assessment.backward_error;
@@ -5270,18 +4329,18 @@ bool solveDistributedActiveBiCGSTAB(
         if(continuation_decision ==
            CG::HistoricalMGPositivityContinuationDecision::Restart)
             CG::ReportHistoricalMGPositivityContinuationOpen(
-                "distributed_active", positivity_continuation, rank == 0 && !Quiet);
+                "distributed_active", positivity_continuation, rank == 0);
         else if(continuation_decision ==
                 CG::HistoricalMGPositivityContinuationDecision::Cleared)
             CG::ReportHistoricalMGPositivityContinuationClose(
                 "distributed_active", positivity_continuation,
-                candidate.corrected_negativity, "cleared", rank == 0 && !Quiet);
+                candidate.corrected_negativity, "cleared", rank == 0);
         else if(continuation_decision ==
                 CG::HistoricalMGPositivityContinuationDecision::Exhausted)
             CG::ReportHistoricalMGPositivityContinuationClose(
                 "distributed_active", positivity_continuation,
                 candidate.corrected_negativity, "budget_exhausted",
-                rank == 0 && !Quiet);
+                rank == 0);
         CG::RecordHistoricalMGPositivityContinuation(
             positivity_continuation, correction_diagnostics);
         if(continuation_decision ==
@@ -5338,22 +4397,13 @@ bool solveDistributedActiveBiCGSTAB(
         }
         return CG::HistoricalMGCorrectionDisposition::Commit;
     };
-    auto const attempt_historical_final_correction = [&](std::size_t const iterations)
-    {
-        CG::HistoricalMGCorrectionDisposition const Disposition =
-            TimedAcceptance([&]() { return attempt_historical_final_correction_body(iterations); });
-        RecordDecision(iterations, 16 + static_cast<std::uint64_t>(Disposition));
-        return Disposition;
-    };
     double rho_previous = 1;
     double alpha = 1;
     double omega = 1;
     bool HavePiggybackedRho = false;
     double PiggybackedRho = 0;
-    std::size_t DecisionIteration = 0;
     auto const restart_from_true_residual = [&]()
     {
-        RecordDecision(DecisionIteration, 1);
         HavePiggybackedRho = false;
         if(UseSymmetricScaling) {
             for(std::size_t Index = 0; Index < size; ++Index)
@@ -5373,7 +4423,6 @@ bool solveDistributedActiveBiCGSTAB(
             std::size_t const zero_based_iteration)
     {
         std::size_t const iterations = zero_based_iteration + 1;
-        RecordDecision(iterations, 32 + static_cast<std::uint64_t>(breakdown));
         requested_true_eta_iteration = iterations;
         if(!recompute_true_residual()) {
             finish(false, "rejected", "diagnostic_eta_nonfinite",
@@ -5428,21 +4477,10 @@ bool solveDistributedActiveBiCGSTAB(
         if(iteration >= maximum_iterations &&
            !positivity_continuation.Active)
             break;
-        DecisionIteration = iteration + 1;
         double rho = 0;
         if(HavePiggybackedRho) {
             rho = PiggybackedRho;
             HavePiggybackedRho = false;
-            if(SolverFast == 2) {
-                double const RefRho = distributedDot(shadow, residual, timing);
-                bool const RhoOk = (std::isnan(rho) && std::isnan(RefRho)) || SameDoubleBits(rho, RefRho);
-                std::ostringstream VerifyMessage;
-                if(!RhoOk)
-                    VerifyMessage << std::setprecision(17) << "RICH_MG_SOLVER_FAST verify mismatch: rank=" << rank
-                                  << " check=piggyback_rho iter=" << iteration
-                                  << " fast=" << rho << " ref=" << RefRho;
-                RequireRadiationVerifyCollective(RhoOk, VerifyMessage.str());
-            }
         }
         else
             rho = distributedDot(shadow, residual, timing);
@@ -5476,32 +4514,18 @@ bool solveDistributedActiveBiCGSTAB(
             return finish(false, "breakdown",
                           "direction_preconditioner_neighbor_matvec",
                           iteration + 1, last_error, last_metrics);
-        double denominator = 0;
-        if(TwoStage) {
-            // The matvec's validity travels in the denominator's sum and is tested first, as before.
-            bool const local_matvec_valid = multiplyDistributed(matrix, exchange, preconditioned,
-                matrix_direction, timing, false, false, SolverFast, FastRowsVerified);
-            if(UseSymmetricScaling && local_matvec_valid)
-                for(std::size_t Index = 0; Index < size; ++Index)
-                    matrix_direction[Index] *= InvSqrtDiagonal[Index];
-            double invalid_ranks = 0;
-            denominator = distributedDotsWithValidity(shadow, matrix_direction, nullptr, local_matvec_valid, timing,
-                invalid_ranks).first;
-            if(invalid_ranks != 0)
-                return finish(false, "breakdown", "direction_matvec",
-                              iteration + 1, last_error, last_metrics);
-        }
-        else {
-            if(!multiplyDistributed(matrix, exchange, preconditioned,
-                                    matrix_direction, timing, false, true, SolverFast, FastRowsVerified))
-                return finish(false, "breakdown", "direction_matvec",
-                              iteration + 1, last_error, last_metrics);
-            if(UseSymmetricScaling)
-                for(std::size_t Index = 0; Index < size; ++Index)
-                    matrix_direction[Index] *= InvSqrtDiagonal[Index];
-            denominator = distributedDot(shadow, matrix_direction,
-                                         timing);
-        }
+        // The matvec's validity travels in the denominator's sum and is tested first.
+        bool const local_direction_valid = multiplyDistributed(matrix, exchange, preconditioned,
+            matrix_direction, timing, false, false, FastRowsVerified);
+        if(UseSymmetricScaling && local_direction_valid)
+            for(std::size_t Index = 0; Index < size; ++Index)
+                matrix_direction[Index] *= InvSqrtDiagonal[Index];
+        double direction_invalid_ranks = 0;
+        double const denominator = distributedDotsWithValidity(shadow, matrix_direction, nullptr,
+            local_direction_valid, timing, direction_invalid_ranks).first;
+        if(direction_invalid_ranks != 0)
+            return finish(false, "breakdown", "direction_matvec",
+                          iteration + 1, last_error, last_metrics);
         if(!std::isfinite(denominator)) {
             ActiveBreakdownResolution const resolution = finish_breakdown(
                 CG::HistoricalMGBreakdown::NonFinite, iteration);
@@ -5517,7 +4541,7 @@ bool solveDistributedActiveBiCGSTAB(
             solution[i] += alpha * preconditioned[i];
         }
         last_metrics = measure_update(
-            intermediate, preconditioned, alpha, no_update, 0, iteration, SolverFast != 0, nullptr);
+            intermediate, preconditioned, alpha, no_update, 0, iteration, true, nullptr);
         last_error = last_metrics.historical_error;
         if(!last_metrics.finite)
             return finish(false, "rejected",
@@ -5533,7 +4557,6 @@ bool solveDistributedActiveBiCGSTAB(
                               intermediate_decision.branch),
                           iteration + 1, last_error, last_metrics);
         if(intermediate_decision.accept) {
-            RecordDecision(iteration + 1, 2);
             requested_true_eta_iteration = iteration + 1;
             if(!recompute_true_residual())
                 return finish(false, "rejected", "diagnostic_eta_nonfinite",
@@ -5578,37 +4601,19 @@ bool solveDistributedActiveBiCGSTAB(
             return finish(false, "breakdown",
                           "intermediate_preconditioner_neighbor_matvec",
                           iteration + 1, last_error, last_metrics);
-        std::pair<double, double> omega_products(0, 0);
-        if(TwoStage) {
-            // The matvec's validity travels in the first omega sum and is tested first, as before.
-            bool const local_matvec_valid = multiplyDistributed(matrix, exchange, preconditioned_intermediate,
-                matrix_intermediate, timing, false, false, SolverFast, FastRowsVerified);
-            if(UseSymmetricScaling && local_matvec_valid)
-                for(std::size_t Index = 0; Index < size; ++Index)
-                    matrix_intermediate[Index] *= InvSqrtDiagonal[Index];
-            double invalid_ranks = 0;
-            omega_products = distributedDotsWithValidity(matrix_intermediate, matrix_intermediate,
-                exchange.pair_omega_reduction ? &intermediate : nullptr, local_matvec_valid, timing, invalid_ranks);
-            if(invalid_ranks != 0)
-                return finish(false, "breakdown", "intermediate_matvec",
-                              iteration + 1, last_error, last_metrics);
-            if(!exchange.pair_omega_reduction)
-                omega_products.second = distributedDot(matrix_intermediate, intermediate, timing);
-        }
-        else {
-            if(!multiplyDistributed(matrix, exchange,
-                                    preconditioned_intermediate,
-                                    matrix_intermediate, timing, false, true, SolverFast, FastRowsVerified))
-                return finish(false, "breakdown", "intermediate_matvec",
-                              iteration + 1, last_error, last_metrics);
-            if(UseSymmetricScaling)
-                for(std::size_t Index = 0; Index < size; ++Index)
-                    matrix_intermediate[Index] *= InvSqrtDiagonal[Index];
-            omega_products =
-                distributedDotPair(matrix_intermediate, matrix_intermediate,
-                                   intermediate, timing,
-                                   exchange.pair_omega_reduction);
-        }
+        // The matvec's validity travels in the paired omega sum and is tested first.
+        bool const local_intermediate_valid = multiplyDistributed(matrix, exchange, preconditioned_intermediate,
+            matrix_intermediate, timing, false, false, FastRowsVerified);
+        if(UseSymmetricScaling && local_intermediate_valid)
+            for(std::size_t Index = 0; Index < size; ++Index)
+                matrix_intermediate[Index] *= InvSqrtDiagonal[Index];
+        double intermediate_invalid_ranks = 0;
+        std::pair<double, double> const omega_products = distributedDotsWithValidity(
+            matrix_intermediate, matrix_intermediate, &intermediate,
+            local_intermediate_valid, timing, intermediate_invalid_ranks);
+        if(intermediate_invalid_ranks != 0)
+            return finish(false, "breakdown", "intermediate_matvec",
+                          iteration + 1, last_error, last_metrics);
         double const omega_denominator = omega_products.first;
         if(!std::isfinite(omega_denominator)) {
             ActiveBreakdownResolution const resolution = finish_breakdown(
@@ -5646,19 +4651,19 @@ bool solveDistributedActiveBiCGSTAB(
             solution[i] += omega * preconditioned_intermediate[i];
             residual[i] = intermediate[i] - omega * matrix_intermediate[i];
         }
-        bool const report_progress = exchange.rank_profile_enabled && !Quiet &&
+        bool const report_progress = detailed_logging &&
             (iteration == 0 || (iteration + 1) % 100 == 0);
         bool const IsFinalIteration = iteration + 1 >=
             maximum_iterations + CG::historical_mg_positivity_continuation_iteration_budget ||
             (iteration + 1 >= maximum_iterations && !positivity_continuation.Active);
         double NextRho = 0;
-        bool const PiggybackNextRho = SolverFast != 0 && !IsFinalIteration;
+        bool const PiggybackNextRho = !IsFinalIteration;
         if(PiggybackNextRho)
             NextRho = dot(shadow, residual);
         last_metrics = measure_update(
             residual, preconditioned, alpha,
             preconditioned_intermediate, omega, iteration,
-            SolverFast != 0 && !report_progress && !IsFinalIteration,
+            !report_progress && !IsFinalIteration,
             PiggybackNextRho ? &NextRho : nullptr);
         if(PiggybackNextRho) {
             HavePiggybackedRho = true;
@@ -5686,8 +4691,6 @@ bool solveDistributedActiveBiCGSTAB(
                 positivity_continuation, iteration + 1);
         if((iteration + 1) % 50 == 0 || decision.accept ||
            positivity_block_boundary) {
-            if(decision.accept)
-                RecordDecision(iteration + 1, 3);
             requested_true_eta_iteration = iteration + 1;
             if(!recompute_true_residual())
                 return finish(false, "rejected",
@@ -5705,7 +4708,6 @@ bool solveDistributedActiveBiCGSTAB(
         if(CG::ShouldRestartHistoricalMGPositivityContinuation(
                decision.accept, positivity_block_boundary,
                positivity_budget_reached)) {
-            RecordDecision(iteration + 1, 64);
             positivity_continuation.AdditionalIterationsUsed = iteration + 1 -
                 positivity_continuation.InitialIteration;
             positivity_continuation.BlocksCompleted = std::min(
@@ -5766,344 +4768,6 @@ bool solveDistributedActiveBiCGSTAB(
     total_iters = static_cast<int>(maximum_iterations);
     return finish(false, "not_converged", "maximum_iterations",
                   maximum_iterations, last_error, last_metrics);
-}
-// RICH_MG_DISTRIBUTED_ACTIVE_TWO_STAGE=2: solve one system with the sequential and with the two-stage reductions from
-// identical inputs, alternating which runs first from solve to solve, keep the sequential result and print one
-// RICH_D2_RAD_TWO_STAGE_SHADOW line.  The two-stage solve runs quietly on copies of the solution, halo buffers and
-// diagnostics, so it leaves no state, log record, counter or retry decision behind; only its wall time is returned.
-bool solveDistributedActiveTwoStageShadow(
-    double tolerance, int& total_iters, DistributedActiveCSR const& matrix, std::vector<double> const& rhs,
-    std::vector<double> const& verification_rhs, std::vector<double> const& verification_scale,
-    std::vector<double> const& base_solution, std::vector<double> const& final_correction_volume,
-    double const fixed_cell_maximum_absolute_Eg, double const fixed_maximum_positive_cell_energy,
-    double const fixed_positive_energy, std::vector<double>& solution, DistributedActiveExchange& exchange,
-    std::size_t const unknowns_per_cell, CG::PreconditionerKind const preconditioner_kind,
-    std::vector<std::size_t> const& block_cell_ids, CG::MatrixBuilder const& matrix_builder,
-    CG::HistoricalMGResidualCorrectionDiagnostics& correction_diagnostics, char const* const Kind,
-    DistributedSolveRecord& OldRecord, double& ShadowSeconds, bool const SymmetricScaling = false,
-    int const SolverFast = 0)
-{
-    static unsigned long long ShadowSolveCount = 0;
-    unsigned long long const SolveIndex = ShadowSolveCount++;
-    bool const NewFirst = SolveIndex % 2 == 1;
-    std::vector<double> NewSolution = solution;
-    DistributedActiveExchange NewExchange = exchange;
-    CG::HistoricalMGResidualCorrectionDiagnostics NewDiagnostics = correction_diagnostics;
-    int NewIterations = 0;
-    DistributedSolveRecord NewRecord;
-    NewRecord.CollectTimers = true;
-    NewRecord.CollectDecisions = true;
-    OldRecord.CollectTimers = true;
-    OldRecord.CollectDecisions = true;
-    double OldSeconds = 0;
-    double NewSeconds = 0;
-    bool OldResult = false;
-    auto const RunOld = [&]()
-    {
-        double const Start = D2Now();
-        double const MpiStart = mpi_wait_profiler::Seconds();
-        OldResult = solveDistributedActiveBiCGSTAB(tolerance, total_iters, matrix, rhs, verification_rhs,
-            verification_scale, base_solution, final_correction_volume, fixed_cell_maximum_absolute_Eg,
-            fixed_maximum_positive_cell_energy, fixed_positive_energy, solution, exchange, unknowns_per_cell,
-            preconditioner_kind, block_cell_ids, matrix_builder, correction_diagnostics, false, false, &OldRecord,
-            SymmetricScaling, SolverFast);
-        OldSeconds = D2Now() - Start;
-        OldRecord.WallSeconds = OldSeconds;
-        OldRecord.MpiSeconds = mpi_wait_profiler::Seconds() - MpiStart;
-    };
-    auto const RunNew = [&]()
-    {
-        double const Start = D2Now();
-        solveDistributedActiveBiCGSTAB(tolerance, NewIterations, matrix, rhs, verification_rhs, verification_scale,
-            base_solution, final_correction_volume, fixed_cell_maximum_absolute_Eg,
-            fixed_maximum_positive_cell_energy, fixed_positive_energy, NewSolution, NewExchange, unknowns_per_cell,
-            preconditioner_kind, block_cell_ids, matrix_builder, NewDiagnostics, true, true, &NewRecord,
-            SymmetricScaling, SolverFast);
-        NewSeconds = D2Now() - Start;
-    };
-    if(NewFirst) {
-        RunNew();
-        RunOld();
-    }
-    else {
-        RunOld();
-        RunNew();
-    }
-    ShadowSeconds += NewSeconds;
-
-    // Compare the physical solutions (base plus Krylov correction).
-    double MaximumRelative = 0;
-    double Differing = 0;
-    bool const SizesMatch = NewSolution.size() == solution.size() && base_solution.size() == solution.size();
-    for(std::size_t Index = 0; SizesMatch && Index < solution.size(); ++Index) {
-        double const Old = base_solution[Index] + solution[Index];
-        double const New = base_solution[Index] + NewSolution[Index];
-        if(SameDoubleBits(Old, New))
-            continue;
-        Differing += 1;
-        double const Scale = std::max(std::abs(Old), std::abs(New));
-        double const Relative = Scale > 0 ? std::abs(Old - New) / Scale : 0.0;
-        MaximumRelative = std::max(MaximumRelative, std::isfinite(Relative) ? Relative : 1.0);
-    }
-    if(!SizesMatch)
-        MaximumRelative = 1;
-    double Maxima[5] = {MaximumRelative, OldSeconds, NewSeconds, OldRecord.ReductionSeconds,
-        NewRecord.ReductionSeconds};
-    requireDistributedMpiSuccess(
-        MPI_Allreduce(MPI_IN_PLACE, Maxima, 5, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
-        "MPI_Allreduce(two-stage shadow maxima)");
-    requireDistributedMpiSuccess(
-        MPI_Allreduce(MPI_IN_PLACE, &Differing, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD),
-        "MPI_Allreduce(two-stage shadow differing values)");
-    int Rank = 0;
-    requireDistributedMpiSuccess(MPI_Comm_rank(MPI_COMM_WORLD, &Rank), "MPI_Comm_rank(two-stage shadow)");
-    if(Rank == 0) {
-        std::size_t FirstDifference = 0;
-        std::size_t const Common = std::min(OldRecord.Decisions.size(), NewRecord.Decisions.size());
-        while(FirstDifference < Common &&
-              OldRecord.Decisions[FirstDifference] == NewRecord.Decisions[FirstDifference])
-            ++FirstDifference;
-        bool const DecisionsIdentical = OldRecord.Decisions == NewRecord.Decisions &&
-            OldRecord.Result == NewRecord.Result && OldRecord.Reason == NewRecord.Reason &&
-            OldRecord.Iterations == NewRecord.Iterations;
-        // Formatted apart so the precision of std::clog stays as it was.
-        std::ostringstream Line;
-        Line << std::setprecision(6) << "RICH_D2_RAD_TWO_STAGE_SHADOW solve=" << SolveIndex << " kind=" << Kind
-             << " first=" << (NewFirst ? "new" : "old") << " old_result=" << (OldRecord.Result ? 1 : 0)
-             << " new_result=" << (NewRecord.Result ? 1 : 0) << " old_iterations=" << OldRecord.Iterations
-             << " new_iterations=" << NewRecord.Iterations << " old_reason=" << OldRecord.Reason
-             << " new_reason=" << NewRecord.Reason << " old_s_max=" << Maxima[1] << " new_s_max=" << Maxima[2]
-             << " old_reduction_s_max=" << Maxima[3] << " new_reduction_s_max=" << Maxima[4]
-             << " old_reduction_calls=" << OldRecord.ReductionCalls
-             << " new_reduction_calls=" << NewRecord.ReductionCalls
-             << " old_reduction_rounds=" << OldRecord.ReductionRounds
-             << " new_reduction_rounds=" << NewRecord.ReductionRounds
-             << std::setprecision(17) << " max_relative_difference=" << Maxima[0]
-             << " differing_values=" << static_cast<unsigned long long>(Differing)
-             << " decisions_identical=" << (DecisionsIdentical ? 1 : 0)
-             << " decisions_old=" << OldRecord.Decisions.size() << " decisions_new="
-             << NewRecord.Decisions.size();
-        if(FirstDifference < std::max(OldRecord.Decisions.size(), NewRecord.Decisions.size()))
-            Line << " first_decision_difference=" << FirstDifference << " old_code="
-                 << (FirstDifference < OldRecord.Decisions.size() ? OldRecord.Decisions[FirstDifference] : 0)
-                 << " new_code="
-                 << (FirstDifference < NewRecord.Decisions.size() ? NewRecord.Decisions[FirstDifference] : 0);
-        std::clog << Line.str() << std::endl;
-    }
-    return OldResult;
-}
-
-// Creates Path and its missing parents; true when it exists as a directory afterwards.
-bool MakeCaptureDirectories(std::string const& Path)
-{
-    std::string Partial;
-    std::size_t Position = 0;
-    while(Position <= Path.size()) {
-        std::size_t const Next = Path.find('/', Position);
-        std::size_t const End = Next == std::string::npos ? Path.size() : Next;
-        Partial = Path.substr(0, End);
-        if(!Partial.empty())
-            if(mkdir(Partial.c_str(), 0755) != 0 && errno != EEXIST)
-                return false;
-        if(Next == std::string::npos)
-            break;
-        Position = Next + 1;
-    }
-    struct stat Status;
-    return stat(Path.c_str(), &Status) == 0 && S_ISDIR(Status.st_mode);
-}
-
-// Inputs of one distributed-active solve for RICH_MG_CAPTURE_SYSTEMS (format in impl_rad_s49.md).
-struct DistributedSystemCaptureInput
-{
-    char const* Kind = "sparse";
-    std::uint64_t Index = 0;
-    double Tolerance = 0;
-    double FixedCellMaximumAbsoluteEg = 0;
-    double FixedMaximumPositiveCellEnergy = 0;
-    double FixedPositiveEnergy = 0;
-    double Time = 0;
-    double IntervalFraction = 0;
-    std::uint64_t EventTick = 0;
-    std::size_t UnknownsPerCell = 0;
-    CG::PreconditionerKind Preconditioner = CG::PreconditionerKind::ScalarJacobi;
-};
-
-// Writes <dir>/<kind>_<index>/rank_<r>.bin on every rank and header.txt on rank 0.  Collective: one exclusive scan,
-// one sum, one point-to-point halo exchange of global indices, one broadcast and one minimum.  Reads only; a write
-// failure is reported and leaves the run unchanged.
-void CaptureDistributedActiveSystem(
-    std::string const& Directory, DistributedSystemCaptureInput const& Input, DistributedActiveCSR const& Matrix,
-    DistributedActiveExchange const& Exchange, std::vector<RemoteUnknownKey> const& RemoteUnknowns,
-    std::vector<double> const& Rhs, std::vector<double> const& VerificationRhs,
-    std::vector<double> const& VerificationScale, std::vector<double> const& BaseSolution,
-    std::vector<double> const& FinalCorrectionVolume, std::vector<std::size_t> const& BlockCellIds)
-{
-    int Rank = 0;
-    int RankCount = 1;
-    requireDistributedMpiSuccess(MPI_Comm_rank(MPI_COMM_WORLD, &Rank), "MPI_Comm_rank(system capture)");
-    requireDistributedMpiSuccess(MPI_Comm_size(MPI_COMM_WORLD, &RankCount), "MPI_Comm_size(system capture)");
-    unsigned long long const LocalRows = static_cast<unsigned long long>(Exchange.local_size);
-    unsigned long long RowOffset = 0;
-    requireDistributedMpiSuccess(
-        MPI_Exscan(&LocalRows, &RowOffset, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-        "MPI_Exscan(system capture row offset)");
-    if(Rank == 0)
-        RowOffset = 0;
-    unsigned long long Totals[2] = {LocalRows, static_cast<unsigned long long>(Matrix.values.size())};
-    requireDistributedMpiSuccess(
-        MPI_Allreduce(MPI_IN_PLACE, Totals, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-        "MPI_Allreduce(system capture totals)");
-
-    // Global index of every halo slot: each owner sends RowOffset + local index along the solver's own schedule.
-    std::vector<unsigned long long> SendGlobal(Exchange.send_local_indices.size());
-    for(std::size_t Entry = 0; Entry < SendGlobal.size(); ++Entry)
-        SendGlobal[Entry] = RowOffset + static_cast<unsigned long long>(Exchange.send_local_indices[Entry]);
-    std::vector<unsigned long long> ReceiveGlobal(Exchange.receive_remote_slots.size(), 0);
-    std::vector<MPI_Request> Requests;
-    Requests.reserve(Exchange.send_transfers.size() + Exchange.receive_transfers.size());
-    int constexpr CaptureTag = 21074;
-    for(DistributedActivePeerTransfer const& Transfer : Exchange.receive_transfers) {
-        Requests.push_back(MPI_REQUEST_NULL);
-        requireDistributedMpiSuccess(
-            MPI_Irecv(ReceiveGlobal.data() + Transfer.offset, Transfer.count, MPI_UNSIGNED_LONG_LONG, Transfer.peer,
-                      CaptureTag, MPI_COMM_WORLD, &Requests.back()),
-            "MPI_Irecv(system capture halo indices)");
-    }
-    for(DistributedActivePeerTransfer const& Transfer : Exchange.send_transfers) {
-        Requests.push_back(MPI_REQUEST_NULL);
-        requireDistributedMpiSuccess(
-            MPI_Isend(SendGlobal.data() + Transfer.offset, Transfer.count, MPI_UNSIGNED_LONG_LONG, Transfer.peer,
-                      CaptureTag, MPI_COMM_WORLD, &Requests.back()),
-            "MPI_Isend(system capture halo indices)");
-    }
-    if(!Requests.empty())
-        requireDistributedMpiSuccess(
-            MPI_Waitall(static_cast<int>(Requests.size()), Requests.data(), MPI_STATUSES_IGNORE),
-            "MPI_Waitall(system capture halo indices)");
-    std::uint64_t constexpr Unmapped = std::numeric_limits<std::uint64_t>::max();
-    std::vector<std::uint64_t> HaloGlobal(Exchange.remote_size, Unmapped);
-    for(std::size_t Entry = 0; Entry < Exchange.receive_remote_slots.size(); ++Entry)
-        if(Exchange.receive_remote_slots[Entry] < HaloGlobal.size())
-            HaloGlobal[Exchange.receive_remote_slots[Entry]] = ReceiveGlobal[Entry];
-
-    std::ostringstream SystemPath;
-    SystemPath << Directory << '/' << Input.Kind << '_' << Input.Index;
-    int DirectoryReady = 0;
-    if(Rank == 0)
-        DirectoryReady = MakeCaptureDirectories(SystemPath.str()) ? 1 : 0;
-    requireDistributedMpiSuccess(MPI_Bcast(&DirectoryReady, 1, MPI_INT, 0, MPI_COMM_WORLD),
-                                 "MPI_Bcast(system capture directory)");
-    int Written = 0;
-    if(DirectoryReady != 0) {
-        std::ostringstream RankPath;
-        RankPath << SystemPath.str() << "/rank_" << Rank << ".bin";
-        std::ofstream Out(RankPath.str().c_str(), std::ios::binary | std::ios::trunc);
-        auto const Put = [&Out](auto const Value) { Out.write(reinterpret_cast<char const*>(&Value), sizeof(Value)); };
-        auto const PutU64Array = [&Put](auto const& Values)
-        {
-            Put(static_cast<std::uint64_t>(Values.size()));
-            for(auto const Value : Values)
-                Put(static_cast<std::uint64_t>(Value));
-        };
-        auto const PutDoubleArray = [&Out, &Put](std::vector<double> const& Values)
-        {
-            Put(static_cast<std::uint64_t>(Values.size()));
-            if(!Values.empty())
-                Out.write(reinterpret_cast<char const*>(Values.data()),
-                          static_cast<std::streamsize>(Values.size() * sizeof(double)));
-        };
-        std::size_t const N = Exchange.local_size;
-        Out.write("RICHMGS1", 8);
-        Put(static_cast<std::uint32_t>(1));
-        Put(static_cast<std::int32_t>(Rank));
-        Put(static_cast<std::int32_t>(RankCount));
-        Put(static_cast<std::uint32_t>(std::strcmp(Input.Kind, "dense") == 0 ? 0 : 1));
-        Put(static_cast<std::uint64_t>(Input.Index));
-        Put(static_cast<std::uint64_t>(N));
-        Put(static_cast<std::uint64_t>(Totals[0]));
-        Put(static_cast<std::uint64_t>(RowOffset));
-        Put(static_cast<std::uint64_t>(Input.UnknownsPerCell));
-        Put(static_cast<std::uint64_t>(Matrix.values.size()));
-        Put(static_cast<std::uint64_t>(Exchange.remote_size));
-        Put(Input.Tolerance);
-        Put(static_cast<std::uint64_t>(CG::historical_mg_maximum_iterations));
-        Put(static_cast<std::uint64_t>(CG::historical_mg_positivity_continuation_iteration_budget));
-        Put(static_cast<std::int32_t>(Input.Preconditioner));
-        Put(static_cast<std::int32_t>(1));
-        Put(static_cast<std::int32_t>(Exchange.pair_omega_reduction ? 1 : 0));
-        Put(static_cast<std::int32_t>(Exchange.overlap_local_rows ? 1 : 0));
-        Put(Input.FixedCellMaximumAbsoluteEg);
-        Put(Input.FixedMaximumPositiveCellEnergy);
-        Put(Input.FixedPositiveEnergy);
-        Put(Input.Time);
-        Put(Input.IntervalFraction);
-        Put(static_cast<std::uint64_t>(Input.EventTick));
-        PutU64Array(Matrix.row_offsets);
-        Put(static_cast<std::uint64_t>(Matrix.values.size()));
-        for(std::size_t Entry = 0; Entry < Matrix.values.size(); ++Entry) {
-            std::size_t const Column = Matrix.Column(Entry);
-            std::uint64_t Global = Unmapped;
-            if(Column < N)
-                Global = RowOffset + static_cast<std::uint64_t>(Column);
-            else if(Column != CG::max_size_t && Column - N < HaloGlobal.size())
-                Global = HaloGlobal[Column - N];
-            Put(Global);
-        }
-        Put(static_cast<std::uint64_t>(Matrix.values.size()));
-        for(std::size_t Entry = 0; Entry < Matrix.values.size(); ++Entry)
-            Put(static_cast<std::uint64_t>(Matrix.Column(Entry)));
-        PutDoubleArray(Matrix.values);
-        PutDoubleArray(Rhs);
-        PutDoubleArray(VerificationRhs);
-        PutDoubleArray(VerificationScale);
-        PutDoubleArray(BaseSolution);
-        PutDoubleArray(FinalCorrectionVolume);
-        PutU64Array(BlockCellIds);
-        PutU64Array(Matrix.local_rows);
-        PutU64Array(Matrix.remote_rows);
-        PutU64Array(HaloGlobal);
-        Put(static_cast<std::uint64_t>(RemoteUnknowns.size()));
-        for(RemoteUnknownKey const& Key : RemoteUnknowns) {
-            Put(static_cast<std::int32_t>(Key.owner));
-            Put(static_cast<std::uint64_t>(Key.cell_id));
-            Put(static_cast<std::uint64_t>(Key.group));
-        }
-        PutU64Array(Exchange.send_offsets);
-        PutU64Array(Exchange.send_local_indices);
-        PutU64Array(Exchange.receive_offsets);
-        PutU64Array(Exchange.receive_remote_slots);
-        Out.write("RICHEND1", 8);
-        Out.close();
-        Written = Out ? 1 : 0;
-        if(Written == 0)
-            std::cerr << "RICH_MG_CAPTURE write failed: rank=" << Rank << " path=" << RankPath.str() << std::endl;
-    }
-    int AllWritten = Written;
-    requireDistributedMpiSuccess(
-        MPI_Allreduce(MPI_IN_PLACE, &AllWritten, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD),
-        "MPI_Allreduce(system capture written)");
-    if(Rank != 0)
-        return;
-    if(DirectoryReady != 0) {
-        std::ofstream Header((SystemPath.str() + "/header.txt").c_str(), std::ios::trunc);
-        Header << std::setprecision(17) << "format=RICHMGS1\nversion=1\nkind=" << Input.Kind << "\nindex="
-               << Input.Index << "\nranks=" << RankCount << "\nglobal_rows=" << Totals[0]
-               << "\nglobal_nonzeros=" << Totals[1] << "\nunknowns_per_cell=" << Input.UnknownsPerCell
-               << "\nsquared_scaled_tolerance=" << Input.Tolerance
-               << "\nnorm=historical_diagonal_scaled_squared_residual"
-               << "\nmaximum_iterations=" << CG::historical_mg_maximum_iterations
-               << "\npositivity_continuation_iteration_budget="
-               << CG::historical_mg_positivity_continuation_iteration_budget
-               << "\npreconditioner=" << CG::PreconditionerKindLabel(Input.Preconditioner)
-               << "\npreconditioner_code=" << static_cast<int>(Input.Preconditioner)
-               << "\npair_omega=" << (Exchange.pair_omega_reduction ? 1 : 0)
-               << "\ntime=" << Input.Time << "\ninterval_fraction=" << Input.IntervalFraction
-               << "\nevent_tick=" << Input.EventTick << "\nall_ranks_written=" << AllWritten << '\n';
-    }
-    std::clog << "RICH_MG_CAPTURE kind=" << Input.Kind << " index=" << Input.Index << " path=" << SystemPath.str()
-              << " ranks=" << RankCount << " global_rows=" << Totals[0] << " global_nonzeros=" << Totals[1]
-              << " directory_ready=" << DirectoryReady << " all_ranks_written=" << AllWritten << std::endl;
 }
 
 #endif
@@ -6202,194 +4866,7 @@ bool schedulerEventInterval(IndividualStepContext const& context,
     return std::isfinite(interval) && interval > 0;
 }
 
-struct MappedAllActiveRuntimeOption
-{
-    bool enabled = true;
-    bool valid = true;
-};
-
-struct AllActiveInnerSnapshotRuntimeOption
-{
-    bool enabled = false;
-    bool valid = true;
-};
-
-AllActiveInnerSnapshotRuntimeOption const&
-allActiveInnerSnapshotRuntimeOption()
-{
-    // This launch-time option controls a transaction boundary, so every rank
-    // must agree before any rank may omit its inner rollback snapshot.  Cache
-    // the collective result to avoid adding reductions to later events.
-    static AllActiveInnerSnapshotRuntimeOption const option = []()
-    {
-        AllActiveInnerSnapshotRuntimeOption result;
-        bool locally_valid = true;
-        bool const locally_enabled = environmentToggle(
-            "RICH_MG_ELIDE_INNER_ALL_ACTIVE_SNAPSHOT", false,
-            locally_valid);
-#ifdef RICH_MPI
-        int const local_state = !locally_valid ? 2 :
-            (locally_enabled ? 1 : 0);
-        int minimum_state = local_state;
-        int maximum_state = local_state;
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &minimum_state, 1, MPI_INT, MPI_MIN,
-                          MPI_COMM_WORLD),
-            "MPI_Allreduce(minimum inner snapshot option)");
-        requireDistributedMpiSuccess(
-            MPI_Allreduce(MPI_IN_PLACE, &maximum_state, 1, MPI_INT, MPI_MAX,
-                          MPI_COMM_WORLD),
-            "MPI_Allreduce(maximum inner snapshot option)");
-        result.valid = minimum_state == maximum_state &&
-            minimum_state >= 0 && maximum_state <= 1;
-        result.enabled = result.valid && minimum_state == 1;
-#else
-        result.valid = locally_valid;
-        result.enabled = locally_valid && locally_enabled;
-#endif
-        return result;
-    }();
-    return option;
-}
-
-MappedAllActiveRuntimeOption const& mappedAllActiveRuntimeOption()
-{
-    static MappedAllActiveRuntimeOption const option = []()
-    {
-        MappedAllActiveRuntimeOption result;
-        result.enabled = environmentToggle(
-            "RICH_INDIVIDUAL_MAPPED_ALL_ACTIVE", true, result.valid);
-        return result;
-    }();
-    return option;
-}
-
 } // namespace
-
-RadiationS49Switches const& RadiationS49RuntimeSwitches()
-{
-    static RadiationS49Switches const Switches = ReadRadiationS49Switches();
-    return Switches;
-}
-
-void BeginRadiationD2Event()
-{
-    RadiationD2EventTotals() = RadiationD2Totals();
-}
-
-void RecordRadiationRemapVerification()
-{
-    ReportRadiationVerifyProgress("RICH_RADIATION_REMAP_MINIMAL", ++RadiationVerifyTotals().RemapChecks);
-}
-
-void RecordRadiationPartialSetupRowCheck()
-{
-    ReportRadiationVerifyProgress("RICH_RADIATION_PARTIAL_SETUP_FAST:inactive_rows",
-                                  ++RadiationVerifyTotals().PartialSetupRowChecks);
-}
-
-void RecordRadiationMatrixFastCheck()
-{
-    ReportRadiationVerifyProgress("RICH_RADIATION_MATRIX_FAST", ++RadiationVerifyTotals().MatrixFastChecks);
-}
-
-void RecordRadiationPostWrapperFastCheck()
-{
-    ReportRadiationVerifyProgress("RICH_RADIATION_POST_WRAPPER_FAST",
-                                  ++RadiationVerifyTotals().PostWrapperFastChecks);
-}
-
-void RecordRadiationSolverFastCheck()
-{
-    ReportRadiationVerifyProgress("RICH_MG_SOLVER_FAST", ++RadiationVerifyTotals().SolverFastChecks);
-}
-
-void RequireRadiationVerifyCollective(bool const LocalOk, std::string const& Message)
-{
-    int Ok = LocalOk ? 1 : 0;
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &Ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-#endif
-    if(Ok != 0)
-        return;
-    if(!LocalOk)
-        std::cerr << Message << std::endl;
-#ifdef RICH_MPI
-    MPI_Abort(MPI_COMM_WORLD, 1);
-#endif
-    std::abort();
-}
-
-void EndRadiationD2Event(std::uint64_t const EventTick, double const EventSeconds, double const EventMpiSeconds,
-    std::size_t const Candidates, std::size_t const RejectedCandidates, std::size_t const ActiveTargets)
-{
-    RadiationD2Totals const& Totals = RadiationD2EventTotals();
-    std::size_t constexpr TimerCount = 23;
-    char const* const Names[TimerCount] = {"event", "busy", "driver", "setup", "solver", "solver_busy", "matvec",
-        "exchange", "reduction", "precond", "accept", "post", "fast", "shadow", "capture", "setup_prepare",
-        "setup_matrix", "setup_mapping", "setup_exchange", "post_solve", "post_passive", "post_correct",
-        "post_commit"};
-    double const Values[TimerCount] = {EventSeconds, EventSeconds - EventMpiSeconds, Totals.CandidateSeconds,
-        Totals.SetupSeconds, Totals.SolverSeconds, Totals.SolverBusySeconds, Totals.MatvecSeconds,
-        Totals.ExchangeSeconds, Totals.ReductionSeconds, Totals.PreconditionerSeconds, Totals.AcceptanceSeconds,
-        Totals.PostSeconds, Totals.FastSeconds, Totals.ShadowSeconds, Totals.CaptureSeconds,
-        Totals.SetupPrepareSeconds, Totals.SetupMatrixSeconds, Totals.SetupMappingSeconds,
-        Totals.SetupExchangeSeconds, Totals.PostSolveSeconds, Totals.PostPassiveSeconds,
-        Totals.PostCorrectionSeconds, Totals.PostCommitSeconds};
-    struct ValueRank
-    {
-        double Value;
-        int Rank;
-    };
-    int Rank = 0;
-    int RankCount = 1;
-    ValueRank LocalMaxima[TimerCount];
-    ValueRank Maxima[TimerCount];
-    double LocalSums[TimerCount + 2];
-    double Sums[TimerCount + 2];
-#ifdef RICH_MPI
-    MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &RankCount);
-#endif
-    for(std::size_t Timer = 0; Timer < TimerCount; ++Timer) {
-        LocalMaxima[Timer].Value = Values[Timer];
-        LocalMaxima[Timer].Rank = Rank;
-        LocalSums[Timer] = Values[Timer];
-    }
-    LocalSums[TimerCount] = static_cast<double>(ActiveTargets);
-    LocalSums[TimerCount + 1] = static_cast<double>(Totals.LocalRows);
-#ifdef RICH_MPI
-    MPI_Reduce(LocalMaxima, Maxima, static_cast<int>(TimerCount), MPI_DOUBLE_INT, MPI_MAXLOC, 0, MPI_COMM_WORLD);
-    MPI_Reduce(LocalSums, Sums, static_cast<int>(TimerCount + 2), MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-#else
-    std::copy(LocalMaxima, LocalMaxima + TimerCount, Maxima);
-    std::copy(LocalSums, LocalSums + TimerCount + 2, Sums);
-#endif
-    if(Rank != 0)
-        return;
-    RadiationS49Switches const& Switches = RadiationS49RuntimeSwitches();
-    std::ostringstream Line;
-    Line << std::setprecision(6) << "RICH_D2_RAD event_tick=" << EventTick << " ranks=" << RankCount
-         << " mpi_profile=" << (mpi_wait_profiler::Enabled() ? 1 : 0) << " two_stage=" << Switches.TwoStage
-         << " skip_passive=" << Switches.SkipPassive << " remap_minimal=" << Switches.RemapMinimal
-         << " partial_setup_fast=" << Switches.PartialSetupFast
-         << " candidates=" << Candidates << " rejected=" << RejectedCandidates
-         << " solves=" << Totals.DistributedSolves << " fast_solves=" << Totals.FastSolves
-         << " iterations=" << Totals.Iterations << " reduction_calls=" << Totals.ReductionCalls
-         << " reduction_rounds=" << Totals.ReductionRounds
-         << " active_targets=" << static_cast<unsigned long long>(Sums[TimerCount])
-         << " solver_rows=" << static_cast<unsigned long long>(Sums[TimerCount + 1]);
-    for(std::size_t Timer = 0; Timer < TimerCount; ++Timer)
-        Line << ' ' << Names[Timer] << "_s_max=" << Maxima[Timer].Value << ' ' << Names[Timer] << "_s_mean="
-             << Sums[Timer] / static_cast<double>(RankCount) << ' ' << Names[Timer] << "_s_argmax="
-             << Maxima[Timer].Rank;
-    if(Switches.SkipPassive == 2 || Switches.RemapMinimal == 2 || Switches.PartialSetupFast == 2)
-        Line << " skip_passive_checks=" << RadiationVerifyTotals().SkipPassiveChecks
-             << " remap_checks=" << RadiationVerifyTotals().RemapChecks
-             << " setup_index_checks=" << RadiationVerifyTotals().PartialSetupIndexChecks
-             << " setup_row_checks=" << RadiationVerifyTotals().PartialSetupRowChecks << " verify_mismatches=0";
-    std::clog << Line.str() << std::endl;
-}
 
 RadiationDriver::IndividualRadiationLocalDefectMeasure
 RadiationDriver::measureIndividualRadiationLocalDefect(
@@ -6503,9 +4980,6 @@ RadiationDriverTestHooks::ProbeDistributedActiveMatVec(
         return result;
 
     DistributedActiveExchange exchange;
-    exchange.overlap_local_rows = runtime_options.overlap_local_rows;
-    exchange.pair_omega_reduction = runtime_options.pair_omega_reduction;
-    exchange.rank_profile_enabled = runtime_options.profile;
     IndividualActiveRequestExchangeStats request_stats;
     if(request_chunk_limit == 0)
         request_chunk_limit =
@@ -6541,10 +5015,6 @@ RadiationDriverTestHooks::ProbeDistributedActiveMatVec(
         remote_data == exchange.remote_values.data();
     result.exchange_validity_reductions =
         timing.exchange_validity_reductions;
-    if(runtime_options.profile) {
-        reportDistributedActiveRankProfile(timing, csr, exchange, 0);
-        reportDistributedMemoryPhase("focused_probe_complete");
-    }
     return result;
 }
 
@@ -6592,21 +5062,6 @@ RadiationDriverTestHooks::ProbeDistributedActiveSizeArithmetic(
     result.multiply_valid = checkedDistributedSizeMultiply(
         left, right, result.product);
     return result;
-}
-
-RadiationDriverTestHooks::DistributedActiveToggleProbeResult
-RadiationDriverTestHooks::ProbeDistributedActiveToggle(
-    std::string const& setting, bool const fallback)
-{
-    DistributedActiveToggleProbeResult result;
-    result.value = fallback;
-    result.valid = parseDistributedActiveToggle(setting, result.value);
-    return result;
-}
-
-bool RadiationDriverTestHooks::ProbeDistributedActiveOverlapDefault()
-{
-    return distributed_active_overlap_default;
 }
 
 [[noreturn]] void
@@ -7085,10 +5540,8 @@ void RadiationDriver::EndIndividualCanonicalScope() const noexcept
     CanonicalScopeActive = false;
     CanonicalIndexSource = nullptr;
     CanonicalIndexSize = 0;
-    // RICH_RADIATION_PARTIAL_SETUP_FAST keeps the index for the next event (the switches are read by then).
-    if(CanonicalIndexRetained && RadiationS49RuntimeSwitches().PartialSetupFast != 0)
+    if(CanonicalIndexRetained)
         return;
-    CanonicalIndexRetained = false;
     std::vector<std::pair<std::size_t, std::size_t> >().swap(CanonicalIndexById);
     std::vector<std::size_t>().swap(CanonicalIndexIds);
 }
@@ -7112,23 +5565,17 @@ bool RadiationDriver::PrepareCanonicalIndex(std::vector<ComputationalCell3D> con
     if(CanonicalScopeActive && CanonicalIndexSource == &CanonicalCells && CanonicalIndexSize == CanonicalCells.size())
         return CanonicalIndexUnique;
     CanonicalIndexSource = nullptr;
-    // RICH_RADIATION_PARTIAL_SETUP_FAST: the sorted (ID, index) pairs depend only on the IDs in canonical order, so a
-    // retained index built from the same IDs is the index a rebuild would produce.  One sequential pass over the IDs
-    // replaces the sort of every owned cell.  Mode 2 rebuilds and compares.
-    int const SetupFast = RadiationS49RuntimeSwitches().PartialSetupFast;
-    bool SameIds = SetupFast != 0 && CanonicalIndexRetained && CanonicalIndexIds.size() == CanonicalCells.size() &&
+    // The sorted (ID, index) pairs depend only on the IDs in canonical order, so a retained index built from
+    // the same IDs can be reused across events after one sequential pass over the IDs.
+    bool SameIds = CanonicalIndexRetained && CanonicalIndexIds.size() == CanonicalCells.size() &&
         CanonicalIndexById.size() == CanonicalCells.size();
     for(std::size_t Canonical = 0; SameIds && Canonical < CanonicalCells.size(); ++Canonical)
         SameIds = CanonicalIndexIds[Canonical] == CanonicalCells[Canonical].ID;
-    if(SameIds && SetupFast == 1) {
+    if(SameIds) {
         CanonicalIndexSource = &CanonicalCells;
         CanonicalIndexSize = CanonicalCells.size();
         return CanonicalIndexUnique;
     }
-    std::vector<std::pair<std::size_t, std::size_t> > RetainedIndex;
-    bool const RetainedUnique = CanonicalIndexUnique;
-    if(SameIds)
-        RetainedIndex = CanonicalIndexById;
     CanonicalIndexById.resize(CanonicalCells.size());
     for(std::size_t Canonical = 0; Canonical < CanonicalCells.size(); ++Canonical)
         CanonicalIndexById[Canonical] = std::make_pair(CanonicalCells[Canonical].ID, Canonical);
@@ -7138,26 +5585,10 @@ bool RadiationDriver::PrepareCanonicalIndex(std::vector<ComputationalCell3D> con
         {return Left.first == Right.first;}) == CanonicalIndexById.end();
     CanonicalIndexSource = &CanonicalCells;
     CanonicalIndexSize = CanonicalCells.size();
-    if(SameIds) {
-        ReportRadiationVerifyProgress("RICH_RADIATION_PARTIAL_SETUP_FAST:canonical_index",
-                                      ++RadiationVerifyTotals().PartialSetupIndexChecks);
-        if(RetainedIndex != CanonicalIndexById || RetainedUnique != CanonicalIndexUnique) {
-            std::size_t First = 0;
-            while(First < RetainedIndex.size() && RetainedIndex[First] == CanonicalIndexById[First])
-                ++First;
-            std::ostringstream Message;
-            Message << "RICH_RADIATION_PARTIAL_SETUP_FAST verify mismatch: check=canonical_index entry=" << First
-                    << " unique_retained=" << (RetainedUnique ? 1 : 0)
-                    << " unique_rebuilt=" << (CanonicalIndexUnique ? 1 : 0);
-            AbortRadiationS49(Message.str());
-        }
-    }
-    if(SetupFast != 0) {
-        CanonicalIndexIds.resize(CanonicalCells.size());
-        for(std::size_t Canonical = 0; Canonical < CanonicalCells.size(); ++Canonical)
-            CanonicalIndexIds[Canonical] = CanonicalCells[Canonical].ID;
-        CanonicalIndexRetained = true;
-    }
+    CanonicalIndexIds.resize(CanonicalCells.size());
+    for(std::size_t Canonical = 0; Canonical < CanonicalCells.size(); ++Canonical)
+        CanonicalIndexIds[Canonical] = CanonicalCells[Canonical].ID;
+    CanonicalIndexRetained = true;
     return CanonicalIndexUnique;
 }
 
@@ -7169,53 +5600,6 @@ bool RadiationDriver::FindCanonicalIndex(std::size_t const Id, std::size_t& Cano
         return false;
     Canonical = Found->second;
     return true;
-}
-
-// RICH_INDIVIDUAL_RADIATION_REMOTE_ACTIVE_SCATTER (default on): scatter the
-// solved values of remote active neighbours into the PostCG solution under
-// every passive policy.  One boolean on every rank.
-static bool IndividualRemoteActiveScatterEnabled()
-{
-    static bool const Enabled = []()
-    {
-        char const* const Value = std::getenv("RICH_INDIVIDUAL_RADIATION_REMOTE_ACTIVE_SCATTER");
-        int Setting = 1;
-        int Invalid = 0;
-        if(Value != nullptr && *Value != '\0')
-        {
-            std::string const Text(Value);
-            if(Text == "0" || Text == "false" || Text == "off")
-                Setting = 0;
-            else if(!(Text == "1" || Text == "true" || Text == "on"))
-                Invalid = 1;
-        }
-        int Agreement[3] = {Setting, -Setting, Invalid};
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, Agreement, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-#endif
-        if(Agreement[2] != 0 || Agreement[0] != -Agreement[1])
-            throw std::invalid_argument(
-                "RICH_INDIVIDUAL_RADIATION_REMOTE_ACTIVE_SCATTER must be one boolean on every rank");
-        return Agreement[0] != 0;
-    }();
-    return Enabled;
-}
-
-bool RadiationDriver::applyTestForcedRejection(bool const valid) const
-{
-    if(test_forced_rejection_rank_ < 0)
-        return valid;
-    int const failing_rank = test_forced_rejection_rank_;
-    test_forced_rejection_rank_ = -1;
-    test_forced_rejection_consumed_ = true;
-    int rank = 0;
-#ifdef RICH_MPI
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-#endif
-    if(rank != failing_rank)
-        return valid;
-    setStepFailure("test: forced one-rank rejection");
-    return false;
 }
 
 bool RadiationDriver::stepIndividual(
@@ -7237,11 +5621,10 @@ bool RadiationDriver::stepIndividual(
     // the repaired group sum and the injection is accounted explicitly.
     double constexpr spectral_positivity_repair_tolerance =
         RadiationPositivity::spectral_repair_relative_limit;
-    // Collective on first use (every rank enters stepIndividual together).
-    bool const RemoteActiveScatter = IndividualRemoteActiveScatterEnabled();
-    RadiationS49Switches const& S49 = RadiationS49RuntimeSwitches();
+#ifdef RICH_MPI
     // Every target of every rank is active (from the collective counts below); identical on all ranks.
     bool AllActiveTargets = false;
+#endif
 
     // A reduced active-row solve is unnecessary when the event is globally
     // synchronized.  In that case the canonical matrix, unknown set, and
@@ -7254,10 +5637,6 @@ bool RadiationDriver::stepIndividual(
         OwnedCanonicalMappingAssessment const owned_mapping =
             assessOwnedCanonicalMapping(cells, owned_count, canonical_cells,
                                         owned_to_canonical);
-        MappedAllActiveRuntimeOption const& mapped_option =
-            mappedAllActiveRuntimeOption();
-        bool const mapped_dispatch_allowed = mapped_option.valid &&
-            (owned_mapping.identity || mapped_option.enabled);
         bool const complete_owned_activity =
             hasCompleteOwnedActivity(context, owned_count);
         bool const supported = supportsAllActiveIndividualGlobalStep();
@@ -7279,22 +5658,9 @@ bool RadiationDriver::stepIndividual(
             schedulerEventInterval(context, scheduler_event_interval);
         bool local_fast_path = supported && mesh_sizes_valid &&
             canonical_sizes_valid && owned_mapping.valid &&
-            mapped_dispatch_allowed && complete_owned_activity &&
+            complete_owned_activity &&
             context_sizes_valid && interval_fraction_valid &&
             event_tick_interval_valid;
-        // One bit per local predicate.  Reduce this mask instead of a separate
-        // boolean so a profiled rejection is attributable without adding a
-        // collective to the production path.
-        unsigned long long local_rejection_mask = 0;
-        if(!supported) local_rejection_mask |= 1ULL << 0;
-        if(!mesh_sizes_valid) local_rejection_mask |= 1ULL << 1;
-        if(!canonical_sizes_valid) local_rejection_mask |= 1ULL << 2;
-        if(!owned_mapping.valid) local_rejection_mask |= 1ULL << 3;
-        if(!mapped_dispatch_allowed) local_rejection_mask |= 1ULL << 4;
-        if(!complete_owned_activity) local_rejection_mask |= 1ULL << 5;
-        if(!context_sizes_valid) local_rejection_mask |= 1ULL << 6;
-        if(!interval_fraction_valid) local_rejection_mask |= 1ULL << 7;
-        if(!event_tick_interval_valid) local_rejection_mask |= 1ULL << 9;
         double local_minimum_dt = std::numeric_limits<double>::infinity();
         double local_maximum_dt = 0;
         bool const owned_mapping_identity = owned_mapping.identity;
@@ -7308,7 +5674,6 @@ bool RadiationDriver::stepIndividual(
                 if(!context.isActive(i) || !std::isfinite(cell_dt) ||
                    cell_dt <= 0) {
                     local_fast_path = false;
-                    local_rejection_mask |= 1ULL << 8;
                     break;
                 }
                 local_minimum_dt = std::min(local_minimum_dt, cell_dt);
@@ -7331,8 +5696,8 @@ bool RadiationDriver::stepIndividual(
         unsigned long long empty_owned_ranks = owned_count == 0 ? 1 : 0;
         unsigned long long nonempty_zero_active_ranks =
             owned_count > 0 && context.active_indices.empty() ? 1 : 0;
-        unsigned long long global_rejection_mask = local_rejection_mask;
-        if(S49.PostWrapperFast != 0) {
+        unsigned long long global_rejection_mask = 0;
+        {
             unsigned long long const LocalCounts[4] = {
                 global_owned_cells, global_active_cells, empty_owned_ranks, nonempty_zero_active_ranks};
             unsigned long long GlobalCounts[4] = {0, 0, 0, 0};
@@ -7340,7 +5705,7 @@ bool RadiationDriver::stepIndividual(
             double GlobalMins[2] = {0, 0};
             double const LocalMaxs[2] = {local_maximum_dt, maximum_event_interval};
             double GlobalMaxs[2] = {0, 0};
-            unsigned long long const LocalMask = local_rejection_mask;
+            unsigned long long const LocalMask = local_fast_path ? 0ULL : 1ULL;
             MPI_Request EntryRequests[4];
             requireDistributedMpiSuccess(
                 MPI_Iallreduce(&LocalMask, &global_rejection_mask, 1, MPI_UNSIGNED_LONG_LONG, MPI_BOR,
@@ -7369,82 +5734,6 @@ bool RadiationDriver::stepIndividual(
             minimum_event_interval = GlobalMins[1];
             global_maximum_dt = GlobalMaxs[0];
             maximum_event_interval = GlobalMaxs[1];
-            if(S49.PostWrapperFast == 2) {
-                unsigned long long RefMask = LocalMask;
-                unsigned long long RefOwned = LocalCounts[0];
-                unsigned long long RefActive = LocalCounts[1];
-                unsigned long long RefEmpty = LocalCounts[2];
-                unsigned long long RefZero = LocalCounts[3];
-                double RefMinDt = LocalMins[0];
-                double RefMaxDt = LocalMaxs[0];
-                double RefMinEv = LocalMins[1];
-                double RefMaxEv = LocalMaxs[1];
-                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMask, 1, MPI_UNSIGNED_LONG_LONG,
-                    MPI_BOR, MPI_COMM_WORLD), "MPI_Allreduce(verify entry mask)");
-                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefOwned, 1, MPI_UNSIGNED_LONG_LONG,
-                    MPI_SUM, MPI_COMM_WORLD), "MPI_Allreduce(verify entry owned)");
-                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefActive, 1, MPI_UNSIGNED_LONG_LONG,
-                    MPI_SUM, MPI_COMM_WORLD), "MPI_Allreduce(verify entry active)");
-                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefEmpty, 1, MPI_UNSIGNED_LONG_LONG,
-                    MPI_SUM, MPI_COMM_WORLD), "MPI_Allreduce(verify entry empty)");
-                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefZero, 1, MPI_UNSIGNED_LONG_LONG,
-                    MPI_SUM, MPI_COMM_WORLD), "MPI_Allreduce(verify entry zero)");
-                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMinDt, 1, MPI_DOUBLE,
-                    MPI_MIN, MPI_COMM_WORLD), "MPI_Allreduce(verify entry min dt)");
-                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMaxDt, 1, MPI_DOUBLE,
-                    MPI_MAX, MPI_COMM_WORLD), "MPI_Allreduce(verify entry max dt)");
-                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMinEv, 1, MPI_DOUBLE,
-                    MPI_MIN, MPI_COMM_WORLD), "MPI_Allreduce(verify entry min ev)");
-                requireDistributedMpiSuccess(MPI_Allreduce(MPI_IN_PLACE, &RefMaxEv, 1, MPI_DOUBLE,
-                    MPI_MAX, MPI_COMM_WORLD), "MPI_Allreduce(verify entry max ev)");
-                bool const EntryOk = global_rejection_mask == RefMask && global_owned_cells == RefOwned &&
-                    global_active_cells == RefActive && empty_owned_ranks == RefEmpty &&
-                    nonempty_zero_active_ranks == RefZero &&
-                    std::memcmp(&global_minimum_dt, &RefMinDt, sizeof(double)) == 0 &&
-                    std::memcmp(&global_maximum_dt, &RefMaxDt, sizeof(double)) == 0 &&
-                    std::memcmp(&minimum_event_interval, &RefMinEv, sizeof(double)) == 0 &&
-                    std::memcmp(&maximum_event_interval, &RefMaxEv, sizeof(double)) == 0;
-                RequireRadiationVerifyCollective(EntryOk,
-                    "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: fused entry reductions differ");
-            }
-        }
-        else {
-            requireDistributedMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &global_rejection_mask, 1,
-                              MPI_UNSIGNED_LONG_LONG, MPI_BOR, MPI_COMM_WORLD),
-                "MPI_Allreduce(individual all-active rejection mask)");
-            requireDistributedMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &global_owned_cells, 1,
-                              MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-                "MPI_Allreduce(individual owned cells)");
-            requireDistributedMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &global_active_cells, 1,
-                              MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-                "MPI_Allreduce(individual active cells)");
-            requireDistributedMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &empty_owned_ranks, 1,
-                              MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-                "MPI_Allreduce(individual empty owned ranks)");
-            requireDistributedMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &nonempty_zero_active_ranks, 1,
-                              MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD),
-                "MPI_Allreduce(individual zero active ranks)");
-            requireDistributedMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &global_minimum_dt, 1, MPI_DOUBLE,
-                              MPI_MIN, MPI_COMM_WORLD),
-                "MPI_Allreduce(individual minimum dt)");
-            requireDistributedMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &global_maximum_dt, 1, MPI_DOUBLE,
-                              MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(individual maximum dt)");
-            requireDistributedMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &minimum_event_interval, 1,
-                              MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD),
-                "MPI_Allreduce(individual minimum event interval)");
-            requireDistributedMpiSuccess(
-                MPI_Allreduce(MPI_IN_PLACE, &maximum_event_interval, 1,
-                              MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
-                "MPI_Allreduce(individual maximum event interval)");
         }
         local_fast_path = global_rejection_mask == 0;
         static bool reported_zero_active_ownership = false;
@@ -7469,74 +5758,21 @@ bool RadiationDriver::stepIndividual(
             reported_zero_active_ownership = true;
         }
 #endif
-        unsigned long long post_rejection_mask = 0;
-        if(global_owned_cells == 0) post_rejection_mask |= 1ULL << 10;
-        if(global_active_cells != global_owned_cells)
-            post_rejection_mask |= 1ULL << 11;
-        if(!std::isfinite(global_minimum_dt) || global_minimum_dt <= 0)
-            post_rejection_mask |= 1ULL << 12;
-        if(global_minimum_dt != global_maximum_dt)
-            post_rejection_mask |= 1ULL << 13;
-        if(!std::isfinite(minimum_event_interval) ||
-           minimum_event_interval <= 0)
-            post_rejection_mask |= 1ULL << 14;
-        if(minimum_event_interval != maximum_event_interval)
-            post_rejection_mask |= 1ULL << 15;
-        if(global_minimum_dt != minimum_event_interval)
-            post_rejection_mask |= 1ULL << 16;
+        bool const post_valid =
+            global_owned_cells > 0 &&
+            global_active_cells == global_owned_cells &&
+            std::isfinite(global_minimum_dt) && global_minimum_dt > 0 &&
+            global_minimum_dt == global_maximum_dt &&
+            std::isfinite(minimum_event_interval) &&
+            minimum_event_interval > 0 &&
+            minimum_event_interval == maximum_event_interval &&
+            global_minimum_dt == minimum_event_interval;
+#ifdef RICH_MPI
         AllActiveTargets = global_owned_cells > 0 && global_active_cells == global_owned_cells;
-#ifdef RICH_MPI
-        global_rejection_mask |= post_rejection_mask;
-#else
-        local_rejection_mask |= post_rejection_mask;
 #endif
-        bool const use_fast_path = local_fast_path &&
-            post_rejection_mask == 0;
-        bool report_fast_path_eligibility = false;
-        if(char const* const setting =
-               std::getenv("RICH_MG_DISTRIBUTED_ACTIVE_PROFILE")) {
-            bool parsed = false;
-            report_fast_path_eligibility =
-                parseDistributedActiveToggle(setting, parsed) && parsed;
-        }
-        if(report_fast_path_eligibility && !use_fast_path) {
-            int diagnostic_rank = 0;
-#ifdef RICH_MPI
-            requireDistributedMpiSuccess(
-                MPI_Comm_rank(MPI_COMM_WORLD, &diagnostic_rank),
-                "MPI_Comm_rank(all-active eligibility report)");
-#endif
-            if(diagnostic_rank == 0)
-                std::clog << "MG_INDIVIDUAL_ALL_ACTIVE_ELIGIBILITY"
-#ifdef RICH_MPI
-                          << " rejection_mask=" << global_rejection_mask
-#else
-                          << " rejection_mask=" << local_rejection_mask
-#endif
-                          << " global_owned_cells=" << global_owned_cells
-                          << " global_active_cells=" << global_active_cells
-                          << " owned_mapping_valid="
-                          << (owned_mapping.valid ? 1 : 0)
-                          << " owned_mapping_identity="
-                          << (owned_mapping_identity ? 1 : 0)
-                          << " complete_owned_activity="
-                          << (complete_owned_activity ? 1 : 0)
-                          << " global_minimum_dt=" << global_minimum_dt
-                          << " global_maximum_dt=" << global_maximum_dt
-                          << " minimum_event_interval="
-                          << minimum_event_interval
-                          << " maximum_event_interval="
-                          << maximum_event_interval
-                          << " interval_fraction=" << interval_fraction
-                          << std::endl;
-        }
+        bool const use_fast_path = local_fast_path && post_valid;
         if(use_fast_path) {
             clearStepFailure();
-            AllActiveInnerSnapshotRuntimeOption const& snapshot_option =
-                allActiveInnerSnapshotRuntimeOption();
-            if(!snapshot_option.valid)
-                throw UniversalError(
-                    "RICH_MG_ELIDE_INNER_ALL_ACTIVE_SNAPSHOT is invalid or differs across MPI ranks");
             std::vector<ComputationalCell3D> saved_cells = cells;
             std::vector<Conserved3D> saved_extensives = extensives;
             bool prepared = true;
@@ -7595,51 +5831,10 @@ bool RadiationDriver::stepIndividual(
                           << " array_scope=mesh_with_ghosts"
                           << " scheduled_dt=" << global_minimum_dt
                           << " interval_fraction=" << interval_fraction
-                          << " candidate_dt=" << candidate_dt
-                          << " inner_snapshot_elided="
-                          << (snapshot_option.enabled ? 1 : 0) << std::endl;
-            std::vector<ComputationalCell3D> const*
-                const previous_transaction_cells = outer_transaction_cells_;
-            std::vector<Conserved3D> const*
-                const previous_transaction_extensives =
-                    outer_transaction_extensives_;
-            if(snapshot_option.enabled) {
-                outer_transaction_cells_ = &cells;
-                outer_transaction_extensives_ = &extensives;
-            }
-            bool accepted = false;
-            double const D2FastStart = S49.Timers != 0 ? D2Now() : 0;
-            try {
-                accepted = step(tolerance, total_iters, tess, cells,
-                                extensives, candidate_dt, time);
-            }
-            catch(...) {
-                if(snapshot_option.enabled) {
-                    outer_transaction_cells_ = previous_transaction_cells;
-                    outer_transaction_extensives_ =
-                        previous_transaction_extensives;
-                    // Restore without allocating so the original exception is
-                    // not replaced by a rollback allocation failure.
-                    cells.swap(saved_cells);
-                    extensives.swap(saved_extensives);
-                }
-                throw;
-            }
-            if(snapshot_option.enabled) {
-                outer_transaction_cells_ = previous_transaction_cells;
-                outer_transaction_extensives_ =
-                    previous_transaction_extensives;
-            }
-            if(S49.Timers != 0) {
-                RadiationD2Totals& D2Totals = RadiationD2EventTotals();
-                double const FastWall = D2Now() - D2FastStart;
-                D2Totals.FastSeconds += FastWall;
-                D2Totals.CandidateSeconds += FastWall;
-                ++D2Totals.FastSolves;
-                D2Totals.Iterations += static_cast<unsigned long long>(std::max(total_iters, 0));
-            }
+                          << " candidate_dt=" << candidate_dt << std::endl;
+            bool accepted = step(tolerance, total_iters, tess, cells,
+                                 extensives, candidate_dt, time);
 #ifdef RICH_MPI
-            accepted = applyTestForcedRejection(accepted);
             int collective_accepted = accepted ? 1 : 0;
             requireDistributedMpiSuccess(
                 MPI_Allreduce(MPI_IN_PLACE, &collective_accepted, 1, MPI_INT,
@@ -7675,17 +5870,6 @@ bool RadiationDriver::stepIndividual(
         MPI_Comm_size(MPI_COMM_WORLD, &rank_count),
         "MPI_Comm_size(distributed active step)");
     try {
-    RadiationD2CandidateScope D2Candidate(S49.Timers != 0);
-    auto const phase_total_start = std::chrono::steady_clock::now();
-    auto phase_start = phase_total_start;
-    double snapshot_seconds = 0;
-    double candidate_seconds = 0;
-    double matrix_build_seconds = 0;
-    double active_mapping_seconds = 0;
-    double csr_extract_seconds = 0;
-    double exchange_setup_seconds = 0;
-    double solver_seconds = 0;
-    double profile_overhead_seconds = 0;
     std::vector<ComputationalCell3D> saved_cells = cells;
     std::vector<Conserved3D> saved_extensives = extensives;
     std::size_t const saved_extensives_size = saved_extensives.size();
@@ -7718,34 +5902,16 @@ bool RadiationDriver::stepIndividual(
     }
     static bool passive_policy_reported = false;
     if(!passive_policy_reported && rank == 0) {
-        IndividualPassiveRadiationRuntimeOption const& passive_option =
-            individualPassiveRadiationRuntimeOption();
         std::clog << "MG_INDIVIDUAL_PASSIVE_POLICY policy="
                   << individualPassiveRadiationPolicyLabel(
                          runtime_options.passive_policy)
-                  << " deprecated_shadow_alias="
-                  << (passive_option.deprecated_alias_present ? 1 : 0)
                   << " library_default="
                   << individualPassiveRadiationPolicyLabel(
                          individual_passive_radiation_default)
                   << std::endl;
         passive_policy_reported = true;
     }
-    if(runtime_options.profile && rank == 0)
-        std::clog << "MG_DISTRIBUTED_ACTIVE_OPTIONS profile=1 overlap="
-                  << (runtime_options.overlap_local_rows ? 1 : 0)
-                  << " paired_omega="
-                  << (runtime_options.pair_omega_reduction ? 1 : 0)
-                  << " fixed16_remote_slots="
-                  << (runtime_options.fixed_16_remote_slots ? 1 : 0)
-                  << " passive_policy="
-                  << individualPassiveRadiationPolicyLabel(
-                         runtime_options.passive_policy)
-                  << std::endl;
 
-    snapshot_seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - phase_start).count();
-    phase_start = std::chrono::steady_clock::now();
     std::size_t const unknowns_per_cell = individualUnknownsPerCell();
     CG::mat full_matrix;
     CG::size_t_mat full_columns;
@@ -7983,9 +6149,6 @@ bool RadiationDriver::stepIndividual(
 
         prepareIndividualCandidate(tess, *matrix_cells);
         individual_face_coefficients_.clear();
-        candidate_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - phase_start).count();
-        phase_start = std::chrono::steady_clock::now();
         BuildMatrix(tess, full_matrix, full_columns, *matrix_cells, 0,
                     full_rhs, full_initial, time);
         valid = validateIndividualCoefficients(
@@ -8003,15 +6166,6 @@ bool RadiationDriver::stepIndividual(
     }
     if(!collectiveAllTrue(valid))
         return reject();
-    matrix_build_seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - phase_start).count();
-    if(runtime_options.profile) {
-        auto const profile_start = std::chrono::steady_clock::now();
-        reportDistributedMemoryPhase("full_matrix_built");
-        profile_overhead_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - profile_start).count();
-    }
-    phase_start = std::chrono::steady_clock::now();
 
     std::size_t owned_row_count = 0;
     valid = unknowns_per_cell > 0 &&
@@ -8409,7 +6563,7 @@ bool RadiationDriver::stepIndividual(
         local_to_global.reserve(active_row_capacity);
     std::map<std::size_t, std::size_t> owned_solver_cell_bases;
     std::vector<std::pair<std::size_t, std::size_t> > FastOwnedSolverCellBases;
-    bool const UseFastSetupMapping = S49.MatrixFast != 0 && !runtime_options.usesShadowPassiveRows();
+    bool const UseFastSetupMapping = !runtime_options.usesShadowPassiveRows();
     std::vector<unsigned char> solver_unknown_cell(cells.size(), 0);
     std::vector<int> solver_cell_owner = point_owner;
     solver_cell_owner.resize(cells.size(), -1);
@@ -8421,7 +6575,6 @@ bool RadiationDriver::stepIndividual(
         std::vector<std::pair<std::size_t, int> > FastSolverOwners;
         FastSolverOwners.reserve(context.active_indices.size() * 2 + 16);
         FastOwnedSolverCellBases.reserve(context.active_indices.size());
-        bool const InitialValid = valid;
         for(std::size_t cell = 0; cell < cells.size() && cell < context.active_mask.size(); ++cell) {
             if(!context.isActive(cell))
                 continue;
@@ -8489,82 +6642,6 @@ bool RadiationDriver::stepIndividual(
                 solver_unknown_cell[cell] = 1;
                 solver_cell_owner[cell] = It->second;
             }
-        }
-        if(S49.MatrixFast == 2) {
-            bool RefValid = InitialValid;
-            std::map<std::size_t, int> RefSolverOwnerById;
-            std::map<std::size_t, std::size_t> RefOwnedBases;
-            std::vector<unsigned char> RefSolverUnknownCell(cells.size(), 0);
-            std::vector<int> RefSolverCellOwner = point_owner;
-            RefSolverCellOwner.resize(cells.size(), -1);
-            std::vector<std::size_t> RefGlobalToLocal(full_initial.size(), CG::max_size_t);
-            std::vector<std::size_t> RefLocalToGlobal;
-            RefLocalToGlobal.reserve(local_to_global.size());
-            for(std::size_t cell = 0; cell < cells.size() && cell < context.active_mask.size(); ++cell) {
-                if(!context.isActive(cell))
-                    continue;
-                if(cell >= RefSolverCellOwner.size() || RefSolverCellOwner[cell] < 0 ||
-                   RefSolverCellOwner[cell] >= rank_count) {
-                    RefValid = false;
-                    continue;
-                }
-                auto const inserted = RefSolverOwnerById.emplace(cells[cell].ID, RefSolverCellOwner[cell]);
-                if(!inserted.second && inserted.first->second != RefSolverCellOwner[cell])
-                    RefValid = false;
-            }
-            for(std::size_t const cell : context.active_indices) {
-                if(cell >= tess.GetPointNo() || cell >= cells.size() || !context.isActive(cell)) {
-                    RefValid = false;
-                    continue;
-                }
-                double const volume_cgs = tess.GetVolume(cell) * solver_length_scale_cubed;
-                if(cell >= RefSolverCellOwner.size() || RefSolverCellOwner[cell] != rank ||
-                   !std::isfinite(volume_cgs) || !(volume_cgs > 0)) {
-                    RefValid = false;
-                    continue;
-                }
-                std::size_t const cell_base = RefLocalToGlobal.size();
-                if(!RefOwnedBases.emplace(cells[cell].ID, cell_base).second) {
-                    RefValid = false;
-                    continue;
-                }
-                RefSolverOwnerById[cells[cell].ID] = rank;
-                for(std::size_t group = 0; group < unknowns_per_cell; ++group) {
-                    std::size_t global = 0;
-                    if(!checkedDistributedSizeMultiply(cell, unknowns_per_cell, global) ||
-                       !checkedDistributedSizeAdd(global, group, global) ||
-                       global >= RefGlobalToLocal.size() ||
-                       RefGlobalToLocal[global] != CG::max_size_t) {
-                        RefValid = false;
-                        continue;
-                    }
-                    RefGlobalToLocal[global] = RefLocalToGlobal.size();
-                    RefLocalToGlobal.push_back(global);
-                }
-            }
-            for(std::size_t cell = 0; cell < cells.size(); ++cell) {
-                auto const owner = RefSolverOwnerById.find(cells[cell].ID);
-                if(owner == RefSolverOwnerById.end())
-                    continue;
-                RefSolverUnknownCell[cell] = 1;
-                RefSolverCellOwner[cell] = owner->second;
-            }
-            bool MappingOk = valid == RefValid && solver_unknown_cell == RefSolverUnknownCell &&
-                solver_cell_owner == RefSolverCellOwner && local_to_global == RefLocalToGlobal &&
-                FastOwnedSolverCellBases.size() == RefOwnedBases.size();
-            if(MappingOk && valid) {
-                std::size_t Idx = 0;
-                for(auto const& Entry : RefOwnedBases) {
-                    if(FastOwnedSolverCellBases[Idx].first != Entry.first ||
-                       FastOwnedSolverCellBases[Idx].second != Entry.second) {
-                        MappingOk = false;
-                        break;
-                    }
-                    ++Idx;
-                }
-            }
-            RequireRadiationVerifyCollective(MappingOk,
-                "RICH_RADIATION_MATRIX_FAST verify mismatch: fast setup_mapping differs from std::map");
         }
     }
     else {
@@ -8644,9 +6721,6 @@ bool RadiationDriver::stepIndividual(
             "individual radiation active/shadow-row mapping is inconsistent");
     if(!collectiveAllTrue(valid))
         return reject();
-    active_mapping_seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - phase_start).count();
-    phase_start = std::chrono::steady_clock::now();
 
     DistributedActiveCSR matrix;
     std::size_t row_offset_count = 0;
@@ -8711,13 +6785,8 @@ bool RadiationDriver::stepIndividual(
     std::vector<double> base_solution(local_to_global.size(), 0);
     std::vector<double> final_correction_volume(local_to_global.size(), 0);
     std::vector<double> solution(local_to_global.size(), 0);
-    bool const fixed_group_remote_slots =
-        runtime_options.fixed_16_remote_slots &&
-        !runtime_options.usesShadowPassiveRows() &&
-        unknowns_per_cell == 16;
     std::vector<std::size_t> remote_cell_base_by_point(
         cells.size(), CG::max_size_t);
-    std::map<RemoteUnknownKey, std::size_t> remote_cell_base_by_key;
     std::map<RemoteUnknownKey, std::size_t> remote_slot_by_key;
     std::vector<RemoteUnknownKey> remote_unknowns;
     remote_unknowns.reserve(local_to_global.size());
@@ -8732,19 +6801,8 @@ bool RadiationDriver::stepIndividual(
             CG::vec().swap(full_matrix[global_row]);
             CG::vec_size_t().swap(full_columns[global_row]);
         }
-    if(runtime_options.profile) {
-        csr_extract_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - phase_start).count();
-        auto const profile_start = std::chrono::steady_clock::now();
-        reportDistributedMemoryPhase("inactive_rows_released");
-        profile_overhead_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - profile_start).count();
-        phase_start = std::chrono::steady_clock::now();
-    }
 
-    bool const UseFastSingleGroupRemoteCache = S49.MatrixFast != 0 && !fixed_group_remote_slots &&
-        unknowns_per_cell == 1;
-    bool RemoteSlotCacheOk = true;
+    bool const UseFastSingleGroupRemoteCache = unknowns_per_cell == 1;
     for(std::size_t local_row = 0;
         local_row < local_to_global.size(); ++local_row) {
         std::size_t const global_row = local_to_global[local_row];
@@ -8821,95 +6879,35 @@ bool RadiationDriver::stepIndividual(
                 matrix.PushColumn(local_column);
             }
             else if(owner >= 0 && owner < rank_count) {
-                if(!fixed_group_remote_slots) {
-                    std::size_t RemoteSlot = CG::max_size_t;
-                    if(UseFastSingleGroupRemoteCache) {
-                        RemoteSlot = remote_cell_base_by_point[column_cell];
-                        if(RemoteSlot == CG::max_size_t) {
-                            RemoteUnknownKey key;
-                            key.owner = owner;
-                            key.cell_id = cells[column_cell].ID;
-                            key.group = column_group;
-                            auto const inserted = remote_slot_by_key.emplace(key, remote_unknowns.size());
-                            RemoteSlot = inserted.first->second;
-                            if(inserted.second)
-                                remote_unknowns.push_back(key);
-                            remote_cell_base_by_point[column_cell] = RemoteSlot;
-                        }
-                        else if(S49.MatrixFast == 2) {
-                            RemoteUnknownKey key;
-                            key.owner = owner;
-                            key.cell_id = cells[column_cell].ID;
-                            key.group = column_group;
-                            auto const Found = remote_slot_by_key.find(key);
-                            if(Found == remote_slot_by_key.end() || Found->second != RemoteSlot)
-                                RemoteSlotCacheOk = false;
-                        }
-                    }
-                    else {
+                std::size_t RemoteSlot = CG::max_size_t;
+                if(UseFastSingleGroupRemoteCache) {
+                    RemoteSlot = remote_cell_base_by_point[column_cell];
+                    if(RemoteSlot == CG::max_size_t) {
                         RemoteUnknownKey key;
                         key.owner = owner;
                         key.cell_id = cells[column_cell].ID;
                         key.group = column_group;
-                        auto const inserted = remote_slot_by_key.emplace(
-                            key, remote_unknowns.size());
+                        auto const inserted = remote_slot_by_key.emplace(key, remote_unknowns.size());
+                        RemoteSlot = inserted.first->second;
                         if(inserted.second)
                             remote_unknowns.push_back(key);
-                        RemoteSlot = inserted.first->second;
+                        remote_cell_base_by_point[column_cell] = RemoteSlot;
                     }
-                    std::size_t remote_column = 0;
-                    if(!checkedDistributedSizeAdd(
-                           local_to_global.size(), RemoteSlot,
-                           remote_column)) {
-                        valid = false;
-                        continue;
-                    }
-                    matrix.values.push_back(value);
-                    matrix.PushColumn(remote_column);
-                    has_remote_column = true;
-                    continue;
                 }
-                std::size_t remote_cell_base =
-                    remote_cell_base_by_point[column_cell];
-                if(remote_cell_base == CG::max_size_t) {
-                    RemoteUnknownKey cell_key;
-                    cell_key.owner = owner;
-                    cell_key.cell_id = cells[column_cell].ID;
-                    cell_key.group = 0;
-                    auto const inserted = remote_cell_base_by_key.emplace(
-                        cell_key, remote_unknowns.size());
-                    remote_cell_base = inserted.first->second;
-                    if(inserted.second) {
-                        std::size_t remote_unknown_count = 0;
-                        if(!checkedDistributedSizeAdd(
-                               remote_unknowns.size(), unknowns_per_cell,
-                               remote_unknown_count)) {
-                            valid = false;
-                            continue;
-                        }
-                        for(std::size_t group = 0;
-                            group < unknowns_per_cell; ++group) {
-                            RemoteUnknownKey unknown = cell_key;
-                            unknown.group = group;
-                            remote_unknowns.push_back(unknown);
-                        }
-                        if(remote_unknowns.size() != remote_unknown_count) {
-                            valid = false;
-                            continue;
-                        }
-                    }
-                    remote_cell_base_by_point[column_cell] =
-                        remote_cell_base;
-                }
-                std::size_t remote_slot = 0;
-                if(!checkedDistributedSizeAdd(
-                       remote_cell_base, column_group, remote_slot)) {
-                    valid = false;
-                    continue;
+                else {
+                    RemoteUnknownKey key;
+                    key.owner = owner;
+                    key.cell_id = cells[column_cell].ID;
+                    key.group = column_group;
+                    auto const inserted = remote_slot_by_key.emplace(
+                        key, remote_unknowns.size());
+                    if(inserted.second)
+                        remote_unknowns.push_back(key);
+                    RemoteSlot = inserted.first->second;
                 }
                 std::size_t remote_column = 0;
                 if(!checkedDistributedSizeAdd(
-                       local_to_global.size(), remote_slot,
+                       local_to_global.size(), RemoteSlot,
                        remote_column)) {
                     valid = false;
                     continue;
@@ -8933,9 +6931,6 @@ bool RadiationDriver::stepIndividual(
         CG::vec().swap(full_matrix[global_row]);
         CG::vec_size_t().swap(full_columns[global_row]);
     }
-    if(UseFastSingleGroupRemoteCache && S49.MatrixFast == 2)
-        RequireRadiationVerifyCollective(RemoteSlotCacheOk,
-            "RICH_RADIATION_MATRIX_FAST verify mismatch: remote slot cache mismatch");
     if(!valid)
         setStepFailure("individual radiation matrix references an unmapped active unknown");
     else if(!validateIndividualVerificationRhs(local_to_global, unknowns_per_cell, verification_rhs, cells))
@@ -8964,16 +6959,9 @@ bool RadiationDriver::stepIndividual(
     std::vector<double>().swap(full_rhs);
     std::vector<std::size_t>().swap(global_to_local);
     std::vector<std::size_t>().swap(remote_cell_base_by_point);
-    remote_cell_base_by_key.clear();
     remote_slot_by_key.clear();
-    csr_extract_seconds += std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - phase_start).count();
-    phase_start = std::chrono::steady_clock::now();
 
     DistributedActiveExchange exchange;
-    exchange.overlap_local_rows = runtime_options.overlap_local_rows;
-    exchange.pair_omega_reduction = runtime_options.pair_omega_reduction;
-    exchange.rank_profile_enabled = runtime_options.profile;
     std::vector<RemoteUnknownKey> const final_remote_unknowns =
         remote_unknowns;
     bool const ExchangeInitialized = UseFastSetupMapping ?
@@ -9010,15 +6998,6 @@ bool RadiationDriver::stepIndividual(
             "distributed active radiation rows are not complete cell blocks");
     if(!collectiveAllTrue(valid))
         return reject();
-    if(runtime_options.profile) {
-        exchange_setup_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - phase_start).count();
-        auto const profile_start = std::chrono::steady_clock::now();
-        reportDistributedMemoryPhase("csr_exchange_ready");
-        profile_overhead_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - profile_start).count();
-        phase_start = std::chrono::steady_clock::now();
-    }
     FixedPositiveRadiationScale const fixed_positive_scale =
         FixedCellPositiveRadiationScale(
             tess, full_initial, local_to_global, unknowns_per_cell,
@@ -9033,108 +7012,16 @@ bool RadiationDriver::stepIndividual(
             "fixed-cell radiation maximum is non-finite");
     if(!collectiveAllTrue(valid))
         return reject();
-    exchange_setup_seconds += std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - phase_start).count();
-    phase_start = std::chrono::steady_clock::now();
     CG::HistoricalMGResidualCorrectionDiagnostics correction_diagnostics;
-    // Dense: every target active but intervals unequal (the global solver's fast path declined); sparse: partial.
-    char const* const SystemKind = AllActiveTargets ? "dense" : "sparse";
-    if(S49.CaptureSystems > 0) {
-        // Solves are collective, so these counts and the decision are identical on every rank.
-        static long long DenseSystemsCaptured = 0;
-        static long long SparseSystemsCaptured = 0;
-        long long& Captured = AllActiveTargets ? DenseSystemsCaptured : SparseSystemsCaptured;
-        if(Captured < S49.CaptureSystems) {
-            double const CaptureStart = D2Now();
-            DistributedSystemCaptureInput CaptureInput;
-            CaptureInput.Kind = SystemKind;
-            CaptureInput.Index = static_cast<std::uint64_t>(Captured);
-            CaptureInput.Tolerance = tolerance;
-            CaptureInput.FixedCellMaximumAbsoluteEg = fixed_cell_maximum_absolute_Eg;
-            CaptureInput.FixedMaximumPositiveCellEnergy = fixed_positive_scale.maximum_cell_energy;
-            CaptureInput.FixedPositiveEnergy = fixed_positive_scale.total_energy;
-            CaptureInput.Time = time;
-            CaptureInput.IntervalFraction = interval_fraction;
-            CaptureInput.EventTick = context.event_tick;
-            CaptureInput.UnknownsPerCell = unknowns_per_cell;
-            CaptureInput.Preconditioner = GetPreconditionerKind();
-            CaptureDistributedActiveSystem(S49.CaptureDirectory, CaptureInput, matrix, exchange,
-                final_remote_unknowns, rhs, verification_rhs, verification_scale, base_solution,
-                final_correction_volume, block_cell_ids);
-            ++Captured;
-            double const CaptureSeconds = D2Now() - CaptureStart;
-            D2Candidate.ExcludeFromSetup(CaptureSeconds);
-            if(S49.Timers != 0)
-                RadiationD2EventTotals().CaptureSeconds += CaptureSeconds;
-            phase_start = std::chrono::steady_clock::now();
-        }
-    }
-    D2Candidate.SolverStarted();
-    DistributedSolveRecord SolveRecord;
-    SolveRecord.CollectTimers = S49.Timers != 0;
-    double const D2SolverStart = S49.Timers != 0 ? D2Now() : 0;
-    double const D2SolverMpiStart = S49.Timers != 0 ? mpi_wait_profiler::Seconds() : 0;
-    double TwoStageShadowSeconds = 0;
-    bool solver_converged = false;
-    if(S49.TwoStage == 2)
-        solver_converged = solveDistributedActiveTwoStageShadow(
-            tolerance, total_iters, matrix, rhs, verification_rhs, verification_scale, base_solution,
-            final_correction_volume, fixed_cell_maximum_absolute_Eg, fixed_positive_scale.maximum_cell_energy,
-            fixed_positive_scale.total_energy, solution, exchange, unknowns_per_cell, GetPreconditionerKind(),
-            block_cell_ids, *this, correction_diagnostics, SystemKind, SolveRecord, TwoStageShadowSeconds,
-            S49.SymmetricScaling != 0, S49.SolverFast);
-    else
-        solver_converged = solveDistributedActiveBiCGSTAB(
-            tolerance, total_iters, matrix, rhs, verification_rhs,
-            verification_scale, base_solution, final_correction_volume,
-            fixed_cell_maximum_absolute_Eg,
-            fixed_positive_scale.maximum_cell_energy,
-            fixed_positive_scale.total_energy,
-            solution, exchange, unknowns_per_cell,
-            GetPreconditionerKind(), block_cell_ids,
-            *this, correction_diagnostics, S49.TwoStage == 1, false,
-            S49.Timers != 0 ? &SolveRecord : nullptr,
-            S49.SymmetricScaling != 0, S49.SolverFast);
-    if(S49.Timers != 0) {
-        RadiationD2Totals& D2Totals = RadiationD2EventTotals();
-        double SolveWall = D2Now() - D2SolverStart;
-        double SolveMpi = mpi_wait_profiler::Seconds() - D2SolverMpiStart;
-        if(S49.TwoStage == 2) {
-            SolveWall = SolveRecord.WallSeconds;
-            SolveMpi = SolveRecord.MpiSeconds;
-        }
-        D2Totals.SolverSeconds += SolveWall;
-        D2Totals.SolverBusySeconds += SolveWall - SolveMpi;
-        D2Totals.MatvecSeconds += SolveRecord.MatvecSeconds;
-        D2Totals.ExchangeSeconds += SolveRecord.ExchangeSeconds;
-        D2Totals.ReductionSeconds += SolveRecord.ReductionSeconds;
-        D2Totals.PreconditionerSeconds += SolveRecord.PreconditionerSeconds;
-        D2Totals.AcceptanceSeconds += SolveRecord.AcceptanceSeconds;
-        D2Totals.ShadowSeconds += TwoStageShadowSeconds;
-        D2Totals.ReductionCalls += SolveRecord.ReductionCalls;
-        D2Totals.ReductionRounds += SolveRecord.ReductionRounds;
-        D2Totals.Iterations += static_cast<unsigned long long>(std::max(total_iters, 0));
-        D2Totals.LocalRows += static_cast<unsigned long long>(local_to_global.size());
-        ++D2Totals.DistributedSolves;
-        D2Totals.SetupPrepareSeconds += snapshot_seconds + candidate_seconds;
-        D2Totals.SetupMatrixSeconds += matrix_build_seconds;
-        D2Totals.SetupMappingSeconds += active_mapping_seconds + csr_extract_seconds;
-        D2Totals.SetupExchangeSeconds += exchange_setup_seconds;
-    }
-    D2Candidate.SolverFinished();
-    // Post laps for the D2 timers: each adds the time since the previous mark to one post part.
-    double D2PostMark = S49.Timers != 0 ? D2Now() : 0;
-    auto const D2PostLap = [&](double RadiationD2Totals::* const Part)
-    {
-        if(S49.Timers == 0)
-            return;
-        double const Now = D2Now();
-        RadiationD2EventTotals().*Part += Now - D2PostMark;
-        D2PostMark = Now;
-    };
-    solver_seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - phase_start).count();
-    phase_start = std::chrono::steady_clock::now();
+    bool const solver_converged = solveDistributedActiveBiCGSTAB(
+        tolerance, total_iters, matrix, rhs, verification_rhs,
+        verification_scale, base_solution, final_correction_volume,
+        fixed_cell_maximum_absolute_Eg,
+        fixed_positive_scale.maximum_cell_energy,
+        fixed_positive_scale.total_energy,
+        solution, exchange, unknowns_per_cell,
+        GetPreconditionerKind(), block_cell_ids,
+        *this, correction_diagnostics);
     if(!solver_converged) {
         std::vector<double> failed_physical_solution = full_initial;
         for(std::size_t local = 0; local < local_to_global.size(); ++local)
@@ -9278,12 +7165,7 @@ bool RadiationDriver::stepIndividual(
     // ghosts, and in the shadow policy also the passive endpoints.  Krylov
     // owns only local rows, so perform one final halo exchange of the
     // physical (base + correction) solution and scatter the remote stable-ID
-    // values into full_solution under every passive policy.  Frozen Dirichlet
-    // otherwise evaluated active-active rank faces with the remote start
-    // value; its passive neighbours are not unknowns and keep that value.
-    // RICH_INDIVIDUAL_RADIATION_REMOTE_ACTIVE_SCATTER=0 restores the old
-    // shadow-only scatter (for bitwise comparison with earlier binaries).
-    if(runtime_options.usesShadowPassiveRows() || RemoteActiveScatter)
+    // values into full_solution under every passive policy.
     {
         ActiveBiCGSTABTiming final_exchange_timing;
         valid = exchangeRemoteActiveValues(
@@ -9356,10 +7238,9 @@ bool RadiationDriver::stepIndividual(
     }
     if(!collectiveAllTrue(valid))
         return reject();
-    D2PostLap(&RadiationD2Totals::PostSolveSeconds);
 
     std::map<std::size_t, std::size_t> owned_index_by_id;
-    bool const UseFastOwnedCanonicalMap = S49.PostWrapperFast != 0 &&
+    bool const UseFastOwnedCanonicalMap =
         !runtime_options.usesShadowPassiveRows() &&
         owned_to_canonical != nullptr && owned_to_canonical->size() == tess.GetPointNo() &&
         canonical_cells != nullptr && canonical_extensives != nullptr &&
@@ -9370,7 +7251,6 @@ bool RadiationDriver::stepIndividual(
     if((canonical_cells == nullptr) != (canonical_extensives == nullptr))
         valid = false;
     if(UseFastOwnedCanonicalMap) {
-        bool const InitialValid = valid;
         if(!PrepareCanonicalIndex(*canonical_cells))
             valid = false;
         HaveCanonicalIndex = true;
@@ -9390,44 +7270,6 @@ bool RadiationDriver::stepIndividual(
                 OwnedByCanonical[Canonical] = cell;
                 canonical_work_indices.emplace_back(cell, Canonical);
             }
-        }
-        if(S49.PostWrapperFast == 2) {
-            bool RefValid = InitialValid;
-            if(!PrepareCanonicalIndex(*canonical_cells))
-                RefValid = false;
-            std::map<std::size_t, std::size_t> RefOwnedIndexById;
-            for(std::size_t cell = 0; cell < cells.size(); ++cell) {
-                if(cell >= point_owner.size() || point_owner[cell] != rank)
-                    continue;
-                if(cell < tess.GetPointNo()) {
-                    if(tess.IsPointOutsideBox(cell))
-                        continue;
-                }
-                else {
-                    continue;
-                }
-                auto inserted = RefOwnedIndexById.emplace(cells[cell].ID, cell);
-                if(!inserted.second && inserted.first->second >= tess.GetPointNo() && cell < tess.GetPointNo())
-                    inserted.first->second = cell;
-            }
-            std::vector<std::pair<std::size_t, std::size_t> > RefCanonicalWorkIndices;
-            for(auto const& entry : RefOwnedIndexById) {
-                std::size_t Canonical = 0;
-                if(!FindCanonicalIndex(entry.first, Canonical)) {
-                    RefValid = false;
-                    continue;
-                }
-                RefCanonicalWorkIndices.emplace_back(entry.second, Canonical);
-            }
-            bool MapOk = valid == RefValid && canonical_work_indices.size() == RefCanonicalWorkIndices.size();
-            for(auto const& entry : RefCanonicalWorkIndices) {
-                if(!MapOk)
-                    break;
-                if(entry.second >= OwnedByCanonical.size() || OwnedByCanonical[entry.second] != entry.first)
-                    MapOk = false;
-            }
-            RequireRadiationVerifyCollective(MapOk,
-                "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: fast owned_to_canonical map differs from std::map");
         }
     }
     else {
@@ -9473,8 +7315,6 @@ bool RadiationDriver::stepIndividual(
                 }
             }
         }
-        if(S49.PostWrapperFast == 2)
-            RequireRadiationVerifyCollective(true, "");
     }
     auto const FindCanonical = [&](std::size_t const Id, std::size_t& Canonical)
     {
@@ -9634,12 +7474,10 @@ bool RadiationDriver::stepIndividual(
     }
     if(!valid)
         setStepFailure("individual radiation passive-face ownership is inconsistent");
-    // RICH_RADIATION_ALL_ACTIVE_SKIP_PASSIVE: in an all-active event the validity reduction also carries "this rank
-    // has no passive transfer".  When no rank has one, nothing is sent, so no transfer arrives, no correction is
-    // queued and the frozen-Dirichlet restore loop finds only cells it would rewrite with their own values; the two
-    // passive all-to-alls and that loop are then skipped (mode 1) or run and checked (mode 2).
+    // In an all-active event the validity reduction also carries whether this rank has any passive transfer.
+    // When no rank has one, skip the empty passive all-to-alls and frozen-Dirichlet restore loop.
     bool SkipPassiveExchanges = false;
-    if(S49.SkipPassive != 0 && AllActiveTargets) {
+    if(AllActiveTargets) {
         bool LocalWithoutTransfers = passive_transfers.empty();
         for(std::vector<IndividualRadiationDelta> const& Packets : outgoing)
             LocalWithoutTransfers = LocalWithoutTransfers && Packets.empty();
@@ -9653,29 +7491,12 @@ bool RadiationDriver::stepIndividual(
     }
     else if(!collectiveAllTrue(valid))
         return reject();
-    bool const VerifySkipPassive = SkipPassiveExchanges && S49.SkipPassive == 2;
-    bool const ElideSkipPassive = SkipPassiveExchanges && S49.SkipPassive == 1;
-    auto const AbortSkipPassiveMismatch = [&](char const* const What, std::size_t const Peer,
-                                              std::size_t const Count)
-    {
-        std::ostringstream Message;
-        Message << "RICH_RADIATION_ALL_ACTIVE_SKIP_PASSIVE verify mismatch: rank=" << rank << " check=" << What
-                << " peer_or_cell=" << Peer << " count=" << Count;
-        AbortRadiationS49(Message.str());
-    };
 
     std::vector<std::vector<IndividualRadiationDelta> > incoming;
-    if(ElideSkipPassive)
+    if(SkipPassiveExchanges)
         incoming.resize(static_cast<std::size_t>(rank_count));
     else
         incoming = MPI_Exchange_all_to_all(outgoing, MPI_COMM_WORLD);
-    if(VerifySkipPassive) {
-        ReportRadiationVerifyProgress("RICH_RADIATION_ALL_ACTIVE_SKIP_PASSIVE",
-                                      ++RadiationVerifyTotals().SkipPassiveChecks);
-        for(std::size_t Peer = 0; Peer < incoming.size(); ++Peer)
-            if(!incoming[Peer].empty())
-                AbortSkipPassiveMismatch("passive_delta_incoming", Peer, incoming[Peer].size());
-    }
     valid = incoming.size() == static_cast<std::size_t>(rank_count);
     for(std::size_t peer = 0; peer < incoming.size(); ++peer)
         for(IndividualRadiationDelta const& packet : incoming[peer]) {
@@ -9951,14 +7772,10 @@ bool RadiationDriver::stepIndividual(
                         inserted.first->second, reference_time_step);
             }
         pending_dirichlet_defect = true;
-        // RICH_RADIATION_PARTIAL_SETUP_FAST: when PostCG writes active rows only, nothing has changed an inactive
-        // cell since the snapshot (the matrix build reads the cells, passive transfers are only measured here and
-        // a loaded passive cell carries its snapshot value), so the restore rewrites equal values in any event.
+        // When PostCG writes active rows only, nothing has changed an inactive cell since the snapshot, so the
+        // restore would rewrite equal values.
         bool const RestoreIsCopy = PostCGWritesActiveRowsOnly() && !runtime_options.usesShadowPassiveRows();
-        bool const ElideRestore = ElideSkipPassive ||
-            ((S49.PartialSetupFast == 1 || S49.PostWrapperFast == 1) && RestoreIsCopy);
-        bool const VerifyRestore = VerifySkipPassive ||
-            ((S49.PartialSetupFast == 2 || S49.PostWrapperFast == 2) && RestoreIsCopy);
+        bool const ElideRestore = SkipPassiveExchanges || RestoreIsCopy;
         for(std::size_t cell = 0;
             !ElideRestore && cell < cells.size() &&
             cell < transaction_start_extensives.size(); ++cell) {
@@ -9966,12 +7783,6 @@ bool RadiationDriver::stepIndividual(
                 context.isActive(cell);
             if(active)
                 continue;
-            if(VerifyRestore &&
-               (!SameExtensiveBits(extensives[cell], transaction_start_extensives[cell]) ||
-                (cell < saved_cells.size() && !SameCellBits(cells[cell], saved_cells[cell]))))
-                AbortSkipPassiveMismatch(VerifySkipPassive ? "passive_restore_changes_cell" :
-                    S49.PostWrapperFast == 2 ? "post_wrapper_fast_restore_changes_cell" :
-                    "partial_setup_fast_restore_changes_cell", cell, 1);
             extensives[cell] = transaction_start_extensives[cell];
             if(cell < saved_cells.size())
                 cells[cell] = saved_cells[cell];
@@ -10073,12 +7884,10 @@ bool RadiationDriver::stepIndividual(
                     ? std::nextafter(std::min(1.0, ratio), 0.0) : 0;
             }
         }
-    bool const ElideFrozenEmptyPassive = S49.PostWrapperFast == 1 && runtime_options.usesFrozenDirichlet();
-    bool const VerifyFrozenEmptyPassive = S49.PostWrapperFast == 2 && runtime_options.usesFrozenDirichlet();
+    bool const ElideFrozenEmptyPassive = runtime_options.usesFrozenDirichlet();
     if(!ElideFrozenEmptyPassive && !collectiveAllTrue(valid))
         return reject();
 
-    D2PostLap(&RadiationD2Totals::PostPassiveSeconds);
     std::vector<unsigned char> touched_passive(cells.size(), 0);
     std::vector<unsigned char> corrected_active(cells.size(), 0);
     std::vector<std::tuple<std::size_t, std::size_t, double> > local_corrections;
@@ -10153,28 +7962,10 @@ bool RadiationDriver::stepIndividual(
         return reject();
 
     std::vector<std::vector<IndividualRadiationDelta> > correction_incoming;
-    if(ElideSkipPassive || ElideFrozenEmptyPassive)
+    if(SkipPassiveExchanges || ElideFrozenEmptyPassive)
         correction_incoming.resize(static_cast<std::size_t>(rank_count));
     else
         correction_incoming = MPI_Exchange_all_to_all(correction_outgoing, MPI_COMM_WORLD);
-    if(VerifySkipPassive)
-        for(std::size_t Peer = 0; Peer < correction_incoming.size(); ++Peer) {
-            if(!correction_incoming[Peer].empty())
-                AbortSkipPassiveMismatch("correction_incoming", Peer, correction_incoming[Peer].size());
-            if(Peer < correction_outgoing.size() && !correction_outgoing[Peer].empty())
-                AbortSkipPassiveMismatch("correction_outgoing", Peer, correction_outgoing[Peer].size());
-        }
-    if(VerifyFrozenEmptyPassive) {
-        bool EmptyCorrectionOk = valid;
-        for(std::size_t Peer = 0; Peer < correction_incoming.size(); ++Peer) {
-            if(!correction_incoming[Peer].empty())
-                EmptyCorrectionOk = false;
-            if(Peer < correction_outgoing.size() && !correction_outgoing[Peer].empty())
-                EmptyCorrectionOk = false;
-        }
-        RequireRadiationVerifyCollective(EmptyCorrectionOk,
-            "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: non-empty correction exchange under frozen Dirichlet");
-    }
     valid = correction_incoming.size() ==
         static_cast<std::size_t>(rank_count);
     for(auto const& peer_packets : correction_incoming)
@@ -10373,11 +8164,9 @@ bool RadiationDriver::stepIndividual(
     }
 
     double global_maximum_cell_radiation_extent = 0;
-    // RICH_RADIATION_PARTIAL_SETUP_FAST=1: with one unknown per cell and a driver whose post-solve physics ignores
-    // it, this maximum over every owned cell feeds only the failure messages below, so its owned scan and its
-    // reduction are skipped (identical on every rank: the switch, the unknown count and the driver type agree).
-    bool const SkipDiagnosticMaximum = (S49.PartialSetupFast == 1 || S49.PostWrapperFast == 1) &&
-        unknowns_per_cell == 1 && !UsesPostSolveRadiationMaximum();
+    // With one unknown per cell and a driver whose post-solve physics ignores it, this maximum over every owned cell
+    // feeds only the failure messages below, so its owned scan and reduction are skipped.
+    bool const SkipDiagnosticMaximum = unknowns_per_cell == 1 && !UsesPostSolveRadiationMaximum();
     if(SkipDiagnosticMaximum) {
         global_maximum_cell_radiation_extent = std::numeric_limits<double>::quiet_NaN();
         // The mapping check of the scan below, which covers the candidate's cells only.
@@ -10424,7 +8213,6 @@ bool RadiationDriver::stepIndividual(
                           &global_maximum_cell_radiation_extent, 1,
                           MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD),
             "MPI_Allreduce(distributed radiation extent)");
-    D2PostLap(&RadiationD2Totals::PostCorrectionSeconds);
 
     if(unknowns_per_cell > 1) {
         std::vector<unsigned char> repair_target = touched_passive;
@@ -10673,7 +8461,6 @@ bool RadiationDriver::stepIndividual(
             valid = false;
         }
     }
-    valid = applyTestForcedRejection(valid);
     if(!collectiveAllTrue(valid))
         return reject();
 
@@ -10682,9 +8469,6 @@ bool RadiationDriver::stepIndividual(
     double global_passive_roundoff_max_relative =
         local_passive_roundoff_max_relative;
     int passive_representative_rank = rank;
-    if(VerifyFrozenEmptyPassive)
-        RequireRadiationVerifyCollective(local_passive_roundoff_values == 0,
-            "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: passive roundoff non-zero under frozen Dirichlet");
 #ifdef RICH_MPI
     if(!ElideFrozenEmptyPassive) {
         requireDistributedMpiSuccess(
@@ -10744,10 +8528,10 @@ bool RadiationDriver::stepIndividual(
                   << local_passive_roundoff_extent
                   << " representative_face_scale="
                   << local_passive_roundoff_scale << std::endl;
-    bool const ActiveOnlyCanonicalWrite = S49.PostWrapperFast != 0 && PostCGWritesActiveRowsOnly() &&
+    bool const ActiveOnlyCanonicalWrite = PostCGWritesActiveRowsOnly() &&
         runtime_options.usesFrozenDirichlet() && !runtime_options.usesShadowPassiveRows();
     if(canonical_extensives != nullptr) {
-        if(ActiveOnlyCanonicalWrite && S49.PostWrapperFast == 1) {
+        if(ActiveOnlyCanonicalWrite) {
             if(CanonicalWriteJournalEnabled)
                 for(auto const& mapping : canonical_work_indices)
                     if(mapping.first < context.active_mask.size() && context.isActive(mapping.first)) {
@@ -10759,17 +8543,6 @@ bool RadiationDriver::stepIndividual(
                     (*canonical_extensives)[mapping.second] = extensives[mapping.first];
         }
         else {
-            if(ActiveOnlyCanonicalWrite && S49.PostWrapperFast == 2) {
-                bool InactiveUnchanged = true;
-                for(auto const& mapping : canonical_work_indices)
-                    if(!(mapping.first < context.active_mask.size() && context.isActive(mapping.first)) &&
-                       !SameExtensiveBits((*canonical_extensives)[mapping.second], extensives[mapping.first])) {
-                        InactiveUnchanged = false;
-                        break;
-                    }
-                RequireRadiationVerifyCollective(InactiveUnchanged,
-                    "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: inactive canonical extensive changed");
-            }
             if(CanonicalWriteJournalEnabled)
                 for(auto const& mapping : canonical_work_indices) {
                     CanonicalWriteIndices.push_back(mapping.second);
@@ -10780,13 +8553,7 @@ bool RadiationDriver::stepIndividual(
                     extensives[mapping.first];
         }
     }
-    else if(ActiveOnlyCanonicalWrite && S49.PostWrapperFast == 2) {
-        RequireRadiationVerifyCollective(true, "");
-    }
-    bool const SkipGreySpectralRepair = S49.PostWrapperFast == 1 && unknowns_per_cell == 1 &&
-        !UsesPostSolveRadiationMaximum();
-    bool const VerifyGreySpectralRepair = S49.PostWrapperFast == 2 && unknowns_per_cell == 1 &&
-        !UsesPostSolveRadiationMaximum();
+    bool const SkipGreySpectralRepair = unknowns_per_cell == 1 && !UsesPostSolveRadiationMaximum();
     if(SkipGreySpectralRepair) {
         appendPendingSpectralRepairEvent(spectral_repair_event);
         commitResidualCorrectionAccounting(correction_diagnostics);
@@ -10804,10 +8571,6 @@ bool RadiationDriver::stepIndividual(
                     extensives[cell].Erad;
         }
         appendPendingSpectralRepairEvent(spectral_repair_event);
-        if(VerifyGreySpectralRepair)
-            RequireRadiationVerifyCollective(spectral_repair_event.repaired_cells == 0 &&
-                spectral_repair_event.repaired_groups == 0 && spectral_repair_event.injected_energy == 0.0,
-                "RICH_RADIATION_POST_WRAPPER_FAST verify mismatch: non-zero grey spectral repair event");
         commitResidualCorrectionAccounting(correction_diagnostics);
         commitSpectralRepairAccounting(
             spectral_repair_event, "distributed_active");
@@ -10846,27 +8609,8 @@ bool RadiationDriver::stepIndividual(
             reference = transfer.reference_time_step;
         }
     }
-    if(S49.PostWrapperFast == 2)
-        RecordRadiationPostWrapperFastCheck();
-    if(runtime_options.profile) {
-        double const postprocess_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - phase_start).count();
-        double const accounted_seconds =
-            snapshot_seconds + candidate_seconds + matrix_build_seconds +
-            active_mapping_seconds + csr_extract_seconds +
-            exchange_setup_seconds + solver_seconds + postprocess_seconds;
-        double const wall_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - phase_total_start).count();
-        reportDistributedActivePhaseTiming({{
-            snapshot_seconds, candidate_seconds, matrix_build_seconds,
-            active_mapping_seconds, csr_extract_seconds,
-            exchange_setup_seconds, solver_seconds, postprocess_seconds,
-            profile_overhead_seconds, accounted_seconds, wall_seconds}});
-        reportDistributedMemoryPhase("output_committed");
-    }
     cells.resize(saved_cells.size());
     extensives.resize(saved_extensives_size);
-    D2PostLap(&RadiationD2Totals::PostCommitSeconds);
     return true;
     }
     catch(std::exception const& error) {
@@ -10906,8 +8650,6 @@ bool RadiationDriver::stepIndividual(
         std::clog << "MG_INDIVIDUAL_PASSIVE_POLICY policy="
                   << individualPassiveRadiationPolicyLabel(
                          passive_option.policy)
-                  << " deprecated_shadow_alias="
-                  << (passive_option.deprecated_alias_present ? 1 : 0)
                   << " library_default="
                   << individualPassiveRadiationPolicyLabel(
                          individual_passive_radiation_default)

@@ -199,25 +199,6 @@ public:
             std::vector<ComputationalCell3D> const* canonical_owned_cells = nullptr,
             std::vector<std::size_t> const* local_to_global = nullptr) const;
 
-
-        // Test seam (RICH_TEST_FORCED_RADIATION_REJECTION): arm before an individual candidate, on every rank with
-        // the same rank; the candidate then runs in full and `failing_rank` alone marks it invalid at its last
-        // collective acceptance check, so every rank rejects and rolls it back.  TakeTestForcedRejection() disarms
-        // and returns whether the last stepIndividual() call consumed the seam (identical on every rank).
-        void ArmTestForcedRejection(int failing_rank) const
-        {
-            test_forced_rejection_rank_ = failing_rank;
-            test_forced_rejection_consumed_ = false;
-        }
-
-        bool TakeTestForcedRejection() const
-        {
-            bool const consumed = test_forced_rejection_consumed_;
-            test_forced_rejection_rank_ = -1;
-            test_forced_rejection_consumed_ = false;
-            return consumed;
-        }
-
         void clearStepFailure() const
         {
             last_step_failure_reason_.clear();
@@ -393,18 +374,6 @@ protected:
         std::vector<ComputationalCell3D> const&) const
     {}
 
-    // True only while stepIndividual() owns a rollback snapshot for these
-    // exact state vectors and has explicitly enabled inner-snapshot elision.
-    // Pointer identity prevents direct global calls, reduced active solves,
-    // or nested work on different state vectors from borrowing the marker.
-    bool outerAllActiveTransactionCovers(
-        std::vector<ComputationalCell3D> const& cells,
-        std::vector<Conserved3D> const& extensives) const
-    {
-        return outer_transaction_cells_ == &cells &&
-            outer_transaction_extensives_ == &extensives;
-    }
-
     // The all-active fast path may leave a large reusable global-solver
     // workspace in a derived driver.  Release it before constructing the
     // independent distributed-active system.
@@ -448,7 +417,7 @@ protected:
     // controlled spectral repair, and Erad/group synchronization.  The final
     // scalar is the canonical owned-cell Erad maximum reduced with MPI_MAX.
     // Whether applyIndividualPostSolvePhysics reads its global maximum cell radiation extent.  Without it, and with
-    // one unknown per cell, that maximum feeds only failure messages (RICH_RADIATION_PARTIAL_SETUP_FAST).
+    // one unknown per cell, that maximum feeds only failure messages.
     virtual bool UsesPostSolveRadiationMaximum() const
     {
         return false;
@@ -486,16 +455,6 @@ protected:
         std::numeric_limits<size_t>::max();
     mutable bool last_step_failure_cell_local_ = false;
     mutable bool last_step_failure_remote_ = false;
-    // ArmTestForcedRejection: the failing rank (-1 disarmed) and whether a stepIndividual() call consumed it.
-    mutable int test_forced_rejection_rank_ = -1;
-    mutable bool test_forced_rejection_consumed_ = false;
-    // At the last collective acceptance check of stepIndividual(): consumes an armed seam on every rank and returns
-    // false on its failing rank (with a step failure), `valid` otherwise.
-    bool applyTestForcedRejection(bool valid) const;
-    mutable std::vector<ComputationalCell3D> const*
-        outer_transaction_cells_ = nullptr;
-    mutable std::vector<Conserved3D> const*
-        outer_transaction_extensives_ = nullptr;
     mutable IndividualStepContext const* individual_context_ = nullptr;
     mutable double individual_interval_fraction_ = 1.0;
     mutable std::vector<IndividualFaceCoefficient> individual_face_coefficients_;
@@ -515,8 +474,8 @@ protected:
     mutable std::vector<ComputationalCell3D> const* CanonicalIndexSource = nullptr;
     mutable std::size_t CanonicalIndexSize = 0;
     mutable bool CanonicalIndexUnique = false;
-    // RICH_RADIATION_PARTIAL_SETUP_FAST: the index is kept across events with the IDs it was built from, in
-    // canonical order, and reused while they are unchanged.
+    // The stable-ID index is kept across events with the IDs it was built from, in canonical order, and reused while
+    // they are unchanged.
     mutable bool CanonicalIndexRetained = false;
     mutable std::vector<std::size_t> CanonicalIndexIds;
     // (stable ID, canonical index), sorted.
@@ -525,58 +484,6 @@ protected:
     mutable std::vector<std::size_t> CanonicalWriteIndices;
     mutable std::vector<Conserved3D> CanonicalWriteBefore;
 };
-
-// s49 radiation switches.  Read from the environment on the first call, which every rank must make, and agreed across
-// ranks with one reduction; an invalid or differing value aborts.  Unset means 0.
-//   RICH_D2_TIMERS                          0/1    per-event radiation timers, one RICH_D2_RAD line per event
-//   RICH_MG_DISTRIBUTED_ACTIVE_TWO_STAGE    0/1/2  two-stage Krylov reductions (2 = shadow: solve both ways)
-//   RICH_RADIATION_ALL_ACTIVE_SKIP_PASSIVE  0/1/2  skip empty passive exchanges in all-active events (2 = verify)
-//   RICH_RADIATION_REMAP_MINIMAL            0/1/2  remap only the context fields radiation reads (2 = verify)
-//   RICH_MG_CAPTURE_SYSTEMS                 N>=0   write the first N distributed systems of each kind
-//   RICH_MG_CAPTURE_DIR                     path   capture directory, required when N > 0
-//   RICH_RADIATION_PARTIAL_SETUP_FAST       0/1/2  skip per-cell work of partial radiation events that nothing
-//                                                  reads (2 = verify)
-//   RICH_MG_DISTRIBUTED_SYMMETRIC_SCALING   0/1    symmetric diagonal equilibration (D^{-1/2} A D^{-1/2}) in
-//                                                  distributed active BiCGSTAB (scalar Jacobi)
-//   RICH_RADIATION_MATRIX_FAST              0/1/2  fast gray matrix build, opacity lookup & CSR setup (2 = verify)
-//   RICH_RADIATION_POST_WRAPPER_FAST        0/1/2  fast radiation post-solve & RadiationStep wrappers (2 = verify)
-//   RICH_MG_SOLVER_FAST                     0/1/2  register SpMV, pruned Phase B & rho piggyback (2 = verify)
-struct RadiationS49Switches
-{
-    int Timers = 0;
-    int TwoStage = 0;
-    int SkipPassive = 0;
-    int RemapMinimal = 0;
-    int PartialSetupFast = 0;
-    int SymmetricScaling = 0;
-    int MatrixFast = 0;
-    int PostWrapperFast = 0;
-    int SolverFast = 0;
-    long long CaptureSystems = 0;
-    std::string CaptureDirectory;
-};
-
-RadiationS49Switches const& RadiationS49RuntimeSwitches();
-
-// D2 radiation timers (RICH_D2_TIMERS=1).  BeginRadiationD2Event clears this rank's sums; EndRadiationD2Event reduces
-// them to rank 0 (two MPI_Reduce calls) and prints one RICH_D2_RAD line.  Both are collective.
-void BeginRadiationD2Event();
-void EndRadiationD2Event(std::uint64_t EventTick, double EventSeconds, double EventMpiSeconds, std::size_t Candidates,
-    std::size_t RejectedCandidates, std::size_t ActiveTargets);
-
-// Counts one clean RICH_RADIATION_REMAP_MINIMAL=2 check; rank 0 reports the first and every 100th.
-void RecordRadiationRemapVerification();
-
-// Counts one matrix build whose inactive rows passed the RICH_RADIATION_PARTIAL_SETUP_FAST=2 check.
-void RecordRadiationPartialSetupRowCheck();
-
-// Wave 2A mode-2 verification progress (rank 0 logs check 1 and every 100th as RICH_RAD_VERIFY).
-void RecordRadiationMatrixFastCheck();
-void RecordRadiationPostWrapperFastCheck();
-void RecordRadiationSolverFastCheck();
-
-// Collectively verifies LocalOk across all MPI ranks; aborts identically on all ranks if any rank fails.
-void RequireRadiationVerifyCollective(bool LocalOk, std::string const& Message);
 
 using boost::math::pow;
 static inline double get_radiation_energy_density(double const T) { return CG::radiation_constant*pow<4>(T); }
