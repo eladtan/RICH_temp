@@ -121,10 +121,6 @@ struct ThermalizationProbeChannel
     std::function<ChannelOpacity(ComputationalCell3D const&)> opacity;
 };
 
-#ifdef RICH_MPI
-constexpr int fluxSourceSlowRayMpiTag = 9942;
-#endif
-
 struct FluxSourceSlowRayReport
 {
     int rank = 0;
@@ -171,13 +167,15 @@ public:
         uint64_t steps,
         double tauAcc)
     {
+        SteadyClock::time_point const now = SteadyClock::now();
         auto& tracked = tracked_[rayId];
         if(!tracked.active)
         {
             tracked.active = true;
-            tracked.start = SteadyClock::now();
+            tracked.start = now;
             tracked.lastPrintElapsed_s = -kInterval_s;
         }
+        tracked.lastTouch = now;
         tracked.cellIndex = cellIndex;
         tracked.location = location;
         tracked.steps = steps;
@@ -186,7 +184,9 @@ public:
 
     void unregisterRay(size_t rayId) { tracked_.erase(rayId); }
 
-    // Must run on the main MPI thread only (OpenMPI/UCX is not thread-safe here).
+    // Purely local: the owning rank prints its own slow rays. It must not
+    // talk to other ranks, because it runs inside a probe particle's step and
+    // the rank it would talk to may hold no probe particles at all.
     void poll()
     {
         SteadyClock::time_point const now = SteadyClock::now();
@@ -196,8 +196,18 @@ public:
         lastPoll_ = now;
 
         std::vector<FluxSourceSlowRayReport> reports;
-        for(auto& entry : tracked_)
+        for(auto it = tracked_.begin(); it != tracked_.end(); )
         {
+            // A ray this rank has not stepped for a whole interval has moved
+            // to another rank (rays are only unregistered where they end).
+            // Drop it; if it comes back, its clock restarts here.
+            if(now - it->second.lastTouch > std::chrono::duration<double>(kInterval_s))
+            {
+                it = tracked_.erase(it);
+                continue;
+            }
+            auto& entry = *it;
+            ++it;
             TrackedRay& ray = entry.second;
             if(!ray.active || ray.cellIndex >= cells_.size())
                 continue;
@@ -214,10 +224,7 @@ public:
         }
 
         for(FluxSourceSlowRayReport const& report : reports)
-            publishReport(report);
-
-        if(mpiRank_ == 0)
-            drainIncomingReports();
+            printReport(report);
     }
 
 private:
@@ -227,6 +234,7 @@ private:
     {
         bool active = false;
         SteadyClock::time_point start{};
+        SteadyClock::time_point lastTouch{};
         double lastPrintElapsed_s = -kInterval_s;
         size_t cellIndex = 0;
         Vector3D location{};
@@ -260,41 +268,6 @@ private:
         report.sigEff = EffectiveThermalizationOpacity(opacity_, cell);
         report.sigDiff = opacity_.CalcDiffusionCoefficient(cell);
         return report;
-    }
-
-    void publishReport(FluxSourceSlowRayReport const& report)
-    {
-#ifdef RICH_MPI
-        if(mpiRank_ == 0)
-            printReport(report);
-        else
-        {
-            FluxSourceSlowRayReport sendBuffer = report;
-            MPI_Send(&sendBuffer, sizeof(sendBuffer), MPI_BYTE, 0,
-                     fluxSourceSlowRayMpiTag, MPI_COMM_WORLD);
-        }
-#else
-        printReport(report);
-#endif
-    }
-
-    void drainIncomingReports()
-    {
-#ifdef RICH_MPI
-        int hasMessage = 0;
-        MPI_Status status;
-        while(true)
-        {
-            MPI_Iprobe(MPI_ANY_SOURCE, fluxSourceSlowRayMpiTag, MPI_COMM_WORLD,
-                         &hasMessage, &status);
-            if(!hasMessage)
-                break;
-            FluxSourceSlowRayReport report{};
-            MPI_Recv(&report, sizeof(FluxSourceSlowRayReport), MPI_BYTE, status.MPI_SOURCE,
-                     fluxSourceSlowRayMpiTag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-            printReport(report);
-        }
-#endif
     }
 
     static void printReport(FluxSourceSlowRayReport const& report)
