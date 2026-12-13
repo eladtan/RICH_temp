@@ -262,22 +262,6 @@ def resolve(catalog: Catalog, selection: Dict[str, Dict], variables: Dict, *,
     openmp = {fid: r for fid, r in out.features.items() if r.backend == "openmp"}
     out.pool_threads = max([r.threads for r in openmp.values()] + [1])
     out.max_feature_gpus = max([r.gpus for r in out.features.values()] + [0])
-    kokkos_build = bool(out.build) and out.build.get("kokkos", "none") != "none"
-    if out.pool_threads > 1:
-        for fid, r in out.features.items():
-            # A feature with a single backend only describes what the code does; nothing to warn about
-            if (r.threads_scope != "global" or r.choice == "inherit" or r.backend == "gpu"
-                    or len(catalog.features[fid].backends) == 1):
-                continue
-            if r.backend == "openmp" and r.threads < out.pool_threads:
-                out.warnings.append(f"{named(fid)} asks for {r.threads} threads, but it uses all "
-                                    f"{out.pool_threads} threads of the rank (OMP_NUM_THREADS={out.pool_threads}): "
-                                    f"its code cannot use its own thread count yet.")
-            elif r.backend == "serial" and kokkos_build:
-                out.warnings.append(f"{named(fid)} is set to Serial, but other parts use OpenMP, so it runs on "
-                                    f"the rank's {out.pool_threads} threads too (OMP_NUM_THREADS="
-                                    f"{out.pool_threads}). Set it to OpenMP to say so.")
-
     for rule in catalog.rules:
         if all(out.features[fid].backend in allowed for fid, allowed in rule["when"].items()):
             (out.notes if rule.get("level") == "note" else out.warnings).append(rule["message"])
@@ -302,8 +286,8 @@ def resolve(catalog: Catalog, selection: Dict[str, Dict], variables: Dict, *,
 
 
 def execution_config(catalog: Catalog, resolution: Resolution, header: str = "") -> str:
-    """The file RICH reads through utils/ExecutionConfig.hpp (RICH_EXECUTION_CONFIG)."""
-    lines = ["# RICH execution config: feature backend threads gpus"]
+    """The file VOLT reads (VOLT_CONFIG): where each feature's loops run."""
+    lines = ["# VOLT execution config: feature backend threads gpus"]
     if header:
         lines.append(f"# {header}")
     for fid in catalog.features:
@@ -312,11 +296,13 @@ def execution_config(catalog: Catalog, resolution: Resolution, header: str = "")
     return "\n".join(lines) + "\n"
 
 
-_USE = re.compile(r'rich::execution::(?:Get|OnDevice|Threads|BackendOf)\s*\(\s*"([^"]+)"')
+# A feature named where a VOLT loop runs: a stage (VOLT::Stage stage("rich.hydro")), a host loop, or a query
+_USE = re.compile(r'(?:VOLT::Stage\s+\w+\s*[({]'
+                  r'|VOLT::(?:HostParallelFor|Threads|SetExecution|GetExecution)\s*(?:<[^>]*>)?\s*\()\s*"([^"]+)"')
 
 
 def scan_sources(roots: List[Path], catalog: Catalog) -> Dict[str, List[str]]:
-    """Feature ids the C++ code asks the execution config for, compared with the manifests.
+    """Feature ids the C++ code runs VOLT loops as, compared with the manifests.
 
     Returns {"used": [...], "unknown": ids the code uses but no manifest declares,
     "unread": declared ids no code reads yet}.
@@ -324,15 +310,15 @@ def scan_sources(roots: List[Path], catalog: Catalog) -> Dict[str, List[str]]:
     used: Dict[str, List[str]] = {}
     for root in roots:
         for path in root.rglob("*"):
-            # ExecutionConfig.hpp only shows usage examples
-            if (path.suffix not in {".cpp", ".hpp", ".h", ".cc", ".cxx"} or path.name == "ExecutionConfig.hpp"
-                    or not path.is_file()):
+            # VOLT's own examples and tests name generic features of their own
+            if (path.suffix not in {".cpp", ".hpp", ".h", ".cc", ".cxx"} or not path.is_file()
+                    or "VOLT" in path.relative_to(root).parts):
                 continue
             try:
                 text = path.read_text(errors="replace")
             except OSError:
                 continue
-            if "rich::execution::" not in text:
+            if "VOLT" not in text:
                 continue
             for fid in _USE.findall(text):
                 used.setdefault(fid, []).append(str(path))

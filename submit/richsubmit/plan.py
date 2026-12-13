@@ -306,7 +306,7 @@ def make_plan(context: Context, spec: RunSpec, job_dir: Optional[Path] = None) -
                  for line in site.get("env_setup", [])]
     env = dict(site.get("env", {}))
     env["OMP_NUM_THREADS"] = str(resolution.pool_threads)
-    env["RICH_EXECUTION_CONFIG"] = f"{job_dir_text}/execution.conf"
+    env["VOLT_CONFIG"] = f"{job_dir_text}/execution.conf"
     env["RICH_JOB_DIR"] = job_dir_text
     if resolution.uses_gpus:
         env["RICH_SUBMIT_GPUS_PER_RANK"] = str(gpus_per_rank)
@@ -385,7 +385,7 @@ def make_plan(context: Context, spec: RunSpec, job_dir: Optional[Path] = None) -
         f"cd {shlex.quote(bench.path)}",
         f'echo "RICH run: {r.ntasks} ranks on {plan.layout.get("nodes", "?")} nodes x '
         f'{r.cores_per_task} cores, OMP_NUM_THREADS=$OMP_NUM_THREADS, build {plan.build_variant}"',
-        'echo "Execution config:"; cat "$RICH_EXECUTION_CONFIG"',
+        'echo "Execution config:"; cat "$VOLT_CONFIG"',
         plan.launch_command,
         "",
     ])

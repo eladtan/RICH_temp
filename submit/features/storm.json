@@ -5,55 +5,95 @@
     {
       "id": "storm.transport",
       "title": "Monte Carlo transport",
-      "description": "IMC/DDMC particle transport. CPU builds transport serially per rank; STORM_WITH_GPU builds transport on Kokkos' default execution space: the GPU with a device Kokkos, OpenMP threads with a host-only Kokkos.",
+      "description": "IMC/DDMC transport: the wave transport's VOLT stages (sources, waves, census, comb, tallies) all run as storm.transport itself, since they share their pointers; its host-only loops below are features of their own.",
       "default": "serial",
       "backends": {
-        "serial": {"build": [{"kokkos": "none"}, {"kokkos": "host"}], "threads": "global"},
-        "openmp": {"build": [{"kokkos": "host"}], "threads": "global"},
-        "gpu": {"build": [{"kokkos": "device"}], "max_gpus": 1}
+        "serial": {
+          "threads": "feature"
+        },
+        "openmp": {
+          "threads": "feature"
+        },
+        "gpu": {
+          "build": [
+            {
+              "kokkos": "device"
+            }
+          ],
+          "max_gpus": 1
+        }
       },
       "subfeatures": [
         {
-          "id": "storm.transport.sources",
-          "title": "Source emission",
-          "description": "Emitted on the transport's execution space when the physics supports device source generation.",
+          "id": "storm.transport.remap",
+          "title": "Census remap",
+          "description": "Each census particle's new cell after the mesh moves (VoronoiMeshMovement). Host loops.",
           "default": "inherit",
-          "backends": {"inherit": {}}
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "storm.transport.sources",
+          "title": "Boundary sources",
+          "description": "The boundary particles' initialization (IMCLifecycleProcess). Host loop.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
         },
         {
           "id": "storm.transport.comb",
-          "title": "Comb population control",
-          "description": "Activation on the transport's execution space; the shuffle runs on the host.",
+          "title": "Comb shuffle",
+          "description": "The comb's per-cell shuffle (WaveComb). Host loop.",
           "default": "inherit",
-          "backends": {"inherit": {}}
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
         },
         {
-          "id": "storm.transport.tallies",
-          "title": "Census and energy tallies",
-          "description": "Accumulated on the transport's execution space; the census is copied back on the host.",
+          "id": "storm.transport.staging",
+          "title": "Staging",
+          "description": "Packing the host's particles for the wave pool (WaveTransport::Ingest). Host loop.",
           "default": "inherit",
-          "backends": {"inherit": {}}
-        },
-        {
-          "id": "storm.transport.ddmc",
-          "title": "DDMC",
-          "description": "On the device in GPU builds while RadiationIMCParameters::ddmcGpuEnable is set (the default).",
-          "default": "inherit",
-          "backends": {"inherit": {}}
-        },
-        {
-          "id": "storm.transport.host_only",
-          "title": "Compton, polarization, observers, post-processing, tracing",
-          "description": "Physics that forces the whole transport back to the host (IMCDeviceExecutor eligibility checks).",
-          "default": "serial",
-          "backends": {"serial": {}}
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
         }
       ]
     }
   ],
   "rules": [
     {
-      "when": {"storm.transport": ["gpu"]},
+      "when": {
+        "storm.transport": [
+          "gpu"
+        ]
+      },
       "level": "note",
       "message": "STORM falls back to host transport for Compton, polarization, observers, post-processing and tracing runs."
     }

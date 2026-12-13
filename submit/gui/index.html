@@ -767,7 +767,7 @@ function updateEffective() {
     const kokkos = {none: "without Kokkos (plain CPU build)", host: "with Kokkos on OpenMP threads", device: "with Kokkos on the GPU"}[build.kokkos] || "";
     const flags = (S.plan.build_command || []).filter((w) => w.startsWith("--with") || w.startsWith("--voronoi"));
     setHTML(line, Object.keys(build).length
-      ? `<b>Build these choices need:</b> RICH ${esc(kokkos)}${build.geometry_on_host === "on" ? ", MadVoro geometry on host threads" : ""}.
+      ? `<b>Build these choices need:</b> RICH ${esc(kokkos)}.
          ${flags.length ? `build_rich.sh flags: <code>${esc(flags.join(" "))}</code>.` : ""}
          Threads per rank (OMP_NUM_THREADS): <b>${S.plan.resolution.pool_threads}</b>.`
       : `<b>No single build fits these choices.</b> See the message at the top.`);

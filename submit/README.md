@@ -104,11 +104,10 @@ explicitly.
 
 Most of today's choices are fixed when RICH is compiled:
 
-- **`--with-gpu`** (`STORM_WITH_GPU`) turns Kokkos on for STORM, MadVoro and
-  RICH together.
+- **`--with-gpu`** (`VOLT_WITH_KOKKOS`) gives VOLT its Kokkos device backend, for
+  STORM, MadVoro and RICH together.
 - **The Kokkos install** that `runs/frontier_env.sh hip|omp` points at decides
   whether Kokkos runs on the GPU or on OpenMP threads.
-- **`--voronoi-on-host`** keeps MadVoro's geometry on host threads.
 
 Each backend in a manifest names the build-variable values it can run with. The
 planner picks the first build that satisfies every feature and names the
@@ -117,26 +116,34 @@ build directory, `build/<config>/submit-<benchmark>-<variant>/`.
 
 At run time a choice reaches the code in three ways:
 
-- **`OMP_NUM_THREADS`** is the largest OpenMP thread count over all features.
-  Features marked `"threads": "global"` share that one pool, and the plan warns
-  when one of them asks for fewer threads.
+- **`OMP_NUM_THREADS`** is the largest OpenMP thread count over all features
+  (the size of Kokkos' host pool in a Kokkos build). VOLT's OpenMP backend gives
+  each feature its own thread count.
 - **Program arguments** a backend declares, such as `--voronoi-subdomains
   {threads}`, are added when the benchmark has that option. Your own arguments
   take precedence.
-- **The execution config.** The job exports `RICH_EXECUTION_CONFIG`, a file with
-  one line per feature (`feature backend threads gpus`). C++ code reads it with
-  `source/utils/ExecutionConfig.hpp`:
+- **The execution config.** The job exports `VOLT_CONFIG`, a file with one
+  line per feature (`feature backend threads gpus`), which
+  [VOLT](../source/utils/VOLT) reads: every VOLT loop of a feature runs where its
+  line says. A loop names its feature where it runs, by the phase it belongs
+  to: RICH's are under `rich.hydro` (`.motion`, `.timestep`, `.slopes`,
+  `.fluxes`, `.update`, `.sources`, `.exchange`) and `rich.gravity` (`.tree`,
+  `.walk`, `.fmm`), MadVoro's under `madvoro.build` (`.points`, `.ghosts`,
+  `.subdomains`, `.cells`) and `madvoro.geometry` (`.circumcenters`, `.faces`,
+  `.moments`), and STORM's are `storm.transport` (its stages) and its host loops
+  `.remap`, `.sources`, `.comb` and `.staging`:
 
   ```cpp
-  #include "utils/ExecutionConfig.hpp"
-  slopes.RunOnDevice(rich::execution::OnDevice("rich.hydro.slopes"));
-  const int threads = rich::execution::Threads("madvoro.build.subdomains", HostThreads());
+  VOLT::Stage stage("rich.hydro.fluxes");
+  stage.For(faces, kernel);
+  VOLT::HostParallelFor("rich.gravity.walk", points, [&](std::size_t i) { ... });
   ```
 
-  Without the variable, or for a feature the file does not name, each query
-  returns its fallback, so runs started by hand behave as before.
-  `rich-submit features --check` lists the feature ids that code reads and the
-  ones nothing reads yet.
+  A feature the file does not name runs as its nearest named parent
+  (`rich.hydro.fluxes` as `rich.hydro`, then `rich`), and without the variable
+  VOLT uses its default feature (OpenMP with `OMP_NUM_THREADS` threads, one
+  when it is not set). `rich-submit features --check` lists the feature ids the code runs VOLT
+  loops as and the ones nothing uses.
 
 GPUs are bound by `submit/bind_gpus.sh`. It runs under `mpirun`/`srun` and gives
 each rank its GPUs from its local rank, in the site's GPU order. On Frontier
@@ -151,8 +158,7 @@ Edit `submit/features/<project>.json`:
 {"id": "madvoro.build.subdomains", "title": "Thread subdomains", "default": "serial",
  "backends": {
    "serial": {"args": {"voronoi-subdomains": "0"}},
-   "openmp": {"build": [{"kokkos": "host"}, {"kokkos": "device"}], "threads": "feature",
-              "args": {"voronoi-subdomains": "{threads}"}}}}
+   "openmp": {"threads": "feature", "args": {"voronoi-subdomains": "{threads}"}}}}
 ```
 
 A backend can set these keys:
@@ -170,12 +176,9 @@ A backend can set these keys:
 `rules` add a warning, or a note with `"level": "note"`, when features meet
 given backends.
 
-When code starts reading a feature through `ExecutionConfig.hpp`, do two things
-in its manifest entry:
-
-- Mark its OpenMP backend `"threads": "feature"`.
-- Set `"available": true` on GPU backends that now work, such as the hydro
-  kernels' `RunOnDevice`.
+When code starts running loops as a new VOLT feature, declare it in its
+project's manifest; a GPU backend needs a build with Kokkos (`"build":
+[{"kokkos": "device"}]`).
 
 ## Python API (for THUNDER and scripts)
 
@@ -225,7 +228,7 @@ declares `RICH_OUTPUT_DIR` this way, so every benchmark that uses
 `McResultsDirectory()` asks for it.
 
 A site's `env_examples` are only shown as suggestions. Variables the tool sets
-itself (`OMP_NUM_THREADS`, `RICH_EXECUTION_CONFIG`, the GPU binding variables, ...)
+itself (`OMP_NUM_THREADS`, `VOLT_CONFIG`, the GPU binding variables, ...)
 cannot be set this way.
 
 ## Sites

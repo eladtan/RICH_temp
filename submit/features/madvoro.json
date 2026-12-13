@@ -5,32 +5,173 @@
     {
       "id": "madvoro.build",
       "title": "Voronoi build (Delaunay, merge, distributed builder)",
-      "description": "Host loops of the Delaunay cell builder, the merge and the DistributedBuilder (HostParallelFor): the Kokkos host thread pool in Kokkos builds, serial otherwise.",
+      "description": "Host loops of the Voronoi build (VOLT::HostParallelFor); each part below is a feature of its own that runs as madvoro.build unless it is set.",
       "default": "serial",
       "backends": {
-        "serial": {"threads": "global"},
-        "openmp": {"build": [{"kokkos": "host"}, {"kokkos": "device"}], "threads": "global"}
+        "serial": {
+          "threads": "feature"
+        },
+        "openmp": {
+          "threads": "feature"
+        }
       },
       "subfeatures": [
         {
-          "id": "madvoro.build.subdomains",
-          "title": "Thread subdomains",
-          "description": "Splits each rank's domain into subdomains built concurrently on host threads, one serial geometry per subdomain. Host threads only, even in device builds.",
-          "default": "serial",
+          "id": "madvoro.build.points",
+          "title": "Points and trees",
+          "description": "The points' distribution, Hilbert order and search trees.",
+          "default": "inherit",
           "backends": {
-            "serial": {"args": {"voronoi-subdomains": "0"}, "threads": "feature"},
-            "openmp": {"build": [{"kokkos": "host"}, {"kokkos": "device"}], "threads": "feature",
-                       "args": {"voronoi-subdomains": "{threads}"}}
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
           }
         },
         {
-          "id": "madvoro.build.geometry",
-          "title": "Geometry (volumes, centroids, faces, clipping)",
-          "description": "KokkosGeometryExecutor on the device in device builds, HostGeometryExecutor otherwise (or with --voronoi-on-host).",
+          "id": "madvoro.build.ghosts",
+          "title": "Ghost searches",
+          "description": "Other ranks' points added to their tree, and other ranks' searches answered (with MPI_THREAD_FUNNELED or above).",
           "default": "inherit",
           "backends": {
-            "inherit": {"build": [{"kokkos": "none"}, {"kokkos": "host"}, {"kokkos": "device", "geometry_on_host": "on"}]},
-            "gpu": {"build": [{"kokkos": "device", "geometry_on_host": "off"}], "max_gpus": 1}
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "madvoro.build.subdomains",
+          "title": "Thread subdomains",
+          "description": "Splits each rank's domain into subdomains built concurrently on host threads (one per thread), and merges them; a subdomain builds its own geometry serially on its thread.",
+          "default": "serial",
+          "backends": {
+            "serial": {
+              "args": {
+                "voronoi-subdomains": "0"
+              },
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature",
+              "args": {
+                "voronoi-subdomains": "{threads}"
+              }
+            }
+          }
+        },
+        {
+          "id": "madvoro.build.cells",
+          "title": "Cells",
+          "description": "The Voronoi cells from the Delaunay mesh: marks, copies of the geometry into the cells and faces.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "madvoro.geometry",
+      "title": "Geometry (circumcenters, faces, volumes, centroids)",
+      "description": "The geometry's VOLT loops (geometry/Geometry.cpp); each step below is a feature of its own that runs as madvoro.geometry unless it is set.",
+      "default": "serial",
+      "backends": {
+        "serial": {
+          "threads": "feature"
+        },
+        "openmp": {
+          "threads": "feature"
+        },
+        "gpu": {
+          "build": [
+            {
+              "kokkos": "device"
+            }
+          ],
+          "max_gpus": 1
+        }
+      },
+      "subfeatures": [
+        {
+          "id": "madvoro.geometry.circumcenters",
+          "title": "Circumcenters",
+          "description": "The tetrahedra's circumcenters (the Voronoi vertices).",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            },
+            "gpu": {
+              "build": [
+                {
+                  "kokkos": "device"
+                }
+              ],
+              "max_gpus": 1
+            }
+          }
+        },
+        {
+          "id": "madvoro.geometry.faces",
+          "title": "Faces",
+          "description": "The Voronoi faces: vertices, areas and centroids.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            },
+            "gpu": {
+              "build": [
+                {
+                  "kokkos": "device"
+                }
+              ],
+              "max_gpus": 1
+            }
+          }
+        },
+        {
+          "id": "madvoro.geometry.moments",
+          "title": "Volumes and centroids",
+          "description": "Each cell's volume and centroid.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            },
+            "gpu": {
+              "build": [
+                {
+                  "kokkos": "device"
+                }
+              ],
+              "max_gpus": 1
+            }
           }
         }
       ]
@@ -38,8 +179,15 @@
   ],
   "rules": [
     {
-      "when": {"madvoro.build.subdomains": ["openmp"], "madvoro.build.geometry": ["gpu"]},
-      "message": "Thread subdomains build their geometry serially on the host even in device builds; consider the geometry on the host (docs/madvoro_thread_subdomains_mpi.md, section 4.6)."
+      "when": {
+        "madvoro.build.subdomains": [
+          "openmp"
+        ],
+        "madvoro.geometry": [
+          "gpu"
+        ]
+      },
+      "message": "Thread subdomains build their geometry serially on their threads, whatever madvoro.geometry is set to; the geometry runs on the device only without subdomains."
     }
   ]
 }

@@ -88,7 +88,7 @@ class Plans(unittest.TestCase):
         plan = make_plan(self.ctx, spec(features={"storm.transport": {"backend": "gpu"},
                                                   "madvoro.build": {"backend": "openmp", "threads": 7}}))
         self.assertTrue(plan.ok, plan.errors)
-        self.assertEqual(plan.resolution["build"], {"kokkos": "device", "geometry_on_host": "on"})
+        self.assertEqual(plan.resolution["build"], {"kokkos": "device"})
         self.assertIn("--with-gpu", plan.build_command)
         self.assertIn("bind_gpus.sh", plan.launch_command)
         self.assertEqual(plan.environment["OMP_NUM_THREADS"], "7")
@@ -106,26 +106,25 @@ class Plans(unittest.TestCase):
         plan = make_plan(self.ctx, spec(features={"storm.transport": {"backend": "gpu", "gpus": 2}}))
         self.assertTrue(any("choose 1 to 1" in error for error in plan.errors))  # Kokkos uses one device
 
-    def test_build_conflict(self):
-        plan = make_plan(self.ctx, spec(features={"storm.transport": {"backend": "openmp"},
-                                                  "madvoro.build.geometry": {"backend": "gpu"}}))
-        self.assertTrue(any("No single build" in error for error in plan.errors))
+    def test_openmp_needs_no_kokkos(self):
+        # VOLT's OpenMP backend is in every build; only the device needs a Kokkos build
+        plan = make_plan(self.ctx, spec(features={"storm.transport": {"backend": "openmp", "threads": 4},
+                                                  "madvoro.geometry": {"backend": "gpu"}}))
+        self.assertTrue(plan.ok, plan.errors)
+        self.assertEqual(plan.resolution["build"]["kokkos"], "device")
+        self.assertIn("storm.transport openmp 4 0", plan.execution_config)
 
     def test_subdomains_argument(self):
         plan = make_plan(self.ctx, spec(features={"madvoro.build.subdomains": {"backend": "openmp", "threads": 4}}))
         self.assertTrue(plan.ok, plan.errors)
         self.assertIn("--voronoi-subdomains 4", plan.launch_command)
-        self.assertEqual(plan.resolution["build"]["kokkos"], "host")
+        self.assertEqual(plan.resolution["build"].get("kokkos", "none"), "none")
 
     def test_user_argument_wins(self):
         plan = make_plan(self.ctx, spec(program_args="--voronoi-subdomains 2",
                                         features={"madvoro.build.subdomains": {"backend": "openmp", "threads": 4}}))
         self.assertNotIn("--voronoi-subdomains 4", plan.launch_command)
         self.assertTrue(any("does not override" in warning for warning in plan.warnings))
-
-    def test_unavailable_backend(self):
-        plan = make_plan(self.ctx, spec(features={"rich.hydro.slopes": {"backend": "gpu"}}))
-        self.assertTrue(any("not available yet" in error for error in plan.errors))
 
     def test_serial_run(self):
         plan = make_plan(self.ctx, spec(build_config="gnuRelease", resources={"ntasks": 1, "cores_per_task": 1}))
