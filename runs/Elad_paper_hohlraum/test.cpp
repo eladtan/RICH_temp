@@ -467,7 +467,7 @@ int main(int argc, char *argv[]) {
             std::cerr << "Usage: " << argv[0]
                 << " <N_base> [new_per_cell] [max_per_cell] [--2d] [--p2p] "
                 "[--ibv] [--new_ibv] [--new-rdma] [--mpi-rma]"
-                << " [--hold-small-idle-flushes] [--no-output] [--voronoi-subdomains <N|auto>]"
+                << " [--hold-small-idle-flushes] [--no-output] [--voronoi-subdomains <N|auto>] [--max-cycles <N>]"
                 << " [--resume <dump_number>]" << std::endl;
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
@@ -487,6 +487,7 @@ int main(int argc, char *argv[]) {
         bool holdSmallIdleFlushes = true;
         bool noOutput = false;
         size_t voronoiSubdomains = 0;
+        size_t maxCycles = 0;
         std::vector<std::string> positionalArgs;
         for(int a = 2; a < argc; a++)
         {
@@ -509,6 +510,8 @@ int main(int argc, char *argv[]) {
                 noOutput = true; // skip VTK/checkpoint dumps; keep the final line-out
             else if(arg == "--voronoi-subdomains" and a + 1 < argc)
                 voronoiSubdomains = ParseVoronoiSubdomains(argv[++a]);
+            else if(arg == "--max-cycles" and a + 1 < argc)
+                maxCycles = std::stoul(argv[++a]); // stop after this many cycles (0: run to t_final)
             else if(arg == "--idle-flush-holdoff")
             {
                 if(rank == 0)
@@ -753,8 +756,10 @@ int main(int argc, char *argv[]) {
         double computeTotal = 0;
         size_t stepsSinceLastDump = 0;
 
-        while(simTime < t_final)
+        size_t cyclesRun = 0;
+        while(simTime < t_final and (maxCycles == 0 or cyclesRun < maxCycles))
         {
+            ++cyclesRun;
             auto stepStart = std::chrono::high_resolution_clock::now();
             sim.step();
             auto stepEnd = std::chrono::high_resolution_clock::now();

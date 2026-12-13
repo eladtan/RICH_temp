@@ -1,5 +1,7 @@
 #include "3D/tessellation/Voronoi3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
 #include "source/newtonian/common/ideal_gas.hpp"
@@ -215,9 +217,17 @@ if (rank == 0)
 	GravityAcceleration3D acc(opening_angle, use_quadrapole, G);
     ConservativeForce3D force(acc);
 
-	CourantFriedrichsLewy tsf(0.25, 1, force, std::vector<std::string> (), false);
+	auto tsf = std::make_shared<CourantFriedrichsLewy>(0.25, 1, force, std::vector<std::string> (), false);
 
-	HDSim3D sim(tess, cells, eos, pm, tsf, fc, cu, eu, force, std::make_pair(ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	Simulation simulation(tess, cells, eos);
+	simulation.SetTimeStepFunction(tsf);
+	HDSim3D sim(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, fc, cu, eu, force, std::make_pair(ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	simulation.addPhysics(std::make_shared<HydroStep>(sim, HydroStep::TIMEADVANCE_2));
+	// No cap on the first step: the CFL condition alone sets it
+	simulation.SetTimeStep(std::numeric_limits<double>::max());
+#ifdef RICH_MPI
+	simulation.PresetLoadBalance("hydro");
+#endif
     double const tf = 5000;
 	WriteSnapshot3D(sim, "init.h5");
 
@@ -265,7 +275,7 @@ if (rank == 0)
         // Advance the simulation by one time step
         try
         {
-            sim.timeAdvance2();
+            simulation.step();
 
             // Update time step information
             old_dt = sim.getTime() - old_t;

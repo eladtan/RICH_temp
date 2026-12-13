@@ -2,7 +2,7 @@
 #include <iostream>
 #include <random>
 #include <filesystem>
-#include "3D/range/finders/OctTree.hpp"
+#include "range/finders/OctTreeFinder.hpp"
 #include "3D/tessellation/Voronoi3D.hpp"
 #include "3D/output/write3D.hpp"
 #include "misc/simple_io.hpp"

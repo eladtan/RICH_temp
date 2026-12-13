@@ -1,6 +1,8 @@
 #include "3D/tessellation/Voronoi3D.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/newtonian/three_dimensional/SeveralSources3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -166,7 +168,7 @@ int main(void)
 	matrix_builder.mass_scale_ = mscale;
 	ZeroForce3D force = ZeroForce3D();
 
-	DefaultCellUpdater cu(false, 0, true, &matrix_builder);
+	DefaultCellUpdater cu(false, 0, true, 0, &matrix_builder);
 
 	RigidWallFlux3D rigidflux(rs);
 	RegularFlux3D *regular_flux = new RegularFlux3D(rs);
@@ -182,14 +184,21 @@ int main(void)
 
 
 
-	CourantFriedrichsLewy tsf(0.25, 1, force);
+	auto tsf = std::make_shared<CourantFriedrichsLewy>(0.25, 1, force);
 
-	HDSim3D sim(tess, cells, eos, pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames), false, true);
+	Simulation simulation(tess, cells, eos);
+	simulation.SetTimeStepFunction(tsf);
+	HDSim3D sim(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	auto radStep = std::make_shared<RadiationStep>(tess, simulation.getCells(), simulation.getExtensives(), simulation.getTracker(),
+#ifdef RICH_MPI
+		nullptr,
+#endif
+		matrix_builder, true);
+	simulation.addPhysics(radStep);
 
 	double init_dt = 1e-13 / tscale;
 	double const tf = 1e-9 / tscale;
 	double const dt_output = tf / 10.;
-	tsf.SetTimeStep(init_dt);
 	double nextT = dt_output;
 	double old_dt = init_dt;
 	vector<DiagnosticAppendix3D *> appendices;
@@ -212,7 +221,9 @@ int main(void)
 		}
 		try
 		{
-			double new_dt = sim.RadiationTimeStep(old_dt, matrix_builder, true);
+			simulation.SetTimeStep(old_dt);
+			simulation.step();
+			double new_dt = radStep->suggestTimeStep();
 			// tsf.SetTimeStep(new_dt);
 			// sim.SetTimeStep(new_dt);
 			new_dt=std::min(new_dt,3e-12);

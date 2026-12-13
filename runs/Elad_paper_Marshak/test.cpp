@@ -27,6 +27,7 @@
 #include "Radiation/Diffusion.hpp"
 #include "newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "newtonian/three_dimensional/CostCalculator3D.hpp"
+#include "utils/debug/SmartTimer.hpp"
 
 /*
  * 1D Marshak Wave test problem from:
@@ -194,8 +195,8 @@ int main(int argc, char *argv[])
         constexpr size_t boundaryPhotonsPerCell = 100;
 
         std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> boundaryCond =
-            std::make_shared<SideTemperature<Vector3D, Tessellation3D>>(
-                tess, cells, T_boundary, boundaryPhotonsPerCell, withHydro);
+            std::make_shared<STORM::SideTemperature<Vector3D, Tessellation3D>>(
+                tess, T_boundary, boundaryPhotonsPerCell);
 
         STORM::RadiationIMCParameters<ENERGY_GROUPS_NUM> radiationIMCParameters = {
             .newPhotonsPerCell = newPhotonsPerCell,
@@ -204,7 +205,7 @@ int main(int argc, char *argv[])
         std::shared_ptr<MonteCarloRadiationPhysics3D> physics = std::make_shared<::RadiationIMC>(
             tess, boundaryCond, cells, extensives, eosPtr, opacityPtr, radiationIMCParameters);
         std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> popControl =
-            std::make_shared<CombPopulationControl<Vector3D, Tessellation3D>>(tess, particlesPerCell);
+            std::make_shared<STORM::CombPopulationControl<Vector3D, Tessellation3D>>(tess, particlesPerCell);
 
         std::vector<Particle3D> initialParticles;
         constexpr size_t initialParticlesPerCell = 0;

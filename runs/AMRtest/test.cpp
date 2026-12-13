@@ -1,6 +1,9 @@
 #include "3D/tessellation/Voronoi3D.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/newtonian/three_dimensional/SeveralSources3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -16,7 +19,7 @@
 #include "source/newtonian/three_dimensional/CourantFriedrichsLewy.hpp"
 #include "source/newtonian/three_dimensional/Ghost3D.hpp"
 #include "source/newtonian/three_dimensional/OndrejEOS.hpp"
-#include "source/3D/output/hdf_write.hpp"
+#include "source/3D/output/write3D.hpp"
 #include "source/newtonian/three_dimensional/AMR3D.hpp"
 #include "source/newtonian/three_dimensional/GravityAcc3D.hpp"
 #include "source/Radiation/Diffusion.hpp"
@@ -221,9 +224,6 @@ int main(void)
 	MPI_Comm_size(MPI_COMM_WORLD, &ws);
 #endif
 	feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
-	double const dmin_eos = -22;
-	double const dmax_eos = 1.1;
-	double const dd_eos = 0.05;
 	double const Tmin_eos = 0.2;
 	double const Tmax_eos = 8.0;
 	double const dT_eos = 0.01;
@@ -234,7 +234,7 @@ int main(void)
 	std::string STA_location("/home/esternberg/RICH/data/STA/");
 	if (rank == 0)
 		std::cout << "start eos" << std::endl;
-	OndrejEOS eos(dmin_eos, dmax_eos, dd_eos, eos_location + "Pfile.txt", eos_location + "csfile.txt", eos_location + "Sfile.txt", eos_location + "Ufile.txt", eos_location + "Tfile.txt", eos_location + "CVfile.txt", 1, 1, 1);
+	OndrejEOS eos(eos_location + "density.txt", eos_location + "Pfile.txt", eos_location + "csfile.txt", eos_location + "Sfile.txt", eos_location + "Ufile.txt", eos_location + "Tfile.txt", eos_location + "CVfile.txt", 1, 1, 1);
 	if (rank == 0)
 		std::cout << "end eos" << std::endl;
 	//Radiation
@@ -245,36 +245,28 @@ int main(void)
 	const double width = 5;
 	Vector3D ll(-width, -width, -width), ur(width, width, width);
 	Voronoi3D tess(ll, ur);
-#ifdef RICH_MPI
-	Voronoi3D tproc(ll, ur);
-#endif
     double const R = 1;
 	vector<ComputationalCell3D> cells;
 	
-#ifdef RICH_MPI
-		vector<Vector3D> procpoints = RoundGrid3DSingle(RandSphereR2(ws, ll, ur, 0, width), ll, ur);
-		tproc.Build(procpoints);
-#endif
 		size_t const np = 1e6;
-		vector<Vector3D> ptemp = RandSphereR(np, ll, ur, 0, R * 1.1, Vector3D()
+		vector<Vector3D> ptemp;
+		if(rank == 0)
+		{
+			ptemp = RandSphereR(np, ll, ur, 0, R * 1.1, Vector3D());
+			vector<Vector3D> ptemp2 = RandSphereR(np / 2, ll, ur, 0.8 * R, R * 1.05, Vector3D());
+			vector<Vector3D> ptemp3 = RandSphereR2(np / 4, ll, ur, R, 1.4 * width, Vector3D());
+			ptemp.insert(ptemp.end(), ptemp2.begin(), ptemp2.end());
+			ptemp.insert(ptemp.end(), ptemp3.begin(), ptemp3.end());
+		}
 #ifdef RICH_MPI
-		, &tproc
+		ptemp = MPI_Spread(ptemp, 0, MPI_COMM_WORLD);
 #endif
-		);
-		vector<Vector3D> ptemp2 = RandSphereR(np / 2, ll, ur, 0.8 * R, R * 1.05, Vector3D()
-#ifdef RICH_MPI
-		, &tproc
-#endif
-		);
-		vector<Vector3D> ptemp3 = RandSphereR2(np / 4, ll, ur, R, 1.4 * width, Vector3D()
-#ifdef RICH_MPI
-		, &tproc
-#endif
-		);
-		ptemp.insert(ptemp.end(), ptemp2.begin(), ptemp2.end());
-		ptemp.insert(ptemp.end(), ptemp3.begin(), ptemp3.end());
 		vector<Vector3D> points = RoundGrid3D(ptemp, ll, ur, 15);
-		tess.BuildHilbert(points);
+#ifdef RICH_MPI
+		tess.BuildParallel(points);
+#else
+		tess.Build(points);
+#endif
 		ComputationalCell3D::tracerNames.push_back("Entropy");
         ComputationalCell3D dummy_cell;
         dummy_cell.density = 1;
@@ -302,7 +294,7 @@ int main(void)
 	matrix_builder.time_scale_ = tscale;
 	matrix_builder.mass_scale_ = mscale;
 	std::shared_ptr<DiffusionForce> rad_force = std::make_shared<DiffusionForce>(matrix_builder, eos);
-	DefaultCellUpdater cu(false, 0, true, &matrix_builder);
+	DefaultCellUpdater cu(false, 0, true, 0, &matrix_builder);
 
 	RigidWallFlux3D rigidflux(rs);
 	RegularFlux3D *regular_flux = new RegularFlux3D(rs);
@@ -322,15 +314,22 @@ int main(void)
 	forces.push_back(gravity_force);
 	forces.push_back(rad_force);
 	SeveralSources3D force(forces);
-	CourantFriedrichsLewy tsf(0.225, 1, force, std::vector<std::string> (),	false);
+	auto tsf = std::make_shared<CourantFriedrichsLewy>(0.225, 1, force, std::vector<std::string> (),	false);
 
 	Simulation simulation(tess, cells, eos);
+	simulation.SetTimeStepFunction(tsf);
 	std::unique_ptr<HDSim3D> sim;
-	sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	simulation.addPhysics(std::make_shared<HydroStep>(*sim, HydroStep::TIMEADVANCE_2));
+	simulation.addPhysics(std::make_shared<RadiationStep>(tess, simulation.getCells(), simulation.getExtensives(), simulation.getTracker(),
+#ifdef RICH_MPI
+		nullptr,
+#endif
+		matrix_builder, false));
 
 	double init_dt = 1e-5;
     double old_dt = init_dt;
-	tsf.SetTimeStep(init_dt);
+	simulation.SetTimeStep(init_dt);
     double old_t = sim->getTime();
     double step_time = 0;
 	
@@ -361,13 +360,10 @@ int main(void)
 #ifdef RICH_MPI
 			double step_tstart = MPI_Wtime();
 #endif
-			double new_dt = sim->RadiationTimeStep(old_dt * 1, matrix_builder);
-			tsf.SetTimeStep(new_dt);
+			// Hydro, then radiation transfer
+			simulation.step();
 			if (rank == 0)
-				std::cout << "Finished rad step" << std::endl;
-			sim->timeAdvance2();
-			if (rank == 0)
-				std::cout << "Finished hydro step" << std::endl;
+				std::cout << "Finished hydro and rad step" << std::endl;
 			if (sim->getCycle() % 5 == 0)
 			{
 				if(rank == 0)

@@ -1,6 +1,9 @@
 #include "3D/tessellation/Voronoi3D.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/newtonian/three_dimensional/SeveralSources3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -66,10 +69,10 @@ namespace
 		double Rsmooth = std::max(Rt * 0.4, std::min(Rt - Rstar * 15, Rt * smooth_factor));
 		std::vector<Conserved3D> &extensives = sim.getExtensives();
 		std::vector<ComputationalCell3D> &cells = sim.getCells();
-		size_t const N = sim.getTesselation().GetPointNo();
+		size_t const N = sim.getTessellation().GetPointNo();
 		for(size_t i = 0; i < N; ++i)
 		{
-			if(fastabs(sim.getTesselation().GetCellCM(i)) < Rsmooth)
+			if(fastabs(sim.getTessellation().GetCellCM(i)) < Rsmooth)
 			{
 				double new_density = std::max(1e-20, cells[i].density * 0.5);
 				double density_ratio = cells[i].density / new_density;
@@ -89,11 +92,11 @@ namespace
 				cells[i].Erad *= density_ratio * Erad_ratio;
 				cells[i].Erad_dt *= density_ratio * Erad_ratio;
 				cells[i].Erad_dt_dt *= density_ratio * Erad_ratio;
-				PrimitiveToConserved(cells[i], sim.getTesselation().GetVolume(i), extensives[i]);
+				PrimitiveToConserved(cells[i], sim.getTessellation().GetVolume(i), extensives[i]);
 			}
 		}
-		MPI_exchange_data(sim.getTesselation(), cells, true);
-		MPI_exchange_data(sim.getTesselation(), extensives, true);
+		MPI_exchange_data(sim.getTessellation(), cells, true);
+		MPI_exchange_data(sim.getTessellation(), extensives, true);
 	}
 
 	class DissipationDiag: public DiagnosticAppendix3D
@@ -125,7 +128,7 @@ namespace
 		std::vector<double> operator()(const HDSim3D& sim) const
 		{
 		    std::vector<Slope3D> slopes = interp_.GetSlopesUnlimited();
-			size_t const N = sim.getTesselation().GetPointNo();
+			size_t const N = sim.getTessellation().GetPointNo();
 			std::vector<double> res(N, 0);
 			switch(value_)
 			{
@@ -296,11 +299,11 @@ namespace
 				std::cout<<x0[i]<<" ";
 			std::cout<<std::endl;
 		}
-		std::vector<Vector3D> points = sim.getTesselation().accessMeshPoints();
+		std::vector<Vector3D> points = sim.getTessellation().accessMeshPoints();
 		std::vector<Conserved3D> &extensives = sim.getExtensives();
 		std::vector<ComputationalCell3D> &cells = sim.getCells();
-		size_t const N = sim.getTesselation().GetPointNo();
-		std::pair<Vector3D, Vector3D> box_points = sim.getTesselation().GetBoxCoordinates();
+		size_t const N = sim.getTessellation().GetPointNo();
+		std::pair<Vector3D, Vector3D> box_points = sim.getTessellation().GetBoxCoordinates();
 		double const reference_density = 1e-8 * Mstar / ((box_points.second.x - box_points.first.x) * (box_points.second.y - box_points.first.y) * (box_points.second.z - box_points.first.z));
 		for(size_t i = 0; i < N; ++i)
 		{
@@ -321,13 +324,13 @@ namespace
 		box_points.first.y += x0[1];
 		box_points.second.x += x0[0];
 		box_points.second.y += x0[1];
-		sim.getTesselation().SetBox(box_points.first, box_points.second);
+		sim.getTessellation().SetBox(box_points.first, box_points.second);
 #ifdef RICH_MPI
-		sim.getTesselation().BuildParallel(points);
+		sim.getTessellation().BuildParallel(points);
 		ComputationalCell3D cdummy;
-		MPI_exchange_data(sim.getTesselation(), cells, false);
+		MPI_exchange_data(sim.getTessellation(), cells, false);
 #else
-		sim.getTesselation().Build(points);
+		sim.getTessellation().Build(points);
 #endif
 	}
 
@@ -343,7 +346,7 @@ namespace
 			double const Rt = Rstar * std::pow(MBH / Mstar, 0.333333333);
 			double const Rp = Rt / beta;
 			state_type x0 = GetTrueAnomaly(sim.getTime(), MBH, Rp, 0/*-3 * Mstar * std::pow(MBH / Mstar, 0.3333333) / Rstar*/);
-			Tessellation3D const& tess = sim.getTesselation();
+			Tessellation3D const& tess = sim.getTessellation();
 			std::vector<ComputationalCell3D> const& cells = sim.getCells();
 			int need_update = 0;
 			double max_x = -1e20, max_y = -1e20;
@@ -374,7 +377,7 @@ namespace
 				int rank = 0;
 				MPI_Barrier(MPI_COMM_WORLD);
 				MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-				std::cout<<"Point number "<<sim.getTesselation().GetPointNo()<<std::endl;
+				std::cout<<"Point number "<<sim.getTessellation().GetPointNo()<<std::endl;
 				if(rank == 0)
 #endif
 				write_number(1, gravity_name);
@@ -1037,27 +1040,34 @@ int main(void)
 	forces.push_back(gravity_force);
 	forces.push_back(dforce);
 	SeveralSources3D force(forces);
-	CourantFriedrichsLewy tsf(0.275, 1, force, std::vector<std::string> (),
+	auto tsf = std::make_shared<CourantFriedrichsLewy>(0.275, 1, force, std::vector<std::string> (),
 #ifdef test_run
 	true);
 #else
 	false);
 #endif
 
-	std::unique_ptr<HDSim3D> sim;
+	Simulation simulation(tess, cells, eos, !restart);
+	simulation.SetTimeStepFunction(tsf);
+	std::unique_ptr<HDSim3D> sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
 	if(restart)
 	{
-		sim = std::make_unique<HDSim3D>(tess, cells, eos, pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames), false, false);
-		sim->SetTime(snap.time);
-		sim->SetCycle(snap.cycle);
+		simulation.SetTime(snap.time);
+		simulation.SetCycle(snap.cycle);
 	}
 	else
-	{
-		sim = std::make_unique<HDSim3D>(tess, cells, eos, pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames), false, true);
-		sim->SetTime(tstart);
-	}
+		simulation.SetTime(tstart);
+	auto hydroStep = std::make_shared<HydroStep>(*sim, HydroStep::TIMEADVANCE_2);
+	auto radStep = std::make_shared<RadiationStep>(tess, simulation.getCells(), simulation.getExtensives(),
+		simulation.getTracker(),
+#ifdef RICH_MPI
+		hydroStep->getCost(),
+#endif
+		matrix_builder, false);
+	simulation.addPhysics(hydroStep);
+	simulation.addPhysics(radStep);
 	double init_dt = 1e-4;
-	tsf.SetTimeStep(init_dt);
+	simulation.SetTimeStep(init_dt);
 	if (rank == 0)
 		std::cout << "Restart time " << sim->getTime() << std::endl;
 	ComputationalCell3D reference_cell = GetReferenceCell(eos, tess, sim->getTime());
@@ -1073,7 +1083,7 @@ int main(void)
 	MassRefine refine(8 * width * width * width, Mbh, M, R, beta);
 	PCM3D ainterp(ghost);
 	AMR3D amr(eos, refine, remove, interp);
-	std::pair<Vector3D, Vector3D> box2 = sim->getTesselation().GetBoxCoordinates();
+	std::pair<Vector3D, Vector3D> box2 = sim->getTessellation().GetBoxCoordinates();
 	double newvol2 = (box2.second.x - box2.first.x) * (box2.second.y - box2.first.y) * (box2.second.z - box2.first.z);
 	refine.SetSize(newvol2);
 	remove.SetSize(newvol2);
@@ -1180,28 +1190,19 @@ int main(void)
 			double step_tstart = MPI_Wtime();
 #endif //RICH_MPI
 #ifdef mem_profile
-			MemoryRecorder::Record("Before radiation step");
+			MemoryRecorder::Record("Before hydro and radiation step");
 #endif
-			double new_dt = sim->RadiationTimeStep(old_dt, matrix_builder);
+			simulation.step();
 #ifdef mem_profile
-			MemoryRecorder::Record("After radiation step");
+			MemoryRecorder::Record("After hydro and radiation step");
 #endif
-			new_dt = std::min(0.01, std::max(2.01e-4, new_dt));
-			// Prevent small time step
-			if(new_dt < 0.5 * old_dt)
-			    new_dt = 0.5 * old_dt;
-			tsf.SetTimeStep(new_dt);
-			if (rank == 0)
-				std::cout << "Finished rad step" << std::endl;
-#ifdef mem_profile
-			MemoryRecorder::Record("Before hydro step");
-#endif
-			sim->timeAdvance2();
-			if (rank == 0)
-				std::cout << "Finished hydro step" << std::endl;
-#ifdef mem_profile
-			MemoryRecorder::Record("After hydro step");
-#endif
+			{
+				double new_dt = std::min(0.01, std::max(2.01e-4, simulation.GetTimeStep()));
+				// Prevent small time step
+				if(new_dt < 0.5 * old_dt)
+				    new_dt = 0.5 * old_dt;
+				simulation.SetTimeStep(new_dt);
+			}
 #ifdef disable_full_gravity // still do AMR for benchmarking purposes
                 if(sim->getCycle() % 10 == 0)
 #else
@@ -1213,7 +1214,7 @@ int main(void)
 #ifdef mem_profile
 					MemoryRecorder::Record("Before AMR");
 #endif
-					amr(*sim);
+					amr(simulation);
 #ifdef mem_profile
 					MemoryRecorder::Record("After AMR");
 #endif
@@ -1231,8 +1232,8 @@ int main(void)
 			reference_cell = GetReferenceCell(eos, tess, sim->getTime());
 			if (sim->getCycle() % 7 == 0)
 			{
-				UpdateBox(tess, *sim, 0.5, 1e-5, reference_cell);
-				std::pair<Vector3D, Vector3D> box = sim->getTesselation().GetBoxCoordinates();
+				UpdateBox(tess, simulation, 0.5, 1e-5, reference_cell);
+				std::pair<Vector3D, Vector3D> box = sim->getTessellation().GetBoxCoordinates();
 				double newvol = (box.second.x - box.first.x) * (box.second.y - box.first.y) * (box.second.z - box.first.z);
 				refine.SetSize(newvol);
 				remove.SetSize(newvol);

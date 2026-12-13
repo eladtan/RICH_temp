@@ -1,6 +1,7 @@
 #include "3D/tessellation/Voronoi3D.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/newtonian/three_dimensional/SeveralSources3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -78,7 +79,7 @@ namespace
 		std::vector<double> operator()(const HDSim3D& sim) const
 		{
 		    std::vector<Slope3D> slopes = limited_ ? interp_.GetSlopes() : interp_.GetSlopesUnlimited();
-			size_t const N = sim.getTesselation().GetPointNo();
+			size_t const N = sim.getTessellation().GetPointNo();
 			std::vector<double> res(N, 0);
 			switch(value_)
 			{
@@ -191,6 +192,7 @@ namespace
 					return std::string("divV") + (limited_ ? "Limited" : "");
 					break;
 			}
+			return std::string("Unknown");
 		}
 	};
 }
@@ -216,13 +218,10 @@ int main(int argc, char* argv[])
 	bool const TDE_sim = true; // CHANGE HERE AS NEEDED
 	if(TDE_sim)
 	{
-		double const dmin_eos = -50.656872045869001;
-		double const dmax_eos = 6.815166376138933;
-		double const dd_eos = 0.095310179804322;
 		double const lscale = 7e10;
 		double const mscale = 2e33;
 		double const tscale = 1603;
-		eos_ptr = std::make_unique<OndrejEOS>(dmin_eos, dmax_eos, dd_eos, eos_location + "Pfile.txt", eos_location + "csfile.txt", eos_location + "Sfile.txt", eos_location + "Ufile.txt", eos_location + "Tfile.txt", eos_location + "CVfile.txt", lscale, mscale, tscale);
+		eos_ptr = std::make_unique<OndrejEOS>(eos_location + "density.txt", eos_location + "Pfile.txt", eos_location + "csfile.txt", eos_location + "Sfile.txt", eos_location + "Ufile.txt", eos_location + "Tfile.txt", eos_location + "CVfile.txt", lscale, mscale, tscale);
 	}
 	else
 		eos_ptr = std::make_unique<IdealGas>(5.0 / 3.0, 1, 1, 0);
@@ -253,7 +252,7 @@ int main(int argc, char* argv[])
 	tess.SetBox(snap.ll, snap.ur);
 	tess.BuildParallel(snap.mesh_points);
 	ComputationalCell3D cdummy;
-	MPI_exchange_data(tess, snap.cells, false, &cdummy);
+	MPI_exchange_data(tess, snap.cells, false, 1, &cdummy);
 	cells = snap.cells;
 	ComputationalCell3D::tracerNames = snap.tracerstickernames.first;
 	if (rank == 0)
@@ -283,10 +282,11 @@ int main(int argc, char* argv[])
 	ZeroForce3D force;
 	CourantFriedrichsLewy tsf(0.325, 1, force, std::vector<std::string> (),	false);
 
+	Simulation simulation(tess, cells, *eos_ptr.get(), false);
 	std::unique_ptr<HDSim3D> sim;
-	sim = std::make_unique<HDSim3D>(tess, cells, *eos_ptr.get(), pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames), false, false);
-	sim->SetTime(snap.time);
-	sim->SetCycle(snap.cycle);
+	sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), *eos_ptr.get(), simulation.getTracker(), pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	simulation.SetTime(snap.time);
+	simulation.SetCycle(snap.cycle);
 	try
 	{
 		std::vector<pair<ComputationalCell3D, ComputationalCell3D> >  interp_values;

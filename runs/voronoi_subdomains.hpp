@@ -4,24 +4,16 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
-#if defined(_OPENMP) && defined(RICH_WITH_KOKKOS)
-#include <omp.h>
-#endif
+#include "VOLT/Host.hpp"
+#include "3D/tessellation/voronoi/geometry/Geometry.hpp"
 
 // The number of thread subdomains asked for with --voronoi-subdomains: a number (0 builds
-// each rank as one domain), or "auto" for one per OpenMP thread of the rank, the threads
-// MadVoro's Kokkos host execution space runs on. Without Kokkos MadVoro builds subdomains
-// one after another, so "auto" is 1 (and such builds need not link an OpenMP runtime).
+// each rank as one domain), or "auto" for one per thread MadVoro's build runs on (VOLT's
+// feature madvoro.build.subdomains).
 inline std::size_t ParseVoronoiSubdomains(const std::string &value)
 {
     if(value == "auto")
-    {
-#if defined(_OPENMP) && defined(RICH_WITH_KOKKOS)
-        return static_cast<std::size_t>(omp_get_max_threads());
-#else
-        return 1;
-#endif
-    }
+        return static_cast<std::size_t>(VOLT::Threads("madvoro.build.subdomains"));
     std::size_t parsed = 0;
     const unsigned long count = std::stoul(value, &parsed);
     if(parsed != value.size())

@@ -36,6 +36,7 @@
 #include "monte/boundary/RigidBoundary.hpp"
 #include "utils/arguments/ArgumentParser.hpp"
 #include "utils/debug/vtune.h"
+#include "utils/debug/SmartTimer.hpp"
 
 using Particle3D = MonteCarloParticle<Vector3D>;
 
@@ -191,6 +192,11 @@ public:
     void postStep(const std::vector<Particle>&, double) override
     {}
 
+    const std::vector<double> &getEradTimeAvg(void) const override { return this->EradTimeAvg; }
+    std::vector<double> &getEradTimeAvg(void) override { return this->EradTimeAvg; }
+    const std::vector<std::array<double, ENERGY_GROUPS_NUM>> &getEgTimeAvg(void) const override { return this->EgTimeAvg; }
+    std::vector<std::array<double, ENERGY_GROUPS_NUM>> &getEgTimeAvg(void) override { return this->EgTimeAvg; }
+
     Particle generateSingleParticle(size_t cellIndex, const ComputationalCell3D &cell) const override
     {
         (void) cell;
@@ -239,6 +245,8 @@ private:
     size_t cycle;
     mutable std::mt19937_64 rng;
     mutable std::uniform_real_distribution<double> dist;
+    std::vector<double> EradTimeAvg;
+    std::vector<std::array<double, ENERGY_GROUPS_NUM>> EgTimeAvg;
 };
 
 static size_t GlobalSum(size_t local)
@@ -428,8 +436,7 @@ int main(int argc, char *argv[])
         }
 
         MonteCarloConfig config;
-        config.holdSmallIdleFlushes = true;
-        config.transferDiagnosticsLevel = MonteCarloTransferDiagnosticsLevel::Off;
+        config.transferDiagnosticsLevel = STORM::MonteCarloTransferDiagnosticsLevel::Off;
         config.initialBufferSize = std::max<size_t>(5000, globalEmitterCells * photonsPerCell / std::max<rank_t>(1, ws));
         config.minimalBuffSize = std::max<size_t>(50, config.initialBufferSize / 10);
 

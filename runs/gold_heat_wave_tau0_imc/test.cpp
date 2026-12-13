@@ -11,7 +11,7 @@
 #include "source/3D/tessellation/voronoi/Voronoi3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
-#include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/LagrangianHydroStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationMCStep.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -222,8 +222,8 @@ int main(int argc, char* argv[])
 
 	ComputationalCell3D cold_state = init_cell;
 
-	auto hydroStep = std::make_shared<HydroStep>(sim, HydroStep::TIMEADVANCE_LAGRANGIAN_1D,
-		/*left_ext=*/nullptr, /*right_ext=*/&cold_state);
+	auto hydroStep = std::make_shared<LagrangianHydroStep>(sim,
+		/*left_external=*/nullptr, /*right_external=*/&cold_state);
 
 	// IMC radiation
 	double const t_start = 1e-12;
@@ -236,7 +236,7 @@ int main(int argc, char* argv[])
 	constexpr bool withHydro = true;
 
 	auto eosPtr = std::make_shared<IdealGas>(eos);
-	auto boundaryCond = std::make_shared<MovingSideTemperature<Vector3D, Tessellation3D>>(
+	auto boundaryCond = std::make_shared<STORM::MovingSideTemperature<Vector3D, Tessellation3D>>(
 		tess, T_bath_init, boundaryPhotonsPerCell);
 
 	// diffusionPressureGradient=false: per-particle MC momentum (absorption + scatter recoil)
@@ -263,7 +263,7 @@ int main(int argc, char* argv[])
 	auto mc_physics = std::make_shared<::RadiationIMC>(
 		tess, boundaryCond, sim_cells, extensives, eosPtr, opacityPtr, imc_params);
 
-	auto pop_control = std::make_shared<CombPopulationControl<Vector3D, Tessellation3D>>(tess, maxPhotonsPerCell);
+	auto pop_control = std::make_shared<STORM::CombPopulationControl<Vector3D, Tessellation3D>>(tess, maxPhotonsPerCell);
 	std::vector<Particle3D> initial_particles;
 	auto mc_step = std::make_shared<RadiationMCStep>(
 		tess, sim_cells, extensives, mc_physics, pop_control, boundaryCond,
