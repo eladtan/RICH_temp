@@ -1,0 +1,42 @@
+#!/bin/bash
+# RICH runner: configure, check and submit RICH runs (GUI and command line). See runner/README.md.
+#   runner/rich-runner gui | tests | features | partitions | mpi | check | submit | jobs | ...   (--help)
+# Needs Python 3.8+ (standard library only). Without one on PATH it initializes Lmod and loads a python module
+# (RICH_RUNNER_PYTHON_MODULES); RICH_RUNNER_PYTHON names an interpreter explicitly.
+set -eo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+needs='import sys; sys.exit(sys.version_info < (3, 8))'
+
+find_python() {
+    local candidate
+    for candidate in python3 python3.13 python3.12 python3.11 python3.10 python3.9 python3.8; do
+        if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "$needs" >/dev/null 2>&1; then
+            command -v "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+python=${RICH_RUNNER_PYTHON:-}
+if [[ -z "$python" ]] && ! python=$(find_python); then
+    python=""
+    if ! declare -F module >/dev/null 2>&1; then
+        for init in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/lmod/lmod/init/bash; do
+            [[ -f "$init" ]] && { source "$init" >/dev/null 2>&1 || true; break; }
+        done
+    fi
+    if declare -F module >/dev/null 2>&1; then
+        for mod in ${RICH_RUNNER_PYTHON_MODULES:-python/3.12.12 python python/3.10-miniforge3 miniforge3}; do
+            if module load "$mod" >/dev/null 2>&1 && python=$(find_python); then
+                break
+            fi
+            python=""
+        done
+    fi
+fi
+if [[ -z "$python" ]]; then
+    echo "rich-runner: needs Python 3.8 or newer (load a python module, or set RICH_RUNNER_PYTHON)" >&2
+    exit 1
+fi
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec "$python" -m richrunner "$@"

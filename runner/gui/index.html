@@ -1,0 +1,964 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RICH runner</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1d232b; --muted: #66707c; --line: #dde1e6; --accent: #2f6fdf;
+  --accent-soft: #e6eefc; --err: #c62828; --err-soft: #fdecec; --warn: #a15c00; --warn-soft: #fff4e0;
+  --ok: #2e7d32; --ok-soft: #e8f5e9; --note-soft: #f0f2f5; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --r0: #4e79a7; --r1: #f28e2b; --r2: #59a14f; --r3: #b07aa1; --r4: #76b7b2; --r5: #edc948; --r6: #e15759; --r7: #9c755f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171b; --panel: #1c2026; --text: #e4e7eb; --muted: #98a2ad; --line: #30363e; --accent: #6ea0ff;
+    --accent-soft: #1f2b40; --err: #ff6b6b; --err-soft: #3a1f22; --warn: #ffb74d; --warn-soft: #3a2d17;
+    --ok: #81c784; --ok-soft: #1d3020; --note-soft: #242a31;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 16px; padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+header h1 { font-size: 16px; margin: 0; }
+header .site { color: var(--muted); font-size: 12px; }
+nav { display: flex; gap: 4px; margin-left: 12px; }
+nav button { background: none; border: 0; padding: 6px 12px; border-radius: 6px; color: var(--muted); cursor: pointer; font: inherit; }
+nav button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+header .spacer { flex: 1; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 440px; gap: 16px; padding: 16px 20px; max-width: 1600px; margin: 0 auto; }
+@media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+section.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+section.card h2 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+section.card h2 .badge { font-weight: 500; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px 14px; }
+label.f { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+.f.wide { grid-column: 1 / -1; }
+input, select, textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; min-width: 0; }
+textarea { font-family: var(--mono); font-size: 12.5px; resize: vertical; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.bad { outline: 2px solid var(--err) !important; }
+.warnfield { outline: 2px solid var(--warn) !important; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.seg button { border: 0; background: var(--bg); padding: 5px 11px; cursor: pointer; font: inherit; color: var(--text); border-right: 1px solid var(--line); }
+.seg button:last-child { border-right: 0; }
+.seg button.on { background: var(--accent); color: #fff; }
+.chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; cursor: pointer; user-select: none; background: var(--bg); }
+.chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.mono { font-family: var(--mono); font-size: 12px; }
+button.btn { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 7px; padding: 6px 12px; cursor: pointer; }
+button.btn:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button.primary:disabled { opacity: .45; cursor: not-allowed; }
+button.link { background: none; border: 0; color: var(--accent); cursor: pointer; padding: 0; font: inherit; }
+.parts { display: flex; flex-wrap: wrap; gap: 8px; }
+.part { border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; cursor: pointer; min-width: 150px; background: var(--bg); }
+.part.on { border-color: var(--accent); background: var(--accent-soft); }
+.part b { display: block; }
+.part .small { color: var(--muted); }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+th { font-size: 12px; color: var(--muted); font-weight: 500; }
+tr.group td.name { font-style: italic; color: var(--muted); }
+td.name { white-space: nowrap; }
+td input.n { width: 64px; }
+.eff { font-size: 12px; white-space: nowrap; }
+.eff .from { color: var(--muted); }
+.pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
+.pill.serial { background: var(--note-soft); }
+.pill.openmp { background: var(--ok-soft); color: var(--ok); }
+.nogpu .gcol { display: none; }
+.pill.gpu { background: var(--warn-soft); color: var(--warn); }
+aside { position: sticky; top: 64px; align-self: start; max-height: calc(100vh - 80px); overflow: auto; }
+.issue { display: flex; gap: 8px; padding: 7px 9px; border-radius: 7px; margin-bottom: 6px; font-size: 13px; cursor: pointer; }
+.issue.error { background: var(--err-soft); }
+.issue.warning { background: var(--warn-soft); }
+.issue.note { background: var(--note-soft); color: var(--muted); }
+.issue .lvl { font-weight: 700; font-size: 11px; text-transform: uppercase; min-width: 54px; padding-top: 1px; }
+.issue.error .lvl { color: var(--err); } .issue.warning .lvl { color: var(--warn); }
+.summary { font-size: 13px; }
+.summary div { margin: 2px 0; }
+.status { padding: 8px 10px; border-radius: 8px; font-weight: 600; margin-bottom: 10px; }
+.status.ok { background: var(--ok-soft); color: var(--ok); }
+.status.warn { background: var(--warn-soft); color: var(--warn); }
+.status.err { background: var(--err-soft); color: var(--err); }
+pre { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 10px; overflow: auto; max-height: 420px; font: 12px/1.4 var(--mono); white-space: pre; margin: 0; }
+.tabs { display: flex; gap: 4px; margin: 10px 0 6px; }
+.tabs button { border: 1px solid var(--line); background: var(--bg); color: var(--muted); border-radius: 6px; padding: 3px 9px; cursor: pointer; font: inherit; font-size: 12px; }
+.tabs button.on { color: var(--accent); border-color: var(--accent); }
+.nodes { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.nodebox { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; background: var(--bg); }
+.nodebox.more { display: flex; align-items: center; color: var(--muted); font-size: 12px; max-width: 200px; }
+.nodelab { font-size: 12px; margin-bottom: 4px; }
+.node { display: flex; gap: 6px; }
+.socket { border: 1px dashed var(--line); border-radius: 7px; padding: 6px; }
+.socket .lab { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+.cores { display: grid; grid-template-columns: repeat(8, 22px); gap: 3px; }
+.core { width: 22px; height: 22px; border-radius: 4px; font-size: 10px; display: flex; align-items: center; justify-content: center; color: #fff; background: var(--line); }
+.core.idle { background: transparent; border: 1px solid var(--line); color: var(--muted); }
+.core.straddle { box-shadow: 0 0 0 2px var(--err); }
+.gshared { color: var(--warn); font-weight: 600; }
+.msearch { position: relative; width: 340px; max-width: 100%; }
+.msearch input { width: 100%; }
+.mlist { position: absolute; z-index: 10; left: 0; right: 0; top: 100%; margin-top: 2px; max-height: 280px; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 7px; box-shadow: 0 6px 18px rgba(0,0,0,.15); }
+.mlist div { padding: 4px 9px; font: 12.5px var(--mono); cursor: pointer; }
+.mlist div:hover, .mlist div.active { background: var(--accent-soft); color: var(--accent); }
+.mchip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px; font: 12px var(--mono); background: var(--bg); }
+.mchip.gone { text-decoration: line-through; opacity: .55; }
+.mchip.mpi { border-color: var(--accent); color: var(--accent); }
+.mchip.added { background: var(--accent-soft); }
+.mchip button { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 0 0 2px; font-size: 12px; }
+.envrow { display: grid; grid-template-columns: 220px 1fr auto; gap: 8px; margin-bottom: 6px; align-items: center; }
+.argtable { max-height: 330px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; margin-top: 6px; }
+.argrow { display: grid; grid-template-columns: 200px 210px minmax(0, 1fr); gap: 10px; padding: 4px 10px; border-bottom: 1px solid var(--line); align-items: center; font-size: 13px; }
+.argrow:last-child { border-bottom: 0; }
+.argrow.set { background: var(--accent-soft); }
+.argrow .an { font-family: var(--mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.argrow .ah { color: var(--muted); font-size: 12px; }
+.argrow input[type=text], .argrow select { width: 100%; }
+.tag { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--note-soft); color: var(--muted); margin-left: 4px; font-family: system-ui, sans-serif; }
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; align-items: center; justify-content: center; z-index: 20; padding: 16px; }
+.modal.show { display: flex; }
+.modal .box { background: var(--panel); border-radius: 12px; max-width: 640px; width: 100%; padding: 18px; max-height: 85vh; overflow: auto; }
+.toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--panel); padding: 8px 14px; border-radius: 8px; display: none; z-index: 30; max-width: 80vw; }
+#jobsView { padding: 16px 20px; max-width: 1600px; margin: 0 auto; display: none; }
+.hidden { display: none !important; }
+.sub { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 10px; }
+.sub h3 { font-size: 13px; margin: 0 0 8px; }
+.picks { display: flex; flex-wrap: wrap; gap: 5px; }
+.inline { display: flex; gap: 4px; }
+.inline input { flex: 1; min-width: 0; }
+.inline button { padding: 4px 8px; }
+.hint { font-size: 11.5px; color: var(--muted); }
+.ngroup { margin-bottom: 10px; }
+.ngroup .gh { display: flex; gap: 8px; align-items: center; font-size: 12.5px; margin-bottom: 4px; }
+.nchips { display: flex; flex-wrap: wrap; gap: 3px; }
+.nchip { font: 11px var(--mono); padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line); cursor: pointer; user-select: none; background: var(--bg); }
+.nchip::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 4px; vertical-align: 1px; background: var(--muted); }
+.nchip.idle::before { background: var(--ok); } .nchip.mixed::before { background: var(--warn); } .nchip.allocated::before { background: var(--accent); }
+.nchip.down::before, .nchip.drain::before, .nchip.drained::before, .nchip.draining::before, .nchip.fail::before { background: var(--err); }
+.nchip.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+.modal .box.wide { max-width: 980px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>RICH runner</h1>
+  <span class="site" id="siteInfo"></span>
+  <nav>
+    <button id="navNew" class="active" onclick="showView('new')">New job</button>
+    <button id="navJobs" onclick="showView('jobs')">My jobs</button>
+  </nav>
+  <span class="spacer"></span>
+  <select id="savedSpecs" title="Load a saved setup"><option value="">Load setup…</option></select>
+  <button class="btn" onclick="saveSpec()">Save setup</button>
+  <button class="btn" onclick="exportSpec()" title="The spec as JSON, for rich-runner submit spec.json">JSON</button>
+  <button class="btn" id="restartBtn" onclick="restartServer()" title="Restart the runner with its current code (after changes to runner/ or to RICH's features); your setup is kept">Restart</button>
+</header>
+
+<main id="newView">
+<div>
+  <section class="card" id="secTest">
+    <h2>1 · Test and build</h2>
+    <div class="grid">
+      <label class="f">Test (runs/)
+        <input id="test" list="testList" placeholder="search…" autocomplete="off" data-field="test">
+        <datalist id="testList"></datalist>
+      </label>
+      <label class="f">Job name<input id="name" placeholder="(the test's name)"></label>
+      <div class="f" style="grid-column: span 2"><span class="small muted">Executable</span>
+        <div class="seg" id="buildMode">
+          <button data-v="compile">Compile the test</button><button data-v="executable">Use an executable</button>
+        </div>
+      </div>
+    </div>
+    <div class="muted small" id="testDesc" style="margin-top:6px"></div>
+    <div id="compileBox" class="grid" style="margin-top:10px">
+      <label class="f">Build configuration<select id="buildConfig" data-field="build.config"></select></label>
+      <label class="f">Compile in
+        <select id="buildWhere" data-field="build.where">
+          <option value="separate">a separate build job (the run waits for it)</option>
+          <option value="job">the run job itself</option>
+        </select></label>
+      <label class="f">Build partition<select id="buildPartition"><option value="">(the run's)</option></select></label>
+      <label class="f">Build time limit<input id="buildTime" placeholder="00:10:00" data-field="build.time"></label>
+      <div class="f wide"><span class="small muted">build_rich.sh flags (GPU features add --with-gpu by themselves)</span>
+        <div class="row" id="buildFlags" data-field="build.flags"></div></div>
+    </div>
+    <div id="exeBox" class="grid hidden" style="margin-top:10px">
+      <label class="f wide">Executable path<input id="executable" class="mono" placeholder="/home/…/build/gnuReleaseMPI/rich_gnuReleaseMPI" data-field="build.executable"></label>
+    </div>
+    <div class="f wide" style="margin-top:12px" id="argBox">
+      <div class="row"><span class="small muted" id="argTitle">Arguments of the test</span><span class="spacer" style="flex:1"></span>
+        <input id="argFilter" placeholder="filter…" style="width:170px"><span class="chip" id="argOnlySet">only the set ones</span></div>
+      <div class="argtable" id="argTable"></div>
+    </div>
+    <label class="f wide" style="margin-top:8px">More arguments (passed as typed)
+      <textarea id="args" rows="1" placeholder="anything the test reads that is not listed above"></textarea></label>
+    <div class="small muted" style="margin-top:6px">Command line: <span class="mono" id="cmdline"></span></div>
+    <label class="f wide" style="margin-top:8px">Working directory<input id="workdir" class="mono" placeholder="(runs/<test>)"></label>
+    <div class="sub">
+      <h3><label><input type="checkbox" id="mailOn"> Mail me about the job</label></h3>
+      <div class="grid" id="mailBox">
+        <label class="f" style="grid-column: span 2">Address<input id="mailUser" data-field="mail.user"></label>
+        <div class="f" style="grid-column: span 3" data-field="mail.types"><span class="small muted">When</span><div class="picks" id="mailTypes"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="secRes">
+    <h2>2 · Resources (SLURM)</h2>
+    <div class="parts" id="partitions" data-field="slurm.partition"></div>
+    <div class="grid" style="margin-top:12px">
+      <label class="f">Nodes<input id="nodes" type="number" min="1" data-field="slurm.nodes"></label>
+      <label class="f">MPI ranks (total)<input id="ntasks" type="number" min="0" data-field="slurm.ntasks"></label>
+      <label class="f">Ranks per node<input id="ntasks_per_node" type="number" min="0" placeholder="auto" data-field="slurm.ntasks_per_node"></label>
+      <label class="f">Cores per rank<input id="cpus_per_task" type="number" min="0" data-field="slurm.cpus_per_task"></label>
+      <label class="f" id="gpusField">GPUs per rank<input id="gpus_per_task" type="number" min="0" data-field="slurm.gpus_per_task"></label>
+      <label class="f">Memory per rank
+        <span class="row" style="flex-wrap:nowrap;gap:4px" data-field="slurm.mem_per_rank">
+          <input id="memAmount" type="number" min="0" step="any" placeholder="(partition default)" style="flex:1;width:0">
+          <select id="memUnit" style="width:64px"><option value="G">GB</option><option value="M">MB</option></select>
+        </span></label>
+      <label class="f">Time limit<input id="time" list="timeList" placeholder="none" data-field="slurm.time">
+        <datalist id="timeList"><option>00:30:00</option><option>02:00:00</option><option>12:00:00</option><option>1-00:00:00</option><option>3-00:00:00</option><option>7-00:00:00</option></datalist></label>
+      <label class="f">Account<select id="account" data-field="slurm.account"></select></label>
+      <label class="f">QOS<select id="qos" data-field="slurm.qos"></select><span class="hint" id="qosHint"></span></label>
+      <label class="f" style="justify-content:end"><span><input type="checkbox" id="exclusive"> exclusive nodes</span></label>
+      <div class="f wide" data-field="slurm.constraint"><span class="small muted">Only nodes with the feature (SLURM --constraint; several = any of them)</span>
+        <div class="row" style="gap:6px"><div class="picks" id="featurePicks"></div>
+          <input id="constraint" class="mono" placeholder="or type: d26g, d26g|l20g, avx512&amp;ib" style="width:230px"></div></div>
+      <label class="f" style="grid-column: span 2">Run on these nodes (all of them)
+        <span class="inline"><input id="nodelist" class="mono" placeholder="any" data-field="slurm.nodelist"><button class="btn" type="button" onclick="pickNodes('nodelist')">Choose…</button></span></label>
+      <label class="f" style="grid-column: span 2">Never on these nodes
+        <span class="inline"><input id="exclude" class="mono" placeholder="none" data-field="slurm.exclude"><button class="btn" type="button" onclick="pickNodes('exclude')">Choose…</button></span></label>
+      <label class="f wide">More #SBATCH arguments (one per line)<textarea id="extra" rows="1" placeholder="--signal=USR1@60"></textarea></label>
+    </div>
+    <div id="nodePic"></div>
+  </section>
+
+  <section class="card" id="secMpi">
+    <h2 id="secMpiTitle">3 · Modules and MPI</h2>
+    <div class="grid">
+      <label class="f">Module collection (module restore)<select id="collection" data-field="module_collection"></select></label>
+      <div class="f" style="grid-column: span 3"><span class="small muted">It loads</span>
+        <div class="row small" id="collectionModules" style="gap:4px"></div></div>
+      <div class="f wide" data-field="modules"><span class="small muted">Then load, in this order (a module of the same name replaces the collection's: an MPI, a compiler…)</span>
+        <div class="row" style="gap:6px;align-items:flex-start">
+          <div class="msearch"><input id="moduleSearch" class="mono" placeholder="search modules (e.g. openmpi, cuda, gcc/14)…" autocomplete="off">
+            <div class="mlist hidden" id="moduleList"></div></div>
+          <div class="row" id="addedModules" style="gap:4px"></div>
+        </div></div>
+      <label class="f mpiOnly">MPI launcher (mpirun, srun or a path)<input id="launcher" list="launcherList" class="mono" data-field="mpi.launcher">
+        <datalist id="launcherList"><option>mpirun</option><option>srun</option></datalist></label>
+      <label class="f mpiOnly" style="grid-column: span 3">Launcher arguments<input id="launcherArgs" class="mono" placeholder="--mca btl self,vader" data-field="mpi.launcher_args"></label>
+      <div class="f wide small muted hidden" id="serialNote">A serial build (no MPI): the job runs the program directly, without a launcher.</div>
+      <label class="f wide">More setup lines (shell, one per line)<textarea id="setup" rows="1"></textarea></label>
+    </div>
+  </section>
+
+  <section class="card" id="secFeat">
+    <h2>4 · Where each VOLT feature runs <span class="muted small" id="featCount"></span></h2>
+    <div class="muted small" style="margin-bottom:8px">Features are read from the code (every VOLT loop names one). A feature without its own setting (⬑) inherits its parent's: <span class="mono">rich.hydro ← rich ← default</span>. Threads<span class="gcol"> and GPUs</span> left empty are inherited too (at the top: all of a rank's cores<span class="gcol">, the rank's GPUs</span>).</div>
+    <table id="featTable"><thead><tr><th>Feature</th><th>Runs on</th><th>Threads</th><th class="gcol">GPUs</th><th>Effective</th><th>Loops</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section class="card" id="secEnv">
+    <h2>5 · Environment</h2>
+    <div class="muted small" style="margin-bottom:8px">Exported in the job; values may use <span class="mono">$USER</span>, <span class="mono">$SLURM_JOB_ID</span>, and <span class="mono">{job_dir}</span> (the job's directory under runner/jobs)… The runner sets <span class="mono">VOLT_CONFIG</span> and <span class="mono">OMP_NUM_THREADS</span> itself.</div>
+    <div id="envRows"></div>
+    <div class="row"><button class="btn" onclick="addEnv('', '')">Add variable</button><span id="envSuggest" class="row"></span></div>
+  </section>
+</div>
+
+<aside>
+  <section class="card">
+    <div id="status" class="status warn">Checking…</div>
+    <div id="summary" class="summary"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn" id="dryBtn" onclick="doSubmit(true)" title="sbatch --test-only: nothing is submitted">Check with SLURM</button>
+      <button class="btn primary" id="submitBtn" onclick="doSubmit(false)">Submit job</button>
+    </div>
+  </section>
+  <section class="card">
+    <h2>Checks</h2>
+    <div id="issues"></div>
+  </section>
+  <section class="card">
+    <h2>Generated files</h2>
+    <div class="tabs" id="fileTabs">
+      <button data-f="run_script" class="on">run.sbatch</button><button data-f="build_script">build.sbatch</button><button data-f="volt_config">volt.conf</button><button data-f="bind_script">bind_gpus.sh</button>
+    </div>
+    <pre id="fileView"></pre>
+  </section>
+</aside>
+</main>
+
+<div id="jobsView">
+  <section class="card">
+    <h2>Jobs submitted with the runner <button class="btn" onclick="loadJobs()">Refresh</button> <span class="muted small" id="jobsDir"></span></h2>
+    <table id="jobsTable"><thead><tr><th>Job directory</th><th>Test</th><th>SLURM</th><th>Outputs</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+  <section class="card hidden" id="outCard">
+    <h2 id="outTitle"></h2>
+    <pre id="outView" style="max-height:600px"></pre>
+  </section>
+</div>
+
+<div class="modal" id="modal"><div class="box" id="modalBox"></div></div>
+<div class="toast" id="toast"></div>
+
+<script>
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+let META = null, SPEC = null, PLAN = null, TEST = null, fileTab = 'run_script', planTimer = null, planSeq = 0;
+const $ = id => document.getElementById(id);
+
+async function api(path, body) {
+  const options = { headers: { 'X-Runner-Token': TOKEN } };
+  if (body !== undefined) { options.method = 'POST'; options.body = JSON.stringify(body); options.headers['Content-Type'] = 'application/json'; }
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => ({ error: response.statusText }));
+  if (!response.ok || (data && data.error)) throw new Error((data && data.error) || response.statusText);
+  return data;
+}
+function toast(text, ms = 3500) { const t = $('toast'); t.textContent = text; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', ms); }
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function showView(v) {
+  $('newView').style.display = v === 'new' ? '' : 'none'; $('jobsView').style.display = v === 'jobs' ? 'block' : 'none';
+  $('navNew').classList.toggle('active', v === 'new'); $('navJobs').classList.toggle('active', v === 'jobs');
+  if (v === 'jobs') loadJobs();
+}
+
+// ---------------------------------------------------------------- form <-> spec
+function int(v) { const n = parseInt(v, 10); return isNaN(n) ? 0 : n; }
+function lines(v) { return v.split('\n').map(s => s.trim()).filter(Boolean); }
+function readForm() {
+  const s = SPEC;
+  s.test = $('test').value.trim(); s.name = $('name').value.trim(); s.args = $('args').value.trim(); s.workdir = $('workdir').value.trim();
+  s.build.config = $('buildConfig').value; s.build.where = $('buildWhere').value; s.build.executable = $('executable').value.trim();
+  s.build.partition = $('buildPartition').value; s.build.time = $('buildTime').value.trim() || '00:10:00';
+  for (const k of ['nodes', 'ntasks', 'ntasks_per_node', 'cpus_per_task', 'gpus_per_task']) s.slurm[k] = int($(k).value);
+  if (s.slurm.nodes < 1) s.slurm.nodes = 1;
+  for (const k of ['time', 'account', 'qos', 'nodelist', 'exclude', 'constraint']) s.slurm[k] = $(k).value.trim();
+  const amount = $('memAmount').value.trim();
+  s.slurm.mem_per_rank = amount && parseFloat(amount) > 0 ? amount + $('memUnit').value : '';
+  s.slurm.exclusive = $('exclusive').checked; s.slurm.extra = lines($('extra').value);
+  s.module_collection = $('collection').value; s.mpi.launcher = $('launcher').value.trim(); s.mpi.launcher_args = $('launcherArgs').value.trim();
+  s.setup = lines($('setup').value);
+  s.mail.enabled = $('mailOn').checked; s.mail.user = $('mailUser').value.trim();
+  s.env = {};
+  for (const row of document.querySelectorAll('.envrow')) {
+    const k = row.querySelector('.k').value.trim(); if (k) s.env[k] = row.querySelector('.v').value;
+  }
+}
+function fillForm() {
+  const s = SPEC;
+  $('test').value = s.test || ''; $('name').value = s.name || ''; $('args').value = s.args || ''; $('workdir').value = s.workdir || '';
+  $('buildConfig').value = s.build.config || META.default_build_config; $('buildWhere').value = s.build.where || 'separate';
+  $('executable').value = s.build.executable || ''; $('buildPartition').value = s.build.partition || ''; $('buildTime').value = s.build.time || '';
+  for (const k of ['nodes', 'ntasks', 'ntasks_per_node', 'cpus_per_task', 'gpus_per_task']) $(k).value = s.slurm[k] || '';
+  for (const k of ['time', 'nodelist', 'exclude', 'constraint']) $(k).value = s.slurm[k] || '';
+  renderAccess();
+  const mem = String(s.slurm.mem_per_rank || '').trim().match(/^([\d.]+)\s*([KMGT]?)B?$/i);  // "8G", "1500M", "8" (GB)
+  if (mem) {
+    const unit = (mem[2] || 'G').toUpperCase();
+    $('memAmount').value = unit === 'T' ? parseFloat(mem[1]) * 1024 : unit === 'K' ? parseFloat(mem[1]) / 1024 : mem[1];
+    $('memUnit').value = unit === 'M' || unit === 'K' ? 'M' : 'G';
+  } else { $('memAmount').value = ''; $('memUnit').value = 'G'; }
+  $('exclusive').checked = !!s.slurm.exclusive; $('extra').value = (s.slurm.extra || []).join('\n');
+  $('collection').value = (s.module_collection && s.module_collection !== '') ? s.module_collection : (META.defaults.collection || 'none');
+  $('launcher').value = s.mpi.launcher || ''; $('launcherArgs').value = s.mpi.launcher_args || '';
+  renderModules();
+  $('setup').value = (s.setup || []).join('\n');
+  $('mailOn').checked = !!s.mail.enabled; $('mailUser').value = s.mail.user || ''; renderMail();
+  $('envRows').innerHTML = ''; for (const [k, v] of Object.entries(s.env || {})) addEnv(k, v, true);
+  renderBuildMode(); renderFlags(); renderPartitions(); renderFeaturePicks();
+}
+function changed() { readForm(); schedulePlan(); }
+
+// ---------------------------------------------------------------- pieces
+function renderBuildMode() {
+  for (const b of $('buildMode').children) b.classList.toggle('on', b.dataset.v === SPEC.build.mode);
+  $('compileBox').classList.toggle('hidden', SPEC.build.mode !== 'compile');
+  $('exeBox').classList.toggle('hidden', SPEC.build.mode !== 'executable');
+}
+function renderFlags() {
+  const box = $('buildFlags'); box.innerHTML = '';
+  for (const flag of META.build_flags) {
+    const takesValue = flag.endsWith('=');
+    const current = SPEC.build.flags.find(f => takesValue ? f.startsWith(flag) : f === flag);
+    const chip = document.createElement('span'); chip.className = 'chip' + (current ? ' on' : '');
+    chip.textContent = current && takesValue ? current : flag; chip.title = takesValue ? 'takes a value' : '';
+    chip.onclick = () => {
+      if (current) SPEC.build.flags = SPEC.build.flags.filter(f => f !== current);
+      else if (takesValue) { const v = prompt(flag + ' value:'); if (!v) return; SPEC.build.flags.push(flag + v); }
+      else SPEC.build.flags.push(flag);
+      renderFlags(); schedulePlan();
+    };
+    box.appendChild(chip);
+  }
+}
+function nodeText(t) {
+  return `${t.count}× ${t.cores} cores (${t.sockets}×${t.cores_per_socket})` + (t.memory_mb ? `, ${Math.round(t.memory_mb / 1024)} GB` : '') + (t.gpus ? `, ${t.gpus} GPU ${t.gpu_type}` : '');
+}
+function renderPartitions() {
+  const box = $('partitions'); box.innerHTML = '';
+  const chosen = SPEC.slurm.partition || META.defaults.partition || (META.partitions.find(p => p.default) || {}).name;
+  if (!META.partitions.length) box.innerHTML = '<span class="muted">SLURM did not answer: type the partition in a saved spec.</span>';
+  for (const p of META.partitions) {
+    const d = document.createElement('div'); d.className = 'part' + (p.name === chosen ? ' on' : '');
+    d.innerHTML = `<b>${esc(p.name)}${p.default ? ' <span class="muted small">(default)</span>' : ''}</b>` +
+      `<div class="small">${p.total_nodes} nodes · max ${esc(p.max_time)}${p.state !== 'UP' ? ' · ' + esc(p.state) : ''}</div>` +
+      p.node_types.map(t => `<div class="small">${esc(nodeText(t))}</div>`).join('');
+    d.onclick = () => { SPEC.slurm.partition = p.name; renderPartitions(); renderFeaturePicks(); schedulePlan(); };
+    box.appendChild(d);
+  }
+}
+function addEnv(k, v, quiet) {
+  const row = document.createElement('div'); row.className = 'envrow';
+  row.innerHTML = `<input class="k mono" placeholder="NAME" value="${esc(k)}"><input class="v mono" placeholder="value" value="${esc(v)}"><button class="btn" title="remove">✕</button>`;
+  row.querySelector('.k').dataset.field = 'env.' + k;
+  row.querySelector('button').onclick = () => { row.remove(); changed(); };
+  row.querySelectorAll('input').forEach(i => i.addEventListener('input', changed));
+  $('envRows').appendChild(row); if (!quiet) changed();
+}
+async function loadTest() {
+  const name = SPEC.test;
+  if (!META.tests.includes(name)) { TEST = null; $('testDesc').textContent = name ? 'No such test under runs/.' : ''; renderArgs(); $('envSuggest').innerHTML = ''; return; }
+  TEST = await api('/api/test?name=' + encodeURIComponent(name));
+  $('testDesc').textContent = TEST.description || '';
+  renderArgs();
+  const sug = $('envSuggest'); sug.innerHTML = '';
+  for (const e of TEST.environment) {
+    if (SPEC.env[e.name] !== undefined) continue;
+    if (e.required) { addEnv(e.name, e.name === 'RICH_OUTPUT_DIR' ? (META.defaults.output_dir_example || '') : '', true); continue; }
+    const c = document.createElement('span'); c.className = 'chip'; c.textContent = '+ ' + e.name; c.title = `${e.help} (default ${e.default})`;
+    c.onclick = () => { addEnv(e.name, ''); c.remove(); };
+    sug.appendChild(c);
+  }
+  readForm();
+}
+
+// ---------------------------------------------------------------- the test's arguments (ArgumentParser)
+let argsOnlySet = false;
+function renderArgs() {
+  const table = $('argTable'), options = (TEST && TEST.options) || [];
+  $('argTitle').textContent = options.length ? `Arguments of runs/${TEST.name} (${options.length}, from its ArgumentParser; empty = the test's default)`
+    : (TEST ? `runs/${TEST.name} declares no ArgumentParser arguments: type them below.` : 'Choose a test to see its arguments.');
+  $('argFilter').style.display = $('argOnlySet').style.display = options.length > 6 ? '' : 'none';
+  $('argOnlySet').classList.toggle('on', argsOnlySet);
+  table.style.display = options.length ? '' : 'none';
+  const filter = $('argFilter').value.trim().toLowerCase();
+  table.innerHTML = '';
+  for (const o of options) {
+    const value = SPEC.arguments[o.name];
+    if (filter && !(o.name.toLowerCase().includes(filter) || o.help.toLowerCase().includes(filter))) continue;
+    if (argsOnlySet && value === undefined) continue;
+    const row = document.createElement('div'); row.className = 'argrow' + (value !== undefined ? ' set' : '');
+    const def = o.default_value || o.default;
+    const label = o.kind === 'positional' ? `${esc(o.name)}<span class="tag">positional</span>` : `--${esc(o.name)}`;
+    let input;
+    if (o.kind === 'flag') input = `<label class="small"><input type="checkbox" ${value === 'true' ? 'checked' : ''}> on</label>`;
+    else if (o.choices.length) input = `<select><option value="">${def ? 'default: ' + esc(def) : '(default)'}</option>` +
+      o.choices.map(c => `<option ${value === c ? 'selected' : ''}>${esc(c)}</option>`).join('') + '</select>';
+    else input = `<input type="text" class="mono" value="${esc(value ?? '')}" placeholder="${o.kind === 'positional' && !o.default ? 'required' : esc(def ? def : '')}">`;
+    row.innerHTML = `<span class="an" data-field="arg:${esc(o.name)}" title="${esc(o.type)}">${label}</span><span>${input}</span>` +
+      `<span class="ah">${esc(o.help)}${o.type !== 'flag' ? ` <span class="tag">${esc(o.type)}</span>` : ''}</span>`;
+    const control = row.querySelector('input, select');
+    control.addEventListener(control.type === 'text' ? 'input' : 'change', () => {
+      const v = control.type === 'checkbox' ? (control.checked ? 'true' : '') : control.value.trim();
+      if (v) SPEC.arguments[o.name] = v; else delete SPEC.arguments[o.name];
+      row.classList.toggle('set', !!v); schedulePlan();
+    });
+    table.appendChild(row);
+  }
+}
+
+// ---------------------------------------------------------------- modules: a collection, then added modules
+const collectionCache = {};
+async function renderModules() {
+  const name = $('collection').value;
+  let loaded = [];
+  if (name && name !== 'none') {
+    if (!(name in collectionCache)) { try { collectionCache[name] = await api('/api/collection?name=' + encodeURIComponent(name)); } catch (e) { collectionCache[name] = []; } }
+    loaded = collectionCache[name];
+  }
+  const families = new Set(SPEC.modules.map(m => m.split('/')[0]));
+  const mpi = PLAN && PLAN.mpi_module;
+  $('collectionModules').innerHTML = name === 'none' ? '<span class="muted">nothing (no collection)</span>'
+    : loaded.length ? loaded.map(m => `<span class="mchip${families.has(m.split('/')[0]) ? ' gone' : ''}${m === mpi ? ' mpi' : ''}" title="${families.has(m.split('/')[0]) ? 'replaced by an added module' : ''}">${esc(m)}${m === mpi ? ' · MPI' : ''}</span>`).join('')
+    : '<span class="muted">…</span>';
+  const box = $('addedModules'); box.innerHTML = '';
+  SPEC.modules.forEach((m, i) => {
+    const chip = document.createElement('span'); chip.className = 'mchip added' + (m === mpi ? ' mpi' : '');
+    chip.innerHTML = `${esc(m)}${m === mpi ? ' · MPI' : ''}<button title="remove">✕</button>`;
+    chip.querySelector('button').onclick = () => { SPEC.modules.splice(i, 1); renderModules(); schedulePlan(); };
+    box.appendChild(chip);
+  });
+}
+function setupModuleSearch() {
+  const input = $('moduleSearch'), list = $('moduleList');
+  let active = -1;
+  const add = name => { if (name && !SPEC.modules.includes(name)) SPEC.modules.push(name); input.value = ''; list.classList.add('hidden'); renderModules(); schedulePlan(); };
+  const show = () => {
+    const words = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) { list.classList.add('hidden'); return; }
+    const found = META.modules.filter(m => words.every(w => m.toLowerCase().includes(w))).slice(0, 60);
+    active = found.length ? 0 : -1;
+    list.innerHTML = found.length ? found.map((m, i) => `<div data-m="${esc(m)}" class="${i === 0 ? 'active' : ''}">${esc(m)}</div>`).join('')
+      : `<div class="muted" data-m="">no module matches</div>`;
+    list.classList.remove('hidden');
+    list.querySelectorAll('[data-m]').forEach(d => d.onmousedown = e => { e.preventDefault(); add(d.dataset.m); });
+  };
+  input.addEventListener('input', show);
+  input.addEventListener('focus', show);
+  input.addEventListener('blur', () => list.classList.add('hidden'));
+  input.addEventListener('keydown', e => {
+    const items = [...list.querySelectorAll('[data-m]')].filter(d => d.dataset.m);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault(); if (!items.length) return;
+      active = (active + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+      items.forEach((d, i) => d.classList.toggle('active', i === active)); items[active].scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') { e.preventDefault(); add(items[active] ? items[active].dataset.m : ''); }
+    else if (e.key === 'Escape') list.classList.add('hidden');
+  });
+}
+
+// ---------------------------------------------------------------- mail
+function renderMail() {
+  $('mailBox').classList.toggle('hidden', !SPEC.mail.enabled);
+  $('mailUser').placeholder = META.defaults.mail_user || `(your user name, ${META.defaults.user})`;
+  const box = $('mailTypes'); box.innerHTML = '';
+  const tips = { BEGIN: 'when it starts', END: 'when it ends (any way)', FAIL: 'when it fails (also when the build fails)', REQUEUE: 'when it is requeued',
+                 TIME_LIMIT_80: 'at 80% of its time limit', TIME_LIMIT: 'when it reaches its time limit', ALL: 'all of these' };
+  for (const type of META.mail_types) {
+    const chip = document.createElement('span'); chip.className = 'chip' + (SPEC.mail.types.includes(type) ? ' on' : '');
+    chip.textContent = type.toLowerCase().replace(/_/g, ' '); chip.title = tips[type] || '';
+    chip.onclick = () => {
+      SPEC.mail.types = SPEC.mail.types.includes(type) ? SPEC.mail.types.filter(t => t !== type) : [...SPEC.mail.types, type];
+      renderMail(); schedulePlan();
+    };
+    box.appendChild(chip);
+  }
+}
+
+// ---------------------------------------------------------------- account and QOS (from sacctmgr, in the plan)
+function renderAccess() {
+  const access = (PLAN && PLAN.access) || {}, s = SPEC.slurm;
+  const accounts = access.accounts || [];
+  const fill = (select, values, current, fallback) => {
+    const list = values.includes(current) || !current ? values : [...values, current];
+    select.innerHTML = `<option value="">${fallback ? 'default: ' + esc(fallback) : '(default)'}</option>` +
+      list.map(v => `<option value="${esc(v)}" ${v === current ? 'selected' : ''}>${esc(v)}</option>`).join('');
+  };
+  fill($('account'), accounts, s.account, access.default_account || META.defaults.account);
+  const account = s.account || access.default_account || '';
+  const qos = (access.qos || {})[account] || [], defaultQos = (access.default_qos || {})[account] || '';
+  fill($('qos'), qos, s.qos, defaultQos);
+  const limits = (access.qos_limits || {})[s.qos || defaultQos] || {};
+  const parts = [];
+  const name = { cpu: 'CPUs', 'gres/gpu': 'GPUs', node: 'nodes', mem: 'memory' };
+  for (const [k, v] of Object.entries(limits.max_tres_per_user || {})) parts.push(`${v} ${name[k] || k} per user`);
+  for (const [k, v] of Object.entries(limits.group_tres || {})) parts.push(`${v} ${name[k] || k} in all`);
+  if (limits.max_wall) parts.push(`${limits.max_wall} per job`);
+  if (limits.max_jobs_per_user) parts.push(`${limits.max_jobs_per_user} running jobs`);
+  $('qosHint').textContent = parts.length ? 'limits: ' + parts.join(', ') : '';
+}
+
+// ---------------------------------------------------------------- node features (--constraint) and the node picker
+function partitionHasGpus() {  // unknown partition: keep the GPU fields
+  const p = currentPartition();
+  return !p || (p.node_types || []).some(t => t.gpus > 0);
+}
+function currentPartition() {
+  const name = SPEC.slurm.partition || META.defaults.partition || (META.partitions.find(p => p.default) || {}).name;
+  return META.partitions.find(p => p.name === name) || null;
+}
+function renderFeaturePicks() {
+  const p = currentPartition(), box = $('featurePicks'); box.innerHTML = '';
+  if (!p) return;
+  const chosen = SPEC.slurm.constraint.split('|').map(x => x.trim()).filter(Boolean);
+  const telling = Object.entries(p.features || {}).filter(([f, n]) => n < p.total_nodes);  // features only some nodes have
+  if (!telling.length) { box.innerHTML = `<span class="small muted">all nodes of ${esc(p.name)} have the same features</span>`; return; }
+  for (const [feature, count] of telling) {
+    const chip = document.createElement('span'); chip.className = 'chip' + (chosen.includes(feature) ? ' on' : '');
+    chip.innerHTML = `${esc(feature)} <span class="muted">· ${count} nodes</span>`;
+    chip.title = `only nodes with the feature ${feature}`;
+    chip.onclick = () => {
+      const now = chosen.includes(feature) ? chosen.filter(f => f !== feature) : [...chosen.filter(f => !/[&\[\]*]/.test(f)), feature];
+      SPEC.slurm.constraint = now.join('|'); $('constraint').value = SPEC.slurm.constraint;
+      renderFeaturePicks(); schedulePlan();
+    };
+    box.appendChild(chip);
+  }
+}
+function expandHosts(text) {  // "d26g[1-3,7],x1" -> [d26g1, d26g2, d26g3, d26g7, x1]
+  const names = [];
+  for (const part of String(text || '').match(/[^,\[]+(\[[^\]]*\])?[^,]*/g) || []) {
+    const m = part.match(/^([^\[]*)\[([^\]]*)\](.*)$/);
+    if (!m) { if (part.trim()) names.push(part.trim()); continue; }
+    for (const range of m[2].split(',')) {
+      const [a, b] = range.split('-'); const width = a.length;
+      for (let i = parseInt(a, 10); i <= parseInt(b ?? a, 10); i++) names.push(m[1] + String(i).padStart(width, '0') + m[3]);
+    }
+  }
+  return names;
+}
+function compressHosts(names) {  // the reverse: groups by prefix, numbers as ranges
+  const groups = {}, plain = [];
+  for (const n of names) { const m = n.match(/^(.*?)(\d+)$/); if (m) (groups[m[1]] = groups[m[1]] || []).push(m[2]); else plain.push(n); }
+  const parts = [];
+  for (const [prefix, numbers] of Object.entries(groups)) {
+    const sorted = [...new Set(numbers)].sort((a, b) => a - b), ranges = [];
+    let start = sorted[0], prev = sorted[0];
+    for (const x of [...sorted.slice(1), null]) {
+      if (x !== null && +x === +prev + 1 && x.length === prev.length) { prev = x; continue; }
+      ranges.push(start === prev ? start : `${start}-${prev}`); start = prev = x;
+    }
+    parts.push(ranges.length === 1 && !ranges[0].includes('-') ? prefix + ranges[0] : `${prefix}[${ranges.join(',')}]`);
+  }
+  return [...parts, ...plain].join(',');
+}
+async function pickNodes(field) {
+  const p = currentPartition(); if (!p) { toast('Choose a partition first'); return; }
+  let nodes;
+  try { nodes = await api('/api/nodes?partition=' + encodeURIComponent(p.name)); } catch (e) { toast(e.message); return; }
+  const chosen = new Set(expandHosts($(field).value));
+  const telling = Object.entries(p.features || {}).filter(([f, n]) => n < p.total_nodes).map(([f]) => f);
+  const groupOf = n => n.features.find(f => telling.includes(f)) || n.name.replace(/\d+$/, '') || n.name;
+  const groups = {};
+  for (const n of nodes) (groups[groupOf(n)] = groups[groupOf(n)] || []).push(n);
+  const title = field === 'exclude' ? `Never run on these nodes of ${p.name}` : `Run on these nodes of ${p.name} (the job gets all of them)`;
+  $('modalBox').classList.add('wide');
+  $('modalBox').innerHTML = `<h3 style="margin-top:0">${esc(title)}</h3>
+    <div class="row small" style="margin-bottom:10px"><input id="nodeFilter" placeholder="filter: name or state (idle, down…)" style="width:260px">
+      <span class="nchip idle">idle</span><span class="nchip mixed">partly used</span><span class="nchip allocated">allocated</span><span class="nchip down">down / drained</span>
+      <span class="spacer" style="flex:1"></span><span id="nodeCount" class="muted"></span></div>
+    <div id="nodeGroups" style="max-height:55vh;overflow:auto"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" id="nClear">Clear</button><button class="btn" id="nCancel">Cancel</button><button class="btn primary" id="nApply">Apply</button></div>`;
+  const draw = () => {
+    const filter = $('nodeFilter').value.trim().toLowerCase();
+    $('nodeGroups').innerHTML = '';
+    for (const [group, members] of Object.entries(groups)) {
+      const shown = members.filter(n => !filter || n.name.toLowerCase().includes(filter) || n.state.includes(filter));
+      if (!shown.length) continue;
+      const div = document.createElement('div'); div.className = 'ngroup';
+      const idle = members.filter(n => n.state === 'idle').length;
+      div.innerHTML = `<div class="gh"><b>${esc(group)}</b><span class="muted">${members.length} nodes, ${idle} idle · ${members[0].cores} cores${members[0].gpus ? ', ' + members[0].gpus + ' GPU ' + esc(members[0].gpu_type) : ''}</span>
+        <button class="link" data-a="all">all</button><button class="link" data-a="none">none</button></div><div class="nchips"></div>`;
+      const box = div.querySelector('.nchips');
+      for (const n of shown) {
+        const chip = document.createElement('span'); chip.className = `nchip ${n.state}${chosen.has(n.name) ? ' on' : ''}`;
+        chip.textContent = n.name; chip.title = `${n.name}: ${n.state} · ${n.features.join(', ')}`;
+        chip.onclick = () => { chosen.has(n.name) ? chosen.delete(n.name) : chosen.add(n.name); chip.classList.toggle('on'); count(); };
+        box.appendChild(chip);
+      }
+      div.querySelector('[data-a=all]').onclick = () => { shown.forEach(n => chosen.add(n.name)); draw(); };
+      div.querySelector('[data-a=none]').onclick = () => { shown.forEach(n => chosen.delete(n.name)); draw(); };
+      $('nodeGroups').appendChild(div);
+    }
+    count();
+  };
+  const count = () => { $('nodeCount').textContent = `${chosen.size} chosen: ${compressHosts([...chosen]) || '-'}`; };
+  const close = () => { $('modal').classList.remove('show'); $('modalBox').classList.remove('wide'); };
+  $('nodeFilter').addEventListener('input', draw);
+  $('nClear').onclick = () => { chosen.clear(); draw(); };
+  $('nCancel').onclick = close;
+  $('nApply').onclick = () => { $(field).value = compressHosts([...chosen]); close(); changed(); };
+  draw(); $('modal').classList.add('show');
+}
+
+// ---------------------------------------------------------------- features
+function renderFeatures() {
+  const body = $('featTable').querySelector('tbody'); body.innerHTML = '';
+  if (!PLAN) return;
+  const real = PLAN.features.filter(f => f.is_feature).length;
+  // a partition without GPUs hides the GPU choices, unless a saved setting uses them (so its error can be fixed)
+  const gpus = partitionHasGpus() || Object.values(SPEC.features).some(s => s.backend === 'gpu' || s.gpus);
+  $('secFeat').classList.toggle('nogpu', !gpus);
+  $('featCount').textContent = `${real} features in the code`;
+  for (const f of PLAN.features) {
+    const own = SPEC.features[f.name] || {};
+    const r = f.resolved;
+    const tr = document.createElement('tr'); if (!f.is_feature && f.name !== 'default') tr.className = 'group';
+    const pad = 'padding-left:' + (f.depth * 18 + 4) + 'px';
+    const opts = ['inherit', ...META.backends.filter(b => gpus || b !== 'gpu')].map(b => `<option value="${b}" ${(own.backend || 'inherit') === b ? 'selected' : ''}>${b === 'inherit' ? (f.name === 'default' ? 'openmp (built-in)' : '⬑') : b}</option>`).join('');
+    const from = (key) => r.origin[key] === f.name ? '' : `<span class="from"> ← ${esc(r.origin[key])}</span>`;
+    const effective = `<span class="pill ${r.backend}">${r.backend}</span> ` +
+      (r.backend === 'openmp' ? `${r.threads} thr` : r.backend === 'gpu' ? `${r.gpus} GPU` : '') + from('backend');
+    tr.innerHTML = `<td class="name" style="${pad}" data-field="feature:${esc(f.name)}">${esc(f.name)}${!f.is_feature && f.name !== 'default' ? ' <span class="small">(group)</span>' : ''}</td>` +
+      `<td><select class="b">${opts}</select></td>` +
+      `<td><input class="n t" type="number" min="1" placeholder="${r.threads}" value="${own.threads ?? ''}"></td>` +
+      `<td class="gcol"><input class="n g" type="number" min="1" placeholder="${r.backend === 'gpu' ? r.gpus : ''}" value="${own.gpus ?? ''}"></td>` +
+      `<td class="eff">${effective}</td>` +
+      `<td class="small muted" title="${esc(f.locations.join('\n'))}">${f.uses || ''}</td>`;
+    const update = () => {
+      const b = tr.querySelector('.b').value, t = tr.querySelector('.t').value, g = tr.querySelector('.g').value;
+      const s = {}; if (b !== 'inherit') s.backend = b; if (t) s.threads = int(t); if (g) s.gpus = int(g);
+      if (Object.keys(s).length) SPEC.features[f.name] = s; else delete SPEC.features[f.name];
+      schedulePlan();
+    };
+    tr.querySelector('.b').onchange = update; tr.querySelector('.t').onchange = update; tr.querySelector('.g').onchange = update;
+    body.appendChild(tr);
+  }
+}
+
+// ---------------------------------------------------------------- plan
+function schedulePlan() { clearTimeout(planTimer); planTimer = setTimeout(runPlan, 350); }
+async function runPlan() {
+  const seq = ++planSeq;
+  try {
+    const plan = await api('/api/plan', { spec: SPEC });
+    if (seq !== planSeq) return;
+    PLAN = plan; renderPlan();
+  } catch (e) { $('status').className = 'status err'; $('status').textContent = e.message; }
+}
+function renderPlan() {
+  const p = PLAN, L = p.layout;
+  const status = $('status');
+  if (!p.ok) { status.className = 'status err'; status.textContent = `${p.errors.length} problem(s) to fix before submitting`; }
+  else if (p.warnings.length) { status.className = 'status warn'; status.textContent = `Ready, with ${p.warnings.length} warning(s) to confirm`; }
+  else { status.className = 'status ok'; status.textContent = 'Ready to submit'; }
+  $('submitBtn').disabled = !p.ok; $('dryBtn').disabled = !p.ok;
+  const sp = p.spec, node = L && L.node;
+  $('summary').innerHTML = [
+    `<div><b>${esc(p.job_name)}</b> — ${sp.build.mode === 'compile' ? 'compile <span class="mono">' + esc(sp.test) + '</span> (' + esc(sp.build.config) + (sp.build.flags.length ? ' ' + esc(sp.build.flags.join(' ')) : '') + ')' : '<span class="mono">' + esc(p.source_binary) + '</span>'}</div>`,
+    L ? `<div>${L.nodes} node(s) of <b>${esc(sp.slurm.partition || '?')}</b>${node ? ` (${node.cores} cores, ${node.sockets} sockets${node.gpus ? ', ' + node.gpus + ' GPUs' : ''})` : ''}</div>` : '',
+    L ? `<div>${L.ntasks} ranks · ${L.ranks_per_node}/node · ${L.cpus_per_task} cores each${L.gpus_per_task ? ' · ' + L.gpus_per_task + ' GPU each' : ''}${L.mem_per_rank_mb ? ' · ' + (L.mem_per_rank_mb >= 1024 ? +(L.mem_per_rank_mb / 1024).toFixed(2) + ' GB' : L.mem_per_rank_mb + ' MB') + ' each' : ''}</div>` : '',
+    `<div>Modules: <span class="mono">${esc(sp.module_collection)}</span>${sp.modules.length ? ' + <span class="mono">' + esc(sp.modules.join(' ')) + '</span>' : ''}</div>`,
+    p.parallel ? `<div>MPI: <span class="mono">${esc(p.mpi_module || '(no MPI module)')}</span> via <span class="mono">${esc(sp.mpi.launcher)}</span></div>` : '<div>Serial build: no MPI</div>',
+    `<div>OMP_NUM_THREADS=${p.omp_threads} · time limit ${sp.slurm.time ? esc(sp.slurm.time) : 'none (the partition\'s)'}${sp.mail.enabled ? ' · mail ' + esc(sp.mail.types.join(',').toLowerCase()) : ''}</div>`,
+    p.program_args ? `<div class="mono small">rich ${esc(p.program_args)}</div>` : '',
+  ].join('');
+  // placeholders show what "auto" became
+  if (L) { $('ntasks').placeholder = L.ntasks; $('ntasks_per_node').title = `auto: ${L.ranks_per_node} (the node's cores over the cores per rank)`; $('cpus_per_task').placeholder = L.cpus_per_task; $('gpus_per_task').placeholder = L.gpus_per_task; }
+  const part = currentPartition();
+  $('time').placeholder = part ? `none (the partition's ${part.max_time})` : 'none';
+  document.querySelectorAll('.mpiOnly').forEach(e => e.classList.toggle('hidden', !p.parallel));
+  $('gpusField').classList.toggle('hidden', !partitionHasGpus() && !SPEC.slurm.gpus_per_task);
+  $('serialNote').classList.toggle('hidden', p.parallel);
+  $('secMpiTitle').textContent = p.parallel ? '3 · Modules and MPI' : '3 · Modules';
+  renderAccess();
+  $('cmdline').textContent = 'rich ' + (p.program_args || '');
+  renderModules();
+  $('launcher').placeholder = sp.mpi.launcher; $('buildConfig').value = SPEC.build.config || sp.build.config;
+  // issues
+  document.querySelectorAll('.bad, .warnfield').forEach(e => e.classList.remove('bad', 'warnfield'));
+  const box = $('issues'); box.innerHTML = p.issues.length ? '' : '<div class="muted small">Nothing to report.</div>';
+  const order = { error: 0, warning: 1, note: 2 };
+  for (const i of [...p.issues].sort((a, b) => order[a.level] - order[b.level])) {
+    const d = document.createElement('div'); d.className = 'issue ' + i.level;
+    d.innerHTML = `<span class="lvl">${i.level}</span><span>${esc(i.message)}</span>`;
+    const target = i.field && document.querySelector(`[data-field="${CSS.escape(i.field)}"]`);
+    if (target && i.level !== 'note') target.classList.add(i.level === 'error' ? 'bad' : 'warnfield');
+    d.onclick = () => { if (target) { target.scrollIntoView({ behavior: 'smooth', block: 'center' }); target.focus && target.focus(); } };
+    box.appendChild(d);
+  }
+  renderFeatures(); renderNode(); renderFile();
+  for (const i of p.issues) {  // field markers in the feature table exist only after renderFeatures
+    const target = i.field && i.field.startsWith('feature:') && document.querySelector(`[data-field="${CSS.escape(i.field)}"]`);
+    if (target && i.level !== 'note') target.classList.add(i.level === 'error' ? 'bad' : 'warnfield');
+  }
+}
+function renderNode() {
+  const L = PLAN.layout, box = $('nodePic');
+  if (!L || !L.node) { box.innerHTML = ''; return; }
+  const n = L.node, local = {};
+  L.rank_cores.forEach((cores, r) => cores.forEach(c => local[c] = r));   // core -> rank on its node
+  const straddle = new Set(L.rank_sockets.map((s, r) => s.length > 1 ? r : -1).filter(r => r >= 0));
+  const drawNode = (index) => {
+    const ranks = index === L.nodes - 1 ? L.ranks_on_last_node : L.ranks_per_node;
+    const first = index * L.ranks_per_node;
+    const label = ranks ? (ranks === 1 ? `rank ${first}` : `ranks ${first}–${first + ranks - 1}`) : 'no ranks';
+    let html = `<div class="nodebox"><div class="nodelab"><b>node ${index}</b> · ${label}</div><div class="node">`;
+    for (let s = 0; s < n.sockets; s++) {
+      html += `<div class="socket"><div class="lab">socket ${s}</div><div class="cores" style="grid-template-columns: repeat(${Math.min(8, n.cores_per_socket)}, 22px)">`;
+      for (let c = s * n.cores_per_socket; c < (s + 1) * n.cores_per_socket; c++) {
+        const r = local[c];
+        if (r === undefined || r >= ranks) { html += `<div class="core idle" title="core ${c}: idle">·</div>`; continue; }
+        const g = first + r;
+        html += `<div class="core${straddle.has(r) ? ' straddle' : ''}" style="background:var(--r${g % 8})" title="node ${index}, core ${c}: rank ${g}">${g}</div>`;
+      }
+      html += '</div></div>';
+    }
+    let gpus = '';
+    const gpuFeature = PLAN.features.some(f => f.is_feature && f.resolved.backend === 'gpu');
+    const why = gpuFeature ? '' : ' <span style="color:var(--warn)">— no feature runs on the GPU (section 4)</span>';
+    if (n.gpus && L.rank_gpus.length) {
+      const users = {};
+      L.rank_gpus.slice(0, ranks).forEach((ids, r) => ids.forEach(g => (users[g] = users[g] || []).push(first + r)));
+      gpus = '<div class="small" style="margin-top:4px">' + [...Array(n.gpus).keys()].map(g => {
+        const u = users[g] || [];
+        return `<span class="${u.length > 1 ? 'gshared' : u.length ? '' : 'muted'}">GPU ${g}: ${u.length ? 'rank' + (u.length > 1 ? 's ' : ' ') + u.join(', ') + (u.length > 1 ? ' (shared)' : '') : (g < L.gpus_per_node ? 'idle' : 'not requested')}</span>`;
+      }).join(' · ') + why + '</div>';
+    } else if (n.gpus) gpus = `<div class="small muted" style="margin-top:4px">${n.gpus} GPU(s), not requested: no feature runs on the GPU (set one to gpu in section 4, or GPUs per rank)</div>`;
+    return html + '</div>' + gpus + '</div>';
+  };
+  const threads = L.cpus_per_task;
+  let html = `<div class="small muted" style="margin-top:12px">${L.nodes} node(s) × ${n.sockets} sockets × ${n.cores_per_socket} cores. ` +
+    `Each square is a core; its number is the MPI rank that runs there (each rank has ${threads} core${threads > 1 ? 's' : ''} for its threads). ` +
+    `<span class="mono">·</span> is an idle core; a red ring marks a rank whose threads span two sockets.</div><div class="nodes">`;
+  const shown = L.nodes <= 8 ? [...Array(L.nodes).keys()] : [0, 1, 2, 3, 4, 5, -1, L.nodes - 1];
+  for (const i of shown) {
+    html += i < 0 ? `<div class="nodebox more">… ${L.nodes - 7} more nodes, laid out the same (ranks ${6 * L.ranks_per_node}–${(L.nodes - 1) * L.ranks_per_node - 1})</div>` : drawNode(i);
+  }
+  html += '</div>';
+  const over = Object.keys(local).filter(c => c >= n.cores).length;
+  if (over) html += `<div class="small" style="color:var(--err)">${over} of a node's rank cores do not fit on it (${L.ranks_per_node} ranks × ${threads} > ${n.cores} cores).</div>`;
+  box.innerHTML = html;
+}
+function renderFile() {
+  for (const b of $('fileTabs').children) b.classList.toggle('on', b.dataset.f === fileTab);
+  $('fileView').textContent = (PLAN && PLAN[fileTab]) || '(not used by this job)';
+}
+
+// ---------------------------------------------------------------- submit
+async function doSubmit(dry) {
+  readForm();
+  let result = await api('/api/submit', { spec: SPEC, dry_run: dry, confirm: false }).catch(e => ({ messages: [e.message] }));
+  if (result.needs_confirmation) {
+    const ok = await confirmWarnings(result.plan.warnings, dry);
+    if (!ok) return;
+    result = await api('/api/submit', { spec: SPEC, dry_run: dry, confirm: true }).catch(e => ({ messages: [e.message] }));
+  }
+  showResult(result, dry);
+}
+function confirmWarnings(warnings, dry) {
+  return new Promise(resolve => {
+    $('modalBox').innerHTML = `<h3 style="margin-top:0">Are you sure?</h3><p class="muted">This run is likely suboptimal:</p>` +
+      warnings.map(w => `<div class="issue warning"><span class="lvl">warning</span><span>${esc(w.message)}</span></div>`).join('') +
+      `<div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" id="mNo">Go back and fix</button><button class="btn primary" id="mYes">${dry ? 'Check anyway' : 'Submit anyway'}</button></div>`;
+    $('modal').classList.add('show');
+    $('mNo').onclick = () => { $('modal').classList.remove('show'); resolve(false); };
+    $('mYes').onclick = () => { $('modal').classList.remove('show'); resolve(true); };
+  });
+}
+function showResult(r, dry) {
+  const ids = Object.entries(r.job_ids || {}).map(([k, v]) => `${k} job <b>${v}</b>`).join(', ');
+  $('modalBox').innerHTML = `<h3 style="margin-top:0">${r.ok ? (dry ? 'SLURM would accept the job' : 'Submitted') : 'Not submitted'}</h3>` +
+    (ids ? `<p>${ids}</p>` : '') + (r.job_dir ? `<p class="small mono">${esc(r.job_dir)}</p>` : '') +
+    `<pre>${esc((r.messages || []).join('\n'))}</pre>` +
+    `<div class="row" style="justify-content:flex-end;margin-top:14px">${r.ok && !dry ? '<button class="btn" id="mJobs">My jobs</button>' : ''}<button class="btn primary" id="mClose">Close</button></div>`;
+  $('modal').classList.add('show');
+  $('mClose').onclick = () => $('modal').classList.remove('show');
+  if ($('mJobs')) $('mJobs').onclick = () => { $('modal').classList.remove('show'); showView('jobs'); };
+}
+
+// ---------------------------------------------------------------- jobs
+async function loadJobs() {
+  $('jobsDir').textContent = META.jobs_dir;
+  const jobs = await api('/api/jobs');
+  const body = $('jobsTable').querySelector('tbody'); body.innerHTML = jobs.length ? '' : '<tr><td colspan="5" class="muted">No jobs yet.</td></tr>';
+  for (const j of jobs) {
+    const tr = document.createElement('tr');
+    const states = Object.entries(j.job_ids).map(([k, id]) => `${k} ${id}: <b>${esc(j.states[k] || '?')}</b>`).join('<br>');
+    const files = [...j.outputs, 'run.sbatch', 'volt.conf'].map(f => `<button class="link" data-f="${esc(f)}">${esc(f)}</button>`).join(' · ');
+    tr.innerHTML = `<td class="mono">${esc(j.id)}</td><td>${esc(j.test)}</td><td class="small">${states}</td><td class="small">${files}</td>` +
+      `<td><button class="btn" data-a="load">Load setup</button> <button class="btn" data-a="cancel">Cancel</button></td>`;
+    tr.querySelectorAll('[data-f]').forEach(b => b.onclick = () => showOutput(j.id, b.dataset.f));
+    tr.querySelector('[data-a=cancel]').onclick = async () => { if (confirm('scancel ' + Object.values(j.job_ids).join(' ') + '?')) { toast((await api('/api/cancel', { job: j.id })).message); loadJobs(); } };
+    tr.querySelector('[data-a=load]').onclick = async () => {
+      const text = (await api(`/api/job_file?job=${encodeURIComponent(j.id)}&file=spec.json`)).text;
+      setSpec(JSON.parse(text)); showView('new'); toast('Loaded the setup of ' + j.id);
+    };
+    body.appendChild(tr);
+  }
+}
+async function showOutput(job, file) {
+  $('outCard').classList.remove('hidden'); $('outTitle').textContent = `${job} / ${file}`;
+  try { $('outView').textContent = (await api(`/api/job_file?job=${encodeURIComponent(job)}&file=${encodeURIComponent(file)}`)).text || '(empty)'; }
+  catch (e) { $('outView').textContent = e.message; }
+  $('outView').scrollTop = $('outView').scrollHeight;
+}
+
+// ---------------------------------------------------------------- saved setups
+async function loadSavedList() {
+  const names = await api('/api/specs');
+  $('savedSpecs').innerHTML = '<option value="">Load setup…</option>' + names.map(n => `<option>${esc(n)}</option>`).join('');
+}
+async function saveSpec() {
+  readForm();
+  const name = prompt('Name of the setup:', SPEC.name || SPEC.test || 'setup'); if (!name) return;
+  try { await api('/api/specs', { name, spec: SPEC }); toast('Saved ' + name); loadSavedList(); } catch (e) { toast(e.message); }
+}
+function exportSpec() {
+  readForm();
+  $('modalBox').innerHTML = `<h3 style="margin-top:0">Job spec</h3><p class="small muted">Save as job.json and run <span class="mono">runner/rich-runner check job.json</span> or <span class="mono">submit job.json</span>.</p><pre>${esc(JSON.stringify(SPEC, null, 2))}</pre><div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" onclick="$('modal').classList.remove('show')">Close</button></div>`;
+  $('modal').classList.add('show');
+}
+function setSpec(data) {
+  const base = JSON.parse(JSON.stringify(META.empty_spec)), copy = JSON.parse(JSON.stringify(data || {}));
+  SPEC = Object.assign(base, copy);
+  for (const k of ['build', 'slurm', 'mpi', 'mail']) SPEC[k] = Object.assign(JSON.parse(JSON.stringify(META.empty_spec[k])), copy[k] || {});
+  SPEC.features = copy.features || {}; SPEC.env = copy.env || {}; SPEC.arguments = copy.arguments || {};
+  SPEC.modules = copy.modules || [];
+  if (copy.mpi && copy.mpi.module && copy.mpi.module !== 'none' && !SPEC.modules.includes(copy.mpi.module)) SPEC.modules.unshift(copy.mpi.module);
+  delete SPEC.mpi.module;  // specs from before collections
+  fillForm(); loadTest().then(schedulePlan);
+}
+
+// ---------------------------------------------------------------- restart (loads the runner's current code)
+const RESTART_KEY = 'rich-runner-restart-spec';
+async function restartServer() {
+  readForm();
+  const button = $('restartBtn'); button.disabled = true; button.textContent = 'Restarting…';
+  try {
+    await api('/api/restart', {});
+  } catch (e) {
+    button.disabled = false; button.textContent = 'Restart';
+    $('modalBox').innerHTML = `<h3 style="margin-top:0">Not restarted</h3><pre>${esc(e.message)}</pre><div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" onclick="$('modal').classList.remove('show')">Close</button></div>`;
+    $('modal').classList.add('show'); return;
+  }
+  try { sessionStorage.setItem(RESTART_KEY, JSON.stringify(SPEC)); } catch (e) {}
+  await new Promise(r => setTimeout(r, 800));
+  for (let i = 0; i < 120; i++) {  // up to a minute
+    try { await api('/api/meta'); location.reload(); return; } catch (e) { await new Promise(r => setTimeout(r, 500)); }
+  }
+  button.disabled = false; button.textContent = 'Restart';
+  toast('The server did not come back: see the terminal where rich-runner gui runs.', 8000);
+}
+function restoredSpec() {
+  try { const text = sessionStorage.getItem(RESTART_KEY); sessionStorage.removeItem(RESTART_KEY); return text ? JSON.parse(text) : null; }
+  catch (e) { return null; }
+}
+
+// ---------------------------------------------------------------- start
+async function start() {
+  try { META = await api('/api/meta'); } catch (e) { document.body.innerHTML = `<p style="padding:20px">${esc(e.message)}</p>`; return; }
+  $('siteInfo').textContent = `${META.cluster || 'no SLURM'} · site ${META.site} · ${META.repo}`;
+  $('testList').innerHTML = META.tests.map(t => `<option value="${esc(t)}">`).join('');
+  $('buildConfig').innerHTML = META.build_configs.map(c => `<option>${esc(c)}</option>`).join('');
+  $('buildPartition').innerHTML = '<option value="">(the run\'s)</option>' + META.partitions.map(p => `<option>${esc(p.name)}</option>`).join('');
+  $('collection').innerHTML = META.collections.map(c => `<option value="${esc(c)}">${esc(c)}${c === META.defaults.collection ? ' (site default)' : ''}</option>`).join('') +
+    '<option value="none">none (no collection)</option>';
+  $('collection').addEventListener('change', () => { readForm(); renderModules(); });
+  $('mailOn').addEventListener('change', () => { if ($('mailOn').checked && !$('mailUser').value) $('mailUser').value = META.defaults.mail_user || ''; readForm(); renderMail(); });
+  $('account').addEventListener('change', () => { readForm(); SPEC.slurm.qos = ''; renderAccess(); });
+  $('constraint').addEventListener('input', () => { readForm(); renderFeaturePicks(); });
+  setupModuleSearch();
+  for (const b of $('buildMode').children) b.onclick = () => { SPEC.build.mode = b.dataset.v; renderBuildMode(); schedulePlan(); };
+  for (const b of $('fileTabs').children) b.onclick = () => { fileTab = b.dataset.f; renderFile(); };
+  document.querySelectorAll('#newView input, #newView select, #newView textarea').forEach(e => {
+    if (e.closest('#featTable') || e.closest('#envRows') || e.closest('#argTable') || ['moduleSearch', 'argFilter'].includes(e.id)) return;
+    e.addEventListener(e.tagName === 'SELECT' || e.type === 'checkbox' ? 'change' : 'input', changed);
+  });
+  $('test').addEventListener('change', () => { readForm(); SPEC.arguments = {}; loadTest().then(schedulePlan); });
+  $('argFilter').addEventListener('input', renderArgs);
+  $('argOnlySet').onclick = () => { argsOnlySet = !argsOnlySet; renderArgs(); };
+  $('savedSpecs').onchange = async () => { const n = $('savedSpecs').value; if (!n) return; setSpec(await api('/api/spec?name=' + encodeURIComponent(n))); $('savedSpecs').value = ''; toast('Loaded ' + n); };
+  $('modal').onclick = e => { if (e.target === $('modal')) $('modal').classList.remove('show'); };
+  const preset = new URLSearchParams(location.search).get('spec');  // ?spec=<saved setup>
+  const kept = restoredSpec();  // the setup from before a restart
+  if (kept) { setSpec(kept); toast('Restarted with the current code'); }
+  else if (preset) { try { setSpec(await api('/api/spec?name=' + encodeURIComponent(preset))); } catch (e) { setSpec(META.empty_spec); toast(e.message); } }
+  else setSpec(META.empty_spec);
+  loadSavedList();
+}
+start();
+</script>
+</body>
+</html>

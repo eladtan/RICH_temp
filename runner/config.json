@@ -1,0 +1,77 @@
+{
+  "runs_dir": "runs",
+  "jobs_dir": "jobs",
+  "specs_dir": "specs",
+  "create_dirs_for_env": [
+    "RICH_OUTPUT_DIR"
+  ],
+  "build": {
+    "configs": [
+      "gnuReleaseMPI",
+      "gnuDebugMPI",
+      "gnuMixedMPI",
+      "gnuRelease",
+      "gnuDebug",
+      "intelReleaseMPI",
+      "intelDebugMPI",
+      "intelMixedMPI",
+      "intelRelease",
+      "intelDebug"
+    ],
+    "default_config": "gnuReleaseMPI",
+    "parallel_config_regex": "MPI",
+    "gpu_flag": "--with-gpu"
+  },
+  "sites": {
+    "phys": {
+      "match_cluster": "phys",
+      "lmod_init": "/etc/profile.d/modules.sh",
+      "default_collection": "default",
+      "default_launcher": "mpirun",
+      "default_partition": "core",
+      "setup": [],
+      "gpu_setup": [
+        "module load gcc/14.2.0",
+        "module load cuda/12.9.1",
+        "export Kokkos_ROOT=/home/maorm/opt/kokkos-4.7.4-cuda12.9-gcc14"
+      ],
+      "gpu_launcher_args": "--mca pml ob1 --mca btl self,vader --mca osc sm",
+      "gpu_visible_env": "CUDA_VISIBLE_DEVICES",
+      "sbatch_args": [],
+      "env": {
+        "OMP_PROC_BIND": "close",
+        "OMP_PLACES": "cores"
+      },
+      "output_dir_example": "{job_dir}/output",
+      "gpu_multinode_warning": "The GPU nodes have no InfiniBand: ranks on different nodes reach each other only over TCP (the launcher gets --mca btl self,vader,tcp instead of shared memory only), which is slow and untested with STORM's one-sided windows. One node avoids it.",
+      "gpu_launcher_args_multinode": "--mca pml ob1 --mca btl self,vader,tcp"
+    },
+    "frontier": {
+      "match_cluster": "frontier",
+      "lmod_init": "/etc/profile.d/lmod.sh",
+      "default_collection": "",
+      "default_launcher": "srun",
+      "default_partition": "batch",
+      "account": "ast246",
+      "setup": [
+        "source {repo}/runs/frontier_env.sh hip"
+      ],
+      "gpu_setup": [],
+      "gpu_visible_env": "ROCR_VISIBLE_DEVICES",
+      "sbatch_args": [],
+      "env": {
+        "OMP_PROC_BIND": "close",
+        "OMP_PLACES": "cores"
+      },
+      "output_dir_example": "/lustre/orion/ast246/scratch/$USER/{test}/$SLURM_JOB_ID"
+    },
+    "generic": {
+      "default_collection": "",
+      "default_launcher": "mpirun",
+      "env": {
+        "OMP_PROC_BIND": "close",
+        "OMP_PLACES": "cores"
+      }
+    }
+  }
+}
