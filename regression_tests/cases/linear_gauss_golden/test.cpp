@@ -5,6 +5,7 @@
 // extensive update, the time step, the point velocities and the cell update, then two time steps of HDSim3D, and
 // dumps their results as raw doubles.
 
+#include "VOLT/Host.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -332,10 +333,11 @@ Dump Run(const Config &config, std::size_t pointsNum, int rank)
     RigidWallGenerator3D ghost;
     LinearGauss3D interp(eos, ghost, config.slf, config.deltaV, config.theta, config.deltaP, config.sr,
                          config.calcTracers, config.skipKey, config.pressureCalc, config.principal);
-    // GAUSS_DEVICE=1 runs the kernels on the device
+    // GAUSS_DEVICE=1 runs the hydro loops on the device (VOLT's rich.hydro feature)
 #ifdef GAUSS_HAS_DEVICE
     const char *device = std::getenv("GAUSS_DEVICE");
-    interp.RunOnDevice(device != nullptr and std::string(device) == "1");
+    if(device != nullptr and std::string(device) == "1")
+        VOLT::SetExecution("rich.hydro", VOLT::Backend::Device);
 #endif
 
     Dump dump;
@@ -477,9 +479,6 @@ Dump Run(const Config &config, std::size_t pointsNum, int rank)
         for(const bool withActions : {false, true})
         {
             ConditionExtensiveUpdater3D eu(withActions ? actions : decltype(actions)());
-#ifdef GAUSS_HAS_DEVICE
-            eu.RunOnDevice(device != nullptr and std::string(device) == "1");
-#endif
             // Twice with the same updater (as in a run, where it keeps its buffers): the second's result is dumped
             std::vector<Conserved3D> extensives;
             for(const char *call : {"first", "second"})
@@ -553,9 +552,6 @@ Dump Run(const Config &config, std::size_t pointsNum, int rank)
         DefaultCellUpdater cu(false, 0, true, 0);
         const std::vector<std::pair<const ConditionExtensiveUpdater3D::Condition3D *, const ConditionExtensiveUpdater3D::Action3D *>> noActions;
         ConditionExtensiveUpdater3D eu(noActions);
-#ifdef GAUSS_HAS_DEVICE
-        eu.RunOnDevice(device != nullptr and std::string(device) == "1");
-#endif
         std::vector<ComputationalCell3D> simCells(cells.begin(), cells.begin() + static_cast<std::ptrdiff_t>(cellsNum));
         std::vector<Conserved3D> simExtensives;
         ProgressTracker tracker;

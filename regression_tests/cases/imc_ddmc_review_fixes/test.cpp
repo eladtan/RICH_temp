@@ -285,11 +285,6 @@ double EstimatorRelativeError(bool multigroup, double mu)
     auto physics = std::make_shared<RadiationIMC>(
         tess, boundary, cells, extensives, std::make_shared<IdealGas>(eos),
         std::make_shared<ConstantOpacity>(kappa, 0.0), parameters);
-    if(multigroup)
-    {
-        // Skip the shared kernel so the host event loop is exercised.
-        physics->implementation().imcDiffForceLegacy_ = true;
-    }
 
     Particle3D packet;
     packet.location = centre;

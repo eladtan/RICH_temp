@@ -27,7 +27,7 @@ Particle3D makeParticle(int rank, int slot)
     p.radiationState.pendingFlux = Vector3D(tag + 3, tag + 4, tag + 5);
     p.radiationState.bypassCellID = tag + 200;
     p.steps = 17;
-    p.on_track = p.sent = 1;
+    p.sent = 1;
 #ifdef MONTECARLO_POLARIZATION
     p.stokesQ = 0.125;
     p.stokesU = -0.25;

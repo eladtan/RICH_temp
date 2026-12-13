@@ -4,12 +4,14 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 #include "runs/voronoi_subdomains.hpp"
 #include "utils/MPIInitializer.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/3D/output/write3D.hpp"
+#include "source/3D/tessellation/Cartesian3D.hpp"
 #include "source/3D/tessellation/voronoi/Voronoi3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/common/ideal_gas.hpp"
@@ -23,6 +25,7 @@
 #include "source/newtonian/three_dimensional/RoundCells3D.hpp"
 #include "source/newtonian/three_dimensional/default_cell_updater.hpp"
 #include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
+#include "source/newtonian/three_dimensional/eulerian_3d.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
@@ -40,6 +43,8 @@ static const int LOG_INTERVAL = 10;
 // Benchmark settings from the environment; unset, the test runs as before:
 //   RT_SUBDOMAINS   Voronoi thread subdomains per rank (a number, or "auto" for one per thread)
 //   RT_MAX_CYCLES   stop after this many cycles, before T_END
+//   RT_MESH         "voronoi" (moving Voronoi cells), or "cartesian": a static Cartesian mesh of the same cells with
+//                   Eulerian points, so a step has no mesh build
 static std::string EnvOr(const char *name, const std::string &fallback)
 {
     const char *value = std::getenv(name);
@@ -59,31 +64,43 @@ int main(void)
     MPI_Comm_size(MPI_COMM_WORLD, &world_size);
 #endif
 
-    std::vector<Vector3D> points;
-    if (rank == 0) {
-        points = CartesianMesh(80, 80, 156, ll, ur);
-    }
-#ifdef RICH_MPI
-    points = MPI_Spread(points, 0, MPI_COMM_WORLD);
-#endif
-
-    Voronoi3D tess(ll, ur);
-    const size_t subdomains = ParseVoronoiSubdomains(EnvOr("RT_SUBDOMAINS", "0"));
-    tess.SetThreadSubdomains(subdomains);
+    const size_t nx = 80, ny = 80, nz = 156;
     const size_t max_cycles = std::stoul(EnvOr("RT_MAX_CYCLES", "0"));
-    if (rank == 0 && subdomains > 0) {
-        std::cout << "Voronoi thread subdomains per rank: " << subdomains << std::endl;
-    }
+    const bool cartesian = EnvOr("RT_MESH", "voronoi") == "cartesian";
+    std::unique_ptr<Tessellation3D> mesh;
     try {
+        if (cartesian) {
+            auto grid = std::make_unique<Cartesian3D>(ll, ur, nx, ny, nz);
 #ifdef RICH_MPI
-        tess.BuildParallel(points);
-#else
-        tess.Build(points);
+            grid->BuildParallel(std::vector<double>(nx * ny * nz, 1.0));
 #endif
+            mesh = std::move(grid);
+        } else {
+            std::vector<Vector3D> points;
+            if (rank == 0) {
+                points = CartesianMesh(nx, ny, nz, ll, ur);
+            }
+#ifdef RICH_MPI
+            points = MPI_Spread(points, 0, MPI_COMM_WORLD);
+#endif
+            auto voronoi = std::make_unique<Voronoi3D>(ll, ur);
+            const size_t subdomains = ParseVoronoiSubdomains(EnvOr("RT_SUBDOMAINS", "0"));
+            voronoi->SetThreadSubdomains(subdomains);
+            if (rank == 0 && subdomains > 0) {
+                std::cout << "Voronoi thread subdomains per rank: " << subdomains << std::endl;
+            }
+#ifdef RICH_MPI
+            voronoi->BuildParallel(points);
+#else
+            voronoi->Build(points);
+#endif
+            mesh = std::move(voronoi);
+        }
     } catch (UniversalError const& eo) {
         reportError(eo);
         throw;
     }
+    Tessellation3D &tess = *mesh;
 
     IdealGas eos(GAMMA);
     size_t const Nlocal = tess.GetPointNo();
@@ -139,7 +156,9 @@ int main(void)
     auto tsf = std::make_shared<CourantFriedrichsLewy>(0.3, 1.0, force);
 
     Lagrangian3D bpm;
-    RoundCells3D pm(bpm, eos);
+    RoundCells3D roundCells(bpm, eos);
+    Eulerian3D eulerian;
+    PointMotion3D &pm = cartesian ? static_cast<PointMotion3D&>(eulerian) : roundCells;
 
     Simulation simulation(tess, cells, eos);
     simulation.SetTimeStepFunction(tsf);
@@ -208,7 +227,7 @@ int main(void)
     }
 
     // Density slice: cells near y = 0.5
-    double const slice_half_width = 0.8 * (ur.y - ll.y) / 80.0;
+    double const slice_half_width = 0.8 * (ur.y - ll.y) / static_cast<double>(ny);
     size_t const Nfinal = sim.getTessellation().GetPointNo();
     std::vector<double> local_x, local_z, local_rho;
     for (size_t i = 0; i < Nfinal; ++i) {
