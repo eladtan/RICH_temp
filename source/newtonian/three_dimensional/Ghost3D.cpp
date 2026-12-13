@@ -1,5 +1,6 @@
 #include "Ghost3D.hpp"
 #include "misc/utils.hpp"
+#include "VOLT/Host.hpp"
 
 namespace
 {
@@ -50,88 +51,95 @@ Ghost3D::~Ghost3D(void) {}
 
 vector<std::pair<size_t, size_t> > Ghost3D::GetOuterFacesIndeces(Tessellation3D const& tess)const
 {
-	size_t N = tess.GetTotalFacesNumber();
-	size_t Npoints = tess.GetPointNo();
+	// Each face's ghost side (0 when it is not an outer face) on the host's threads, then the outer faces in order
+	const size_t N = tess.GetTotalFacesNumber();
+	const size_t Npoints = tess.GetPointNo();
+	vector<char> side(N);
+	VOLT::HostParallelFor("rich.hydro.slopes", N, [&](size_t i)
+	{
+		side[i] = !tess.BoundaryFace(i) ? 0 : (tess.GetFaceNeighbors(i).first >= Npoints ? 1 : 2);
+	});
 	vector<std::pair<size_t, size_t> > res;
 	for (size_t i = 0; i < N; ++i)
 	{
-		if (tess.BoundaryFace(i))
-		{
-			if(tess.GetFaceNeighbors(i).first>=Npoints)
-				res.push_back(std::pair<size_t, size_t>(i, 1));
-			else
-				res.push_back(std::pair<size_t, size_t>(i, 2));
-		}
+		if (side[i] != 0)
+			res.push_back(std::pair<size_t, size_t>(i, static_cast<size_t>(side[i])));
 	}
 	return res;
 }
 
+void Ghost3D::BuildGhostCells(Tessellation3D const& tess, const vector<ComputationalCell3D>& cells,
+	std::function<ComputationalCell3D(size_t ghost, size_t real)> const& ghostCell,
+	boost::container::flat_map<size_t, ComputationalCell3D> &res,
+	bool check_substantial_duplicates) const
+{
+	const vector<std::pair<size_t, size_t> > faces = GetOuterFacesIndeces(tess);
+	const size_t N = faces.size();
+	vector<size_t> ghosts(N), reals(N);
+	VOLT::HostParallelFor("rich.hydro.slopes", N, [&](size_t i)
+	{
+		const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(faces[i].first);
+		ghosts[i] = faces[i].second == 1 ? neighbors.first : neighbors.second;
+		reals[i] = faces[i].second == 1 ? neighbors.second : neighbors.first;
+	});
+	vector<GhostSource> const sources = GetGhostSources(tess, faces, ghosts);
+	if (check_substantial_duplicates)
+	{
+		for (GhostSource const& entry : sources)
+		{
+			// Two substantial faces to one ghost point are a real inconsistency
+			if (entry.other != N && tess.GetArea(faces[entry.other].first) > 1e-6 * tess.GetArea(faces[entry.source].first))
+			{
+				size_t const i = entry.other;
+				UniversalError eo("bad insert in rigidghost");
+				eo.addEntry("ID", cells[reals[i]].ID);
+				// The ghost point is the outside neighbor of more than one substantial boundary face: list those faces
+				size_t const duplicate = ghosts[i];
+				Vector3D const ghost_point = tess.GetMeshPoint(duplicate);
+				eo.addEntry("ghost index", static_cast<double>(duplicate));
+				eo.addEntry("ghost x", ghost_point.x);
+				eo.addEntry("ghost y", ghost_point.y);
+				eo.addEntry("ghost z", ghost_point.z);
+				for (size_t j = 0; j < N; ++j)
+				{
+					if (ghosts[j] != duplicate)
+						continue;
+					size_t const face = faces[j].first;
+					size_t const real = reals[j];
+					Vector3D const real_point = tess.GetMeshPoint(real);
+					eo.addEntry("face", static_cast<double>(face));
+					eo.addEntry("face area", tess.GetArea(face));
+					eo.addEntry("real ID", static_cast<double>(cells[real].ID));
+					eo.addEntry("real x", real_point.x);
+					eo.addEntry("real y", real_point.y);
+					eo.addEntry("real z", real_point.z);
+					eo.addEntry("real volume", tess.GetVolume(real));
+				}
+				throw eo;
+			}
+		}
+	}
+	const size_t M = sources.size();
+	vector<std::pair<size_t, ComputationalCell3D> > sorted(M);
+	VOLT::HostParallelFor("rich.hydro.slopes", M, [&](size_t k)
+	{
+		const size_t src = sources[k].source;
+		sorted[k] = std::pair<size_t, ComputationalCell3D>(ghosts[src], ghostCell(ghosts[src], reals[src]));
+	});
+	res.clear();
+	res.insert(boost::container::ordered_unique_range, sorted.begin(), sorted.end());
+}
 
 void RigidWallGenerator3D::operator()(const Tessellation3D& tess,
 	const vector<ComputationalCell3D>& cells, double /*time*/, boost::container::flat_map<size_t, ComputationalCell3D> &res) const
 {
-	vector<std::pair<size_t, size_t> > ghosts = GetOuterFacesIndeces(tess);
-	size_t N = ghosts.size();
-	vector<std::pair<size_t, ComputationalCell3D> > temp(N);
-	vector<size_t> indeces(N);
-	for (size_t i = 0; i < N; ++i)
+	BuildGhostCells(tess, cells, [&](size_t ghost, size_t real)
 	{
-		size_t ghost_index = 0, real_index = 0;
-		if (ghosts[i].second == 1)
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-		}
-		else
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-		}
-		Vector3D normal = normalize(tess.GetMeshPoint(ghost_index) - tess.GetMeshPoint(real_index));
-		temp[i] = std::pair<size_t, ComputationalCell3D>(ghost_index, cells[real_index]);
-		temp[i].second.velocity -= 2*normal*ScalarProd(normal, temp[i].second.velocity);
-		indeces[i] = ghost_index;
-	}
-	vector<GhostSource> const sources = GetGhostSources(tess, ghosts, indeces);
-	res.clear();
-	res.reserve(sources.size());
-	for (GhostSource const& entry : sources)
-	{
-		// Two substantial faces to one ghost point are a real inconsistency
-		if (entry.other != N && tess.GetArea(ghosts[entry.other].first) > 1e-6 * tess.GetArea(ghosts[entry.source].first))
-		{
-			size_t const i = entry.other;
-			UniversalError eo("bad insert in rigidghost");
-			if(ghosts[i].second == 1)
-				eo.addEntry("ID", cells[tess.GetFaceNeighbors(ghosts[i].first).second].ID);
-			else
-				eo.addEntry("ID", cells[tess.GetFaceNeighbors(ghosts[i].first).first].ID);
-			// The ghost point is the outside neighbor of more than one substantial boundary face: list those faces
-			size_t const duplicate = temp[i].first;
-			Vector3D const ghost_point = tess.GetMeshPoint(duplicate);
-			eo.addEntry("ghost index", static_cast<double>(duplicate));
-			eo.addEntry("ghost x", ghost_point.x);
-			eo.addEntry("ghost y", ghost_point.y);
-			eo.addEntry("ghost z", ghost_point.z);
-			for (size_t j = 0; j < N; ++j)
-			{
-				if (temp[j].first != duplicate)
-					continue;
-				size_t const face = ghosts[j].first;
-				size_t const real = ghosts[j].second == 1 ? tess.GetFaceNeighbors(face).second : tess.GetFaceNeighbors(face).first;
-				Vector3D const real_point = tess.GetMeshPoint(real);
-				eo.addEntry("face", static_cast<double>(face));
-				eo.addEntry("face area", tess.GetArea(face));
-				eo.addEntry("real ID", static_cast<double>(cells[real].ID));
-				eo.addEntry("real x", real_point.x);
-				eo.addEntry("real y", real_point.y);
-				eo.addEntry("real z", real_point.z);
-				eo.addEntry("real volume", tess.GetVolume(real));
-			}
-			throw eo;
-		}
-		res.insert(res.end(), temp[entry.source]);
-	}
+		ComputationalCell3D cell = cells[real];
+		const Vector3D normal = normalize(tess.GetMeshPoint(ghost) - tess.GetMeshPoint(real));
+		cell.velocity -= 2 * normal * ScalarProd(normal, cell.velocity);
+		return cell;
+	}, res, true);
 }
 
 Slope3D RigidWallGenerator3D::GetGhostGradient(const Tessellation3D& /*tess*/, const vector<ComputationalCell3D>& /*cells*/,
@@ -162,31 +170,7 @@ ComputationalCell3D RigidWallGenerator3D::GetGhostCell(
 void FreeFlowGenerator3D::operator()(const Tessellation3D& tess,
 	const vector<ComputationalCell3D>& cells, double /*time*/, boost::container::flat_map<size_t, ComputationalCell3D> &res) const
 {
-	vector<std::pair<size_t, size_t> > ghosts = GetOuterFacesIndeces(tess);
-	size_t N = ghosts.size();
-	vector<std::pair<size_t, ComputationalCell3D> > temp(N);
-	vector<size_t> indeces(N);
-	for (size_t i = 0; i < N; ++i)
-	{
-		size_t ghost_index = 0, real_index = 0;
-		if (ghosts[i].second == 1)
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-		}
-		else
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-		}
-		temp[i] = std::pair<size_t, ComputationalCell3D>(ghost_index, cells[real_index]);
-		indeces[i] = ghost_index;
-	}
-	vector<GhostSource> const sources = GetGhostSources(tess, ghosts, indeces);
-	res.clear();
-	res.reserve(sources.size());
-	for (GhostSource const& entry : sources)
-		res.insert(res.end(), temp[entry.source]);
+	BuildGhostCells(tess, cells, [&](size_t /*ghost*/, size_t real) { return cells[real]; }, res);
 }
 
 Slope3D FreeFlowGenerator3D::GetGhostGradient(const Tessellation3D& /*tess*/, const vector<ComputationalCell3D>& /*cells*/,
@@ -212,36 +196,11 @@ ComputationalCell3D FreeFlowGenerator3D::GetGhostCell(
 
 ConstantPrimitiveGenerator3D::ConstantPrimitiveGenerator3D(ComputationalCell3D const & cell):cell_(cell) {}
 
-void ConstantPrimitiveGenerator3D::operator()(const Tessellation3D & tess, const vector<ComputationalCell3D>&/*cells*/, 
+void ConstantPrimitiveGenerator3D::operator()(const Tessellation3D & tess, const vector<ComputationalCell3D>& cells,
 	double /*time*/, boost::container::flat_map<size_t, 
 	ComputationalCell3D>& res) const
 {
-	vector<std::pair<size_t, size_t> > ghosts = GetOuterFacesIndeces(tess);
-	size_t N = ghosts.size();
-	vector<std::pair<size_t, ComputationalCell3D> > temp(N);
-	vector<size_t> indeces(N);
-	for (size_t i = 0; i < N; ++i)
-	{
-		size_t ghost_index = 0, real_index = 0;
-		if (ghosts[i].second == 1)
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-		}
-		else
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-		}
-		Vector3D normal = normalize(tess.GetMeshPoint(ghost_index) - tess.GetMeshPoint(real_index));
-		temp[i] = std::pair<size_t, ComputationalCell3D>(ghost_index, cell_);
-		indeces[i] = ghost_index;
-	}
-	vector<GhostSource> const sources = GetGhostSources(tess, ghosts, indeces);
-	res.clear();
-	res.reserve(sources.size());
-	for (GhostSource const& entry : sources)
-		res.insert(res.end(), temp[entry.source]);
+	BuildGhostCells(tess, cells, [&](size_t /*ghost*/, size_t /*real*/) { return cell_; }, res);
 }
 
 Slope3D ConstantPrimitiveGenerator3D::GetGhostGradient(const Tessellation3D & /*tess*/, 

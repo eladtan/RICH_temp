@@ -26,9 +26,7 @@
 #include "source/monte/boundary/RigidBoundary.hpp"
 #include "source/monte/population/CombPopulationControl.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationMCStep.hpp"
-#ifdef STORM_WITH_GPU
-#include "source/monte/gpu/KokkosRuntime.hpp"
-#endif
+#include "VOLT/Finalize.hpp"
 
 namespace fs = std::filesystem;
 
@@ -342,7 +340,7 @@ int main(int argc, char **argv)
         parameters.withMultigroupOpacity = false;
         parameters.withRandomWalk = false;
         parameters.withDDMC = true;
-        parameters.ddmcGpuEnable = true;
+        parameters.ddmcWaveEnable = true;
         parameters.ddmcMinCellOpticalDepth = 15.0;
         parameters.ddmcUseMovingInterfaceCorrection = false;
         parameters.noHydroFeedback = true;
@@ -544,9 +542,7 @@ int main(int argc, char **argv)
     int globalExitCode = 0;
     MPI_Allreduce(&exitCode, &globalExitCode, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     RMAFactory::Finalize(RDMA_Type::AUTO_RDMA);
-#ifdef STORM_WITH_GPU
-    STORM::gpu::KokkosRuntime::Finalize();
-#endif
+    VOLT::Finalize(); // the device before MPI (needed with HIP and OFI)
     MPI_Finalize();
     return globalExitCode;
 }

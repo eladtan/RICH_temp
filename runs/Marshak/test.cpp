@@ -2,6 +2,8 @@
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/3D/output/write3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
 #include "source/newtonian/three_dimensional/PCM3D.hpp"
@@ -103,7 +105,7 @@ int main(void)
 	matrix_builder.mass_scale_ = mscale;
 	DiffusionForce force(matrix_builder, eos);
 
-	DefaultCellUpdater cu(false, 0, true, &matrix_builder);
+	DefaultCellUpdater cu(false, 0, true, 0, &matrix_builder);
 
 	RigidWallFlux3D rigidflux(rs);
 	RegularFlux3D *regular_flux = new RegularFlux3D(rs);
@@ -117,14 +119,21 @@ int main(void)
 	vector<pair<const ConditionExtensiveUpdater3D::Condition3D *, const ConditionExtensiveUpdater3D::Action3D *>> eu_sequence;
 	ConditionExtensiveUpdater3D eu(eu_sequence);
 
-	CourantFriedrichsLewy tsf(0.25, 1, force);
+	auto tsf = std::make_shared<CourantFriedrichsLewy>(0.25, 1, force);
 
-	HDSim3D sim(tess, cells, eos, pm, tsf, fc, cu, eu, force, std::make_pair(ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	Simulation simulation(tess, cells, eos);
+	simulation.SetTimeStepFunction(tsf);
+	HDSim3D sim(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, fc, cu, eu, force, std::make_pair(ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	auto radStep = std::make_shared<RadiationStep>(tess, simulation.getCells(), simulation.getExtensives(), simulation.getTracker(),
+#ifdef RICH_MPI
+		nullptr,
+#endif
+		matrix_builder, true);
+	simulation.addPhysics(radStep);
 
 	double init_dt = 1e-15 / tscale;
 	double const dt_output = 1e7 / tscale;
 	double const tf = dt_output * 5;
-	tsf.SetTimeStep(init_dt);
 	double nextT = dt_output;
 	double old_dt = init_dt;
 
@@ -147,8 +156,9 @@ int main(void)
 		}
 		try
 		{
-			double new_dt = sim.RadiationTimeStep(old_dt, matrix_builder, true);
-			tsf.SetTimeStep(new_dt);
+			simulation.SetTimeStep(old_dt);
+			simulation.step();
+			double new_dt = radStep->suggestTimeStep();
 			old_dt = new_dt;
 		}
 		catch (UniversalError const &eo)

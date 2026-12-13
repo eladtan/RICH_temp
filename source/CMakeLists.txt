@@ -81,6 +81,7 @@ set(RICH_EXTERNAL_SOURCE_DIRS
     "${PROJECT_SOURCE_DIR}/3D/tessellation/MeshDecomposer3D"
     "${PROJECT_SOURCE_DIR}/utils/mpi_utils"
     "${PROJECT_SOURCE_DIR}/utils/spatial_ds"
+    "${PROJECT_SOURCE_DIR}/utils/VOLT"
     "${PROJECT_SOURCE_DIR}/utils/rma"
 )
 foreach(_external_source_dir IN LISTS RICH_EXTERNAL_SOURCE_DIRS)
@@ -277,6 +278,55 @@ set(STORM_MADVORO_DIR "${MADVORO_DIR}")
 set(STORM_MADCART_DIR "${MADCART_DIR}")
 set(STORM_MESH_DECOMPOSER_DIR "${MESH_DECOMP_DIR}")
 
+# VOLT runs the loops of RICH, MadVoro and STORM serially, on host threads or (with Kokkos) on a GPU, as each
+# feature is configured at run time (VOLT_CONFIG). Kokkos is in the build only with VOLT_WITH_KOKKOS=ON
+# (build_rich.sh --with-gpu).
+if(NOT DEFINED VOLT_WITH_KOKKOS)
+    set(VOLT_WITH_KOKKOS OFF CACHE STRING "The GPU backend of VOLT, through Kokkos: ON or OFF")
+endif()
+# Find Kokkos here, before VOLT, MadVoro and STORM, so that they share this Kokkos::kokkos target and the HIP
+# adjustments below reach them.
+if(VOLT_WITH_KOKKOS)
+    find_package(Kokkos CONFIG REQUIRED COMPONENTS launch_compiler)
+endif()
+if(VOLT_WITH_KOKKOS AND Kokkos_FOUND)
+    # launch_compiler hands every compile and link that depends on Kokkos to
+    # hipcc. hipcc (clang) otherwise picks the newest GCC it finds for its
+    # libstdc++ headers and libraries, which need not be the host g++'s; with
+    # -static-libstdc++ a mismatch fails at link time or mixes two libstdc++.
+    # nvcc already uses the host g++, so CUDA needs nothing here.
+    if("HIP" IN_LIST Kokkos_DEVICES AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        execute_process(
+            COMMAND ${CMAKE_CXX_COMPILER} -print-libgcc-file-name
+            OUTPUT_VARIABLE _rich_libgcc OUTPUT_STRIP_TRAILING_WHITESPACE)
+        get_filename_component(_rich_gcc_install_dir "${_rich_libgcc}" DIRECTORY)
+        message(STATUS "hipcc uses the host GCC installation: ${_rich_gcc_install_dir}")
+        set_property(TARGET Kokkos::kokkos APPEND PROPERTY
+            INTERFACE_COMPILE_OPTIONS "--gcc-install-dir=${_rich_gcc_install_dir}")
+        set_property(TARGET Kokkos::kokkos APPEND PROPERTY
+            INTERFACE_LINK_OPTIONS "--gcc-install-dir=${_rich_gcc_install_dir}")
+    endif()
+    # hipcc's -fopenmp links LLVM's libomp, which also serves the GOMP_* calls
+    # of g++-compiled objects. A second runtime (the static libgomp from
+    # compiler_flags.cmake) would give Kokkos' threads the wrong omp_get_thread_num().
+    # Run with the libomp of that hipcc: without a runpath, the loader may pick
+    # another one first (on Frontier ld.so.conf lists CCE's).
+    if("HIP" IN_LIST Kokkos_DEVICES)
+        string(REPLACE "-Wl,-Bstatic -lgomp -Wl,-Bdynamic" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+        get_filename_component(_rich_hip_bin "${Kokkos_CXX_COMPILER}" DIRECTORY)
+        find_path(RICH_HIP_LIBOMP_DIR libomp.so
+            HINTS "${_rich_hip_bin}/../lib/llvm/lib" "${_rich_hip_bin}/../llvm/lib"
+            NO_DEFAULT_PATH)
+        if(RICH_HIP_LIBOMP_DIR)
+            message(STATUS "HIP OpenMP runtime: ${RICH_HIP_LIBOMP_DIR}/libomp.so")
+            set_property(TARGET Kokkos::kokkos APPEND PROPERTY
+                INTERFACE_LINK_OPTIONS "-Wl,-rpath,${RICH_HIP_LIBOMP_DIR}")
+        endif()
+    endif()
+endif()
+
+add_subdirectory("${PROJECT_SOURCE_DIR}/utils/VOLT" "${CMAKE_BINARY_DIR}/dependencies/VOLT"
+                 EXCLUDE_FROM_ALL)
 add_subdirectory("${MPI_UTILS_DIR}" "${CMAKE_BINARY_DIR}/dependencies/mpi_utils"
                  EXCLUDE_FROM_ALL)
 add_subdirectory("${MADVORO_DIR}" "${CMAKE_BINARY_DIR}/dependencies/madvoro"
@@ -294,10 +344,14 @@ add_subdirectory("${STORM_DIR}" "${CMAKE_BINARY_DIR}/dependencies/storm"
 # libgomp, leaving GOMP_* symbols unresolved. Passing the OpenMP flag to the link driver
 # makes it append the runtime (libgomp for GCC, libiomp5 for the Intel
 # compilers) after every object and archive.
-find_package(OpenMP REQUIRED COMPONENTS CXX)
+if(NOT VOLT_WITH_KOKKOS)
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+endif()
 function(rich_link_openmp target)
-    target_link_libraries(${target} PRIVATE OpenMP::OpenMP_CXX)
-    target_link_options(${target} PRIVATE "SHELL:${OpenMP_CXX_FLAGS}")
+    if(NOT VOLT_WITH_KOKKOS)
+        target_link_libraries(${target} PRIVATE OpenMP::OpenMP_CXX)
+        target_link_options(${target} PRIVATE "SHELL:${OpenMP_CXX_FLAGS}")
+    endif()
 endfunction()
 
 # Header-only dependencies do not currently define targets in their native
@@ -313,6 +367,29 @@ message(STATUS "Dependency targets: madvoro madcart storm mpi_utils spatial_ds m
 # =============================================
 # RICH executable
 # =============================================
+# The files that run VOLT stages (those that include VOLT/VOLT.hpp; headers include VOLT/Host.hpp) are compiled
+# with VOLT::volt, so with a CUDA or HIP Kokkos they alone go through Kokkos' compiler; the others see VOLT::volt_host.
+# A file this misses (its include came after the configure, or through a header) does not compile in a device build:
+# VOLT/VOLT.hpp checks that it is compiled with VOLT::volt.
+set(RICH_STAGE_SRC "")
+foreach(_source IN LISTS RICH_SRC TEST_SRC)
+    file(STRINGS "${_source}" _runs_stages REGEX "^[ \t]*#[ \t]*include[ \t]*[\"<]VOLT/VOLT\\.hpp[\">]" LIMIT_COUNT 1)
+    if(_runs_stages)
+        list(APPEND RICH_STAGE_SRC "${_source}")
+    endif()
+endforeach()
+if(RICH_STAGE_SRC)
+    list(REMOVE_ITEM RICH_SRC ${RICH_STAGE_SRC})
+    list(REMOVE_ITEM TEST_SRC ${RICH_STAGE_SRC})
+endif()
+set(RICH_LIBRARIES madvoro madcart storm mpi_utils spatial_ds mesh_decomposer)
+add_library(rich_stages OBJECT ${RICH_STAGE_SRC})
+target_link_libraries(rich_stages PRIVATE VOLT::volt ${RICH_LIBRARIES})
+if(DEFINED MPI)
+    target_link_libraries(rich_stages PRIVATE MPI::MPI_CXX)
+endif()
+message(STATUS "RICH files that run VOLT stages: ${RICH_STAGE_SRC}")
+
 add_executable(${EXE_NAME} ${TEST_SRC} ${RICH_SRC})
 
 if(${MIXED_BUILD})
@@ -336,7 +413,7 @@ find_package(ZLIB REQUIRED)
 target_link_libraries(
     ${EXE_NAME} 
     PRIVATE
-    madvoro madcart storm mpi_utils spatial_ds mesh_decomposer
+    rich_stages VOLT::volt_host ${RICH_LIBRARIES}
     ZLIB::ZLIB
     ${HDF5_LIBS} 
     ${VTK_LIBRARIES}
@@ -345,7 +422,8 @@ target_link_libraries(
 target_link_options(${EXE_NAME} PRIVATE -rdynamic)
 rich_link_openmp(${EXE_NAME})
 
-if(STORM_WITH_GPU)
+# ROCTx is AMD-only; Kokkos_DEVICES comes from find_package(Kokkos) in STORM
+if(VOLT_WITH_KOKKOS AND "HIP" IN_LIST Kokkos_DEVICES)
     set(_rocm_root "$ENV{ROCM_PATH}")
     if(NOT _rocm_root)
         set(_rocm_root "/opt/rocm")
@@ -367,7 +445,7 @@ if(DEFINED MPI)
     target_include_directories(rich_particle_mpi_dtype_test PRIVATE
         $<TARGET_PROPERTY:${EXE_NAME},INCLUDE_DIRECTORIES>)
     target_link_libraries(rich_particle_mpi_dtype_test PRIVATE
-        MPI::MPI_CXX storm mpi_utils mesh_decomposer)
+        MPI::MPI_CXX storm VOLT::volt_host mpi_utils mesh_decomposer)
     rich_link_openmp(rich_particle_mpi_dtype_test)
     add_test(NAME rich_particle_mpi_dtype_test COMMAND ${MPIEXEC_EXECUTABLE}
         ${MPIEXEC_NUMPROC_FLAG} 2 $<TARGET_FILE:rich_particle_mpi_dtype_test>)
@@ -379,7 +457,7 @@ if(DEFINED MPI)
     target_compile_definitions(rich_particle_mpi_dtype_extended_test PRIVATE
         STORM_DEBUG=1 STORM_WITH_TRACING_HISTORY=3 MONTECARLO_POLARIZATION)
     target_link_libraries(rich_particle_mpi_dtype_extended_test PRIVATE
-        MPI::MPI_CXX storm mpi_utils mesh_decomposer)
+        MPI::MPI_CXX storm VOLT::volt_host mpi_utils mesh_decomposer)
     rich_link_openmp(rich_particle_mpi_dtype_extended_test)
     add_test(NAME rich_particle_mpi_dtype_extended_test COMMAND ${MPIEXEC_EXECUTABLE}
         ${MPIEXEC_NUMPROC_FLAG} 2 $<TARGET_FILE:rich_particle_mpi_dtype_extended_test>)

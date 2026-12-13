@@ -9,6 +9,7 @@
 #include "3D/tessellation/Tessellation3D.hpp"
 #include "computational_cell.hpp"
 #include <boost/container/flat_map.hpp>
+#include <functional>
 
 /*! \brief Abstract class for creating ghost points
 \author Elad Steinberg
@@ -60,6 +61,19 @@ public:
 	\return The indeces of the outer faces and whether the ghost is the first neighbor (1) or the second (2)
 	*/
 	vector<std::pair<size_t, size_t> > GetOuterFacesIndeces(Tessellation3D const& tess)const;
+
+	/*!
+	\brief The ghost cell of each outer face, keyed by its ghost point, on the host's threads
+	\param tess The tessellation
+	\param cells The computational cells
+	\param ghostCell The ghost's cell from its ghost point and the face's real point
+	\param res The ghost cells
+	\param check_substantial_duplicates Throw if a ghost point belongs to two outer faces with area ratio > 1e-6
+	*/
+	void BuildGhostCells(Tessellation3D const& tess, const vector<ComputationalCell3D>& cells,
+		std::function<ComputationalCell3D(size_t ghost, size_t real)> const& ghostCell,
+		boost::container::flat_map<size_t, ComputationalCell3D> &res,
+		bool check_substantial_duplicates = false) const;
 };
 
 //! \brief Rigid wall ghost

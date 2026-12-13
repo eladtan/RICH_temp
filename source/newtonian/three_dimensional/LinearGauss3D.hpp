@@ -9,9 +9,14 @@
 #include "../common/equation_of_state.hpp"
 #include "SpatialReconstruction3D.hpp"
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include "../../misc/universal_error.hpp"
 #include "Ghost3D.hpp"
+
+// The flat arrays the slopes and face values are computed in (LinearGauss3D.cpp)
+struct LinearGaussArrays;
 
 //! \brief Linear gauss interpolation
 class LinearGauss3D : public SpatialReconstruction3D
@@ -35,6 +40,12 @@ public:
 	LinearGauss3D(EquationOfState const& eos, Ghost3D const& ghost,bool slf = true,double delta_v = 0.2,
 		double theta = 0.5,double delta_P = 0.7,bool SR=false,const vector<string>& calc_tracers = vector<string>(),
 		const string& skip_key = string(),bool pressure_calc=true, bool apply_principal_limit=false);
+
+
+	/*! \brief The flat arrays of the last call, or null before the first (the flux kernels read the face values)
+	\return The arrays
+	*/
+	LinearGaussArrays *GetArrays(void) const { return arrays_.get(); }
 
 	void operator()(const Tessellation3D& tess, const vector<ComputationalCell3D>& cells, double time,
 		vector<pair<ComputationalCell3D, ComputationalCell3D> > &res) const override;
@@ -80,7 +91,11 @@ public:
 	    Empty by default. Wedge runs use it for the wall faces, whose mirror neighbor equals the cell and would
 	    otherwise switch every shocked cell to first order.
 	*/
-	void SetLimiterFaceSkip(std::function<bool(Tessellation3D const&, size_t)> skip) { limiter_face_skip_ = std::move(skip); }
+	void SetLimiterFaceSkip(std::function<bool(Tessellation3D const&, size_t)> skip)
+	{
+		limiter_face_skip_ = std::move(skip);
+		++limiter_skip_generation_;
+	}
 
 	/*! \brief Compute per-cell dissipation without materializing face pairs.
 	    Precondition: BuildSlopes(tess, cells, time) must have been called
@@ -118,6 +133,8 @@ private:
 	const bool pressure_calc_;
 	const bool apply_principal_limit_;
 	std::function<bool(Tessellation3D const&, size_t)> limiter_face_skip_;
+	std::uint64_t limiter_skip_generation_ = 0;
+	mutable std::shared_ptr<LinearGaussArrays> arrays_;
 
 	LinearGauss3D(const LinearGauss3D& origin);
 

@@ -6,6 +6,10 @@
 #include "LinearGauss3D.hpp"
 #include "../common/equation_of_state.hpp"
 #include "misc/utils.hpp"
+#include <memory>
+
+// The flat arrays of the update (ConditionExtensiveUpdater3D.cpp)
+struct ConditionExtensiveUpdaterArrays;
 
 //! \brief Updates the extensives based on a series of conditions and actions. Does a normal update of all cells before going into the conditions check
 class ConditionExtensiveUpdater3D : public ExtensiveUpdater3D, public IndividualCanonicalWriteLog
@@ -56,6 +60,7 @@ public:
 	*/
 	explicit ConditionExtensiveUpdater3D(const vector<pair<const Condition3D*, const Action3D*> >& sequence);
 
+
 	~ConditionExtensiveUpdater3D(void) override;
 
 	void operator()(const vector<Conserved3D>& fluxes,const Tessellation3D& tess,const double dt,
@@ -102,6 +107,7 @@ private:
     // The last UpdateIndividual call completed with a complete inner log and no condition/action pair anywhere.
     mutable bool LastCallForwarded_ = false;
     mutable bool AllActiveIdentity_ = false;
+	mutable std::shared_ptr<ConditionExtensiveUpdaterArrays> arrays_;
 };
 
 //! \brief Class that returns true for all cells

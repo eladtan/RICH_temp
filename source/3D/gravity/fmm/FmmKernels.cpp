@@ -395,27 +395,6 @@ double binomial(int n, int k)
     return result;
 }
 
-double convolution(const FmmMultiIndex& alpha,
-                   const FmmTaylorExpansion& layout,
-                   const std::vector<double>& coefficients)
-{
-    double result = 0.0;
-    for(int x = 0; x <= alpha.x; ++x)
-    {
-        for(int y = 0; y <= alpha.y; ++y)
-        {
-            for(int z = 0; z <= alpha.z; ++z)
-            {
-                result += coefficients[layout.index(x, y, z)] *
-                    coefficients[layout.index(alpha.x - x,
-                                              alpha.y - y,
-                                              alpha.z - z)];
-            }
-        }
-    }
-    return result;
-}
-
 void computeKernelDerivativesImpl(const Vector3D& displacement,
                                   const FmmTaylorExpansion& layout,
                                   std::vector<double>& derivatives)
@@ -426,63 +405,36 @@ void computeKernelDerivativesImpl(const Vector3D& displacement,
     if(!(r2 > 0.0) || !std::isfinite(r2))
         throw UniversalError("FmmKernels::computeKernelDerivatives: invalid center separation");
 
+    // First the Taylor coefficients a_n = D^n(1/r) / n!, lowest degree first, by their recurrence
+    //   |n| r^2 a_n = -(2|n| - 1) sum_i x_i a_{n - e_i} - (|n| - 1) sum_i a_{n - 2 e_i}
     derivatives.assign(layout.coefficientCount(), 0.0);
     derivatives[layout.index(0, 0, 0)] = 1.0 / std::sqrt(r2);
+    const double offset[3] = {displacement.x, displacement.y, displacement.z};
     for(std::size_t i = 1; i < layout.coefficientCount(); ++i)
     {
         const FmmMultiIndex alpha = layout.multiIndex(i);
-        double knownSquare = 0.0;
-        for(int x = 0; x <= alpha.x; ++x)
-        {
-            for(int y = 0; y <= alpha.y; ++y)
-            {
-                for(int z = 0; z <= alpha.z; ++z)
-                {
-                    if((x == 0 && y == 0 && z == 0) ||
-                       (x == alpha.x && y == alpha.y && z == alpha.z))
-                        continue;
-                    knownSquare += derivatives[layout.index(x, y, z)] *
-                        derivatives[layout.index(alpha.x - x,
-                                                 alpha.y - y,
-                                                 alpha.z - z)];
-                }
-            }
-        }
-
-        double rightHandSide = r2 * knownSquare;
-        const double linear[3] = {
-            2.0 * displacement.x, 2.0 * displacement.y, 2.0 * displacement.z};
+        const int component[3] = {alpha.x, alpha.y, alpha.z};
+        const int degree = alpha.x + alpha.y + alpha.z;
+        double firstOrder = 0.0;
+        double secondOrder = 0.0;
         for(int axis = 0; axis < 3; ++axis)
         {
-            const int component = axis == 0 ? alpha.x :
-                                  (axis == 1 ? alpha.y : alpha.z);
-            if(component >= 1)
+            int lower[3] = {alpha.x, alpha.y, alpha.z};
+            if(component[axis] >= 1)
             {
-                FmmMultiIndex lower = alpha;
-                if(axis == 0)
-                    --lower.x;
-                else if(axis == 1)
-                    --lower.y;
-                else
-                    --lower.z;
-                rightHandSide += linear[axis] * convolution(lower, layout, derivatives);
+                --lower[axis];
+                firstOrder += offset[axis] * derivatives[layout.index(lower[0], lower[1], lower[2])];
             }
-            if(component >= 2)
+            if(component[axis] >= 2)
             {
-                FmmMultiIndex lower = alpha;
-                if(axis == 0)
-                    lower.x -= 2;
-                else if(axis == 1)
-                    lower.y -= 2;
-                else
-                    lower.z -= 2;
-                rightHandSide += convolution(lower, layout, derivatives);
+                --lower[axis];
+                secondOrder += derivatives[layout.index(lower[0], lower[1], lower[2])];
             }
         }
-        derivatives[i] = -rightHandSide /
-            (2.0 * r2 * derivatives[layout.index(0, 0, 0)]);
+        derivatives[i] = -((2 * degree - 1) * firstOrder + (degree - 1) * secondOrder) / (degree * r2);
     }
 
+    // Then the derivatives themselves
     for(std::size_t i = 0; i < layout.coefficientCount(); ++i)
         derivatives[i] /= layout.inverseFactorial(i);
 }

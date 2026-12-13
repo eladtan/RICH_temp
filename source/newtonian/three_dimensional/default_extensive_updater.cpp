@@ -1,6 +1,10 @@
 #include "default_extensive_updater.hpp"
 #include "newtonian/three_dimensional/simulation/ActiveMeshView.hpp"
+#include "ExtensiveUpdaterKernels.hpp"
+#include "VOLT/VOLT.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -11,18 +15,69 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unistd.h>
+#include <utility>
 
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
 #endif
 
+// Flat VOLT arrays for DefaultExtensiveUpdater (full-mesh operator() and ITS UpdateIndividual), kept between calls
+struct DefaultExtensiveUpdaterArrays
+{
+	// Full-mesh cached CSR + flat arrays
+	TessellationStamp meshStamp;
+	std::size_t meshFluxes = 0;
+	VOLT::vector<std::size_t> faceOffsets, faces;
+	VOLT::vector<std::uint8_t> first;
+	VOLT::vector<double> deltas, velocities, extensives;
+
+	// ITS compact touched-cell arrays
+	VOLT::vector<std::size_t> indDeltaOffsets, indDeltaIndices;
+	VOLT::vector<double> indDeltas, indExtensives, indOldEk, indOldEtherm, indOldE;
+	VOLT::vector<std::uint64_t> indInvalidMask;
+};
+
 namespace
 {
+void ToFields(Conserved3D const& c, double *out)
+{
+	out[extensive::Mass] = c.mass;
+	out[extensive::MomentumX] = c.momentum.x;
+	out[extensive::MomentumY] = c.momentum.y;
+	out[extensive::MomentumZ] = c.momentum.z;
+	out[extensive::Energy] = c.energy;
+	out[extensive::InternalEnergy] = c.internal_energy;
+	out[extensive::Erad] = c.Erad;
+	out[extensive::EradDt] = c.Erad_dt;
+	out[extensive::EradDtDt] = c.Erad_dt_dt;
+	for(std::size_t j = 0; j < ENERGY_GROUPS_NUM; ++j)
+		out[extensive::FirstGroup + j] = c.Eg[j];
+	for(std::size_t j = 0; j < MAX_TRACERS; ++j)
+		out[extensive::FirstTracer + j] = c.tracers[j];
+}
+
+void FromFields(const double *in, Conserved3D &c)
+{
+	c.mass = in[extensive::Mass];
+	c.momentum.x = in[extensive::MomentumX];
+	c.momentum.y = in[extensive::MomentumY];
+	c.momentum.z = in[extensive::MomentumZ];
+	c.energy = in[extensive::Energy];
+	c.internal_energy = in[extensive::InternalEnergy];
+	c.Erad = in[extensive::Erad];
+	c.Erad_dt = in[extensive::EradDt];
+	c.Erad_dt_dt = in[extensive::EradDtDt];
+	for(std::size_t j = 0; j < ENERGY_GROUPS_NUM; ++j)
+		c.Eg[j] = in[extensive::FirstGroup + j];
+	for(std::size_t j = 0; j < MAX_TRACERS; ++j)
+		c.tracers[j] = in[extensive::FirstTracer + j];
+}
 bool write_all(int descriptor, const std::string& message)
 {
 	std::size_t offset = 0;
@@ -592,8 +647,8 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 #endif
 
 	int rank = 0;
-	int rank_count = 1;
 #ifdef RICH_MPI
+	int rank_count = 1;
 	MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 	MPI_Comm_size(MPI_COMM_WORLD, &rank_count);
 
@@ -646,36 +701,43 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 			point_owner[ghost] = duplicated_procs[i];
 		}
 	}
-	for(std::size_t face = 0; face < fluxes.size(); ++face)
 	{
-		const auto neighbors = tess.GetFaceNeighbors(face);
-		if(!context.isActive(neighbors.first) &&
-			!context.isActive(neighbors.second))
-			continue;
-		if(neighbors.first >= norg && neighbors.second >= norg)
-			continue;
-		const std::size_t endpoints[2] = {neighbors.first, neighbors.second};
-		for(std::size_t endpoint : endpoints)
+		std::atomic<unsigned> face_mapping_issues{0};
+		VOLT::HostParallelFor("rich.hydro.update", fluxes.size(), [&](std::size_t face)
 		{
-			if(endpoint >= point_owner.size())
+			const auto neighbors = tess.GetFaceNeighbors(face);
+			if(!context.isActive(neighbors.first) &&
+				!context.isActive(neighbors.second))
+				return;
+			if(neighbors.first >= norg && neighbors.second >= norg)
+				return;
+			unsigned local_bits = 0;
+			const std::size_t endpoints[2] = {neighbors.first, neighbors.second};
+			for(std::size_t endpoint : endpoints)
 			{
-				local_mapping_issues |= 32u;
-				continue;
+				if(endpoint >= point_owner.size())
+				{
+					local_bits |= 32u;
+					continue;
+				}
+				// Box-boundary generator points deliberately have neither a hydro
+				// state nor an MPI owner.  They cannot receive a physical update.
+				if(tess.IsPointOutsideBox(endpoint))
+					continue;
+				if(endpoint >= cells.size() ||
+					endpoint >= context.active_mask.size() ||
+					endpoint >= context.cell_time_steps.size())
+				{
+					local_bits |= 32u;
+					continue;
+				}
+				if(point_owner[endpoint] < 0)
+					local_bits |= 64u;
 			}
-			// Box-boundary generator points deliberately have neither a hydro
-			// state nor an MPI owner.  They cannot receive a physical update.
-			if(tess.IsPointOutsideBox(endpoint))
-				continue;
-			if(endpoint >= cells.size() ||
-				endpoint >= context.active_mask.size() ||
-				endpoint >= context.cell_time_steps.size())
-			{
-				local_mapping_issues |= 32u;
-				continue;
-			}
-			if(point_owner[endpoint] < 0)
-				local_mapping_issues |= 64u;
-		}
+			if(local_bits != 0)
+				face_mapping_issues.fetch_or(local_bits, std::memory_order_relaxed);
+		});
+		local_mapping_issues |= face_mapping_issues.load(std::memory_order_relaxed);
 	}
 	unsigned mapping_issues = local_mapping_issues;
 	bool UsePeerExchange = Identity;
@@ -711,35 +773,38 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		return applied;
 	};
 
-	for(std::size_t face = 0; face < fluxes.size(); ++face)
+	struct ActiveFaceDelta
+	{
+		std::size_t first_idx = 0;
+		std::size_t second_idx = 0;
+		bool first_physical = false;
+		bool second_physical = false;
+		bool first_owned = false;
+		bool second_owned = false;
+		Conserved3D first_delta;
+		Conserved3D second_delta;
+	};
+	const std::size_t nfluxes = fluxes.size();
+	std::vector<std::uint8_t> active_face_flags(nfluxes, 0);
+	VOLT::HostParallelFor("rich.hydro.update", nfluxes, [&](std::size_t face)
 	{
 		const auto neighbors = tess.GetFaceNeighbors(face);
 		const bool first_active = context.isActive(neighbors.first);
 		const bool second_active = context.isActive(neighbors.second);
 		if(!first_active && !second_active)
-			continue;
-
-		double face_dt = 0;
+			return;
 		const bool first_physical =
 			neighbors.first < context.cell_time_steps.size() &&
 			!tess.IsPointOutsideBox(neighbors.first);
 		const bool second_physical =
 			neighbors.second < context.cell_time_steps.size() &&
 			!tess.IsPointOutsideBox(neighbors.second);
-		if(first_physical && second_physical)
-			face_dt = context.hydroFaceTimeStep(neighbors.first, neighbors.second);
-		else if(first_physical)
-			face_dt = context.cellTimeStep(neighbors.first);
-		else if(second_physical)
-			face_dt = context.cellTimeStep(neighbors.second);
-		else
-			continue;
-
+		if(!first_physical && !second_physical)
+			return;
 		const bool first_owned = neighbors.first < norg;
 		const bool second_owned = neighbors.second < norg;
 		if(!first_owned && !second_owned)
-			continue;
-
+			return;
 #ifdef RICH_MPI
 		if(first_physical && second_physical && first_owned != second_owned)
 		{
@@ -753,74 +818,109 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				 (cells[neighbors.first].ID == cells[neighbors.second].ID && first_rank < second_rank));
 			const int face_owner = first_is_owner ? first_rank : second_rank;
 			if(face_owner != rank)
-				continue;
+				return;
 		}
 #endif
+		active_face_flags[face] = 1;
+	});
+	std::vector<std::size_t> active_faces;
+	for(std::size_t face = 0; face < nfluxes; ++face)
+		if(active_face_flags[face] != 0)
+			active_faces.push_back(face);
+
+	std::vector<ActiveFaceDelta> active_face_deltas(active_faces.size());
+	VOLT::HostParallelFor("rich.hydro.update", active_faces.size(), [&](std::size_t k)
+	{
+		std::size_t const face = active_faces[k];
+		const auto neighbors = tess.GetFaceNeighbors(face);
+		const bool first_physical =
+			neighbors.first < context.cell_time_steps.size() &&
+			!tess.IsPointOutsideBox(neighbors.first);
+		const bool second_physical =
+			neighbors.second < context.cell_time_steps.size() &&
+			!tess.IsPointOutsideBox(neighbors.second);
+		double face_dt = 0;
+		if(first_physical && second_physical)
+			face_dt = context.hydroFaceTimeStep(neighbors.first, neighbors.second);
+		else if(first_physical)
+			face_dt = context.cellTimeStep(neighbors.first);
+		else
+			face_dt = context.cellTimeStep(neighbors.second);
 
 		Conserved3D delta = fluxes[face] * (face_dt * tess.GetArea(face));
 		delta.internal_energy = 0;
-		Conserved3D first_delta;
-		Conserved3D second_delta;
+		ActiveFaceDelta& entry = active_face_deltas[k];
+		entry.first_idx = neighbors.first;
+		entry.second_idx = neighbors.second;
+		entry.first_physical = first_physical;
+		entry.second_physical = second_physical;
+		entry.first_owned = neighbors.first < norg;
+		entry.second_owned = neighbors.second < norg;
 		if(first_physical)
-			first_delta = make_applied_delta(delta, neighbors.first, -1);
+			entry.first_delta = make_applied_delta(delta, neighbors.first, -1);
 		if(second_physical)
-			second_delta = make_applied_delta(delta, neighbors.second, 1);
-		if(first_owned)
+			entry.second_delta = make_applied_delta(delta, neighbors.second, 1);
+	});
+
+	local_deltas.reserve(active_faces.size() * 2);
+	for(ActiveFaceDelta const& entry : active_face_deltas)
+	{
+		if(entry.first_owned)
 		{
 			PendingIndividualHydroDelta pending;
-			pending.cell_index = neighbors.first;
-			pending.delta = first_delta;
-			if(second_physical)
+			pending.cell_index = entry.first_idx;
+			pending.delta = entry.first_delta;
+			if(entry.second_physical)
 			{
-				pending.counterpart_cell_id = cells[neighbors.second].ID;
+				pending.counterpart_cell_id = cells[entry.second_idx].ID;
 				pending.counterpart_owner = rank;
 #ifdef RICH_MPI
-				pending.counterpart_owner = point_owner[neighbors.second];
+				pending.counterpart_owner = point_owner[entry.second_idx];
 #endif
 			}
 			local_deltas.push_back(pending);
 		}
 #ifdef RICH_MPI
-		else if(first_physical)
+		else if(entry.first_physical)
 		{
-			outgoing[point_owner[neighbors.first]].emplace_back();
-			IndividualHydroDelta& packet = outgoing[point_owner[neighbors.first]].back();
-			packet.cell_id = cells[neighbors.first].ID;
-			if(second_physical)
+			outgoing[point_owner[entry.first_idx]].emplace_back();
+			IndividualHydroDelta& packet = outgoing[point_owner[entry.first_idx]].back();
+			packet.cell_id = cells[entry.first_idx].ID;
+			if(entry.second_physical)
 			{
-				packet.counterpart_cell_id = cells[neighbors.second].ID;
-				packet.counterpart_owner = point_owner[neighbors.second];
+				packet.counterpart_cell_id = cells[entry.second_idx].ID;
+				packet.counterpart_owner = point_owner[entry.second_idx];
 			}
-			packet.delta = first_delta;
+			packet.delta = entry.first_delta;
 		}
 #endif
-		if(second_owned)
+		if(entry.second_owned)
 		{
 			PendingIndividualHydroDelta pending;
-			pending.cell_index = neighbors.second;
-			pending.delta = second_delta;
-			if(first_physical)
+			pending.cell_index = entry.second_idx;
+			pending.delta = entry.second_delta;
+			if(entry.first_physical)
 			{
-				pending.counterpart_cell_id = cells[neighbors.first].ID;
+				pending.counterpart_cell_id = cells[entry.first_idx].ID;
 				pending.counterpart_owner = rank;
 #ifdef RICH_MPI
-				pending.counterpart_owner = point_owner[neighbors.first];
+				pending.counterpart_owner = point_owner[entry.first_idx];
 #endif
 			}
 			local_deltas.push_back(pending);
 		}
 #ifdef RICH_MPI
-		else if(second_physical)
+		else if(entry.second_physical)
 		{
-			outgoing[point_owner[neighbors.second]].emplace_back();
-			IndividualHydroDelta& packet = outgoing[point_owner[neighbors.second]].back();
-			packet.cell_id = cells[neighbors.second].ID;
-			if(first_physical)
+			outgoing[point_owner[entry.second_idx]].emplace_back();
+			IndividualHydroDelta& packet = outgoing[point_owner[entry.second_idx]].back();
+			packet.cell_id = cells[entry.second_idx].ID;
+			if(entry.first_physical)
 			{
-				packet.counterpart_cell_id = cells[neighbors.first].ID;
-				packet.counterpart_owner = point_owner[neighbors.first];
+				packet.counterpart_cell_id = cells[entry.first_idx].ID;
+				packet.counterpart_owner = point_owner[entry.first_idx];
 			}
-			packet.delta = second_delta;
+			packet.delta = entry.second_delta;
 		}
 #endif
 	}
@@ -887,18 +987,55 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	// The transaction is complete: owned targets, mesh slots, then the
 	// appended recipients.
 	const std::size_t work_count = extensives.size();
-	oldEk_.resize(work_count);
-	oldEtherm_.resize(work_count);
-	oldE_.resize(work_count);
-	std::vector<unsigned char> touched(work_count, 0);
-	std::vector<std::size_t> TouchedIndices;
 	std::vector<std::size_t> work_cell_ids(work_count, 0);
-	for(std::size_t i = 0; i < cells.size() && i < work_count; ++i)
+	VOLT::HostParallelFor("rich.hydro.update", std::min(cells.size(), work_count), [&](std::size_t i)
+	{
 		work_cell_ids[i] = cells[i].ID;
+	});
 	if(canonical_cells != nullptr)
-		for(auto const& mapping : canonical_work_indices)
-			work_cell_ids[mapping.first] =
-				(*canonical_cells)[mapping.second].ID;
+	{
+		VOLT::HostParallelFor("rich.hydro.update", canonical_work_indices.size(), [&](std::size_t k)
+		{
+			auto const& mapping = canonical_work_indices[k];
+			work_cell_ids[mapping.first] = (*canonical_cells)[mapping.second].ID;
+		});
+	}
+
+	// Build CSR of deltas per touched cell in exact local-face then ascending-rank order,
+	// preserving TouchedIndices first-seen order (and thus LastCanonicalWrites_ order).
+	const std::size_t delta_count = local_deltas.size();
+	std::vector<std::size_t> cell_to_touched_slot(work_count, NoWorkIndex);
+	std::vector<std::size_t> TouchedIndices;
+	std::vector<std::size_t> touched_delta_counts;
+	for(std::size_t p = 0; p < delta_count; ++p)
+	{
+		std::size_t const cell = local_deltas[p].cell_index;
+		std::size_t slot = cell_to_touched_slot[cell];
+		if(slot == NoWorkIndex)
+		{
+			slot = TouchedIndices.size();
+			cell_to_touched_slot[cell] = slot;
+			TouchedIndices.push_back(cell);
+			touched_delta_counts.push_back(1);
+		}
+		else
+			++touched_delta_counts[slot];
+	}
+	const std::size_t touched_count = TouchedIndices.size();
+	std::vector<std::size_t> delta_offsets(touched_count + 1, 0);
+	for(std::size_t t = 0; t < touched_count; ++t)
+		delta_offsets[t + 1] = delta_offsets[t] + touched_delta_counts[t];
+	std::vector<std::size_t> delta_indices(delta_count, 0);
+	{
+		std::vector<std::size_t> delta_cursor(delta_offsets.begin(),
+			delta_offsets.begin() + static_cast<std::ptrdiff_t>(touched_count));
+		for(std::size_t p = 0; p < delta_count; ++p)
+		{
+			std::size_t const slot = cell_to_touched_slot[local_deltas[p].cell_index];
+			delta_indices[delta_cursor[slot]++] = p;
+		}
+	}
+
 	constexpr std::size_t radiation_group_count = ENERGY_GROUPS_NUM;
 	static_assert(radiation_group_count > 0,
 		"Individual hydro radiation limiting requires at least one group");
@@ -916,10 +1053,7 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	std::vector<double> erad_loss(work_count, 0);
 	std::vector<double> group_loss(radiation_value_count, 0);
 	std::vector<double> radiation_scale(work_count, 1);
-	std::vector<std::size_t> OutflowHead(work_count, NoWorkIndex);
-	std::vector<std::size_t> OutflowTail(work_count, NoWorkIndex);
-	std::vector<std::size_t> OutflowDeltaIndex;
-	std::vector<std::size_t> OutflowNext;
+	std::vector<std::uint8_t> slot_has_outflow(touched_count, 0);
 	constexpr std::uint64_t nonfinite_delta_issue = 1;
 	constexpr std::uint64_t mixed_direction_issue = 2;
 	constexpr std::uint64_t invalid_erad_issue = 4;
@@ -934,11 +1068,13 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	std::uint64_t local_radiation_issue_cell = no_radiation_issue_cell;
 	std::uint64_t local_radiation_issue_mask = 0;
 	std::size_t local_radiation_issue_group = no_radiation_issue_group;
+	std::mutex radiation_issue_mutex;
 	auto RecordRadiationIssueForId =
 		[&local_radiation_issue_cell, &local_radiation_issue_mask,
-			&local_radiation_issue_group]
+			&local_radiation_issue_group, &radiation_issue_mutex]
 		(std::uint64_t cell_id, std::uint64_t issue, std::size_t group)
 	{
+		std::lock_guard<std::mutex> lock(radiation_issue_mutex);
 		if(cell_id < local_radiation_issue_cell)
 		{
 			local_radiation_issue_cell = cell_id;
@@ -960,62 +1096,58 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		RecordRadiationIssueForId(
 			static_cast<std::uint64_t>(work_cell_ids[cell]), issue, group);
 	};
-	for(std::size_t pending_index = 0;
-		pending_index < local_deltas.size(); ++pending_index)
+	VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
 	{
-		const PendingIndividualHydroDelta& pending =
-			local_deltas[pending_index];
-		const std::size_t cell = pending.cell_index;
-		bool has_positive_radiation = pending.delta.Erad > 0;
-		bool has_negative_radiation = pending.delta.Erad < 0;
-		if(!std::isfinite(pending.delta.Erad) ||
-			!std::isfinite(pending.delta.Erad_dt) ||
-			!std::isfinite(pending.delta.Erad_dt_dt))
-			record_radiation_issue(cell, nonfinite_delta_issue);
-		if(pending.delta.Erad < 0)
+		std::size_t const cell = TouchedIndices[t];
+		bool any_outflow = false;
+		for(std::size_t pos = delta_offsets[t]; pos < delta_offsets[t + 1]; ++pos)
 		{
-			erad_loss[cell] = std::nextafter(
-				erad_loss[cell] - pending.delta.Erad,
-				std::numeric_limits<double>::infinity());
-			if(!std::isfinite(erad_loss[cell]))
-				record_radiation_issue(cell, overflowed_loss_issue);
-		}
-		for(std::size_t group = 0; group < radiation_group_count; ++group)
-		{
-			const double proposed = pending.delta.Eg[group];
-			if(!std::isfinite(proposed))
-				record_radiation_issue(cell, nonfinite_delta_issue, group);
-			has_positive_radiation = has_positive_radiation || proposed > 0;
-			has_negative_radiation = has_negative_radiation || proposed < 0;
-			if(proposed < 0)
+			const PendingIndividualHydroDelta& pending = local_deltas[delta_indices[pos]];
+			bool has_positive_radiation = pending.delta.Erad > 0;
+			bool has_negative_radiation = pending.delta.Erad < 0;
+			if(!std::isfinite(pending.delta.Erad) ||
+				!std::isfinite(pending.delta.Erad_dt) ||
+				!std::isfinite(pending.delta.Erad_dt_dt))
+				record_radiation_issue(cell, nonfinite_delta_issue);
+			if(pending.delta.Erad < 0)
 			{
-				const std::size_t key = cell * radiation_group_count + group;
-				group_loss[key] = std::nextafter(
-					group_loss[key] - proposed,
+				erad_loss[cell] = std::nextafter(
+					erad_loss[cell] - pending.delta.Erad,
 					std::numeric_limits<double>::infinity());
-				if(!std::isfinite(group_loss[key]))
-					record_radiation_issue(
-						cell, overflowed_loss_issue, group);
+				if(!std::isfinite(erad_loss[cell]))
+					record_radiation_issue(cell, overflowed_loss_issue);
 			}
+			for(std::size_t group = 0; group < radiation_group_count; ++group)
+			{
+				const double proposed = pending.delta.Eg[group];
+				if(!std::isfinite(proposed))
+					record_radiation_issue(cell, nonfinite_delta_issue, group);
+				has_positive_radiation = has_positive_radiation || proposed > 0;
+				has_negative_radiation = has_negative_radiation || proposed < 0;
+				if(proposed < 0)
+				{
+					const std::size_t key = cell * radiation_group_count + group;
+					group_loss[key] = std::nextafter(
+						group_loss[key] - proposed,
+						std::numeric_limits<double>::infinity());
+					if(!std::isfinite(group_loss[key]))
+						record_radiation_issue(
+							cell, overflowed_loss_issue, group);
+				}
+			}
+			if(has_positive_radiation && has_negative_radiation)
+				record_radiation_issue(cell, mixed_direction_issue);
+			if(has_negative_radiation)
+				any_outflow = true;
 		}
-		if(has_positive_radiation && has_negative_radiation)
-			record_radiation_issue(cell, mixed_direction_issue);
-		if(has_negative_radiation)
-		{
-			std::size_t const Node = OutflowDeltaIndex.size();
-			OutflowDeltaIndex.push_back(pending_index);
-			OutflowNext.push_back(NoWorkIndex);
-			if(OutflowHead[cell] == NoWorkIndex)
-				OutflowHead[cell] = Node;
-			else
-				OutflowNext[OutflowTail[cell]] = Node;
-			OutflowTail[cell] = Node;
-		}
-	}
+		slot_has_outflow[t] = any_outflow ? 1 : 0;
+	});
 	auto const RecordStateIssues = [&](Conserved3D const& State, std::uint64_t CellId)
 	{
-		const std::size_t NoGroup = std::numeric_limits<std::size_t>::max();
 		const std::uint64_t state_mask = IndividualHydroInvalidComponentMask(State);
+		if(state_mask == 0)
+			return;
+		const std::size_t NoGroup = std::numeric_limits<std::size_t>::max();
 		if((state_mask & (16 | 32 | 64 | 128)) != 0)
 			RecordRadiationIssueForId(CellId, invalid_material_issue, NoGroup);
 		if((state_mask & 1) != 0)
@@ -1030,18 +1162,29 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				RecordRadiationIssueForId(CellId, invalid_group_issue, group);
 		}
 	};
-	if(Identity) {
-        for(std::size_t Owned = 0; Owned < norg; ++Owned)
-            RecordStateIssues(extensives[Owned], static_cast<std::uint64_t>(work_cell_ids[Owned]));
-    }
-    else if(UseDirectCanonicalMap) {
-        for(auto const& Mapping : canonical_work_indices)
-            RecordStateIssues(extensives[Mapping.first],
-                static_cast<std::uint64_t>(work_cell_ids[Mapping.first]));
-    }
-    else
-	for(auto const& owned : owned_index_by_id)
-		RecordStateIssues(extensives[owned.second], static_cast<std::uint64_t>(work_cell_ids[owned.second]));
+	if(Identity)
+	{
+		VOLT::HostParallelFor("rich.hydro.update", norg, [&](std::size_t Owned)
+		{
+			RecordStateIssues(extensives[Owned], static_cast<std::uint64_t>(work_cell_ids[Owned]));
+		});
+	}
+	else if(UseDirectCanonicalMap)
+	{
+		VOLT::HostParallelFor("rich.hydro.update", canonical_work_indices.size(), [&](std::size_t k)
+		{
+			auto const& Mapping = canonical_work_indices[k];
+			RecordStateIssues(extensives[Mapping.first],
+				static_cast<std::uint64_t>(work_cell_ids[Mapping.first]));
+		});
+	}
+	else
+	{
+		VOLT::HostParallelFor("rich.hydro.update", norg, [&](std::size_t Owned)
+		{
+			RecordStateIssues(extensives[Owned], static_cast<std::uint64_t>(work_cell_ids[Owned]));
+		});
+	}
 	// Canonical cells outside the transaction get the same checks in place.
 	// The result is a minimum over cell IDs with OR-ed masks, so it does not
 	// depend on the order in which cells are checked.
@@ -1049,20 +1192,24 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	{
 		if(UseDirectCanonicalMap)
 		{
-			for(std::size_t canonical = 0; canonical < canonical_count; ++canonical)
+			VOLT::HostParallelFor("rich.hydro.update", canonical_count, [&](std::size_t canonical)
+			{
 				if(CanonicalToWork[canonical] == NoWorkIndex)
 					RecordStateIssues((*canonical_extensives)[canonical],
 						static_cast<std::uint64_t>((*canonical_cells)[canonical].ID));
+			});
 		}
-		else
+		else if(!Identity)
 		{
 			std::vector<unsigned char> InTransaction(canonical_count, 0);
 			for(auto const& mapping : canonical_work_indices)
 				InTransaction[mapping.second] = 1;
-			for(std::size_t canonical = 0; canonical < canonical_count; ++canonical)
+			VOLT::HostParallelFor("rich.hydro.update", canonical_count, [&](std::size_t canonical)
+			{
 				if(InTransaction[canonical] == 0)
 					RecordStateIssues((*canonical_extensives)[canonical],
 						static_cast<std::uint64_t>((*canonical_cells)[canonical].ID));
+			});
 		}
 	}
 
@@ -1131,25 +1278,25 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	// accepted states away from cancellation; the ordered replay below still
 	// verifies the actual double-precision additions before deltas are changed.
 	constexpr double radiation_reserve_fraction = 1e-12;
-	std::vector<double> predicted_groups(radiation_group_count, 0);
 	auto donor_application_is_safe =
-		[&extensives, &local_deltas, &OutflowHead, &OutflowDeltaIndex, &OutflowNext,
-			&predicted_groups, radiation_group_count, NoWorkIndex](
-			std::size_t cell, double scale)
+		[&extensives, &local_deltas, &delta_offsets, &delta_indices, radiation_group_count](
+			std::size_t slot, std::size_t cell, double scale)
 	{
 		double predicted_erad = extensives[cell].Erad;
+		std::array<double, radiation_group_count> predicted_groups;
 		for(std::size_t group = 0; group < radiation_group_count; ++group)
 			predicted_groups[group] = extensives[cell].Eg[group];
-		for(std::size_t Node = OutflowHead[cell]; Node != NoWorkIndex;
-			Node = OutflowNext[Node])
+		for(std::size_t pos = delta_offsets[slot]; pos < delta_offsets[slot + 1]; ++pos)
 		{
-			const PendingIndividualHydroDelta& pending =
-				local_deltas[OutflowDeltaIndex[Node]];
+			const PendingIndividualHydroDelta& pending = local_deltas[delta_indices[pos]];
+			bool has_negative_radiation = pending.delta.Erad < 0;
+			for(std::size_t group = 0; !has_negative_radiation && group < radiation_group_count; ++group)
+				has_negative_radiation = pending.delta.Eg[group] < 0;
+			if(!has_negative_radiation)
+				continue;
 			predicted_erad += pending.delta.Erad * scale;
-			for(std::size_t group = 0;
-				group < radiation_group_count; ++group)
-				predicted_groups[group] +=
-					pending.delta.Eg[group] * scale;
+			for(std::size_t group = 0; group < radiation_group_count; ++group)
+				predicted_groups[group] += pending.delta.Eg[group] * scale;
 		}
 		if(predicted_erad < 0 || !std::isfinite(predicted_erad))
 			return false;
@@ -1159,11 +1306,12 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				return false;
 		return true;
 	};
-	int LocalAnyRadiationLimited = 0;
-	auto const ComputeCellRadiationScale = [&](std::size_t cell)
+	std::atomic<int> LocalAnyRadiationLimited{0};
+	VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
 	{
-		if(OutflowHead[cell] == NoWorkIndex)
+		if(slot_has_outflow[t] == 0)
 			return;
+		std::size_t const cell = TouchedIndices[t];
 		const double safe_erad =
 			std::nextafter(extensives[cell].Erad *
 				(1 - radiation_reserve_fraction), 0.0);
@@ -1190,37 +1338,22 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 					std::min(radiation_scale[cell], group_scale);
 			}
 		}
-		if(!donor_application_is_safe(cell, radiation_scale[cell]))
+		if(!donor_application_is_safe(t, cell, radiation_scale[cell]))
 		{
 			radiation_scale[cell] =
 				std::nextafter(radiation_scale[cell], 0.0);
-			if(!donor_application_is_safe(cell, radiation_scale[cell]))
+			if(!donor_application_is_safe(t, cell, radiation_scale[cell]))
 				radiation_scale[cell] = 0;
-			if(!donor_application_is_safe(cell, radiation_scale[cell]))
+			if(!donor_application_is_safe(t, cell, radiation_scale[cell]))
 				throw std::logic_error(
 					"Individual hydro radiation limiter could not preserve "
 					"the pre-event radiation state");
 		}
 		if(radiation_scale[cell] < 1.0)
-			LocalAnyRadiationLimited = 1;
-	};
-	if(Identity)
-	{
-		for(std::size_t Owned = 0; Owned < norg; ++Owned)
-			ComputeCellRadiationScale(Owned);
-	}
-	else if(UseDirectCanonicalMap)
-	{
-		for(auto const& Mapping : canonical_work_indices)
-			ComputeCellRadiationScale(Mapping.first);
-	}
-	else
-	{
-		for(auto const& owned : owned_index_by_id)
-			ComputeCellRadiationScale(owned.second);
-	}
+			LocalAnyRadiationLimited.store(1, std::memory_order_relaxed);
+	});
 
-	int AnyRadiationLimited = LocalAnyRadiationLimited;
+	int AnyRadiationLimited = LocalAnyRadiationLimited.load(std::memory_order_relaxed);
 #ifdef RICH_MPI
 	MPI_Allreduce(MPI_IN_PLACE, &AnyRadiationLimited, 1, MPI_INT, MPI_MAX,
 		MPI_COMM_WORLD);
@@ -1338,8 +1471,7 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				"endpoint");
 	}
 #endif
-	for(std::size_t pending_index = 0;
-		pending_index < local_deltas.size(); ++pending_index)
+	VOLT::HostParallelFor("rich.hydro.update", delta_count, [&](std::size_t pending_index)
 	{
 		PendingIndividualHydroDelta& pending = local_deltas[pending_index];
 		bool radiation_outflow = pending.delta.Erad < 0;
@@ -1357,37 +1489,75 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		else if(radiation_inflow)
 			face_scale = radiation_counterpart_scale[pending_index];
 		else
-			continue;
+			return;
 		if(!(face_scale < 1))
-			continue;
+			return;
 		pending.delta.Erad *= face_scale;
 		for(std::size_t group = 0; group < radiation_group_count; ++group)
 			pending.delta.Eg[group] *= face_scale;
 		pending.delta.Erad_dt *= face_scale;
 		pending.delta.Erad_dt_dt *= face_scale;
-	}
+	});
 	}
 
-	for(const PendingIndividualHydroDelta& indexed_delta : local_deltas)
+	if(!arrays_)
+		arrays_ = std::make_shared<DefaultExtensiveUpdaterArrays>();
+	DefaultExtensiveUpdaterArrays& data = *arrays_;
+	const std::size_t K = extensive::fields;
+	if(touched_count > 0)
 	{
-		const std::size_t index = indexed_delta.cell_index;
-		if(!touched[index])
+		data.indDeltaOffsets.resize(touched_count + 1, VOLT::uninitialized);
+		data.indDeltaIndices.resize(delta_count, VOLT::uninitialized);
+		data.indDeltas.resize(delta_count * K, VOLT::uninitialized);
+		data.indExtensives.resize(touched_count * K, VOLT::uninitialized);
+		data.indOldEk.clear();
+		data.indOldEk.resize(touched_count, VOLT::uninitialized);
+		data.indOldEtherm.clear();
+		data.indOldEtherm.resize(touched_count, VOLT::uninitialized);
+		data.indOldE.clear();
+		data.indOldE.resize(touched_count, VOLT::uninitialized);
+		data.indInvalidMask.clear();
+		data.indInvalidMask.resize(touched_count, VOLT::uninitialized);
+
+		VOLT::vector<std::size_t>& flat_offsets = data.indDeltaOffsets;
+		VOLT::HostParallelFor("rich.hydro.update", touched_count + 1, [&](std::size_t t)
 		{
-			touched[index] = 1;
-			TouchedIndices.push_back(index);
-			oldEk_[index] = 0.5 * ScalarProd(extensives[index].momentum,
-				extensives[index].momentum) / extensives[index].mass;
-			oldEtherm_[index] = extensives[index].internal_energy;
-			oldE_[index] = extensives[index].energy;
+			flat_offsets[t] = delta_offsets[t];
+		});
+		VOLT::vector<std::size_t>& flat_indices = data.indDeltaIndices;
+		VOLT::vector<double>& flat_deltas = data.indDeltas;
+		VOLT::HostParallelFor("rich.hydro.update", delta_count, [&](std::size_t p)
+		{
+			flat_indices[p] = delta_indices[p];
+			ToFields(local_deltas[p].delta, flat_deltas.data() + p * K);
+		});
+		VOLT::vector<double>& flat_extensives = data.indExtensives;
+		VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
+		{
+			ToFields(extensives[TouchedIndices[t]], flat_extensives.data() + t * K);
+		});
+
+		// VOLT Stage 1: apply CSR deltas in exact local-face then ascending-rank order and validate pre-sync state
+		{
+			VOLT::Stage stage("rich.hydro.update");
+			extensive::IndividualApplyAndCheck kernel;
+			kernel.deltaOffsets = stage.Read(data.indDeltaOffsets).data();
+			kernel.deltaIndices = stage.Read(data.indDeltaIndices).data();
+			kernel.deltas = stage.Read(data.indDeltas).data();
+			kernel.extensives = stage.Write(data.indExtensives).data();
+			kernel.oldEk = stage.Write(data.indOldEk).data();
+			kernel.oldEtherm = stage.Write(data.indOldEtherm).data();
+			kernel.oldE = stage.Write(data.indOldE).data();
+			kernel.invalidMask = stage.Write(data.indInvalidMask).data();
+			stage.For(touched_count, kernel);
 		}
-		extensives[index] += indexed_delta.delta;
 	}
 
 	auto require_valid_updated_state =
 		[&extensives, &TouchedIndices, &work_cell_ids, &local_deltas,
 			locally_constructed_delta_count, &fluxes, &tess, &context, &cells,
 			&edge_velocities, &point_velocities, &interp_values,
-			radiation_group_count, rank](char const* phase)
+			&data, touched_count, K, radiation_group_count, rank](char const* phase, bool already_unpacked)
 	{
 		std::uint64_t invalid_cell_id =
 			std::numeric_limits<std::uint64_t>::max();
@@ -1398,22 +1568,30 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		std::uint64_t invalid_component_mask = 0;
 		std::uint64_t invalid_group =
 			std::numeric_limits<std::uint64_t>::max();
-		auto const CheckCell = [&](std::size_t i)
+		if(touched_count > 0)
 		{
-			std::uint64_t const component_mask = IndividualHydroInvalidComponentMask(extensives[i]);
-			std::uint64_t cell_invalid_group =
-				std::numeric_limits<std::uint64_t>::max();
-			if((component_mask & 8) != 0)
-			for(std::size_t group = 0; group < radiation_group_count; ++group)
-				if(!std::isfinite(extensives[i].Eg[group]) ||
-					extensives[i].Eg[group] < 0)
-				{
-					cell_invalid_group =
-						std::min(cell_invalid_group,
-							static_cast<std::uint64_t>(group));
-				}
-			if(component_mask != 0)
+			const VOLT::vector<std::uint64_t>& masks = data.indInvalidMask;
+			const VOLT::vector<double>& flat_ext = data.indExtensives;
+			for(std::size_t t = 0; t < touched_count; ++t)
 			{
+				std::uint64_t const component_mask = masks[t];
+				if(component_mask == 0)
+					continue;
+				std::size_t const i = TouchedIndices[t];
+				std::uint64_t cell_invalid_group =
+					std::numeric_limits<std::uint64_t>::max();
+				if((component_mask & 8) != 0)
+				{
+					const double* e = flat_ext.data() + t * K;
+					for(std::size_t group = 0; group < radiation_group_count; ++group)
+						if(!std::isfinite(e[extensive::FirstGroup + group]) ||
+							e[extensive::FirstGroup + group] < 0)
+						{
+							cell_invalid_group =
+								std::min(cell_invalid_group,
+									static_cast<std::uint64_t>(group));
+						}
+				}
 				const std::uint64_t cell_id =
 					static_cast<std::uint64_t>(work_cell_ids[i]);
 				if((component_mask & 16) != 0 &&
@@ -1435,9 +1613,7 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 						std::min(invalid_group, cell_invalid_group);
 				}
 			}
-		};
-		for(std::size_t const i : TouchedIndices)
-			CheckCell(i);
+		}
 		const std::uint64_t local_invalid_mass_cell_id =
 			invalid_mass_cell_id;
 #ifdef RICH_MPI
@@ -1459,6 +1635,14 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 #endif
 		if(invalid_cell_id != std::numeric_limits<std::uint64_t>::max())
 		{
+			if(!already_unpacked && touched_count > 0)
+			{
+				const VOLT::vector<double>& updated = data.indExtensives;
+				VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
+				{
+					FromFields(updated.data() + t * K, extensives[TouchedIndices[t]]);
+				});
+			}
 #ifdef RICH_MPI
 			MPI_Allreduce(MPI_IN_PLACE, &invalid_mass_cell_id, 1,
 				MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
@@ -1506,45 +1690,37 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				std::to_string(invalid_component_mask));
 		}
 	};
-	require_valid_updated_state("before_dual_energy_synchronization");
+	require_valid_updated_state("before_dual_energy_synchronization", false);
 
-	auto const SyncDualEnergyCell = [&](std::size_t i)
+	// VOLT Stage 2: exact 0.95-1.05 dual-energy synchronization and post-sync validation
+	if(touched_count > 0)
 	{
-		const double dEtherm = extensives[i].internal_energy - oldEtherm_[i];
-		const double Eknew = 0.5 * ScalarProd(extensives[i].momentum,
-			extensives[i].momentum) / extensives[i].mass;
-		const double dEk = Eknew - oldEk_[i];
-		const double dE = extensives[i].energy - oldE_[i];
-		if(dEtherm * (dE - dEk) > 0 &&
-			std::abs(dEtherm) > 0.95 * std::abs(dE - dEk) &&
-			std::abs(dEtherm) < 1.05 * std::abs(dE - dEk))
 		{
-			const double synchronized_internal_energy =
-				extensives[i].energy - Eknew;
-			if(synchronized_internal_energy > 0 &&
-				std::isfinite(synchronized_internal_energy))
-			{
-				extensives[i].internal_energy =
-					synchronized_internal_energy;
-			}
+			VOLT::Stage stage("rich.hydro.update");
+			extensive::IndividualSyncDualEnergy kernel;
+			kernel.oldEk = stage.Read(data.indOldEk).data();
+			kernel.oldEtherm = stage.Read(data.indOldEtherm).data();
+			kernel.oldE = stage.Read(data.indOldE).data();
+			kernel.extensives = stage.Write(data.indExtensives).data();
+			kernel.invalidMask = stage.Write(data.indInvalidMask).data();
+			stage.For(touched_count, kernel);
 		}
-	};
-	for(std::size_t const i : TouchedIndices)
-		SyncDualEnergyCell(i);
-	require_valid_updated_state("after_dual_energy_synchronization");
+		const VOLT::vector<double>& updated = data.indExtensives;
+		VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
+		{
+			FromFields(updated.data() + t * K, extensives[TouchedIndices[t]]);
+		});
+	}
+	require_valid_updated_state("after_dual_energy_synchronization", true);
 	if(canonical_extensives != nullptr)
 	{
-		LastCanonicalWrites_.reserve(TouchedIndices.size());
+		std::vector<std::pair<std::size_t, std::size_t> > write_targets;
+		write_targets.reserve(touched_count);
 		if(Identity)
 		{
 			for(std::size_t const WorkIndex : TouchedIndices)
 				if(WorkIndex < canonical_count)
-				{
-					Conserved3D& Canonical = (*canonical_extensives)[WorkIndex];
-					LastCanonicalWrites_.push_back({WorkIndex, Canonical.mass,
-						Canonical.energy, Canonical.internal_energy});
-					Canonical = extensives[WorkIndex];
-				}
+					write_targets.emplace_back(WorkIndex, WorkIndex);
 		}
 		else
 		{
@@ -1555,12 +1731,19 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				std::size_t const CanonicalIndex = WorkToCanonical[WorkIndex];
 				if(CanonicalIndex == NoWorkIndex)
 					continue;
-				Conserved3D& Canonical = (*canonical_extensives)[CanonicalIndex];
-				LastCanonicalWrites_.push_back({CanonicalIndex, Canonical.mass,
-					Canonical.energy, Canonical.internal_energy});
-				Canonical = extensives[WorkIndex];
+				write_targets.emplace_back(WorkIndex, CanonicalIndex);
 			}
 		}
+		LastCanonicalWrites_.resize(write_targets.size());
+		VOLT::HostParallelFor("rich.hydro.update", write_targets.size(), [&](std::size_t k)
+		{
+			std::size_t const WorkIndex = write_targets[k].first;
+			std::size_t const CanonicalIndex = write_targets[k].second;
+			Conserved3D& Canonical = (*canonical_extensives)[CanonicalIndex];
+			LastCanonicalWrites_[k] = {CanonicalIndex, Canonical.mass,
+				Canonical.energy, Canonical.internal_energy};
+			Canonical = extensives[WorkIndex];
+		});
 		LastCanonicalWritesComplete_ = true;
 	}
 	extensives.resize(norg);
@@ -1574,22 +1757,11 @@ void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, cons
 {
 	size_t N = tess.GetPointNo();
 	size_t Nfluxes = fluxes.size();
-	Conserved3D delta;
-	oldEk_.assign(N, 0);
-	oldEtherm_.assign(N, 0);
-	oldE_.assign(N, 0);
-	for (size_t i = 0; i < N; ++i)
+#ifdef RICH_DEBUG
+	VOLT::HostParallelFor("rich.hydro.update", Nfluxes, [&](size_t i)
 	{
-		oldEk_[i] = 0.5*ScalarProd(extensives[i].momentum, extensives[i].momentum) / extensives[i].mass;
-		oldEtherm_[i] = extensives[i].internal_energy;
-		oldE_[i] = extensives[i].energy;
-	}
-	for (size_t i = 0; i < Nfluxes; ++i)
-	{
-		delta = fluxes[i] * dt*tess.GetArea(i);
 		size_t n0 = tess.GetFaceNeighbors(i).first;
 		size_t n1 = tess.GetFaceNeighbors(i).second;
-#ifdef RICH_DEBUG
 		bool good = true;
 		if (!std::isfinite(fluxes[i].energy))
 			good = false;
@@ -1603,7 +1775,7 @@ void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, cons
 			good = false;
 		if (!std::isfinite(fluxes[i].mass))
 			good = false;
-		for (size_t j = 0; j < delta.tracers.size(); ++j)
+		for (size_t j = 0; j < fluxes[i].tracers.size(); ++j)
 		{
 			if (!std::isfinite(fluxes[i].tracers[j]))
 				good = false;
@@ -1622,7 +1794,7 @@ void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, cons
 			eo.addEntry("Momentum x flux", fluxes[i].momentum.x);
 			eo.addEntry("Momentum y flux", fluxes[i].momentum.y);
 			eo.addEntry("Momentum z flux", fluxes[i].momentum.z);
-			for (size_t j = 0; j < delta.tracers.size(); ++j)
+			for (size_t j = 0; j < fluxes[i].tracers.size(); ++j)
 				eo.addEntry("Tracer flux", fluxes[i].tracers[j]);
 			eo.addEntry("Left cell density", cells[n0].density);
 			eo.addEntry("Left cell pressure", cells[n0].pressure);
@@ -1640,36 +1812,83 @@ void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, cons
 			eo.addEntry("Right cell ID", cells[n1].ID);
 			throw eo;
 		}
+	});
 #endif
-		delta.internal_energy = 0;
-		if (n0 < N)
-		{
-			extensives[n0] -= delta;
-			extensives[n0].internal_energy -= delta.energy - ScalarProd(cells[n0].velocity, delta.momentum) +
-				0.5*ScalarProd(cells[n0].velocity, cells[n0].velocity)*delta.mass;
-		}
-		if (n1 < N)
-		{
-			extensives[n1] += delta;
-			extensives[n1].internal_energy += delta.energy - ScalarProd(cells[n1].velocity, delta.momentum) +
-				0.5*ScalarProd(cells[n1].velocity, cells[n1].velocity)*delta.mass;
-		}
-	}
-	for (size_t i = 0; i < N; ++i)
+	if (N == 0)
 	{
-		double dEtherm = extensives[i].internal_energy - oldEtherm_[i];
-		double Eknew = 0.5*ScalarProd(extensives[i].momentum, extensives[i].momentum) / extensives[i].mass;
-		double dEk = Eknew - oldEk_[i];
-		double dE = extensives[i].energy - oldE_[i];
-		if (dEtherm*(dE - dEk) > 0)
-		{
-			if (std::abs(dEtherm) > 0.95 *std::abs(dE - dEk) && std::abs(dEtherm) < 1.05*std::abs(dE - dEk))
-				extensives[i].internal_energy = extensives[i].energy - Eknew;
-			else
-				extensives[i].energy = extensives[i].internal_energy + Eknew;
-		}
-		else
-			extensives[i].energy = extensives[i].internal_energy + Eknew;
+		extensives.resize(0);
+		return;
 	}
+	if (!arrays_)
+		arrays_ = std::make_shared<DefaultExtensiveUpdaterArrays>();
+	DefaultExtensiveUpdaterArrays &data = *arrays_;
+	const size_t K = extensive::fields;
+
+	data.velocities.resize(3 * N, VOLT::uninitialized);
+	data.extensives.resize(N * K, VOLT::uninitialized);
+	VOLT::vector<double> &velocities = data.velocities;
+	VOLT::vector<double> &flat_extensives = data.extensives;
+	VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
+	{
+		velocities[3 * i] = cells[i].velocity.x;
+		velocities[3 * i + 1] = cells[i].velocity.y;
+		velocities[3 * i + 2] = cells[i].velocity.z;
+		ToFields(extensives[i], flat_extensives.data() + i * K);
+	});
+
+	if (data.meshStamp.Changed(tess) || data.meshFluxes != Nfluxes)
+	{
+		data.faceOffsets.resize(N + 1, VOLT::uninitialized);
+		VOLT::vector<size_t> &offsets = data.faceOffsets;
+		offsets[0] = 0;
+		VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
+		{
+			face_vec const& cellFaces = tess.GetCellFaces(i);
+			offsets[i + 1] = static_cast<size_t>(std::count_if(cellFaces.begin(), cellFaces.end(),
+				[Nfluxes](size_t face) { return face < Nfluxes; }));
+		});
+		for (size_t i = 0; i < N; ++i)
+			offsets[i + 1] += offsets[i];
+		data.faces.resize(offsets[N], VOLT::uninitialized);
+		data.first.resize(offsets[N], VOLT::uninitialized);
+		VOLT::vector<size_t> &faces = data.faces;
+		VOLT::vector<std::uint8_t> &first = data.first;
+		VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
+		{
+			face_vec const& cellFaces = tess.GetCellFaces(i);
+			std::copy_if(cellFaces.begin(), cellFaces.end(), faces.begin() + static_cast<std::ptrdiff_t>(offsets[i]),
+				[Nfluxes](size_t face) { return face < Nfluxes; });
+			std::sort(faces.begin() + static_cast<std::ptrdiff_t>(offsets[i]),
+				faces.begin() + static_cast<std::ptrdiff_t>(offsets[i + 1]));
+			for (size_t k = offsets[i]; k < offsets[i + 1]; ++k)
+				first[k] = tess.GetFaceNeighbors(faces[k]).first == i ? 1 : 0;
+		});
+		data.meshFluxes = Nfluxes;
+	}
+
+	data.deltas.resize(Nfluxes * K, VOLT::uninitialized);
+	VOLT::vector<double> &deltas = data.deltas;
+	VOLT::HostParallelFor("rich.hydro.update", Nfluxes, [&](size_t i)
+	{
+		ToFields(fluxes[i], deltas.data() + i * K);
+		extensive::FaceDelta(deltas.data() + i * K, dt, tess.GetArea(i));
+	});
+
+	{
+		VOLT::Stage stage("rich.hydro.update");
+		extensive::DefaultCellUpdates kernel;
+		kernel.faceOffsets = stage.Read(data.faceOffsets).data();
+		kernel.faces = stage.Read(data.faces).data();
+		kernel.first = stage.Read(data.first).data();
+		kernel.deltas = stage.Read(data.deltas).data();
+		kernel.velocities = stage.Read(data.velocities).data();
+		kernel.extensives = stage.Write(data.extensives).data();
+		stage.For(N, kernel);
+	}
+	const VOLT::vector<double> &updated = data.extensives;
+	VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
+	{
+		FromFields(updated.data() + i * K, extensives[i]);
+	});
 	extensives.resize(tess.GetPointNo());
 }

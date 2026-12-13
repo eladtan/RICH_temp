@@ -1,11 +1,30 @@
 #include "3D/gravity/fmm/FmmPasses.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 
 #include "3D/gravity/fmm/FmmKernels.hpp"
 #include "misc/universal_error.hpp"
+#include "VOLT/Host.hpp"
+
+namespace
+{
+//! \brief The tree's nodes by depth (the root's first), each depth in pre-order
+std::vector<std::vector<std::size_t>> nodesByDepth(const FmmTree& tree)
+{
+    std::vector<std::vector<std::size_t>> levels;
+    for(std::size_t nodeIndex : tree.preOrder())
+    {
+        const std::size_t depth = tree.nodes()[nodeIndex].depth;
+        if(levels.size() <= depth)
+            levels.resize(depth + 1);
+        levels[depth].push_back(nodeIndex);
+    }
+    return levels;
+}
+}
 
 void FmmPasses::allocate(FmmTree& tree,
                          const FmmTaylorExpansion& layout,
@@ -36,18 +55,21 @@ void FmmPasses::upward(const FmmTree& tree,
     const std::size_t expected = tree.nodes().size() * layout.coefficientCount();
     if(multipoles.size() != expected || tree.particleOrder().size() != positions.size())
         throw UniversalError("FmmPasses::upward: inconsistent tree or expansion storage");
-    for(std::size_t nodeIndex : tree.postOrder())
+    // Deepest level first: a node's children are done before it, and the nodes of a level are independent
+    const std::vector<std::vector<std::size_t>> levels = nodesByDepth(tree);
+    for(auto level = levels.rbegin(); level != levels.rend(); ++level)
     {
-        const FmmNode& node = tree.nodes()[nodeIndex];
-        if(node.particleCount() == 0)
-            continue;
-        if(node.isLeaf())
+        VOLT::HostParallelFor("rich.gravity.fmm", level->size(), [&](std::size_t k)
         {
-            FmmKernels::accumulateP2M(node, positions, masses, tree.particleOrder(),
-                                      layout, multipoles);
-        }
-        else
-        {
+            const FmmNode& node = tree.nodes()[(*level)[k]];
+            if(node.particleCount() == 0)
+                return;
+            if(node.isLeaf())
+            {
+                FmmKernels::accumulateP2M(node, positions, masses, tree.particleOrder(),
+                                          layout, multipoles);
+                return;
+            }
             for(int octant = 0; octant < 8; ++octant)
             {
                 const std::size_t child = tree.childIndex(node, octant);
@@ -56,7 +78,7 @@ void FmmPasses::upward(const FmmTree& tree,
                     FmmKernels::translateM2M(tree.nodes()[child], node,
                                              layout, multipoles);
             }
-        }
+        }, true, VOLT::Sched::Dynamic);
     }
 }
 
@@ -84,27 +106,35 @@ void FmmPasses::downward(const FmmTree& tree,
        (positiveKernelPotential != nullptr &&
         positiveKernelPotential->size() != positions.size()))
         throw UniversalError("FmmPasses::downward: inconsistent tree or output storage");
-    for(std::size_t nodeIndex : tree.preOrder())
+    std::atomic<std::uint64_t> prunedLeafCount{0};
+    // Root level first: a node's parent is done before it, and the nodes of a level are independent
+    for(const std::vector<std::size_t>& level : nodesByDepth(tree))
     {
-        const FmmNode& node = tree.nodes()[nodeIndex];
-        if(node.particleCount() == 0)
-            continue;
-        // A subtree without a target needs no locals: its parent's are
-        // complete before it in pre-order, and nothing below reads them.
-        if(nodeTargets != nullptr && (*nodeTargets)[nodeIndex] == 0)
+        VOLT::HostParallelFor("rich.gravity.fmm", level.size(), [&](std::size_t k)
         {
-            if(prunedLeaves != nullptr && node.isLeaf())
-                ++*prunedLeaves;
-            continue;
-        }
-        if(node.parent != std::numeric_limits<std::size_t>::max())
-            FmmKernels::translateL2L(tree.nodes()[node.parent], node,
-                                     layout, locals);
-        if(node.isLeaf())
-            FmmKernels::evaluateL2P(node, positions, tree.particleOrder(), layout,
-                                    locals, acceleration, positiveKernelPotential,
-                                    particleTargetMask);
+            const std::size_t nodeIndex = level[k];
+            const FmmNode& node = tree.nodes()[nodeIndex];
+            if(node.particleCount() == 0)
+                return;
+            // A subtree without a target needs no locals: its parent's are
+            // complete before it by level order, and nothing below reads them.
+            if(nodeTargets != nullptr && (*nodeTargets)[nodeIndex] == 0)
+            {
+                if(prunedLeaves != nullptr && node.isLeaf())
+                    prunedLeafCount.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if(node.parent != std::numeric_limits<std::size_t>::max())
+                FmmKernels::translateL2L(tree.nodes()[node.parent], node,
+                                         layout, locals);
+            if(node.isLeaf())
+                FmmKernels::evaluateL2P(node, positions, tree.particleOrder(), layout,
+                                        locals, acceleration, positiveKernelPotential,
+                                        particleTargetMask);
+        }, true, VOLT::Sched::Dynamic);
     }
+    if(prunedLeaves != nullptr)
+        *prunedLeaves += prunedLeafCount.load(std::memory_order_relaxed);
 }
 
 std::uint64_t FmmPasses::markTargetNodes(

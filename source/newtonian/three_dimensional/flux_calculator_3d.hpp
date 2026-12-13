@@ -13,6 +13,8 @@
 #include "RiemannSolver3D.hpp"
 #include "newtonian/three_dimensional/simulation/IndividualTimeStep.hpp"
 
+class LagrangianHLLC3D;
+
 //! \brief Abstract class for flux calculator
 class FluxCalculator3D
 {
@@ -55,6 +57,13 @@ public:
   virtual ~FluxCalculator3D(void);
 };
 
+/*! \brief Fills a flux's radiation energies, tracers and energy groups from the upwind side (by the sign of its mass flux)
+\param left The left side
+\param right The right side
+\param res The flux
+*/
+void AddTracers3D(ComputationalCell3D const& left, ComputationalCell3D const& right, Conserved3D &res);
+
 /*! \brief Rotate, solve riemann problem and rotate back
   \param normal Normal direction
   \param left Cell on one side
@@ -67,5 +76,12 @@ public:
  */
 void RotateSolveBack3D(Vector3D const& normal, ComputationalCell3D const& left, ComputationalCell3D const& right,
 	Vector3D const& face_velocity,RiemannSolver3D const& rs, Conserved3D &res,EquationOfState const& eos);
+
+/*! \brief As RotateSolveBack3D, with a LagrangianHLLC3D, also giving the speed of its contact wave
+  \param contactSpeed The speed of the contact wave
+ */
+void RotateSolveBack3D(Vector3D const& normal, ComputationalCell3D const& left, ComputationalCell3D const& right,
+	Vector3D const& face_velocity, LagrangianHLLC3D const& rs, Conserved3D &res, EquationOfState const& eos,
+	double &contactSpeed);
 
 #endif // FLUX_CALCULATOR_HPP

@@ -1,6 +1,7 @@
 #include "newtonian/three_dimensional/FastMultipoleAcceleration3D.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 
 #include "misc/memory_profile.hpp"
 #include "misc/universal_error.hpp"
+#include "VOLT/Host.hpp"
 
 namespace
 {
@@ -874,7 +876,7 @@ void FastMultipoleAcceleration3D::operator()(const Tessellation3D& tess,
 #ifdef RICH_MPI
     cellIds_.resize(N);
 #endif
-    for(std::size_t cellIdx = 0; cellIdx < N; ++cellIdx)
+    VOLT::HostParallelFor("rich.gravity.fmm", N, [&](std::size_t cellIdx)
     {
         points_[cellIdx] = tess.GetCellCM(cellIdx);
         masses_[cellIdx] = cells[cellIdx].density * tess.GetVolume(cellIdx);
@@ -888,7 +890,7 @@ void FastMultipoleAcceleration3D::operator()(const Tessellation3D& tess,
             throw error;
         }
 #endif
-    }
+    });
 
     const std::pair<Vector3D, Vector3D> boundaries = tess.GetBoxCoordinates();
 #ifdef RICH_MPI
@@ -908,31 +910,34 @@ void FastMultipoleAcceleration3D::operator()(const Tessellation3D& tess,
             "FastMultipoleAcceleration3D: FMM returned the wrong cell count");
 #endif
 
-    bool finiteAcceleration = true;
+    std::atomic<bool> finiteAcceleration{true};
 #ifndef RICH_MPI
-    std::size_t firstInvalid = 0;
+    std::atomic<std::size_t> firstInvalid{acc.size()};
 #endif
-    for(std::size_t i = 0; i < acc.size(); ++i)
+    VOLT::HostParallelFor("rich.gravity.fmm", acc.size(), [&](std::size_t i)
     {
         acc[i] *= G_;
-        if(finiteAcceleration &&
-           (!std::isfinite(acc[i].x) || !std::isfinite(acc[i].y) ||
-            !std::isfinite(acc[i].z)))
+        if(!std::isfinite(acc[i].x) || !std::isfinite(acc[i].y) ||
+           !std::isfinite(acc[i].z))
         {
-            finiteAcceleration = false;
+            finiteAcceleration.store(false, std::memory_order_relaxed);
 #ifndef RICH_MPI
-            firstInvalid = i;
+            std::size_t expected = firstInvalid.load(std::memory_order_relaxed);
+            while(i < expected && !firstInvalid.compare_exchange_weak(
+                      expected, i, std::memory_order_relaxed))
+            {}
 #endif
         }
-    }
+    });
+    const bool allFinite = finiteAcceleration.load(std::memory_order_relaxed);
 #ifdef RICH_MPI
-    requireOnEveryRank(finiteAcceleration,
+    requireOnEveryRank(allFinite,
         "FastMultipoleAcceleration3D: non-finite acceleration after G scaling on an MPI rank");
 #else
-    if(!finiteAcceleration)
+    if(!allFinite)
     {
         UniversalError error("FastMultipoleAcceleration3D: non-finite acceleration after G scaling");
-        error.addEntry("cell", firstInvalid);
+        error.addEntry("cell", firstInvalid.load(std::memory_order_relaxed));
         throw error;
     }
 #endif
@@ -966,14 +971,16 @@ void FastMultipoleAcceleration3D::EvaluateIndividualTargets(
     bool valid_target_mapping = IndexSourcePositions(source_points, SourceSlots_);
 
     std::vector<std::size_t> target_source_indices(target_points.size(), 0);
-    for(std::size_t target = 0; target < target_points.size(); ++target)
+    std::atomic<bool> all_targets_matched{true};
+    VOLT::HostParallelFor("rich.gravity.fmm", target_points.size(), [&](std::size_t target)
     {
         const std::size_t Source = FindSourcePosition(source_points, SourceSlots_, target_points[target]);
         if(Source == source_points.size())
-            valid_target_mapping = false;
+            all_targets_matched.store(false, std::memory_order_relaxed);
         else
             target_source_indices[target] = Source;
-    }
+    });
+    valid_target_mapping = valid_target_mapping && all_targets_matched.load(std::memory_order_relaxed);
 #ifdef RICH_MPI
     requireOnEveryRank(valid_target_mapping,
         "FastMultipoleAcceleration3D: an individual target does not match a unique source centroid");
@@ -1015,40 +1022,44 @@ void FastMultipoleAcceleration3D::EvaluateIndividualTargets(
             "FastMultipoleAcceleration3D: individual FMM returned the wrong source count");
 #endif
 
-    bool finite_acceleration = true;
+    std::atomic<bool> finite_acceleration{true};
 #ifndef RICH_MPI
-    std::size_t first_invalid = 0;
+    std::atomic<std::size_t> first_invalid{acc.size()};
 #endif
-    for(std::size_t source = 0; source < acc.size(); ++source)
+    VOLT::HostParallelFor("rich.gravity.fmm", acc.size(), [&](std::size_t source)
     {
         acc[source] *= G_;
-        if(finite_acceleration &&
-           (!std::isfinite(acc[source].x) || !std::isfinite(acc[source].y) ||
-            !std::isfinite(acc[source].z)))
+        if(!std::isfinite(acc[source].x) || !std::isfinite(acc[source].y) ||
+           !std::isfinite(acc[source].z))
         {
-            finite_acceleration = false;
+            finite_acceleration.store(false, std::memory_order_relaxed);
 #ifndef RICH_MPI
-            first_invalid = source;
+            std::size_t expected = first_invalid.load(std::memory_order_relaxed);
+            while(source < expected && !first_invalid.compare_exchange_weak(
+                      expected, source, std::memory_order_relaxed))
+            {}
 #endif
         }
-    }
+    });
+    const bool all_individual_finite = finite_acceleration.load(std::memory_order_relaxed);
 #ifdef RICH_MPI
-    requireOnEveryRank(finite_acceleration,
+    requireOnEveryRank(all_individual_finite,
         "FastMultipoleAcceleration3D: non-finite individual acceleration after G scaling on an MPI rank");
 #else
-    if(!finite_acceleration)
+    if(!all_individual_finite)
     {
         UniversalError error(
             "FastMultipoleAcceleration3D: non-finite individual acceleration after G scaling");
-        error.addEntry("source", first_invalid);
+        error.addEntry("source", first_invalid.load(std::memory_order_relaxed));
         throw error;
     }
 #endif
 
-    vector<Vector3D> target_accelerations;
-    target_accelerations.reserve(target_source_indices.size());
-    for(std::size_t source : target_source_indices)
-        target_accelerations.push_back(acc[source]);
+    vector<Vector3D> target_accelerations(target_source_indices.size());
+    VOLT::HostParallelFor("rich.gravity.fmm", target_source_indices.size(), [&](std::size_t target)
+    {
+        target_accelerations[target] = acc[target_source_indices[target]];
+    });
     acc.swap(target_accelerations);
     traceFmmSolve(calculator_.stats(), traceEnabled_, prepareSeconds,
                   std::chrono::duration<double>(

@@ -18,6 +18,7 @@
 #include "newtonian/three_dimensional/ConservativeForce3D.hpp"
 #include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include "misc/memory_profile.hpp"
+#include "VOLT/Host.hpp"
 
 class GravityAcceleration3D : public Acceleration3D
 {
@@ -40,11 +41,11 @@ public:
         size_t N = tess.GetPointNo();
         this->points_.resize(N);
         this->masses_.resize(N);
-        for(size_t cellIdx = 0; cellIdx < N; cellIdx++)
+        VOLT::HostParallelFor("rich.gravity.tree", N, [&](size_t cellIdx)
         {
             this->points_[cellIdx] = tess.GetCellCM(cellIdx);
             this->masses_[cellIdx] = (cells[cellIdx].density) * (tess.GetVolume(cellIdx));
-        }
+        });
         #ifdef RICH_MPI
             DistributedGravityCalculator agent(tess, this->masses_, this->theta, this->quadrupole);
             acc = agent.getAcceleration(this->points_);
@@ -52,12 +53,11 @@ public:
         #else // RICH_MPI
             std::pair<Vector3D, Vector3D> boundaries = tess.GetBoxCoordinates();
             GravityTree<Vector3D> gravTree(boundaries.first, boundaries.second, this->theta, this->quadrupole);
-            this->massed_points_.clear();
-            this->massed_points_.reserve(N);
-            for(size_t pointIdx = 0; pointIdx < N; pointIdx++)
+            this->massed_points_.resize(N);
+            VOLT::HostParallelFor("rich.gravity.tree", N, [&](size_t pointIdx)
             {
-                this->massed_points_.emplace_back(MassedPoint<Vector3D>(this->points_[pointIdx], this->masses_[pointIdx]));
-            }
+                this->massed_points_[pointIdx] = MassedPoint<Vector3D>(this->points_[pointIdx], this->masses_[pointIdx]);
+            });
             {
                 MEMORY_PROFILE_SCOPE("gravity tree build");
                 gravTree.build(this->massed_points_);
@@ -65,15 +65,14 @@ public:
             
             double wt0 = std::chrono::duration<double>(std::chrono::high_resolution_clock::now().time_since_epoch()).count();
             acc.resize(N);
-            for(size_t pointIdx = 0; pointIdx < N; pointIdx++)
+            VOLT::HostParallelFor("rich.gravity.walk", N, [&](size_t pointIdx)
             {
                 acc[pointIdx] = gravTree.gravity(this->points_[pointIdx]);
-            }
+            }, true, VOLT::Sched::Dynamic);
             lastWalkTime_ = std::chrono::duration<double>(std::chrono::high_resolution_clock::now().time_since_epoch()).count() - wt0;
         #endif // RICH_MPI
 
-        for(size_t i = 0; i < N; ++i)
-            acc[i] *= this->G;
+        VOLT::HostParallelFor("rich.gravity.walk", N, [&](size_t i) { acc[i] *= this->G; });
     }
 
     void EvaluateIndividualTargets(
@@ -98,8 +97,10 @@ public:
 	        lastWalkTime_ = agent.getWalkTime();
 	        DistributedGravityCalculator::SolveTiming const solve_timing =
 	            agent.getLastSolveTiming();
-	        for(Vector3D& acceleration : acc)
-	            acceleration *= this->G;
+	        VOLT::HostParallelFor("rich.gravity.walk", acc.size(), [&](size_t i)
+	        {
+	            acc[i] *= this->G;
+	        });
 	        auto const total_end = std::chrono::steady_clock::now();
 	        double const tree_seconds = std::chrono::duration<double>(
 	            tree_end - total_start).count();
@@ -133,11 +134,12 @@ public:
 
         GravityTree<Vector3D> gravTree(bounds.first, bounds.second,
             this->theta, this->quadrupole);
-        this->massed_points_.clear();
-        this->massed_points_.reserve(source_points.size());
-        for(size_t source = 0; source < source_points.size(); ++source)
-            this->massed_points_.emplace_back(MassedPoint<Vector3D>(
-                source_points[source], source_masses[source]));
+        this->massed_points_.resize(source_points.size());
+        VOLT::HostParallelFor("rich.gravity.tree", source_points.size(), [&](size_t source)
+        {
+            this->massed_points_[source] = MassedPoint<Vector3D>(
+                source_points[source], source_masses[source]);
+        });
         {
             MEMORY_PROFILE_SCOPE("individual gravity tree build");
             gravTree.build(this->massed_points_);
@@ -146,11 +148,11 @@ public:
         double const walk_start = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now().time_since_epoch()).count();
         acc.resize(target_points.size());
-        for(size_t target = 0; target < target_points.size(); ++target)
+        VOLT::HostParallelFor("rich.gravity.walk", target_points.size(), [&](size_t target)
         {
             acc[target] = gravTree.gravity(target_points[target]);
             acc[target] *= this->G;
-        }
+        }, true, VOLT::Sched::Dynamic);
         lastWalkTime_ = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now().time_since_epoch()).count() -
             walk_start;

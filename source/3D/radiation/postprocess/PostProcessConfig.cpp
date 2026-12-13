@@ -105,13 +105,6 @@ bool ValidateConfig(Config &cfg, int rank)
         if (rank == 0) std::cerr << "--transport.split-escape-reference must lie in (0, 1]\n";
         return false;
     }
-#ifdef STORM_WITH_GPU
-    if (cfg.splitObserverFraction > 0.0) {
-        // Device-transported packets do not pass the host step that splits.
-        if (rank == 0) std::cerr << "--transport.split-observer-fraction is not supported with STORM GPU transport\n";
-        return false;
-    }
-#endif
     if (cfg.splitObserverFraction > 0.0 && (!cfg.adaptiveSourceCells || !cfg.fluxSourceCompare)) {
         // The importance is the learned escaped energy over the emitted
         // energy of the flux-source and volume emission.
@@ -167,13 +160,6 @@ bool ValidateConfig(Config &cfg, int rank)
             std::cerr << "--transport.ddmc-compression-max-dynamical-times must be >= 0 or inf\n";
         return false;
     }
-#ifdef STORM_WITH_GPU
-    if (std::isfinite(cfg.ddmcCompressionMaxDynamicalTimes) && cfg.ddmc && cfg.useCellVelocities) {
-        if (rank == 0)
-            std::cerr << "--transport.ddmc-compression-max-dynamical-times is not supported with STORM GPU transport (use inf)\n";
-        return false;
-    }
-#endif
     if (!(cfg.fluxSourceDDMCFaceOpticalDepth > 0.0) ||
         !std::isfinite(cfg.fluxSourceDDMCFaceOpticalDepth)) {
         if (rank == 0)

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -298,6 +299,15 @@ public:
     (void)periodicX;
     (void)periodicY;
     (void)periodicZ;
+  }
+
+  /*! \brief Asks for each rank's mesh to be built from `count` thread subdomains,
+   *  built in parallel on the rank's host threads (0, the default, builds each rank as
+   *  one domain). Tessellations without them ignore it.
+   */
+  virtual void SetThreadSubdomains(size_t count)
+  {
+    (void)count;
   }
 
   /*! \brief Returns periodicity flags for x, y, and z. */
@@ -596,6 +606,29 @@ private:
   // Second half of both syncs: same-rank supports from allBuildData, then remote ghosts from their owners.
   template<typename T>
   void FillPartialBuildData(std::vector<T> &partialBuildData, std::vector<T> const &allBuildData) const;
+};
+
+/*! \brief The tessellation, and the build of it, that arrays were made from. Changed tells whether a tessellation is
+  another one or was rebuilt since the last call, so that arrays that depend only on the mesh are made again only then.
+  Moving the points does not count: the time advances rebuild right after.
+*/
+class TessellationStamp
+{
+public:
+  //! \brief Whether tess differs from the last call's (always, the first time); remembers tess
+  bool Changed(Tessellation3D const& tess)
+  {
+    const Key key(&tess, tess.GetBuildGeneration(), tess.GetTotalPointNumber(), tess.GetTotalFacesNumber());
+    const bool changed = not (valid_ and key == key_);
+    key_ = key;
+    valid_ = true;
+    return changed;
+  }
+
+private:
+  using Key = std::tuple<const Tessellation3D*, size_t, size_t, size_t>;
+  Key key_;
+  bool valid_ = false;
 };
 
 /*! \brief Create a subset of a vector of points

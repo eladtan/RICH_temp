@@ -10,8 +10,8 @@
 
 void checkNearestNeighbor(const Vector3D &center, double radius, const Vector3D &point, std::vector<Vector3D> &points, const Vector3D &ll, const Vector3D &ur)
 {
-    OctTreeFinder finder(points.begin(), points.end(), ll, ur);
-    std::vector<size_t> result = finder.closestPointInSphere(center, radius, point, RangeFinder::_set<size_t>());
+    OctTreeFinder<Vector3D> finder(points.begin(), points.end(), ll, ur);
+    std::vector<size_t> result = finder.closestPointInSphere(center, radius, point, RangeFinder<Vector3D>::_set<size_t>());
     if(!result.empty())
     {
         std::cout << "oct tree closest: " << points[result[0]] << std::endl;
@@ -41,10 +41,10 @@ void checkNearestNeighbor(const Vector3D &center, double radius, const Vector3D 
 void checkNearestNeighbors2(const Vector3D &point, std::vector<Vector3D> &points, const Vector3D &ll, const Vector3D &ur)
 {
 
-    OctTreeFinder finder(points.begin(), points.end(), ll, ur);
+    OctTreeFinder<Vector3D> finder(points.begin(), points.end(), ll, ur);
     Vector3D center = (ur + ll) / 2;
     double radius = 50;
-    RangeFinder::_set<size_t> ignore;
+    RangeFinder<Vector3D>::_set<size_t> ignore;
     for(size_t i = 0; i < points.size(); i++)
     {
         std::vector<size_t> result = finder.closestPointInSphere(center, radius, point, ignore);

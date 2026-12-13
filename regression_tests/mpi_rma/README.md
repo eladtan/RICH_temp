@@ -2,7 +2,7 @@
 
 The production changes are EasyRMA's `MPIRemoteMemoryAgent.hpp` and two
 explicitly approved lines in STORM's `ReallocationAgent.cpp` destructor.
-`RankHandler2` and `MonteCarloManager` were not edited.
+`RankHandler` and `MonteCarloManager` were not edited.
 This directory builds the existing Crooked Pipe source into the build directory.
 
 For the five-configuration performance comparison (Open MPI OFI/P2P/MPI RMA
@@ -116,7 +116,7 @@ MPICH benchmark no longer reports pending communicator references.
 after each existing `MPI_Cancel`. The waits complete cancellation before the
 receive buffers are destroyed, as required by the
 [MPI cancellation rules](https://www.mpi-forum.org/docs/mpi-3.1/mpi31-report/node72.htm).
-Neither `RankHandler2` nor `MonteCarloManager` was changed.
+Neither `RankHandler` nor `MonteCarloManager` was changed.
 
 The benchmark also passed before this patch, but the shutdown request lifetime
 was incorrect. EasyRMA cannot complete requests owned privately by STORM.

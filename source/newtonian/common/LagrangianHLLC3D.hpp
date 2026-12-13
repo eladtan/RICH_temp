@@ -22,8 +22,13 @@ public:
 	Conserved3D operator()(ComputationalCell3D const& left, ComputationalCell3D const& right, double velocity,
 		EquationOfState const& eos, Vector3D const& normaldir) const override;
 
-	//! \brief Energy
-	mutable double ws;
+	bool ThreadSafe(void) const override { return true; }
+
+	/*! \brief The flux, as operator(), and the speed of the contact wave (in the face's frame)
+	\param contactSpeed The speed of the contact wave
+	*/
+	Conserved3D Solve(ComputationalCell3D const& left, ComputationalCell3D const& right, double velocity,
+		EquationOfState const& eos, Vector3D const& normaldir, double &contactSpeed) const;
 };
 
 #endif //LAGRANGIANHLLC3D_HPP

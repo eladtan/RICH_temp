@@ -32,6 +32,9 @@ public:
 	 EquationOfState const& eos,
 	 Vector3D const& normaldir) const = 0;
 
+	//! \brief Whether several threads may call the solver at once (it keeps no state between calls)
+	virtual bool ThreadSafe(void) const { return false; }
+
   /*
   RiemannSolver3D(void);
   RiemannSolver3D(const RiemannSolver3D&) = default;

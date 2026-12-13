@@ -1,6 +1,8 @@
 #include "3D/tessellation/Voronoi3D.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/newtonian/three_dimensional/SeveralSources3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -21,7 +23,6 @@
 #include "source/newtonian/three_dimensional/AMR3D.hpp"
 #include "source/newtonian/three_dimensional/GravityAcc3D.hpp"
 #include "source/Radiation/Diffusion.hpp"
-#include "source/Radiation/MultigroupDiffusionForce.hpp"
 #include "source/Radiation/MultigroupDiffusion.hpp"
 #include "source/misc/int2str.hpp"
 #include <boost/numeric/odeint.hpp>
@@ -91,8 +92,7 @@ int main(void)
 	bool const compton_on = false;
 	bool const flux_limit = true;
 	bool const doppler_on = true;
-	bool const mixed_frame_on = false;
-	MultigroupDiffusion matrix_builder(opacity.energy_groups_center, opacity.energy_groups_boundary, opacity, D_boundary, eos, std::vector<std::string>(), flux_limit, hydro_on, compton_on, doppler_on, mixed_frame_on);
+	MultigroupDiffusion matrix_builder(opacity.energy_groups_center, opacity.energy_groups_boundary, opacity, D_boundary, eos, std::vector<std::string>(), flux_limit, hydro_on, compton_on, doppler_on);
 
 	DefaultCellUpdater cu(false, 0, true, 2000, &matrix_builder);
 
@@ -108,10 +108,17 @@ int main(void)
 	vector<pair<const ConditionExtensiveUpdater3D::Condition3D *, const ConditionExtensiveUpdater3D::Action3D *>> eu_sequence;
 	ConditionExtensiveUpdater3D eu(eu_sequence);
 	ZeroForce3D force;
-	CourantFriedrichsLewy tsf(0.3, 1, force);
+	auto tsf = std::make_shared<CourantFriedrichsLewy>(0.3, 1, force);
 
+	Simulation simulation(tess, cells, eos);
+	simulation.SetTimeStepFunction(tsf);
 	std::unique_ptr<HDSim3D> sim;
-	sim = std::make_unique<HDSim3D>(tess, cells, eos, pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames), false, true);
+	sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	simulation.addPhysics(std::make_shared<RadiationStep>(tess, simulation.getCells(), simulation.getExtensives(), simulation.getTracker(),
+#ifdef RICH_MPI
+		nullptr,
+#endif
+		matrix_builder, true));
     double const dt = 0.02;
     std::vector<double> time;
     std::vector<std::vector<double>> Erad_compress(ENERGY_GROUPS_NUM), Erad_expand(ENERGY_GROUPS_NUM);
@@ -127,7 +134,8 @@ int main(void)
             }
             std::cout<<std::endl;
             std::cout << "Cycle " << sim->getCycle() << " Time " << sim->getTime() << std::endl;
-            sim->RadiationTimeStep(dt, matrix_builder, true);	
+            simulation.SetTimeStep(dt);
+            simulation.step();
 		}
 		catch (UniversalError const &eo)
 		{

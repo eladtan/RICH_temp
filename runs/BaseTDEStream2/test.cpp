@@ -2,6 +2,8 @@
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/newtonian/three_dimensional/SeveralSources3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -231,6 +233,7 @@ namespace
 					return std::string("divV");
 					break;
 			}
+			return std::string("Unknown");
 		}
 	};
 
@@ -367,7 +370,7 @@ namespace
 				int rank = 0;
 				MPI_Barrier(MPI_COMM_WORLD);
 				MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-				std::cout<<"Point number "<<sim.getTesselation().GetPointNo()<<std::endl;
+				std::cout<<"Point number "<<sim.getTessellation().GetPointNo()<<std::endl;
 				if(rank == 0)
 #endif
 				write_number(1, gravity_name);
@@ -1066,23 +1069,33 @@ int main(void)
 	forces.push_back(gravity_force);
 	forces.push_back(dforce);
 	SeveralSources3D force(forces);
-	CourantFriedrichsLewy tsf(0.275, 1, force, std::vector<std::string> (), false);
+	auto tsf = std::make_shared<CourantFriedrichsLewy>(0.275, 1, force, std::vector<std::string> (), false);
 
 	Simulation simulation(tess, cells, eos, !restart);
+	simulation.SetTimeStepFunction(tsf);
 	std::unique_ptr<HDSim3D> sim;
 	if(restart)
 	{
-		sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
-		sim->SetTime(snap.time);
-		sim->SetCycle(snap.cycle);
+		sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+		simulation.SetTime(snap.time);
+		simulation.SetCycle(snap.cycle);
 	}
 	else
 	{
-		sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
-		sim->SetTime(tstart);
+		sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+		simulation.SetTime(tstart);
 	}
+	auto hydroStep = std::make_shared<HydroStep>(*sim, HydroStep::TIMEADVANCE_2);
+	auto radStep = std::make_shared<RadiationStep>(tess, simulation.getCells(), simulation.getExtensives(),
+		simulation.getTracker(),
+#ifdef RICH_MPI
+		hydroStep->getCost(),
+#endif
+		matrix_builder, false);
+	simulation.addPhysics(hydroStep);
+	simulation.addPhysics(radStep);
 	double init_dt = 1e-4;
-	tsf.SetTimeStep(init_dt);
+	simulation.SetTimeStep(init_dt);
 	if (rank == 0)
 		std::cout << "Restart time " << sim->getTime() << std::endl;
 	ComputationalCell3D reference_cell = GetReferenceCell(eos, tess, sim->getTime());
@@ -1190,17 +1203,14 @@ int main(void)
 			}
 			double step_tstart = MPI_Wtime();
 #endif
-			double new_dt = sim->RadiationTimeStep(old_dt, matrix_builder);
-			new_dt = std::min(0.01, std::max(2.01e-4, new_dt));
-			// Prevent small time step
-			if(new_dt < 0.5 * old_dt)
-			    new_dt = 0.5 * old_dt;
-			tsf.SetTimeStep(new_dt);
-			if (rank == 0)
-				std::cout << "Finished rad step" << std::endl;
-			sim->timeAdvance2();
-			if (rank == 0)
-				std::cout << "Finished hydro step" << std::endl;
+			simulation.step();
+			{
+				double new_dt = std::min(0.01, std::max(2.01e-4, simulation.GetTimeStep()));
+				// Prevent small time step
+				if(new_dt < 0.5 * old_dt)
+				    new_dt = 0.5 * old_dt;
+				simulation.SetTimeStep(new_dt);
+			}
 				if (full_gravity && sim->getCycle() % 10 == 0)
 				{
 					if(rank == 0)

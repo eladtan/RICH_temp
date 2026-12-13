@@ -22,6 +22,8 @@ public:
 
 	Conserved3D operator()(ComputationalCell3D const& left, ComputationalCell3D const& right, double velocity,
 		EquationOfState const& eos, Vector3D const& normaldir) const override;
+
+	bool ThreadSafe(void) const override { return true; }
 };
 
 #endif //HLLC3DE_HPP

@@ -29,6 +29,7 @@
 #include "3D/gravity/fmm/mpi/FmmRecordExchange.hpp"
 #include <MeshDecomposer3D/hilbert/HilbertOrder3D.hpp>
 #include "misc/universal_error.hpp"
+#include "VOLT/Host.hpp"
 
 namespace
 {
@@ -2094,7 +2095,7 @@ void DistributedFmmGravityCalculator::solveRedistributed(
         SortKeys.resize(positions.size());
         if(distributedOptions_.useHilbertGravityRedistribution) {
             const FastHilbertLut& Lut = GetFastHilbertLut();
-            for(std::size_t index = 0; index < positions.size(); ++index) {
+            VOLT::HostParallelFor("rich.gravity.fmm", positions.size(), [&](std::size_t index) {
                 const Vector3D unitPoint(
                     std::max(0.0, std::min(1.0,
                         (positions[index].x - domainLower.x) / domainExtent.x)),
@@ -2106,9 +2107,9 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                     ComputeFastHilbertKey(unitPoint, keyLevel, Lut);
                 SortKeys[index].localIndex = static_cast<std::uint32_t>(index);
                 SortKeys[index].reserved = 0;
-            }
+            });
         } else {
-            for(std::size_t index = 0; index < positions.size(); ++index) {
+            VOLT::HostParallelFor("rich.gravity.fmm", positions.size(), [&](std::size_t index) {
                 const std::uint64_t Key = lattice.patchIdAtLevel(
                     positions[index], keyLevel);
                 if((Key & kForwardTargetBit) != 0)
@@ -2117,7 +2118,7 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                 SortKeys[index].mortonKey = Key;
                 SortKeys[index].localIndex = static_cast<std::uint32_t>(index);
                 SortKeys[index].reserved = 0;
-            }
+            });
         }
 
         SortForwardKeysRadix(SortKeys, Buffers.SortScratch, cellIds);
@@ -2131,6 +2132,9 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                 while(Cursor < Splitters.size() && Splitters[Cursor] <= Key)
                     ++Cursor;
                 ++Buffers.RecordCounts[Cursor];
+            }
+            VOLT::HostParallelFor("rich.gravity.fmm", SortKeys.size(), [&](std::size_t i) {
+                const std::uint64_t Key = SortKeys[i].mortonKey;
                 const std::uint32_t Idx = SortKeys[i].localIndex;
                 CompactGravityOwnerParticle& Out = Buffers.CompactSend[i];
                 Out.position[0] = positions[Idx].x;
@@ -2143,7 +2147,7 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                 Out.mortonKeyAndTarget = Key | (IsTarget ? kForwardTargetBit : 0ull);
                 Out.originIndex = Idx;
                 Out.reserved = 0;
-            }
+            });
         };
 
         if(splittersMissing) {
@@ -2240,10 +2244,10 @@ void DistributedFmmGravityCalculator::solveRedistributed(
             Buffers.ReceiveDisplacements, size_, localParticles);
     } else {
         HilbertCurve3D<Vector3D> hilbertCurve;
-        localParticles.reserve(positions.size());
-        for(std::size_t index = 0; index < positions.size(); ++index)
+        localParticles.resize(positions.size());
+        VOLT::HostParallelFor("rich.gravity.fmm", positions.size(), [&](std::size_t index)
         {
-            GravityOwnerParticle particle;
+            GravityOwnerParticle& particle = localParticles[index];
             particle.position[0] = positions[index].x;
             particle.position[1] = positions[index].y;
             particle.position[2] = positions[index].z;
@@ -2271,8 +2275,7 @@ void DistributedFmmGravityCalculator::solveRedistributed(
             // The target flag travels with the particle to its gravity owner.
             particle.reserved = targetMask != nullptr &&
                 (*targetMask)[index] != 0 ? 1 : 0;
-            localParticles.push_back(particle);
-        }
+        });
         std::sort(localParticles.begin(), localParticles.end(),
             [](const GravityOwnerParticle& first,
                const GravityOwnerParticle& second) {
@@ -2410,24 +2413,23 @@ void DistributedFmmGravityCalculator::solveRedistributed(
     std::vector<double>& ownedMasses = Buffers.OwnedMasses;
     std::vector<std::uint64_t>& ownedCellIds = Buffers.OwnedCellIds;
     std::vector<unsigned char>& ownedTargets = Buffers.OwnedTargets;
-    ownedPositions.clear();
-    ownedMasses.clear();
-    ownedCellIds.clear();
-    ownedTargets.clear();
-    ownedPositions.reserve(localParticles.size());
-    ownedMasses.reserve(localParticles.size());
-    ownedCellIds.reserve(localParticles.size());
+    ownedPositions.resize(localParticles.size());
+    ownedMasses.resize(localParticles.size());
+    ownedCellIds.resize(localParticles.size());
     if(targetMask != nullptr)
-        ownedTargets.reserve(localParticles.size());
-    for(const GravityOwnerParticle& particle : localParticles)
+        ownedTargets.resize(localParticles.size());
+    else
+        ownedTargets.clear();
+    VOLT::HostParallelFor("rich.gravity.fmm", localParticles.size(), [&](std::size_t index)
     {
-        ownedPositions.push_back(Vector3D(
-            particle.position[0], particle.position[1], particle.position[2]));
-        ownedMasses.push_back(particle.mass);
-        ownedCellIds.push_back(particle.cellId);
+        const GravityOwnerParticle& particle = localParticles[index];
+        ownedPositions[index] = Vector3D(
+            particle.position[0], particle.position[1], particle.position[2]);
+        ownedMasses[index] = particle.mass;
+        ownedCellIds[index] = particle.cellId;
         if(targetMask != nullptr)
-            ownedTargets.push_back(particle.reserved != 0 ? 1u : 0u);
-    }
+            ownedTargets[index] = particle.reserved != 0 ? 1u : 0u;
+    });
     const double beforeSolveRedistributionSeconds = elapsed(
         redistributionStart) - diagSeconds;
     std::vector<Vector3D> ownedAcceleration;

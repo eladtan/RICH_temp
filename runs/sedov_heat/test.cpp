@@ -1,6 +1,9 @@
 #include "3D/tessellation/Voronoi3D.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/newtonian/three_dimensional/SeveralSources3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -21,7 +24,6 @@
 #include "source/newtonian/three_dimensional/AMR3D.hpp"
 #include "source/newtonian/three_dimensional/GravityAcc3D.hpp"
 #include "source/Radiation/Diffusion.hpp"
-#include "source/Radiation/MultigroupDiffusionForce.hpp"
 #include "source/Radiation/MultigroupDiffusion.hpp"
 #include "source/Radiation/OpacityCalculator.hpp"
 #include "source/misc/int2str.hpp"
@@ -275,13 +277,12 @@ int main(void)
 	RoundCells3D pm(bpm, eos, 1.75, 0.005, false, 1.25);
 
 	MultigroupDiffusionClosedBoundary D_boundary;
-	MultigroupDiffusion matrix_builder(opacity.energy_groups_center, opacity.energy_groups_boundary, opacity, D_boundary, eos, std::vector<std::string>(), true, true/*false*/, false, true, false);
+	MultigroupDiffusion matrix_builder(opacity.energy_groups_center, opacity.energy_groups_boundary, opacity, D_boundary, eos, std::vector<std::string>(), true, true/*false*/, false, true);
 	matrix_builder.length_scale_ = lscale;
 	matrix_builder.time_scale_ = tscale;
 	matrix_builder.mass_scale_ = mscale;
 
-	std::shared_ptr<MultigroupDiffusionForce> rad_force = std::make_shared<MultigroupDiffusionForce>(matrix_builder, eos);
-	DefaultCellUpdater cu(false, 0, true, &matrix_builder);
+	DefaultCellUpdater cu(false, 0, true, 0, &matrix_builder);
 
 	RigidWallFlux3D rigidflux(rs);
 	RegularFlux3D *regular_flux = new RegularFlux3D(rs);
@@ -294,18 +295,24 @@ int main(void)
 
 	vector<pair<const ConditionExtensiveUpdater3D::Condition3D *, const ConditionExtensiveUpdater3D::Action3D *>> eu_sequence;
 	ConditionExtensiveUpdater3D eu(eu_sequence);
-	std::vector<std::shared_ptr<SourceTerm3D>> forces;
+	// The radiation force is applied by MultigroupDiffusion itself
+	ZeroForce3D force;
+	auto tsf = std::make_shared<CourantFriedrichsLewy>(0.3, 1, force, std::vector<std::string> (),	false);
 
-	forces.push_back(rad_force);
-	SeveralSources3D force(forces);
-	CourantFriedrichsLewy tsf(0.3, 1, force, std::vector<std::string> (),	false);
-
+	Simulation simulation(tess, cells, eos);
+	simulation.SetTimeStepFunction(tsf);
 	std::unique_ptr<HDSim3D> sim;
-	sim = std::make_unique<HDSim3D>(tess, cells, eos, pm, tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames), false, true);
+	sim = std::make_unique<HDSim3D>(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, fc, cu, eu, force, std::pair<std::vector<std::string>, std::vector<std::string>> (ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+	simulation.addPhysics(std::make_shared<HydroStep>(*sim, HydroStep::TIMEADVANCE_2));
+	simulation.addPhysics(std::make_shared<RadiationStep>(tess, simulation.getCells(), simulation.getExtensives(), simulation.getTracker(),
+#ifdef RICH_MPI
+		nullptr,
+#endif
+		matrix_builder, false));
 	double init_dt = 1e-6;
     double output_dt = 1e-3;
     double nextT = output_dt;
-	tsf.SetTimeStep(init_dt);
+	simulation.SetTimeStep(init_dt);
     double old_dt = init_dt;
     double old_t = 0;
 	double step_time = 0;
@@ -337,13 +344,10 @@ int main(void)
 #ifdef RICH_MPI
             double step_tstart = MPI_Wtime();
 #endif
-			double new_dt = sim->RadiationTimeStep(old_dt, matrix_builder, /*true*/ false);
-			tsf.SetTimeStep(new_dt);
+			// Hydro, then radiation transfer
+			simulation.step();
 			if (rank == 0)
-				std::cout << "Finished rad step" << std::endl;
-			sim->timeAdvance2();
-			if (rank == 0)
-				std::cout << "Finished hydro step" << std::endl;
+				std::cout << "Finished hydro and rad step" << std::endl;
 			old_dt = sim->getTime() - old_t;
 
 			// old_dt = new_dt;

@@ -1,6 +1,7 @@
 #include "CourantFriedrichsLewy.hpp"
 #include "../../misc/utils.hpp"
 #include "../../misc/lazy_list.hpp"
+#include "VOLT/Host.hpp"
 #include <limits>
 #include <cmath>
 #include <iostream>
@@ -28,12 +29,16 @@ double CourantFriedrichsLewy::operator()(const Tessellation3D& tess, const vecto
 		no_calc_indeces[i] = binary_index_find(ComputationalCell3D::stickerNames, no_calc_[i]);
 	if (N > 0)
 	{
-		for (size_t i = 0; i < N; ++i)
+		// Each cell's time step on the host's threads, then the smallest, in order, as one loop over the cells finds it
+		vector<double> cell_dt(N);
+		vector<char> skipped(N, 0);
+		VOLT::HostParallelFor("rich.hydro.timestep", N, [&](size_t i)
 		{
 			const ComputationalCell3D &cell = cells[i];
 			if(std::any_of(no_calc_indeces.cbegin(), no_calc_indeces.cend(), [&cell](const size_t &idx){return cell.stickers[idx];}))
 			{
-				continue;
+				skipped[i] = 1;
+				return;
 			}
 			double res_temp = 0;
 			double c = 0;
@@ -63,10 +68,13 @@ double CourantFriedrichsLewy::operator()(const Tessellation3D& tess, const vecto
 				max_face_area = std::max(max_face_area, tess.GetArea(faces[j]));
 			}
 			double cell_effective_radius = std::min(tess.GetWidth(i), tess.GetVolume(i) / max_face_area);
-			res_temp = cell_effective_radius / res_temp;
-			if (res_temp < res)
+			cell_dt[i] = cell_effective_radius / res_temp;
+		}, eos.ThreadSafe());
+		for (size_t i = 0; i < N; ++i)
+		{
+			if (skipped[i] == 0 && cell_dt[i] < res)
 			{
-				res = res_temp;
+				res = cell_dt[i];
 				loc = i;
 				raw_found = true;
 			}
@@ -172,12 +180,13 @@ void CourantFriedrichsLewy::CellTimeSteps(
 		include_source_limit ? source_.SuggestInverseTimeStep() : 0;
 	double const source_limit = source_inverse > 0 ?
 		sourcecfl_ / source_inverse : std::numeric_limits<double>::infinity();
-	for(std::size_t index = 0; index < N && index < cells.size(); ++index)
+	std::size_t const count = std::min(N, cells.size());
+	VOLT::HostParallelFor("rich.hydro.timestep", count, [&](std::size_t index)
 	{
 		const ComputationalCell3D& cell = cells[index];
 		if(std::any_of(no_calc_indices.cbegin(), no_calc_indices.cend(),
 			[&cell](std::size_t sticker){return cell.stickers[sticker];}))
-			continue;
+			return;
 		const double sound_speed = eos.de2c(cell.density, cell.internal_energy,
 			cell.tracers, ComputationalCell3D::tracerNames);
 		double signal_speed = 0;
@@ -204,7 +213,7 @@ void CourantFriedrichsLewy::CellTimeSteps(
 			limit = std::min(limit, cfl_ * effective_radius / signal_speed);
 		}
 		limits[index] = limit;
-	}
+	}, eos.ThreadSafe());
 }
 
 void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
@@ -218,20 +227,25 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 {
 	std::vector<double> source_limits(cells.size(), std::numeric_limits<double>::infinity());
 	source_.SuggestIndividualTimeSteps(tess, cells, context, source_limits);
-	for(std::size_t const index : context.active_indices)
+	std::size_t const active_count = context.active_indices.size();
+	VOLT::HostParallelFor("rich.hydro.timestep", active_count, [&](std::size_t k)
+	{
+		std::size_t const index = context.active_indices[k];
 		if(index < source_limits.size() && index < time_step_limits.size())
 			time_step_limits[index] = std::min(time_step_limits[index],
 				source_limits[index] * sourcecfl_);
+	});
 	std::vector<std::size_t> no_calc_indices(no_calc_.size());
 	for(std::size_t i = 0; i < no_calc_.size(); ++i)
 		no_calc_indices[i] = binary_index_find(ComputationalCell3D::stickerNames, no_calc_[i]);
 
-	for(std::size_t const index : context.active_indices)
+	VOLT::HostParallelFor("rich.hydro.timestep", active_count, [&](std::size_t k)
 	{
+		std::size_t const index = context.active_indices[k];
 		const ComputationalCell3D& cell = cells.at(index);
 		if(std::any_of(no_calc_indices.cbegin(), no_calc_indices.cend(),
 			[&cell](std::size_t sticker){return cell.stickers[sticker];}))
-			continue;
+			return;
 
 		const double sound_speed = eos.de2c(cell.density, cell.internal_energy,
 			cell.tracers, ComputationalCell3D::tracerNames);
@@ -255,5 +269,5 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 		}
 		time_step_limits.at(index) = std::min(time_step_limits.at(index),
 			hydro_limit);
-	}
+	}, eos.ThreadSafe());
 }

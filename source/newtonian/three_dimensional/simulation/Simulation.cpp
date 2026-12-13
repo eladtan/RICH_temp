@@ -4625,6 +4625,7 @@ void Simulation::step(void)
     this->lastPhysicsTimes.clear();
     this->lastLocalPhysicsTimes.clear();
     auto stepWallStart = std::chrono::high_resolution_clock::now();
+    double loadBalanceSwitchSeconds = 0; // switching between the physics' load balances
     std::size_t const step_cycle = this->tracker.getCycle();
     double const step_start_time = this->tracker.getTime();
     std::uint64_t const local_step_active_cells =
@@ -4686,8 +4687,10 @@ void Simulation::step(void)
                 if(it != this->loads.cend())
                 {
                     if(detailed_runtime_log && this->rank == 0) std::cout << "Load balance restored" << std::endl;
+                    const auto switchStart = std::chrono::high_resolution_clock::now();
                     this->setCurrentLoadBalance(LB,
                                                 local_mesh_build_timing);
+                    loadBalanceSwitchSeconds += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - switchStart).count();
                 }
                 else
                 {
@@ -4878,6 +4881,8 @@ void Simulation::step(void)
     double const local_step_seconds = std::chrono::duration<double>(
         std::chrono::high_resolution_clock::now() - stepWallStart).count();
     this->wallclockTime += local_step_seconds;
+    if(detailed_runtime_log && this->rank == 0)
+        std::cout << "Step wall time: " << local_step_seconds << " s (load balance switches " << loadBalanceSwitchSeconds << " s)" << std::endl;
 
     RuntimeStepOutput output;
     output.mode = "global";
@@ -7295,11 +7300,18 @@ void Simulation::setCurrentLoadBalance(
     }
     else
     {
+        const auto switchStart = std::chrono::high_resolution_clock::now();
         {
             MeshBuildTimer mesh_build_timer(mesh_build_timing);
             this->tess.SetLoadBalancer(it->second);
         }
+        const auto tessDone = std::chrono::high_resolution_clock::now();
         this->buildDataTransfer();
+        const auto transferDone = std::chrono::high_resolution_clock::now();
+        if(RuntimeLogDetailed() && this->rank == 0)
+            std::cout << "Load balance switch to " << name << ": tess.SetLoadBalancer "
+                      << std::chrono::duration<double>(tessDone - switchStart).count() << " s, buildDataTransfer "
+                      << std::chrono::duration<double>(transferDone - tessDone).count() << " s" << std::endl;
     }
 
     std::shared_ptr<LoadBalancer<Vector3D>> load = this->tess.GetLoadBalancer();

@@ -12,6 +12,10 @@
 #include "../../misc/utils.hpp"
 #include "SpatialReconstruction3D.hpp"
 #include "../common/LagrangianHLLC3D.hpp"
+#include <memory>
+
+// The flat arrays of the flux kernel (ConditionActionFlux1.cpp)
+struct ConditionActionFluxArrays;
 
 //using namespace std;
 
@@ -34,6 +38,9 @@ public:
 		*/
 		virtual pair<bool, bool> operator()(size_t face_index, const Tessellation3D& tess,
 			const vector<ComputationalCell3D>& cells) const = 0;
+
+		//! \brief Whether several threads may call the condition at once (it keeps no state between calls)
+		virtual bool ThreadSafe(void) const { return false; }
 
 		virtual ~Condition3D(void);
 	};
@@ -60,11 +67,15 @@ public:
 			double time, std::pair<ComputationalCell3D,ComputationalCell3D>
 			const& face_values) const = 0;
 
+		//! \brief Whether several threads may call the action at once, each for its own face
+		virtual bool ThreadSafe(void) const { return false; }
+
 		virtual ~Action3D(void);
 
-	  /*! \brief Resets data
+	  /*! \brief Resets data before the faces' fluxes are computed (from one thread, before the faces' calls)
+	  \param faces The number of faces
 	   */
-		virtual void Reset(void) const {}
+		virtual void Reset(size_t /*faces*/) const {}
 	};
 
 	/*!
@@ -103,6 +114,16 @@ public:
 private:
 	const vector<pair<const Condition3D*, const Action3D*> > sequence_;
 	SpatialReconstruction3D const& interp_;
+	mutable std::shared_ptr<ConditionActionFluxArrays> arrays_;
+
+	/* Computes the faces' fluxes in the kernel where it can: the reconstruction is LinearGauss3D and the face's
+	   action is RegularFlux3D or RigidWallFlux3D with Hllc3D. Returns the arrays, or null if no face qualifies. */
+	const ConditionActionFluxArrays *KernelFluxes(const Tessellation3D& tess, const vector<Vector3D>& face_velocities,
+		const vector<ComputationalCell3D>& cells, const EquationOfState& eos) const;
+	// Whether every condition may run on several threads at once
+	bool ConditionsThreadSafe(void) const;
+	// Whether every condition and action, and the equation of state, may run on several threads at once
+	bool ActionsThreadSafe(const EquationOfState& eos) const;
 };
 
 //! \brief Calculates flux between two regular bulk cells
@@ -115,10 +136,15 @@ public:
 	*/
 	explicit RegularFlux3D(const RiemannSolver3D& rs);
 
+	//! \brief The Riemann solver
+	const RiemannSolver3D &GetRiemannSolver(void) const { return rs_; }
+
 	void operator()(size_t face_index, const Tessellation3D& tess, const Vector3D& face_velocity,
 		const vector<ComputationalCell3D>& cells, const EquationOfState& eos, const bool aux, Conserved3D &res,
 		double time,std::pair<ComputationalCell3D, ComputationalCell3D>
 		const& face_values)const override;
+
+	bool ThreadSafe(void) const override { return rs_.ThreadSafe(); }
 
 private:
 
@@ -135,10 +161,15 @@ public:
 	*/
 	explicit RigidWallFlux3D(const RiemannSolver3D& rs);
 
+	//! \brief The Riemann solver
+	const RiemannSolver3D &GetRiemannSolver(void) const { return rs_; }
+
 	void operator()(size_t face_index, const Tessellation3D& tess, const Vector3D& face_velocity,
 		const vector<ComputationalCell3D>& cells, const EquationOfState& eos, const bool aux, Conserved3D &res,
 		double time,std::pair<ComputationalCell3D, ComputationalCell3D>
 		const& face_values) const override;
+
+	bool ThreadSafe(void) const override { return rs_.ThreadSafe(); }
 
 private:
 	const RiemannSolver3D& rs_;
@@ -157,6 +188,8 @@ public:
 		double time, std::pair<ComputationalCell3D, ComputationalCell3D>
 		const& face_values) const override;
 
+	bool ThreadSafe(void) const override { return true; }
+
 };
 
 //! \brief Estimate flux assuming free flow boundary conditions
@@ -173,6 +206,8 @@ public:
 		const vector<ComputationalCell3D>& cells, const EquationOfState& eos, const bool aux, Conserved3D &res,
 		double time,std::pair<ComputationalCell3D, ComputationalCell3D>
 		const& face_values) const override;
+
+	bool ThreadSafe(void) const override { return rs_.ThreadSafe(); }
 
 private:
 	const RiemannSolver3D& rs_;
@@ -203,6 +238,9 @@ public:
 			const vector<ComputationalCell3D>& cells,const EquationOfState& eos,const bool aux,	
 			const pair<ComputationalCell3D, ComputationalCell3D> & edge_values,	double time) const = 0;
 
+		//! \brief Whether several threads may call the criteria at once
+		virtual bool ThreadSafe(void) const { return false; }
+
 		virtual ~LagrangianCriteria3D();
 	};
 
@@ -218,16 +256,23 @@ public:
 		double time, std::pair<ComputationalCell3D, ComputationalCell3D>
 		const& face_values) const override;
 
-	/*! \brief Resets the internal variables
+	/*! \brief Sizes the per-face data for the faces and clears it
+	\param faces The number of faces
 	*/
-	void Reset(void) const override;
+	void Reset(size_t faces) const override;
 
+	bool ThreadSafe(void) const override
+	{
+		return rs_.ThreadSafe() and rs2_.ThreadSafe() and criteria_.ThreadSafe();
+	}
+
+	// Each face's call writes only the face's own elements, so faces can be computed concurrently
 	//! \brief Velocity of the interfaces
 	mutable vector<double> ws_;
 	//! \brief Velocity of the edges
 	mutable vector<double> edge_vel_;
-	//! \brief Was this edge calculated Lagrangialy
-	mutable vector<bool> Lag_calc_;
+	//! \brief Was this edge calculated Lagrangialy (char, not bool: a bit vector's elements share bytes)
+	mutable vector<char> Lag_calc_;
 private:
 	const LagrangianHLLC3D& rs_, rs2_;
 	LagrangianCriteria3D const& criteria_;
@@ -242,6 +287,8 @@ public:
 
 	pair<bool, bool> operator()(size_t face_index, const Tessellation3D& tess,
 		const vector<ComputationalCell3D>& cells)const override;
+
+	bool ThreadSafe(void) const override { return true; }
 };
 
 //! \brief Check if an interface is inside the domain
@@ -253,6 +300,8 @@ public:
 
 	pair<bool, bool> operator()(size_t face_index, const Tessellation3D& tess,
 		const vector<ComputationalCell3D>& cells)const override;
+
+	bool ThreadSafe(void) const override { return true; }
 };
 
 //! \brief Determines if the interface is between a regular and a special cell
@@ -267,6 +316,8 @@ public:
 
 	pair<bool, bool> operator()(size_t face_index, const Tessellation3D& tess,
 		const vector<ComputationalCell3D>& cells) const override;
+
+	bool ThreadSafe(void) const override { return true; }
 
 private:
 	const string sticker_name_;
@@ -285,6 +336,8 @@ public:
 	pair<bool, bool> operator()(size_t face_index, const Tessellation3D& tess,
 		const vector<ComputationalCell3D>& cells) const override;
 
+	bool ThreadSafe(void) const override { return true; }
+
 private:
 	const string sticker_name_;
 };
@@ -302,6 +355,8 @@ public:
 
 	pair<bool, bool> operator()(size_t face_index, const Tessellation3D& tess,
 		const vector<ComputationalCell3D>& cells) const override;
+
+	bool ThreadSafe(void) const override { return true; }
 
 private:
 	const string sticker_name1_;

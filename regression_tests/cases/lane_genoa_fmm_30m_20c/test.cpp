@@ -17,6 +17,8 @@
 #include "source/newtonian/three_dimensional/Ghost3D.hpp"
 #include "source/newtonian/three_dimensional/ConservativeForce3D.hpp"
 #include "source/newtonian/three_dimensional/FastMultipoleAcceleration3D.hpp"
+#include "source/utils/arguments/EnvironmentParser.hpp"
+#include "VOLT/Host.hpp"
 #include <fstream>
 #include <cmath>
 #include <unistd.h>
@@ -137,7 +139,9 @@ int main(void)
     int ws = 1;
 
 #ifdef RICH_MPI
-    MPI_Init(NULL, NULL);
+    // threads run between MPI calls, which this thread alone makes
+    int threadLevel;
+    MPI_Init_thread(NULL, NULL, MPI_THREAD_FUNNELED, &threadLevel);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &ws);
 #endif
@@ -158,6 +162,9 @@ int main(void)
 
     Vector3D ll(-width, -width, -width), ur(width, width, width);
     Voronoi3D tess(ll, ur);
+    // A rank with threads builds its mesh as one subdomain per thread
+    const int buildThreads = VOLT::Threads("madvoro.build.subdomains");
+    tess.SetThreadSubdomains(buildThreads > 1 ? static_cast<std::size_t>(buildThreads) : 0);
 
     std::vector<ComputationalCell3D> cells;
     vector<Vector3D> points;
@@ -237,6 +244,11 @@ int main(void)
     fmmOptions.leafCapacity = 64;
     FmmDistributedOptions distributedOptions;
     distributedOptions.persistentLocalTreeTopology = true;
+    EnvironmentParser environment("Lane-Emden star with FMM gravity");
+    environment.addOptional<bool>("GRAVITY_REDISTRIBUTE", true,
+                                  "solve gravity on Hilbert-balanced domains (false: on the mesh's own)");
+    environment.parse();
+    distributedOptions.spatiallyRedistributeForGravity = environment.get<bool>("GRAVITY_REDISTRIBUTE");
     FastMultipoleAcceleration3D acc(
         fmmOptions, distributedOptions, G);
     TimedAcceleration3D timed_acc(acc);

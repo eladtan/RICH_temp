@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include "VOLT/Host.hpp"
 #ifdef RICH_MPI
 #include <mpi.h>
 #endif
@@ -58,14 +59,12 @@ void ConservativeForce3D::operator()(const Tessellation3D& tess,const vector<Com
  #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
-	for (size_t i = 0; i < N; ++i)
+	// Each cell's update and inverse time step on the host's threads, then the largest, in order, as one loop over
+	// the cells finds it
+	vector<double> inverse_dt(N);
+	VOLT::HostParallelFor("rich.hydro.sources", N, [&](size_t i)
 	{
-		double const res_temp = fastsqrt(fastabs(acc_buf_[i])/ tess.GetWidth(i));
-		if (res_temp > dt_)
-		{
-			dt_ = res_temp;
-			loc = i;
-		}
+		inverse_dt[i] = fastsqrt(fastabs(acc_buf_[i])/ tess.GetWidth(i));
 		double volume = tess.GetVolume(i);
 		double Ek = 0.5 * ScalarProd(extensives[i].momentum, extensives[i].momentum) / extensives[i].mass;
 		extensives[i].momentum += volume*cells[i].density*acc_buf_[i]*dt;
@@ -79,6 +78,14 @@ void ConservativeForce3D::operator()(const Tessellation3D& tess,const vector<Com
 		{
 			double Eknew = 0.5 * ScalarProd(extensives[i].momentum, extensives[i].momentum) / extensives[i].mass;
 			extensives[i].energy += Eknew - Ek;
+		}
+	});
+	for (size_t i = 0; i < N; ++i)
+	{
+		if (inverse_dt[i] > dt_)
+		{
+			dt_ = inverse_dt[i];
+			loc = i;
 		}
 	}
 	struct
@@ -203,63 +210,70 @@ void ConservativeForce3D::ApplyIndividual(
 				context.gravity_source_points.size() ==
 					context.gravity_source_ids.size(),
 				"Individual gravity source point/mass/ID counts differ");
-			vector<Vector3D> target_points;
-			target_points.reserve(context.active_indices.size());
-			vector<ComputationalCell3D> target_cells;
-			target_cells.reserve(context.active_indices.size());
-			for(std::size_t index : context.active_indices)
+			std::size_t const n_active = context.active_indices.size();
+			vector<Vector3D> target_points(n_active);
+			vector<ComputationalCell3D> target_cells(n_active);
+			VOLT::HostParallelFor("rich.hydro.sources", n_active, [&](std::size_t target)
 			{
-				target_points.push_back(tess.GetCellCM(index));
-				target_cells.push_back(cells[index]);
+				std::size_t const index = context.active_indices[target];
+				target_points[target] = tess.GetCellCM(index);
+				target_cells[target] = cells[index];
 				double const volume = tess.GetVolume(index);
 				if(volume > 0 && std::isfinite(volume))
-					target_cells.back().density = extensives[index].mass / volume;
-			}
+					target_cells[target].density = extensives[index].mass / volume;
+			});
 			vector<Vector3D> target_accelerations;
 			acc_.EvaluateIndividualTargets(tess.GetBoxCoordinates(),
 				context.gravity_source_points, context.gravity_source_masses,
 				context.gravity_source_ids,
 				target_points, target_cells, time, target_accelerations);
 			require_on_every_rank(
-				target_accelerations.size() == context.active_indices.size(),
+				target_accelerations.size() == n_active,
 				"Acceleration provider returned the wrong active-target count");
 			acc_buf_ = context.cached_accelerations;
-			for(std::size_t target = 0;
-				target < context.active_indices.size(); ++target)
+			VOLT::HostParallelFor("rich.hydro.sources", n_active, [&](std::size_t target)
+			{
 				acc_buf_[context.active_indices[target]] =
 					target_accelerations[target];
+			});
 		}
 		else
 		{
 			vector<ComputationalCell3D> force_cells = cells;
-			for(std::size_t index = 0; index < norg; ++index)
+			VOLT::HostParallelFor("rich.hydro.sources", norg, [&](std::size_t index)
 			{
 				double const volume = tess.GetVolume(index);
 				if(volume > 0 && std::isfinite(volume))
 					force_cells[index].density = extensives[index].mass / volume;
-			}
+			});
 			acc_buf_.clear();
 			acc_(tess, force_cells, fluxes, time, acc_buf_);
 			require_on_every_rank(acc_buf_.size() >= norg,
 				"Acceleration provider returned too few individual accelerations");
 		}
-		for(std::size_t index : context.active_indices)
+		std::size_t const n_active = context.active_indices.size();
+		vector<double> active_inv_dt(n_active, 0.0);
+		VOLT::HostParallelFor("rich.hydro.sources", n_active, [&](std::size_t target)
 		{
+			std::size_t const index = context.active_indices[target];
 			const double acceleration = fastabs(acc_buf_[index]);
 			if(acceleration <= 0)
-				continue;
+				return;
 			const double inverse_dt =
 				fastsqrt(acceleration / tess.GetWidth(index));
-			dt_ = std::max(dt_, inverse_dt);
+			active_inv_dt[target] = inverse_dt;
 			individual_time_step_limits_[index] = 1.0 / inverse_dt;
-		}
+		});
+		for(std::size_t target = 0; target < n_active; ++target)
+			dt_ = std::max(dt_, active_inv_dt[target]);
 	}
 	else
 		acc_buf_ = context.cached_accelerations;
 
 	const double fraction = phase == IndividualSourcePhase::Full ? 1.0 : 0.5;
-	for(std::size_t index : context.active_indices)
+	VOLT::HostParallelFor("rich.hydro.sources", context.active_indices.size(), [&](std::size_t target)
 	{
+		std::size_t const index = context.active_indices[target];
 		if(calculate_acceleration)
 			context.cached_accelerations[index] = acc_buf_[index];
 		context.gravity_half_kick_pending[index] =
@@ -284,7 +298,7 @@ void ConservativeForce3D::ApplyIndividual(
 				extensives[index].momentum) / extensives[index].mass;
 			extensives[index].energy += new_kinetic - old_kinetic;
 		}
-	}
+	});
 }
 
 bool ConservativeForce3D::IndividualFirstHalfNeedsGeometry(
@@ -326,8 +340,9 @@ void ConservativeForce3D::ApplyIndividualFirstHalfFromCache(
 		"Individual conservative force cannot apply its first half from cache");
 	// The same kick as ApplyIndividual's cached FirstHalf branch, on canonical
 	// arrays and without a mesh: the energy change is the kinetic change.
-	for(std::size_t index : context.active_indices)
+	VOLT::HostParallelFor("rich.hydro.sources", context.active_indices.size(), [&](std::size_t target)
 	{
+		std::size_t const index = context.active_indices[target];
 		Vector3D const& acceleration = context.cached_accelerations[index];
 		context.gravity_half_kick_pending[index] = 0;
 		const double dt = 0.5 * context.cellTimeStep(index);
@@ -338,7 +353,7 @@ void ConservativeForce3D::ApplyIndividualFirstHalfFromCache(
 		const double new_kinetic = 0.5 * ScalarProd(extensive.momentum,
 			extensive.momentum) / extensive.mass;
 		extensive.energy += new_kinetic - old_kinetic;
-	}
+	});
 }
 
 void ConservativeForce3D::SuggestIndividualTimeSteps(
@@ -347,7 +362,7 @@ void ConservativeForce3D::SuggestIndividualTimeSteps(
 	const IndividualStepContext& /*context*/,
 	vector<double>& time_step_limits) const
 {
-	for(std::size_t index = 0; index < tess.GetPointNo(); ++index)
+	VOLT::HostParallelFor("rich.hydro.sources", tess.GetPointNo(), [&](std::size_t index)
 	{
 		double limit = std::numeric_limits<double>::infinity();
 		if(index < individual_time_step_limits_.size())
@@ -355,7 +370,7 @@ void ConservativeForce3D::SuggestIndividualTimeSteps(
 		else if(index < acc_buf_.size() && fastabs(acc_buf_[index]) > 0)
 			limit = fastsqrt(tess.GetWidth(index) / fastabs(acc_buf_[index]));
 		time_step_limits.at(index) = std::min(time_step_limits.at(index), limit);
-	}
+	});
 }
 
 void ConservativeForce3D::RefreshIndividualAccelerations(
@@ -375,17 +390,17 @@ void ConservativeForce3D::RefreshIndividualAccelerations(
 	vector<Vector3D> points(N);
 	vector<double> masses(N);
 	vector<std::uint64_t> ids(N);
-	vector<ComputationalCell3D> target_cells(cells.begin(),
-		cells.begin() + static_cast<std::ptrdiff_t>(N));
-	for(std::size_t index = 0; index < N; ++index)
+	vector<ComputationalCell3D> target_cells(N);
+	VOLT::HostParallelFor("rich.hydro.sources", N, [&](std::size_t index)
 	{
 		points[index] = tess.GetCellCM(index);
 		masses[index] = extensives[index].mass;
 		ids[index] = static_cast<std::uint64_t>(cells[index].ID);
+		target_cells[index] = cells[index];
 		double const volume = tess.GetVolume(index);
 		if(volume > 0 && std::isfinite(volume))
 			target_cells[index].density = extensives[index].mass / volume;
-	}
+	});
 	vector<Vector3D> acceleration;
 	acc_.EvaluateIndividualTargets(tess.GetBoxCoordinates(), points, masses,
 		ids, points, target_cells, time, acceleration);
@@ -406,13 +421,13 @@ void ConservativeForce3D::SynchronizedIndividualLimits(
 	RequireOnEveryRank(limits.size() >= N,
 		"Synchronized conservative-force limits need one entry per owned cell");
 	RefreshIndividualAccelerations(tess, cells, extensives, time, accelerations);
-	for(std::size_t index = 0; index < N; ++index)
+	VOLT::HostParallelFor("rich.hydro.sources", N, [&](std::size_t index)
 	{
 		double const magnitude = fastabs(accelerations[index]);
 		if(magnitude > 0)
 			limits[index] = std::min(limits[index],
 				1.0 / fastsqrt(magnitude / tess.GetWidth(index)));
-	}
+	});
 }
 
 ConstantAcceleration3D::ConstantAcceleration3D(Vector3D const g): g_(g){}
@@ -423,8 +438,10 @@ void ConstantAcceleration3D::operator()(const Tessellation3D& tess,
 {
 	size_t const N = tess.GetPointNo();
 	acc.resize(N);
-	for (size_t i = 0; i < N; ++i)
+	VOLT::HostParallelFor("rich.hydro.sources", N, [&](size_t i)
+	{
 		acc[i] = g_;
+	});
 }
 
 void ConstantAcceleration3D::EvaluateIndividualTargets(
@@ -437,5 +454,10 @@ void ConstantAcceleration3D::EvaluateIndividualTargets(
 	double /*time*/,
 	vector<Vector3D>& acc) const
 {
-	acc.assign(target_points.size(), g_);
+	std::size_t const N = target_points.size();
+	acc.resize(N);
+	VOLT::HostParallelFor("rich.hydro.sources", N, [&](std::size_t i)
+	{
+		acc[i] = g_;
+	});
 }

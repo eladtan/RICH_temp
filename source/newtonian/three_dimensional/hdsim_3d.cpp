@@ -14,6 +14,7 @@
 #include "newtonian/three_dimensional/ConditionActionFlux1.hpp"
 #include "newtonian/three_dimensional/RoundCells3D.hpp"
 #include "spherical_symmetry/SphericalShellProjector3D.hpp"
+#include "VOLT/Host.hpp"
 #include <algorithm>
 #include <tuple>
 #include <array>
@@ -391,22 +392,16 @@ namespace
 		std::cout << std::endl;
 	}
 
-	bool HasPositiveThermalMargin(Conserved3D const& state,
-		double mass_threshold)
+	bool HasPositiveThermalMargin(Conserved3D const& state, double mass_threshold)
 	{
-		if (!(state.mass > 0.0) || !(state.mass > mass_threshold) ||
-			!std::isfinite(state.mass) ||
-			!std::isfinite(state.energy) ||
-			!std::isfinite(abs(state.momentum)))
+		if (not (state.mass > 0.0) or not (state.mass > mass_threshold) or not std::isfinite(state.mass) or not std::isfinite(state.energy) or not std::isfinite(abs(state.momentum)))
+		{
 			return false;
-		double const kinetic_energy =
-			ScalarProd(state.momentum, state.momentum) /
-			(2.0 * state.mass);
+		}
+		double const kinetic_energy = ScalarProd(state.momentum, state.momentum) / (2.0 * state.mass);
 		double const internal_energy = state.energy - kinetic_energy;
-		double const energy_scale =
-			std::max(std::abs(state.energy), std::abs(kinetic_energy));
-		return internal_energy > 1e-12 * energy_scale &&
-			std::isfinite(internal_energy);
+		double const energy_scale = std::max(std::abs(state.energy), std::abs(kinetic_energy));
+		return internal_energy > 1e-12 * energy_scale and std::isfinite(internal_energy);
 	}
 
 	struct IndividualFaceGeometry
@@ -949,46 +944,43 @@ void HDSim3D::SetSphericalShellProjector(
 	FluxCalculator3D const& perturbation_flux_calculator)
 {
 	spherical_shell_projector_ = std::move(projector);
-	spherical_shell_geometry_ = spherical_shell_projector_ ?
-		spherical_shell_projector_->GetShellGeometry() : nullptr;
-	spherical_perturbation_flux_calculator_ =
-		spherical_shell_projector_ ? &perturbation_flux_calculator : nullptr;
+	spherical_shell_geometry_ = spherical_shell_projector_ ? spherical_shell_projector_->GetShellGeometry() : nullptr;
+	spherical_perturbation_flux_calculator_ = spherical_shell_projector_ ? &perturbation_flux_calculator : nullptr;
 	RefreshSphericalShellGeometry("initial mesh", true);
 }
 
-void HDSim3D::RefreshSphericalShellGeometry(
-	char const* update_name,
-	bool always_report)
+void HDSim3D::RefreshSphericalShellGeometry(char const* update_name, bool always_report)
 {
-	if (!spherical_shell_geometry_)
+	if(not spherical_shell_geometry_)
+	{
 		return;
+	}
 	bool const mesh_changed = spherical_shell_geometry_->Update(tess_);
-	if (!always_report && !mesh_changed)
+	if(not always_report and not mesh_changed)
+	{
 		return;
+	}
 #ifdef RICH_MPI
 	int rank = -1;
 	MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 	if (rank != 0)
 		return;
 #endif
-	std::cout << "Spherical shell update (" << update_name << "): "
-		<< spherical_shell_geometry_->GetShellRadii().size()
-		<< " shells" << std::endl;
+	std::cout << "Spherical shell update (" << update_name << "): " << spherical_shell_geometry_->GetShellRadii().size() << " shells" << std::endl;
 }
 
-FluxCalculator3D const&
-HDSim3D::GetSphericalPerturbationFluxCalculator(void) const
+FluxCalculator3D const& HDSim3D::GetSphericalPerturbationFluxCalculator(void) const
 {
-	if (!spherical_perturbation_flux_calculator_)
-		throw UniversalError(
-			"Spherical symmetry requires a perturbation flux calculator");
+	if(not spherical_perturbation_flux_calculator_)
+	{
+		throw UniversalError("Spherical symmetry requires a perturbation flux calculator");
+	}
 	return *spherical_perturbation_flux_calculator_;
 }
 
 FluxCalculator3D const& HDSim3D::GetFullStateFluxCalculator(void) const
 {
-	return spherical_shell_projector_ ?
-		GetSphericalPerturbationFluxCalculator() : fc_;
+	return spherical_shell_projector_ ? GetSphericalPerturbationFluxCalculator() : fc_;
 }
 
 void HDSim3D::ApplySphericalBackgroundCorrection(
@@ -1029,16 +1021,12 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 			deviation += std::abs(stage_input_extensives[i].tracers[tracer] -
 				background_extensives[i].tracers[tracer]);
 		}
-		maximum_background_deviation =
-			std::max(maximum_background_deviation,
-				deviation / std::max(scale, 1e-300));
+		maximum_background_deviation = std::max(maximum_background_deviation, deviation / std::max(scale, 1e-300));
 	}
 #ifdef RICH_MPI
-	MPI_Allreduce(MPI_IN_PLACE, &maximum_background_deviation, 1,
-		MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+	MPI_Allreduce(MPI_IN_PLACE, &maximum_background_deviation, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 #endif
-	bool const symmetric_to_roundoff =
-		maximum_background_deviation <= 1e-12;
+	bool const symmetric_to_roundoff = maximum_background_deviation <= 1e-12;
 	vector<ComputationalCell3D> background_cells = stage_input_cells;
 	background_extensives.resize(local_count);
 	background_cells.resize(local_count);
@@ -1049,11 +1037,8 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 #endif
 
 	vector<Conserved3D> background_fluxes;
-	std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> >
-		background_face_values;
-	fc_.Calculate(background_fluxes, tess_, face_velocities,
-		background_cells, background_extensives, eos_, time, dt,
-		background_face_values);
+	std::vector<std::pair<ComputationalCell3D, ComputationalCell3D>> background_face_values;
+	fc_.Calculate(background_fluxes, tess_, face_velocities, background_cells, background_extensives, eos_, time, dt, background_face_values);
 
 	vector<Conserved3D> background_candidate = background_extensives;
 	if (source_before_extensive_update) {
@@ -1081,7 +1066,9 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 
 	vector<Conserved3D> background_rate = background_candidate;
 	for (size_t i = 0; i < local_count; ++i)
+	{
 		background_rate[i] -= background_extensives[i];
+	}
 	vector<Conserved3D> projected_background_rate;
 	spherical_shell_projector_->ProjectRates(tess_,
 		background_rate, projected_background_rate);
@@ -1092,24 +1079,21 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 	if (!symmetric_to_roundoff)
 		++spherical_perturbation_evaluation_count_;
 
-	for (size_t i = 0; i < local_count; ++i) {
-		if (symmetric_to_roundoff) {
-			full_candidate[i] = background_extensives[i] +
-				projected_background_rate[i];
+	for(size_t i = 0; i < local_count; ++i)
+	{
+		if(symmetric_to_roundoff)
+		{
+			full_candidate[i] = background_extensives[i] + projected_background_rate[i];
 		}
-		else {
-			Conserved3D const full_rate =
-				full_candidate[i] - stage_input_extensives[i];
-			full_candidate[i] = stage_input_extensives[i] +
-				projected_background_rate[i] +
-				(full_rate - background_rate[i]);
+		else
+		{
+			Conserved3D const full_rate = full_candidate[i] - stage_input_extensives[i];
+			full_candidate[i] = stage_input_extensives[i] + projected_background_rate[i] + (full_rate - background_rate[i]);
 		}
-		if (full_candidate[i].mass > 0)
-			full_candidate[i].internal_energy =
-				full_candidate[i].energy -
-				ScalarProd(full_candidate[i].momentum,
-					full_candidate[i].momentum) /
-				(2.0 * full_candidate[i].mass);
+		if(full_candidate[i].mass > 0)
+		{
+			full_candidate[i].internal_energy = full_candidate[i].energy - ScalarProd(full_candidate[i].momentum, full_candidate[i].momentum) / (2.0 * full_candidate[i].mass);
+		}
 	}
 }
 
@@ -1178,7 +1162,7 @@ namespace
 	{
 		size_t N = tess.GetTotalFacesNumber();
 		res.resize(N);
-		for (size_t i = 0; i < N; ++i)
+		VOLT::HostParallelFor("rich.hydro.motion", N, [&](size_t i)
 		{
 			if (tess.BoundaryFace(i))
 				res[i] = Vector3D();
@@ -1193,7 +1177,7 @@ namespace
 					throw;
 				}
 			}
-		}
+		});
 	}
 
 	void CalcActiveIncidentFaceVelocities(Tessellation3D const& tess,
@@ -1204,12 +1188,12 @@ namespace
 		size_t const N = tess.GetTotalFacesNumber();
 		size_t const MaskSize = active_mask.size();
 		res.resize(N);
-		for(size_t i = 0; i < N; ++i)
+		VOLT::HostParallelFor("rich.hydro.motion", N, [&](size_t i)
 		{
 			if(tess.BoundaryFace(i))
 			{
 				res[i] = Vector3D();
-				continue;
+				return;
 			}
 			auto const& Neighbors = tess.GetFaceNeighbors(i);
 			bool const Active =
@@ -1218,11 +1202,11 @@ namespace
 			if(!Active)
 			{
 				res[i] = Vector3D();
-				continue;
+				return;
 			}
 			res[i] = tess.CalcFaceVelocity(i, point_vel[Neighbors.first],
 				point_vel[Neighbors.second]);
-		}
+		});
 	}
 
 	void CalcOwnedActiveFaceVelocities(Tessellation3D const& tess,
@@ -1234,9 +1218,14 @@ namespace
 		size_t const N = tess.GetTotalFacesNumber();
 		size_t const OwnedCount = tess.GetPointNo();
 		size_t const MaskSize = active_mask.size();
-		res.assign(N, Vector3D());
-		for(size_t const Local : active_indices)
+		res.resize(N);
+		VOLT::HostParallelFor("rich.hydro.motion", N, [&](size_t i)
 		{
+			res[i] = Vector3D();
+		});
+		VOLT::HostParallelFor("rich.hydro.motion", active_indices.size(), [&](size_t idx)
+		{
+			size_t const Local = active_indices[idx];
 			face_vec const& Faces = tess.GetCellFaces(Local);
 			for(size_t const Face : Faces)
 			{
@@ -1249,15 +1238,28 @@ namespace
 				res[Face] = tess.CalcFaceVelocity(Face, point_vel[Neighbors.first],
 					point_vel[Neighbors.second]);
 			}
-		}
+		});
 	}
 
 	void MovePoints(Tessellation3D& tess, std::vector<Vector3D> const& point_vel, double const dt)
 	{
 		size_t const N = tess.GetPointNo();
 		std::vector<Vector3D>& points = tess.accessMeshPoints();
-		for(size_t i = 0; i < N; ++i)
+		VOLT::HostParallelFor("rich.hydro.motion", N, [&](size_t i)
+		{
 			points[i] += point_vel[i] * dt;
+		});
+	}
+
+	//! \brief res = other, element by element on the host's threads (res keeps its storage when it is large enough)
+	template<typename T>
+	void ParallelCopy(vector<T>& res, vector<T> const& other)
+	{
+		res.resize(other.size());
+		VOLT::HostParallelFor("rich.hydro.update", other.size(), [&](size_t i)
+		{
+			res[i] = other[i];
+		});
 	}
 
 	#ifdef RICH_MPI
@@ -1294,13 +1296,13 @@ namespace
 	{
 		assert(res.size() == other.size());
 		size_t N = res.size();
-		for (size_t i = 0; i < N; ++i)
+		VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
 		{
 			res[i] += other[i];
 			res[i] *= 0.5;
 			double kinetic = 0.5 * ScalarProd(res[i].momentum, res[i].momentum) / res[i].mass;
     		res[i].internal_energy = res[i].energy - kinetic;
-		}
+		});
 	}
 
 	std::pair<std::vector<size_t>, std::vector<size_t>>
@@ -1363,16 +1365,13 @@ namespace
 				vacuum_state.velocity = Vector3D(0, 0, 0);
 				vacuum_state.density = cell.density * vac_factor;
 				vacuum_state.pressure = cell.pressure * vac_factor * 0.01;
-				vacuum_state.internal_energy = eos.dp2e(vacuum_state.density,
-					vacuum_state.pressure, cell.tracers, ComputationalCell3D::tracerNames);
-				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(
-					cell, vacuum_state, eos, outward_normal);
+				vacuum_state.internal_energy = eos.dp2e(vacuum_state.density, vacuum_state.pressure, cell.tracers, ComputationalCell3D::tracerNames);
+				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(cell, vacuum_state, eos, outward_normal);
 				contact_speed = ustar_pstar.first;
 			}
 			else
 			{
-				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(
-					cells[interior], *external_state, eos, outward_normal);
+				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(cells[interior], *external_state, eos, outward_normal);
 				contact_speed = ustar_pstar.first;
 			}
 			face_vel[fi] = contact_speed * outward_normal;
@@ -1415,21 +1414,17 @@ namespace
 				double vac_factor = 1e-10;
 				vacuum_state.density = cell.density * vac_factor;
 				vacuum_state.pressure = cell.pressure * vac_factor;
-				vacuum_state.internal_energy = eos.dp2e(vacuum_state.density,
-					vacuum_state.pressure, cell.tracers, ComputationalCell3D::tracerNames);
-				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(
-					cell, vacuum_state, eos, outward_normal);
+				vacuum_state.internal_energy = eos.dp2e(vacuum_state.density, vacuum_state.pressure, cell.tracers, ComputationalCell3D::tracerNames);
+				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(cell, vacuum_state, eos, outward_normal);
 				contact_speed = ustar_pstar.first;
 				fluxes[fi] = Conserved3D();
 			}
 			else
 			{
-				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(
-					cells[interior], *external_state, eos, outward_normal);
+				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(cells[interior], *external_state, eos, outward_normal);
 				contact_speed = ustar_pstar.first;
 				Vector3D fv = contact_speed * outward_normal;
-				RotateSolveBack3D(outward_normal, cells[interior], *external_state,
-					fv, hllc, fluxes[fi], eos);
+				RotateSolveBack3D(outward_normal, cells[interior], *external_state, fv, hllc, fluxes[fi], eos);
 			}
 			face_vel[fi] = contact_speed * outward_normal;
 			double area = tess.GetArea(fi);
@@ -1452,8 +1447,7 @@ namespace
 		points_scratch.resize(tess.GetPointNo());
 	#ifdef RICH_MPI
 		tess.BuildParallel(points_scratch);
-		chain.Exchange(tess.GetSentProcs(), tess.GetSentPoints(),
-			tess.GetSelfIndex());
+		chain.Exchange(tess.GetSentProcs(), tess.GetSentPoints(), tess.GetSelfIndex());
 	#else
 		tess.Build(points_scratch);
 	#endif
@@ -1569,7 +1563,6 @@ void HDSim3D::timeAdvance2(void)
 	face_vel.clear();
 	face_vel_build_generation_ = kNoFaceVelocityGeneration;
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	Vector3D vdummy;
@@ -1595,7 +1588,7 @@ void HDSim3D::timeAdvance2(void)
 		fluxes, tess_, face_vel, cells_, extensive_,
 		eos_, time, dt, face_values);
 	MEMORY_DEBUG_PRINT("hydro: after flux calc");
-	mid_extensives = extensive_;
+	ParallelCopy(mid_extensives, extensive_);
 	eu_(fluxes, tess_, dt, cells_, mid_extensives, time,
 		face_vel, point_vel, face_values);
 	MEMORY_DEBUG_PRINT("hydro: after extensive update");
@@ -1664,7 +1657,8 @@ MPI_exchange_data(tess_, cells_, true);
 
 	CalcFaceVelocities(tess_, point_vel, face_vel);
 	face_vel_build_generation_ = tess_.GetBuildGeneration();
-	vector<Conserved3D> const stage_two_input_extensives = mid_extensives;
+	vector<Conserved3D> &stage_two_input_extensives = this->u1_scratch_;
+	ParallelCopy(stage_two_input_extensives, mid_extensives);
 	GetFullStateFluxCalculator().Calculate(
 		fluxes, tess_, face_vel, cells_,
 		mid_extensives, eos_, time + dt, dt, face_values);
@@ -1677,11 +1671,8 @@ MPI_exchange_data(tess_, cells_, true);
 	++last_source_step_timing_.calls;
 	t2 = get_time();
 	DisplayTime(t1, t2, "Second source time ");
-	eu_(fluxes, tess_, dt, cells_, mid_extensives, time + dt,
-		face_vel, point_vel, face_values);
-	ApplySphericalBackgroundCorrection(cells_,
-		stage_two_input_extensives, face_vel, point_vel,
-		time + dt, dt, true, mid_extensives);
+	eu_(fluxes, tess_, dt, cells_, mid_extensives, time + dt, face_vel, point_vel, face_values);
+	ApplySphericalBackgroundCorrection(cells_, stage_two_input_extensives, face_vel, point_vel, time + dt, dt, true, mid_extensives);
 	ExtensiveAvg(extensive_, mid_extensives);
 cu_(cells_, eos_, tess_, extensive_);
 #ifdef RICH_MPI
@@ -3995,7 +3986,6 @@ void HDSim3D::timeAdvanceLagrangian1D(
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 
 	std::pair<Vector3D, Vector3D> orig_box = tess_.GetBoxCoordinates();
 	Vector3D orig_ll = orig_box.first;
@@ -4115,10 +4105,8 @@ void HDSim3D::timeAdvanceLagrangian1D(
 	SetBoundaryFaceVelocities(right_faces_B, tess_, cells_, eos_, hllc_local, right_external, face_vel);
 	fc_.Calculate(fluxes, tess_, face_vel, cells_, mid_extensives, eos_, time + dt, dt, face_values);
 
-	double vx_left_B = OverrideBoundaryFluxes(
-		left_faces_B, tess_, cells_, eos_, hllc_local, left_external, fluxes, face_vel);
-	double vx_right_B = OverrideBoundaryFluxes(
-		right_faces_B, tess_, cells_, eos_, hllc_local, right_external, fluxes, face_vel);
+	double vx_left_B = OverrideBoundaryFluxes(left_faces_B, tess_, cells_, eos_, hllc_local, left_external, fluxes, face_vel);
+	double vx_right_B = OverrideBoundaryFluxes(right_faces_B, tess_, cells_, eos_, hllc_local, right_external, fluxes, face_vel);
 #ifdef RICH_MPI
 	MPI_Allreduce(MPI_IN_PLACE, &vx_left_B, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 	MPI_Allreduce(MPI_IN_PLACE, &vx_right_B, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -4180,7 +4168,6 @@ void HDSim3D::timeAdvance(void)
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	Vector3D vdummy;
@@ -4244,7 +4231,6 @@ void HDSim3D::timeAdvance3(void)
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, point_vel, true);
@@ -4368,7 +4354,6 @@ void HDSim3D::timeAdvance33(void)
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, point_vel, true);
@@ -4502,7 +4487,6 @@ void HDSim3D::timeAdvance32(void)
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, point_vel, true);
@@ -4607,7 +4591,6 @@ void HDSim3D::timeAdvance4(void)
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, point_vel, true);

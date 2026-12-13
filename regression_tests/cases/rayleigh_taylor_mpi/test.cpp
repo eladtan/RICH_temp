@@ -1,15 +1,20 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "runs/voronoi_subdomains.hpp"
+#include "utils/MPIInitializer.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/3D/output/write3D.hpp"
+#include "source/3D/tessellation/Cartesian3D.hpp"
 #include "source/3D/tessellation/voronoi/Voronoi3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/common/ideal_gas.hpp"
@@ -23,6 +28,7 @@
 #include "source/newtonian/three_dimensional/RoundCells3D.hpp"
 #include "source/newtonian/three_dimensional/default_cell_updater.hpp"
 #include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
+#include "source/newtonian/three_dimensional/eulerian_3d.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
@@ -134,12 +140,15 @@ bool IsCanonicalMeshEverywhere(Tessellation3D const& tess, std::size_t owned_cou
     return canonical != 0;
 }
 
-void RestoreCanonicalMeshIfNeeded(Voronoi3D& tess, Simulation const& simulation)
+void RestoreCanonicalMeshIfNeeded(Tessellation3D& tess, Simulation const& simulation)
 {
     if(simulation.GetTimeIntegrationMode() != TimeIntegrationMode::Individual)
         return;
+    Voronoi3D* const voronoi = dynamic_cast<Voronoi3D*>(&tess);
+    if(voronoi == nullptr)
+        return;
     std::size_t const owned_count = simulation.getExtensives().size();
-    if(IsCanonicalMeshEverywhere(tess, owned_count))
+    if(IsCanonicalMeshEverywhere(*voronoi, owned_count))
         return;
     std::vector<Vector3D> points = simulation.CommittedGeneratorPoints();
     int valid = points.size() == owned_count ? 1 : 0;
@@ -149,13 +158,23 @@ void RestoreCanonicalMeshIfNeeded(Voronoi3D& tess, Simulation const& simulation)
     if(valid == 0)
         throw std::runtime_error("Final partial mesh lost canonical generator positions");
 #ifdef RICH_MPI
-    tess.BuildParallel(points, true, true);
+    voronoi->BuildParallel(points, true, true);
 #else
-    tess.Build(points);
+    voronoi->Build(points);
 #endif
 }
-} // namespace
 
+// Benchmark settings from the environment; unset, the test runs as before:
+//   RT_SUBDOMAINS   Voronoi thread subdomains per rank (a number, or "auto" for one per thread)
+//   RT_MAX_CYCLES   stop after this many cycles, before T_END
+//   RT_MESH         "voronoi" (moving Voronoi cells), or "cartesian": a static Cartesian mesh of the same cells with
+//                   Eulerian points, so a step has no mesh build
+std::string EnvOr(const char *name, const std::string &fallback)
+{
+    const char *value = std::getenv(name);
+    return value != nullptr ? std::string(value) : fallback;
+}
+} // namespace
 int main(void)
 {
     Vector3D ll(0, 0, 0), ur(1, 1, 2);
@@ -163,29 +182,48 @@ int main(void)
     int world_size = 1;
 #ifdef RICH_MPI
     MPI_Init(NULL, NULL);
+    // Created before any Kokkos initializer, so MPI is finalized after Kokkos at exit
+    MPIInitializer::Instance();
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &world_size);
 #endif
 
-    std::vector<Vector3D> points;
-    if (rank == 0) {
-        points = CartesianMesh(80, 80, 156, ll, ur);
-    }
-#ifdef RICH_MPI
-    points = MPI_Spread(points, 0, MPI_COMM_WORLD);
-#endif
-
-    Voronoi3D tess(ll, ur);
+    const size_t nx = 80, ny = 80, nz = 156;
+    const bool cartesian = EnvOr("RT_MESH", "voronoi") == "cartesian";
+    std::unique_ptr<Tessellation3D> mesh;
     try {
+        if (cartesian) {
+            auto grid = std::make_unique<Cartesian3D>(ll, ur, nx, ny, nz);
 #ifdef RICH_MPI
-        tess.BuildParallel(points);
-#else
-        tess.Build(points);
+            grid->BuildParallel(std::vector<double>(nx * ny * nz, 1.0));
 #endif
+            mesh = std::move(grid);
+        } else {
+            std::vector<Vector3D> points;
+            if (rank == 0) {
+                points = CartesianMesh(nx, ny, nz, ll, ur);
+            }
+#ifdef RICH_MPI
+            points = MPI_Spread(points, 0, MPI_COMM_WORLD);
+#endif
+            auto voronoi = std::make_unique<Voronoi3D>(ll, ur);
+            const size_t subdomains = ParseVoronoiSubdomains(EnvOr("RT_SUBDOMAINS", "0"));
+            voronoi->SetThreadSubdomains(subdomains);
+            if (rank == 0 && subdomains > 0) {
+                std::cout << "Voronoi thread subdomains per rank: " << subdomains << std::endl;
+            }
+#ifdef RICH_MPI
+            voronoi->BuildParallel(points);
+#else
+            voronoi->Build(points);
+#endif
+            mesh = std::move(voronoi);
+        }
     } catch (UniversalError const& eo) {
         reportError(eo);
         throw;
     }
+    Tessellation3D &tess = *mesh;
 
     IdealGas eos(GAMMA);
     size_t const Nlocal = tess.GetPointNo();
@@ -241,7 +279,9 @@ int main(void)
     auto tsf = std::make_shared<CourantFriedrichsLewy>(0.3, 1.0, force);
 
     Lagrangian3D bpm;
-    RoundCells3D pm(bpm, eos);
+    RoundCells3D roundCells(bpm, eos);
+    Eulerian3D eulerian;
+    PointMotion3D &pm = cartesian ? static_cast<PointMotion3D&>(eulerian) : roundCells;
 
     Simulation simulation(tess, cells, eos);
     simulation.SetTimeStepFunction(tsf);
@@ -315,12 +355,17 @@ int main(void)
         last_logged_ek_time = simulation.GetTime();
     };
 
-    size_t const max_cycles = EnvironmentSize("RICH_TEST_MAX_CYCLES",
+    size_t const rt_max_cycles_raw = EnvironmentSize("RT_MAX_CYCLES", 0);
+    size_t const rt_max_cycles = rt_max_cycles_raw > 0 ?
+        rt_max_cycles_raw : std::numeric_limits<size_t>::max();
+    size_t const test_max_cycles = EnvironmentSize("RICH_TEST_MAX_CYCLES",
         std::numeric_limits<size_t>::max());
+    size_t const max_cycles = std::min(rt_max_cycles, test_max_cycles);
+    size_t const first_cycle = simulation.GetCycle();
     IndividualTerminalTarget terminal_target;
     bool has_terminal_target = false;
     auto evolution_pending = [&]() {
-        if(simulation.GetCycle() >= max_cycles)
+        if(simulation.GetCycle() - first_cycle >= max_cycles)
             return false;
         if(!individual_enabled)
             return simulation.GetTime() < T_END;
@@ -335,6 +380,7 @@ int main(void)
     };
 
     double old_time = simulation.GetTime();
+    auto const loop_start = std::chrono::steady_clock::now();
     while (evolution_pending()) {
         try {
             if (!individual_enabled) {
@@ -364,17 +410,26 @@ int main(void)
         }
     }
 
+#ifdef RICH_MPI
+    MPI_Barrier(MPI_COMM_WORLD);
+#endif
+    double const loop_wall = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - loop_start).count();
+
     RestoreCanonicalMeshIfNeeded(tess, simulation);
     if (individual_enabled && (!logged_any_ek || simulation.GetTime() > last_logged_ek_time)) {
         log_kinetic_energy();
     }
 
     if (rank == 0) {
+        size_t const cycles = simulation.GetCycle() - first_cycle;
+        std::cout << "RT timing: cycles=" << cycles << " wall=" << loop_wall << " s per_cycle="
+                  << (cycles > 0 ? loop_wall / cycles : 0.0) << " s" << std::endl;
         ek_file.close();
     }
 
     // Density slice: cells near y = 0.5
-    double const slice_half_width = 0.8 * (ur.y - ll.y) / 80.0;
+    double const slice_half_width = 0.8 * (ur.y - ll.y) / static_cast<double>(ny);
     size_t const Nfinal = sim.getTessellation().GetPointNo();
     std::vector<double> local_x, local_z, local_rho;
     for (size_t i = 0; i < Nfinal; ++i) {
@@ -435,9 +490,5 @@ int main(void)
 #endif
 
     WriteSnapshot3D(sim, "rt_final.h5");
-
-#ifdef RICH_MPI
-    MPI_Finalize();
-#endif
     return 0;
 }

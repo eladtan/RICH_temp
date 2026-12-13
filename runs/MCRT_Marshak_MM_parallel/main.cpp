@@ -122,10 +122,10 @@ int main(int argc, char *argv[])
     Conserved3D cons;
     PrimitiveToConserved(cell, tess.GetVolume(0), cons);
     std::vector<Conserved3D> conserved(points.size(), cons);
-    MCPowerLawOpacity opacity(10, 0, 0, -3, 0, 0);
+    auto opacity = std::make_shared<MCPowerLawOpacity>(10, 0, 0, -3, 0, 0);
 
-    std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> boundaryCond = std::make_shared<SideTemperature<Vector3D, Tessellation3D>>(tess, cells, 1, 100);
-    std::shared_ptr<MonteCarloPhysics<Vector3D, Tessellation3D>> physics = std::make_shared<::RadiationIMC>(tess, boundaryCond, cells, conserved, eos, opacity, 100);
+    std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> boundaryCond = std::make_shared<SideTemperature<Vector3D, Tessellation3D>>(tess, 1, 100);
+    std::shared_ptr<MonteCarloPhysics<Vector3D, Tessellation3D>> physics = std::make_shared<::RadiationIMC>(tess, boundaryCond, cells, conserved, std::make_shared<IdealGas>(eos), opacity, 100);
     std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> popControl = std::make_shared<CombPopulationControl<Vector3D, Tessellation3D>>(tess, 100);
 
     auto randomDirection = [](void)

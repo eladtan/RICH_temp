@@ -4,6 +4,9 @@
 #include "source/newtonian/three_dimensional/default_cell_updater.hpp"
 #include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/newtonian/three_dimensional/Hllc3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
 #include "source/newtonian/three_dimensional/ConditionActionFlux1.hpp"
@@ -18,7 +21,6 @@
 #include "source/Radiation/MultigroupDiffusion.hpp"
 #include "source/Radiation/MultigroupDiffusionBoundaryCalculator.hpp"
 #include "source/Radiation/MultigroupDiffusionCoefficientCalculator.hpp"
-#include "source/Radiation/MultigroupDiffusionForce.hpp"
 #include "source/Radiation/planck_integral/planck_integral.hpp"
 
 namespace
@@ -233,28 +235,38 @@ int main(void)
     opacity.energy_groups_center = energy_groups_center;
     opacity.energy_groups_boundary = energy_groups_boundary;
     MultigroupDiffusionXInflowBoundary diffusion_boundary(left_cell, right_cell, opacity);
-    MultigroupDiffusion diffusion(energy_groups_center, energy_groups_boundary, opacity, diffusion_boundary, eos, std::vector<std::string>(), true, true, false, true, false);
+    MultigroupDiffusion diffusion(energy_groups_center, energy_groups_boundary, opacity, diffusion_boundary, eos, std::vector<std::string>(), true, true, false, true);
 
     // Primitive updater
-    DefaultCellUpdater cu(false, 0, true, &diffusion);
+    DefaultCellUpdater cu(false, 0, true, 0, &diffusion);
 
-    // External force
-    MultigroupDiffusionForce force(diffusion, eos);
+    // External force (the radiation force is applied by MultigroupDiffusion itself)
+    ZeroForce3D force;
 
     // Time step function
     double const hydro_cfl = 0.3;
     double const force_cfl = 1;
-    CourantFriedrichsLewy tsf(hydro_cfl, force_cfl, force);
+    auto tsf = std::make_shared<CourantFriedrichsLewy>(hydro_cfl, force_cfl, force);
 
     // Set point motion
     Eulerian3D pm;
 
 
     // Create main simulation object
-    HDSim3D sim(tess, cells, eos, pm, tsf, flux, cu, eu, force, std::make_pair(ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+    Simulation simulation(tess, cells, eos);
+    simulation.SetTimeStepFunction(tsf);
+    HDSim3D sim(tess, simulation.getCells(), simulation.getExtensives(), eos, simulation.getTracker(), pm, *tsf, flux, cu, eu, force, std::make_pair(ComputationalCell3D::tracerNames, ComputationalCell3D::stickerNames));
+    auto radStep = std::make_shared<RadiationStep>(tess, simulation.getCells(), simulation.getExtensives(), simulation.getTracker(),
+#ifdef RICH_MPI
+        nullptr,
+#endif
+        diffusion, false);
+    simulation.addPhysics(std::make_shared<HydroStep>(sim, HydroStep::TIMEADVANCE_2));
+    simulation.addPhysics(radStep);
 
     double old_time = sim.getTime();
     double current_dt = 1e-7;
+    simulation.SetTimeStep(current_dt);
     while (sim.getTime() < 0.02)
     {
         try
@@ -264,14 +276,11 @@ int main(void)
                 std::cout<<std::endl;
                 std::cout<<"Iteration "<<sim.getCycle()<<" dt "<<current_dt<<" time "<<sim.getTime()<<std::endl;
             }
-            // Do radiation transfer step
-            double new_dt = sim.RadiationTimeStep(current_dt, diffusion);
-            tsf.SetTimeStep(new_dt);
             // Write to file every 100 time steps
             if (sim.getCycle() % 100 == 0) WriteSnapshot3D(sim, "Mach2_"+std::to_string(sim.getCycle())+".h5");
-            // Main time step       
+            // Main time step: hydro, then radiation transfer
             old_time = sim.getTime();
-            sim.timeAdvance2();
+            simulation.step();
             current_dt = sim.getTime() - old_time;
         } catch (UniversalError const& eo) {
             reportError(eo);

@@ -10,15 +10,19 @@ class HydroStep : public PhysicsStep
 public:
     static constexpr const char *step_name = "hydro";
 
+    //! \brief The HDSim3D time advance a step runs
     enum StepType
     {
-        TIMEADVANCE_2,
-        TIMEADVANCE_LAGRANGIAN_1D
+        TIMEADVANCE,                //!< first order (timeAdvance)
+        TIMEADVANCE_2,              //!< second order (timeAdvance2)
+        TIMEADVANCE_1D_LAGRANGIAN,  //!< second order with Lagrangian x-boundaries (LagrangianHydroStep)
+        TIMEADVANCE_3,              //!< third order (timeAdvance3)
+        TIMEADVANCE_32,             //!< third order (timeAdvance32)
+        TIMEADVANCE_33,             //!< third order (timeAdvance33)
+        TIMEADVANCE_4               //!< fourth order (timeAdvance4)
     };
 
-    HydroStep(HDSim3D &sim, StepType stepType,
-              const ComputationalCell3D* left_ext = nullptr,
-              const ComputationalCell3D* right_ext = nullptr);
+    HydroStep(HDSim3D &sim, StepType stepType);
 
     void step(double dt) override;
 
@@ -127,11 +131,11 @@ public:
         ExchangeChain GetExchangeChain(void) override;
     #endif // RICH_MPI
 
-private:
+protected:
     HDSim3D &sim;
+
+private:
     StepType stepType;
-    const ComputationalCell3D* left_external_;
-    const ComputationalCell3D* right_external_;
 };
 
 #endif // HYDRO_STEP_HPP

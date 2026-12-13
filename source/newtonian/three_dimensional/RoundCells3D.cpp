@@ -1,9 +1,12 @@
 #include "RoundCells3D.hpp"
 #include "../../misc/utils.hpp"
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include "VOLT/Host.hpp"
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
 #endif
@@ -144,10 +147,11 @@ namespace
 	{
 		// check that we don't go outside grid
 		size_t const n = tess.GetPointNo();
-		const double inv_dt = 1.0 / dt;
-		std::vector<size_t> neighbors;
-		for (size_t i = 0; i < n; ++i)
-            CorrectPointOverShoot(v, dt, tess, n, i, neighbors);
+		VOLT::HostParallelFor("rich.hydro.motion", n, [&](size_t i)
+		{
+			thread_local std::vector<size_t> neighbors;
+			CorrectPointOverShoot(v, dt, tess, n, i, neighbors);
+		});
 		return;
 	}
 
@@ -183,17 +187,11 @@ double RoundCells3D::LookupSoundSpeed(size_t CellIndex,
 {
     if(CellIndex < CachedCsStamp_.size() && CachedCsStamp_[CellIndex] == CachedCsGeneration_)
         return CachedCs_[CellIndex];
-    double const SoundSpeed = eos_.dp2c(cells[CellIndex].density, cells[CellIndex].pressure,
+    return eos_.dp2c(cells[CellIndex].density, cells[CellIndex].pressure,
         cells[CellIndex].tracers, ComputationalCell3D::tracerNames);
-    if(CellIndex < CachedCsStamp_.size())
-    {
-        CachedCs_[CellIndex] = SoundSpeed;
-        CachedCsStamp_[CellIndex] = CachedCsGeneration_;
-    }
-    return SoundSpeed;
 }
 
-void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& tess, const vector<ComputationalCell3D>& cells, const vector<Vector3D> & velocities, vector<char> const& nomove) const
+void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& tess, const vector<ComputationalCell3D>& cells, const vector<Vector3D> & velocities, vector<char> const& nomove, vector<size_t> &neigh) const
 {
 	const Vector3D r = tess.GetMeshPoint(i);
 	const Vector3D s = tess.GetCellCM(i);
@@ -206,8 +204,7 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 	try
 	{
 #endif
-	tess.GetNeighbors(i, calc_dw_neigh_buf_);
-	vector<size_t> &neigh = calc_dw_neigh_buf_;
+	tess.GetNeighbors(i, neigh);
 	size_t N = neigh.size();
 	for (size_t j = 0; j < N; ++j)
 	{
@@ -283,7 +280,7 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 }
 
 void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& tess, double dt, vector<ComputationalCell3D> const& cells,
- vector<Vector3D> const& velocities, vector<char> const& nomove)const
+ vector<Vector3D> const& velocities, vector<char> const& nomove, vector<size_t> &neigh)const
 {
 	const Vector3D r = tess.GetMeshPoint(i);
 	const Vector3D s = tess.GetCellCM(i);
@@ -291,8 +288,7 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 	const double R = tess.GetWidth(i);
 	if (d < 0.9*eta_*R)
 		return;
-	tess.GetNeighbors(i, calc_dw2_neigh_buf_);
-	vector<size_t> &neigh = calc_dw2_neigh_buf_;
+	tess.GetNeighbors(i, neigh);
 	size_t N = neigh.size();
 	double cs = 0;
 	double min_R = R;
@@ -403,9 +399,42 @@ void RoundCells3D::operator()(const Tessellation3D& tess, const vector<Computati
 		}
 	}
 #ifndef RICH_MPI
-	for (size_t i = 0; i < n; ++i)
-		SlowDown(res[i], tess, tess.GetWidth(i), i, res, nomove, slowdown_neigh_buf_);
+	SlowDownAll(tess, res, nomove);
 #endif
+}
+
+void RoundCells3D::SlowDownAll(Tessellation3D const& tess, vector<Vector3D> &velocities, vector<char> const& nomove,
+	vector<size_t> const* targets) const
+{
+	// Jacobi pass: each cell reads its neighbors' velocities from before the pass (not those already corrected),
+	// so cells are independent across threads and global == ITS bit-for-bit.
+	if (targets != nullptr)
+	{
+		vector<Vector3D> updated(targets->size());
+		VOLT::HostParallelFor("rich.hydro.motion", targets->size(), [&](size_t k)
+		{
+			thread_local vector<size_t> neigh;
+			size_t const i = (*targets)[k];
+			Vector3D v = velocities[i];
+			SlowDown(v, tess, tess.GetWidth(i), i, velocities, nomove, neigh);
+			updated[k] = v;
+		});
+		VOLT::HostParallelFor("rich.hydro.motion", targets->size(), [&](size_t k)
+		{
+			velocities[(*targets)[k]] = updated[k];
+		});
+		return;
+	}
+	slowdown_velocities_.resize(velocities.size());
+	VOLT::HostParallelFor("rich.hydro.motion", velocities.size(), [&](size_t i)
+	{
+		slowdown_velocities_[i] = velocities[i];
+	});
+	VOLT::HostParallelFor("rich.hydro.motion", tess.GetPointNo(), [&](size_t i)
+	{
+		thread_local vector<size_t> neigh;
+		SlowDown(velocities[i], tess, tess.GetWidth(i), i, slowdown_velocities_, nomove, neigh);
+	});
 }
 
 void RoundCells3D::ApplyFix(Tessellation3D const& tess, vector<ComputationalCell3D> const& cells, double time,
@@ -526,43 +555,38 @@ void RoundCells3D::ApplyFixImpl(
 		}
     }
 
-    // Target-restricted passes for individual events: compute only the closure of
-    // cells whose kicked/slowed velocities can affect active targets or peer syncs.
+    // Target-restricted passes for individual events: with Jacobi SlowDownAll, an active target's
+    // SlowDown only reads the pre-SlowDown (post-kick) velocity of its nearest-neighbor partner.
+    // So Kick needs only active targets, their immediate SlowDownPartner, and peer-sent targets.
     if(Active != nullptr && Active->size() >= n)
         Active = nullptr;
     std::vector<unsigned char> Kick;
     std::vector<size_t> SlowedCells;
+    std::vector<size_t> KickCells;
     if(Active != nullptr) {
         Kick.assign(n, 0);
         MarkSentTargets(tess, all_cells != nullptr, all_velocities != nullptr ? all_velocities->size() : 0, n, Kick);
         std::vector<unsigned char> Slow(n, 0);
-        std::vector<size_t> Work;
-        Work.reserve(Active->size());
+        SlowedCells.reserve(Active->size());
+        std::vector<size_t> partner_neigh;
         for(size_t const Target : *Active) {
             if(Target >= n)
                 throw std::logic_error("RoundCells3D: an active target is outside the owned targets");
             if(Slow[Target] == 0) {
                 Slow[Target] = 1;
-                Work.push_back(Target);
-            }
-        }
-        while(!Work.empty()) {
-            size_t const Cell = Work.back();
-            Work.pop_back();
-            Kick[Cell] = 1;
-            size_t const Partner = SlowDownPartner(tess, Cell, nomove, slowdown_neigh_buf_);
-            if(Partner >= n)
-                continue;
-            Kick[Partner] = 1;
-            if(Partner < Cell && Slow[Partner] == 0) {
-                Slow[Partner] = 1;
-                Work.push_back(Partner);
+                SlowedCells.push_back(Target);
+                Kick[Target] = 1;
+                size_t const Partner = SlowDownPartner(tess, Target, nomove, partner_neigh);
+                if(Partner < n)
+                    Kick[Partner] = 1;
             }
         }
         for(size_t Cell = 0; Cell < n; ++Cell)
-            if(Slow[Cell] != 0)
-                SlowedCells.push_back(Cell);
+            if(Kick[Cell] != 0)
+                KickCells.push_back(Cell);
     }
+
+    // Precompute all needed sound speeds before parallel calc_dw so CachedCs_ is strictly read-only in calc_dw.
     {
         size_t const CellCount = cells.size();
         if(CachedCs_.size() < CellCount)
@@ -576,58 +600,144 @@ void RoundCells3D::ApplyFixImpl(
             std::fill(CachedCsStamp_.begin(), CachedCsStamp_.end(), 0);
             CachedCsGeneration_ = 1;
         }
+        std::vector<size_t> CsIndices;
+        if(Active != nullptr)
+        {
+            std::vector<size_t> neigh;
+            for(size_t const i : KickCells)
+            {
+                if(nomove[i] != 0)
+                    continue;
+                const double d = fastabs(tess.GetCellCM(i) - tess.GetMeshPoint(i));
+                const double R = tess.GetWidth(i);
+                if(d < 0.9 * eta_ * R)
+                    continue;
+                if(i < CellCount && CachedCsStamp_[i] != CachedCsGeneration_)
+                {
+                    CachedCsStamp_[i] = CachedCsGeneration_;
+                    CsIndices.push_back(i);
+                }
+                tess.GetNeighbors(i, neigh);
+                for(size_t const nb : neigh)
+                {
+                    if(!tess.IsPointOutsideBox(nb) && nb < CellCount && CachedCsStamp_[nb] != CachedCsGeneration_)
+                    {
+                        CachedCsStamp_[nb] = CachedCsGeneration_;
+                        CsIndices.push_back(nb);
+                    }
+                }
+            }
+        }
+        else if(CellCount > 0)
+        {
+            std::unique_ptr<std::atomic<unsigned char>[]> CsNeeded(new std::atomic<unsigned char>[CellCount]);
+            VOLT::HostParallelFor("rich.hydro.motion", CellCount, [&](size_t idx)
+            {
+                CsNeeded[idx].store(0, std::memory_order_relaxed);
+            });
+            VOLT::HostParallelFor("rich.hydro.motion", n, [&](size_t i)
+            {
+                if(nomove[i] != 0)
+                    return;
+                const double d = fastabs(tess.GetCellCM(i) - tess.GetMeshPoint(i));
+                const double R = tess.GetWidth(i);
+                if(d < 0.9 * eta_ * R)
+                    return;
+                if(i < CellCount)
+                    CsNeeded[i].store(1, std::memory_order_relaxed);
+                thread_local vector<size_t> neigh;
+                tess.GetNeighbors(i, neigh);
+                for(size_t const nb : neigh)
+                {
+                    if(!tess.IsPointOutsideBox(nb) && nb < CellCount)
+                        CsNeeded[nb].store(1, std::memory_order_relaxed);
+                }
+            });
+            CsIndices.reserve(CellCount);
+            for(size_t idx = 0; idx < CellCount; ++idx)
+            {
+                if(CsNeeded[idx].load(std::memory_order_relaxed) != 0)
+                {
+                    CachedCsStamp_[idx] = CachedCsGeneration_;
+                    CsIndices.push_back(idx);
+                }
+            }
+        }
+        VOLT::HostParallelFor("rich.hydro.motion", CsIndices.size(), [&](size_t k)
+        {
+            size_t const idx = CsIndices[k];
+#ifdef RICH_DEBUG
+            try
+            {
+#endif
+                CachedCs_[idx] = eos_.dp2c(cells[idx].density, cells[idx].pressure,
+                    cells[idx].tracers, ComputationalCell3D::tracerNames);
+#ifdef RICH_DEBUG
+            }
+            catch (UniversalError &eo)
+            {
+                eo.addEntry("Error RoundCells3D::CachedCs", 0);
+                eo.addEntry("Cell number", idx);
+                throw eo;
+            }
+#endif
+        }, eos_.ThreadSafe());
     }
+
 	// Snapshot pre-correction velocities only when calc_dw reads neighbor/self mesh velocities
 	// (relative-velocity mode or boundary_speed_ callback), keeping results independent of cell order
-	// while avoiding an unnecessary copy in the default bulk-speed mode.
+	// and race-free across threads while avoiding an unnecessary copy in the default bulk-speed mode.
 	bool const need_base_velocities = relative_velocity_speed_ || static_cast<bool>(boundary_speed_);
 	if (need_base_velocities)
-		base_velocities_buf_.assign(velocities.begin(), velocities.end());
-	vector<Vector3D> const& base_velocities = need_base_velocities ? base_velocities_buf_ : velocities;
-	if (cold_)
 	{
-		for (size_t i = 0; i < n; ++i)
+		base_velocities_buf_.resize(velocities.size());
+		VOLT::HostParallelFor("rich.hydro.motion", velocities.size(), [&](size_t i)
 		{
-			if (nomove[i] == 0) {
-                if(Active == nullptr || Kick[i] != 0)
-				    calc_dw(velocities.at(i), i, tess, dt, cells, base_velocities, nomove);
-            }
+			base_velocities_buf_[i] = velocities[i];
+		});
+	}
+	vector<Vector3D> const& base_velocities = need_base_velocities ? base_velocities_buf_ : velocities;
+
+	// Each cell's correction is its own (sound speeds are already precomputed in CachedCs_)
+	auto const apply_kick = [&](size_t i)
+	{
+		thread_local vector<size_t> neigh;
+		if (nomove[i] == 0)
+		{
+			if (cold_)
+				calc_dw(velocities.at(i), i, tess, dt, cells, base_velocities, nomove, neigh);
 			else
-				velocities.at(i) = Vector3D();
+				calc_dw(velocities.at(i), i, tess, cells, base_velocities, nomove, neigh);
 		}
+		else
+			velocities.at(i) = Vector3D();
+	};
+	if (Active == nullptr)
+	{
+		VOLT::HostParallelFor("rich.hydro.motion", n, apply_kick);
 	}
 	else
 	{
-		for (size_t i = 0; i < n; ++i)
+		VOLT::HostParallelFor("rich.hydro.motion", KickCells.size(), [&](size_t k)
 		{
-			if (nomove[i] == 0) {
-                if(Active == nullptr || Kick[i] != 0)
-				    calc_dw(velocities.at(i), i, tess, cells, base_velocities, nomove);
-            }
-			else
-				velocities.at(i) = Vector3D();
-		}
+			apply_kick(KickCells[k]);
+		});
 	}
 	if(all_velocities != nullptr)
 		tess.SyncPartialBuildData(velocities, *all_velocities);
 #ifdef RICH_MPI
 	else
 		MPI_exchange_data(tess, velocities, true);
-    if(Active == nullptr) {
-	    for (size_t i = 0; i < n; ++i)
-		    SlowDown(velocities[i], tess, tess.GetWidth(i), i, velocities, nomove, slowdown_neigh_buf_);
-    }
-    else {
-        for(size_t const Cell : SlowedCells)
-            SlowDown(velocities[Cell], tess, tess.GetWidth(Cell), Cell, velocities, nomove, slowdown_neigh_buf_);
-    }
+	SlowDownAll(tess, velocities, nomove, Active == nullptr ? nullptr : &SlowedCells);
 #endif
 	velocities.resize(n);
     if(Active == nullptr)
 	    CorrectPointsOverShoot(velocities, dt, tess);
     else {
-        std::vector<size_t> Neighbors;
-        for(size_t const Target : *Active)
-            CorrectPointOverShoot(velocities, dt, tess, n, Target, Neighbors);
+        VOLT::HostParallelFor("rich.hydro.motion", SlowedCells.size(), [&](size_t k)
+        {
+            thread_local std::vector<size_t> neighbors;
+            CorrectPointOverShoot(velocities, dt, tess, n, SlowedCells[k], neighbors);
+        });
     }
 }

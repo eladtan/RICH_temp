@@ -26,6 +26,7 @@
 #include "newtonian/three_dimensional/simulation/steps/RadiationMCStep.hpp"
 #include "newtonian/three_dimensional/CostCalculator3D.hpp"
 #include "utils/arguments/ArgumentParser.hpp"
+#include "utils/debug/SmartTimer.hpp"
 #include "runs/mc_results_dir.hpp"
 
 /*
@@ -291,8 +292,8 @@ int main(int argc, char *argv[])
     constexpr size_t boundaryPhotonsPerCell = 100;
 
     std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> boundaryCond =
-        std::make_shared<SideTemperature<Vector3D, Tessellation3D>>(
-            tess, cells, T_boundary, boundaryPhotonsPerCell, /*multigroup=*/true);
+        std::make_shared<STORM::SideTemperature<Vector3D, Tessellation3D>>(
+            tess, T_boundary, boundaryPhotonsPerCell, energy_groups_boundary);
 
     STORM::RadiationIMCParameters<ENERGY_GROUPS_NUM> radiationIMCParameters = {
         .newPhotonsPerCell = newPhotonsPerCell,
@@ -306,7 +307,7 @@ int main(int argc, char *argv[])
         tess, boundaryCond, cells, extensives, eosPtr, opacityPtr, radiationIMCParameters);
 
     std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> popControl =
-        std::make_shared<CombPopulationControl<Vector3D, Tessellation3D>>(tess, maxPhotonsPerCell, 5);
+        std::make_shared<STORM::CombPopulationControl<Vector3D, Tessellation3D>>(tess, maxPhotonsPerCell, 5);
 
     std::vector<Particle3D> initialParticles;
     size_t initialParticlesPerCell = 0;

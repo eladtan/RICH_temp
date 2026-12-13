@@ -10,9 +10,13 @@
 #include "extensive_updater3d.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <typeinfo>
 #include <vector>
+
+// The flat VOLT arrays of DefaultExtensiveUpdater (default_extensive_updater.cpp)
+struct DefaultExtensiveUpdaterArrays;
 
 // Bits: Erad=1, radiation derivatives=2/4, groups=8, mass=16,
 // nonfinite total energy=32, tracked thermal energy=64, momentum=128.
@@ -116,6 +120,7 @@ private:
 	mutable std::vector<double> oldEk_, oldEtherm_, oldE_;
 	mutable std::vector<CanonicalWrite> LastCanonicalWrites_;
 	mutable bool LastCanonicalWritesComplete_ = false;
+	mutable std::shared_ptr<DefaultExtensiveUpdaterArrays> arrays_;
 };
 
 #endif // DEFAULT_EXTENSIVE_UPDATER_HPP

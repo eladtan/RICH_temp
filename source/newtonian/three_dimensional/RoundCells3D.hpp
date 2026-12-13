@@ -84,11 +84,12 @@ private:
 
 	double LookupSoundSpeed(size_t CellIndex, vector<ComputationalCell3D> const& cells) const;
 
+	// neigh: a buffer for the cell's neighbors (one per thread)
 	void calc_dw(Vector3D &velocty, size_t i, const Tessellation3D& tess, const vector<ComputationalCell3D>& cells,
-		const vector<Vector3D> & velocities, vector<char> const& nomove) const;
+		const vector<Vector3D> & velocities, vector<char> const& nomove, vector<size_t> &neigh) const;
 
 	void calc_dw(Vector3D &velocty, size_t i, const Tessellation3D& tess, double dt, vector<ComputationalCell3D> const& cells,
-		vector<Vector3D> const& velocities, vector<char> const& nomove)const;
+		vector<Vector3D> const& velocities, vector<char> const& nomove, vector<size_t> &neigh)const;
 
     // True when no rank configures a no-move sticker.  Agreed in one reduction on its first call, which must be
     // collective; the sticker configuration is fixed at setup.
@@ -103,9 +104,6 @@ private:
 	const double dt_speed_;
 	const vector<std::string> no_move_;
 	const double max_velocity_;
-	mutable vector<size_t> slowdown_neigh_buf_;
-	mutable vector<size_t> calc_dw_neigh_buf_;
-	mutable vector<size_t> calc_dw2_neigh_buf_;
 	mutable vector<Vector3D> base_velocities_buf_;
     // NoMoveStickerOnNoRank: -1 not agreed yet, 0 some rank has a no-move sticker, 1 no rank has one; and this
     // rank's sticker count when it was agreed.
@@ -117,6 +115,12 @@ private:
     mutable std::uint32_t CachedCsGeneration_ = 0;
 	std::function<double(Tessellation3D const&, size_t, Vector3D const&, Vector3D const&)> boundary_speed_;
 	bool relative_velocity_speed_ = false;
+	// The velocities before a SlowDown pass, which each cell's correction reads its neighbors' from
+	mutable vector<Vector3D> slowdown_velocities_;
+
+	//! \brief Slows down the points that come too close to a neighbor (Jacobi: every cell reads pre-pass velocities)
+	void SlowDownAll(Tessellation3D const& tess, vector<Vector3D> &velocities, vector<char> const& nomove,
+		vector<size_t> const* targets = nullptr) const;
 };
 
 #endif // ROUND_CELLS3D_HPP

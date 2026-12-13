@@ -1,5 +1,5 @@
 #include "3D/tessellation/Voronoi3D.hpp"
-#include "monte/manager/serial/MonteCarloManagerSerial.hpp"
+#include "monte/manager/MonteCarloManager.hpp"
 #include "3D/radiation/RadiationIMC.hpp"
 #include "newtonian/three_dimensional/computational_cell.hpp"
 #include "newtonian/three_dimensional/conserved_3d.hpp"
@@ -7,6 +7,8 @@
 #include "3D/radiation/PowerLawOpacity.hpp"
 #include "monte/population/CombPopulationControl.hpp"
 #include "monte/boundary/SideTemperature.hpp"
+
+using namespace STORM;
 
 int main(int argc, char *argv[])
 {
@@ -37,15 +39,14 @@ int main(int argc, char *argv[])
     Conserved3D cons;
     PrimitiveToConserved(cell, tess.GetVolume(0), cons);
     std::vector<Conserved3D> conserved(points.size(), cons);
-    MCPowerLawOpacity opacity(10, 0, 0, -3, 0, 0);
+    auto opacity = std::make_shared<MCPowerLawOpacity>(10, 0, 0, -3, 0, 0);
 
     std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> boundaryCond = std::make_shared<SideTemperature<Vector3D, Tessellation3D>>(tess, 1, 100);
-    std::shared_ptr<MonteCarloPhysics<Vector3D, Tessellation3D>> physics = std::make_shared<::RadiationIMC>(tess, boundaryCond, cells, conserved, eos, opacity, 100);
+    std::shared_ptr<MonteCarloPhysics<Vector3D, Tessellation3D>> physics = std::make_shared<::RadiationIMC>(tess, boundaryCond, cells, conserved, std::make_shared<IdealGas>(eos), opacity, 100);
     std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> popControl = std::make_shared<CombPopulationControl<Vector3D, Tessellation3D>>(tess, 100);
 
-    MonteCarloManagerSerial<Vector3D, Tessellation3D> manager(tess, physics, popControl, boundaryCond);
+    MonteCarloManager<Vector3D, Tessellation3D> manager(tess, physics, popControl, boundaryCond);
     
-    std::vector<MonteCarloParticle<Vector3D>> particles;
     size_t iterations = 500 / 0.03;
     for(int i = 0; i < iterations; i++)
     {
@@ -53,10 +54,10 @@ int main(int argc, char *argv[])
         {
             std::cout << "Iteration " << i << "(out of " << iterations << ")" << std::endl;
         }
-        particles = manager.step(particles, 0.03 / units::clight, 1e4);
+        manager.step(0.03 / units::clight);
         if(i % 100 == 0)
         {
-            std::cout << "Particles: " << particles.size() << std::endl;
+            std::cout << "Particles: " << manager.GetParticleCount() << std::endl;
         }
     }
 
