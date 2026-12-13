@@ -12,6 +12,7 @@
 #include "GravityTree.hpp"
 #include "FlatGravityTree.hpp"
 #include "GravityTypes.h"
+#include "VOLT/Host.hpp"
 
 #ifndef SKELETON_DEPTH
 #define SKELETON_DEPTH 3
@@ -117,7 +118,9 @@ DistributedGravityCalculator::DistributedGravityCalculator(const Tessellation3D 
     std::vector<MassedPoint<Vector3D>> massedPoints;
     massedPoints.reserve(tess_.GetPointNo());
     for(size_t pointIdx = 0; pointIdx < tess_.GetPointNo(); ++pointIdx)
+    {
         massedPoints.emplace_back(tess_.GetCellCM(pointIdx), masses_[pointIdx]);
+    }
     this->initialize(massedPoints);
 }
 
@@ -176,22 +179,17 @@ DistributedGravityCalculator::DistributedGravityCalculator(
     }
     for(size_t axis = 0; axis < 3; ++axis)
     {
-        const double domainWidth = this->domainUpper[axis] -
-                                   this->domainLower[axis];
-        const double localWidth = this->treeUpper[axis] -
-                                  this->treeLower[axis];
+        const double domainWidth = this->domainUpper[axis] - this->domainLower[axis];
+        const double localWidth = this->treeUpper[axis] - this->treeLower[axis];
         const double scale = std::max({1.0,
             std::abs(this->domainLower[axis]),
             std::abs(this->domainUpper[axis]),
             std::abs(this->treeLower[axis]),
             std::abs(this->treeUpper[axis])});
-        const double padding = std::max(
-            64.0 * std::numeric_limits<double>::epsilon() * scale,
+        const double padding = std::max(64.0 * std::numeric_limits<double>::epsilon() * scale,
             1e-12 * std::max(domainWidth, localWidth));
-        this->treeLower[axis] = std::max(
-            this->domainLower[axis], this->treeLower[axis] - padding);
-        this->treeUpper[axis] = std::min(
-            this->domainUpper[axis], this->treeUpper[axis] + padding);
+        this->treeLower[axis] = std::max(this->domainLower[axis], this->treeLower[axis] - padding);
+        this->treeUpper[axis] = std::min(this->domainUpper[axis], this->treeUpper[axis] + padding);
         if(!(this->treeLower[axis] < this->treeUpper[axis]))
         {
             this->treeLower[axis] = this->domainLower[axis];
@@ -206,8 +204,7 @@ DistributedGravityCalculator::DistributedGravityCalculator(
     this->initialize(massedPoints);
 }
 
-void DistributedGravityCalculator::validateCollective(
-    bool localInputValid) const
+void DistributedGravityCalculator::validateCollective(bool localInputValid) const
 {
     const bool localDomainValid =
         std::isfinite(this->domainLower.x) &&
@@ -221,26 +218,21 @@ void DistributedGravityCalculator::validateCollective(
         this->domainLower.z < this->domainUpper.z;
     int localValidInt = localInputValid && localDomainValid ? 1 : 0;
     int globalValidInt = 0;
-    MPI_Allreduce(&localValidInt, &globalValidInt, 1, MPI_INT, MPI_LAND,
-                  this->comm);
+    MPI_Allreduce(&localValidInt, &globalValidInt, 1, MPI_INT, MPI_LAND, this->comm);
     if(globalValidInt == 0)
-        throw UniversalError(
-            "DistributedGravityCalculator: invalid input on at least one rank");
+        throw UniversalError("DistributedGravityCalculator: invalid input on at least one rank");
 
     const double localDomain[6] = {
         this->domainLower.x, this->domainLower.y, this->domainLower.z,
         this->domainUpper.x, this->domainUpper.y, this->domainUpper.z};
     double minimumDomain[6] = {};
     double maximumDomain[6] = {};
-    MPI_Allreduce(localDomain, minimumDomain, 6, MPI_DOUBLE, MPI_MIN,
-                  this->comm);
-    MPI_Allreduce(localDomain, maximumDomain, 6, MPI_DOUBLE, MPI_MAX,
-                  this->comm);
+    MPI_Allreduce(localDomain, minimumDomain, 6, MPI_DOUBLE, MPI_MIN, this->comm);
+    MPI_Allreduce(localDomain, maximumDomain, 6, MPI_DOUBLE, MPI_MAX, this->comm);
     for(int i = 0; i < 6; ++i)
     {
         if(minimumDomain[i] != maximumDomain[i])
-            throw UniversalError(
-                "DistributedGravityCalculator: domain differs across MPI ranks");
+            throw UniversalError("DistributedGravityCalculator: domain differs across MPI ranks");
     }
 }
 
@@ -251,9 +243,7 @@ void DistributedGravityCalculator::initialize(
     int localBuildSucceeded = 1;
     try
     {
-        gravTree.reset(new GravityTree<Vector3D>(
-            this->treeLower, this->treeUpper,
-            this->theta, this->quadrupole));
+        gravTree.reset(new GravityTree<Vector3D>(this->treeLower, this->treeUpper, this->theta, this->quadrupole));
         gravTree->build(massedPoints);
     }
     catch(...)
@@ -403,8 +393,7 @@ void DistributedGravityCalculator::initialize(
             sendFlags[r] = 1;
 
         std::vector<int> recvFlags(this->size, 0);
-        MPI_Alltoall(sendFlags.data(), 1, MPI_INT,
-                     recvFlags.data(), 1, MPI_INT, this->comm);
+        MPI_Alltoall(sendFlags.data(), 1, MPI_INT, recvFlags.data(), 1, MPI_INT, this->comm);
 
         boost::container::flat_set<int> alreadyPruned(this->prunedRanks.begin(),
                                                        this->prunedRanks.end());
@@ -430,12 +419,10 @@ void DistributedGravityCalculator::initialize(
             }
         }
 
-        this->prunedSet = boost::container::flat_set<int>(this->prunedRanks.begin(),
-                                                           this->prunedRanks.end());
+        this->prunedSet = boost::container::flat_set<int>(this->prunedRanks.begin(),this->prunedRanks.end());
     }
 
-    this->exchangeNeighbors.assign(this->relevantRanksByDepths[0].begin(),
-                                    this->relevantRanksByDepths[0].end());
+    this->exchangeNeighbors.assign(this->relevantRanksByDepths[0].begin(), this->relevantRanksByDepths[0].end());
     gravTree.release();
 }
 
@@ -457,19 +444,17 @@ std::vector<Vector3D> DistributedGravityCalculator::getAcceleration(const std::v
     // need to be inserted into the global-domain remote tree below.
     double walk_t0 = MPI_Wtime();
     FlatGravityTree localFlat(*this->gravityTree);
-    std::vector<Vector3D> results;
-    results.reserve(points.size());
-    for(size_t i = 0; i < points.size(); i++)
+    std::vector<Vector3D> results(points.size());
+    VOLT::HostParallelFor("rich.gravity.walk", points.size(), [&](size_t i)
     {
-        results.emplace_back(localFlat.gravity(points[i], true));
-    }
+        results[i] = localFlat.gravity(points[i], true);
+    }, true, VOLT::Sched::Dynamic);
     this->walkTime_ = MPI_Wtime() - walk_t0;
 
     // Stage 3: Waitall on counts + post payload sends/recvs
     // Stage 4: Waitall on payload + flat-unpack
     MPI_flat_sparse_post_payload(flatHandle, this->comm);
-    std::vector<std::vector<MassedValue<Vector3D>>> insertToTreeByRanks =
-        MPI_flat_sparse_wait<MassedValue<Vector3D>>(flatHandle);
+    std::vector<std::vector<MassedValue<Vector3D>>> insertToTreeByRanks = MPI_flat_sparse_wait<MassedValue<Vector3D>>(flatHandle);
 
     // Build temporary tree from received data (non-pruned ranks only)
     GravityTree<Vector3D> remoteTree(this->domainLower, this->domainUpper,
@@ -492,10 +477,10 @@ std::vector<Vector3D> DistributedGravityCalculator::getAcceleration(const std::v
     // Compile remote tree to flat array and walk
     double rwalk_t0 = MPI_Wtime();
     FlatGravityTree remoteFlat(remoteTree);
-    for(size_t i = 0; i < points.size(); i++)
+    VOLT::HostParallelFor("rich.gravity.walk", points.size(), [&](size_t i)
     {
         results[i] += remoteFlat.gravity(points[i], true);
-    }
+    }, true, VOLT::Sched::Dynamic);
     this->walkTime_ += MPI_Wtime() - rwalk_t0;
 
     return results;
@@ -513,8 +498,7 @@ std::vector<int> DistributedGravityCalculator::getActiveExchangeNeighbors(
             sendFlags[r] = 1;
     }
 
-    MPI_Alltoall(sendFlags.data(), 1, MPI_INT,
-                 recvFlags.data(), 1, MPI_INT, this->comm);
+    MPI_Alltoall(sendFlags.data(), 1, MPI_INT, recvFlags.data(), 1, MPI_INT, this->comm);
 
     std::vector<int> result;
     result.reserve(this->exchangeNeighbors.size());
@@ -565,10 +549,8 @@ void DistributedGravityCalculator::getSendListHelper(const LocalNode *localNode,
             {
                 if(!tempRanksReady)
                 {
-                    double radius = localNode->boundingBox.getWidth() /
-                                    this->theta;
-                    tempRanks = std::move(this->environmentAgent->
-                        getIntersectingRanks(localNode->value.CM, radius));
+                    double radius = localNode->boundingBox.getWidth() / this->theta;
+                    tempRanks = std::move(this->environmentAgent->getIntersectingRanks(localNode->value.CM, radius));
                     tempRanksReady = true;
                 }
                 shouldOpen = (tempRanks.find(_rank) != tempRanks.end());

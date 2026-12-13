@@ -85,6 +85,41 @@ void accumulateM2P(const Vector3D& displacement,
                    double* positiveKernelPotential,
                    std::vector<double>& derivativeScratch);
 
+// The sources of a P2P block, gathered contiguous so that the pair loop vectorizes
+struct P2PSources
+{
+    std::vector<double> x;
+    std::vector<double> y;
+    std::vector<double> z;
+    std::vector<double> mass;
+
+    void resize(std::size_t count)
+    {
+        x.resize(count);
+        y.resize(count);
+        z.resize(count);
+        mass.resize(count);
+    }
+
+    void set(std::size_t index, const Vector3D& position, double sourceMass)
+    {
+        x[index] = position.x;
+        y[index] = position.y;
+        z[index] = position.z;
+        mass[index] = sourceMass;
+    }
+
+    std::size_t size() const { return mass.size(); }
+};
+
+// Adds the pull of the gathered sources on a body at targetPosition to acceleration (and to the potential, if
+// given). A source at zero distance adds nothing; returns how many there were
+std::size_t accumulateP2PGathered(const Vector3D& targetPosition,
+                                  const P2PSources& sources,
+                                  Vector3D& acceleration,
+                                  double* positiveKernelPotential);
+
+// The sources are sourceBegin..sourceEnd of sourceOrder; sources is scratch they are gathered into
 void accumulateP2P(const std::vector<Vector3D>& targetPositions,
                    const std::vector<Vector3D>& sourcePositions,
                    const std::vector<double>& sourceMasses,
@@ -97,7 +132,8 @@ void accumulateP2P(const std::vector<Vector3D>& targetPositions,
                    bool sameParticleSet,
                    std::vector<Vector3D>& acceleration,
                    std::vector<double>* positiveKernelPotential,
-                   std::uint64_t& evaluatedPairs);
+                   std::uint64_t& evaluatedPairs,
+                   P2PSources& sources);
 }
 
 #endif // FMM_KERNELS_HPP

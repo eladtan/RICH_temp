@@ -59,10 +59,6 @@ public:
 	*/
 	explicit ConditionExtensiveUpdater3D(const vector<pair<const Condition3D*, const Action3D*> >& sequence);
 
-	/*! \brief Runs the update on Kokkos' default execution space (e.g. a GPU); otherwise, and by default, on the host's threads
-	\param onDevice Whether to use the device
-	*/
-	void RunOnDevice(bool onDevice);
 
 	~ConditionExtensiveUpdater3D(void) override;
 
@@ -73,7 +69,6 @@ public:
 
 private:
 	const vector<pair<const Condition3D*, const Action3D*> > sequence_;
-	bool onDevice_;
 	mutable std::shared_ptr<ConditionExtensiveUpdaterArrays> arrays_;
 };
 

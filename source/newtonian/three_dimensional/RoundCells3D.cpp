@@ -1,6 +1,6 @@
 #include "RoundCells3D.hpp"
 #include "../../misc/utils.hpp"
-#include "utils/Portable.hpp"
+#include "VOLT/Host.hpp"
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
 #endif
@@ -69,7 +69,7 @@ namespace
 		// check that we don't go outside grid
 		size_t const n = tess.GetPointNo();
 		const double inv_dt = 1.0 / dt;
-		portable::HostParallelFor(n, [&](size_t i)
+		VOLT::HostParallelFor("rich.hydro.motion", n, [&](size_t i)
 		{
 			thread_local std::vector<size_t> neighbors;
 			Vector3D const point(tess.GetMeshPoint(i));
@@ -245,9 +245,24 @@ void RoundCells3D::operator()(const Tessellation3D& tess, const vector<Computati
 		}
 	}
 #ifndef RICH_MPI
-	for (size_t i = 0; i < n; ++i)
-		SlowDown(res[i], tess, tess.GetWidth(i), i, res, nomove, slowdown_neigh_buf_);
+	SlowDownAll(tess, res, nomove);
 #endif
+}
+
+void RoundCells3D::SlowDownAll(Tessellation3D const& tess, vector<Vector3D> &velocities, vector<char> const& nomove) const
+{
+	// Each cell reads its neighbors' velocities from before the pass (not those already corrected), so the cells
+	// are independent and run on the host's threads
+	slowdown_velocities_.resize(velocities.size());
+	VOLT::HostParallelFor("rich.hydro.motion", velocities.size(), [&](size_t i)
+	{
+		slowdown_velocities_[i] = velocities[i];
+	});
+	VOLT::HostParallelFor("rich.hydro.motion", tess.GetPointNo(), [&](size_t i)
+	{
+		thread_local vector<size_t> neigh;
+		SlowDown(velocities[i], tess, tess.GetWidth(i), i, slowdown_velocities_, nomove, neigh);
+	});
 }
 
 void RoundCells3D::ApplyFix(Tessellation3D const& tess, vector<ComputationalCell3D> const& cells, double time,
@@ -290,7 +305,7 @@ void RoundCells3D::ApplyFix(Tessellation3D const& tess, vector<ComputationalCell
 	// Each cell's correction is its own (on the host's threads when the equation of state allows it)
 	if (cold_)
 	{
-		portable::HostParallelForOrdered(n, [&](size_t i)
+		VOLT::HostParallelFor("rich.hydro.motion", n, [&](size_t i)
 		{
 			thread_local vector<size_t> neigh;
 			if (nomove[i] == 0)
@@ -301,7 +316,7 @@ void RoundCells3D::ApplyFix(Tessellation3D const& tess, vector<ComputationalCell
 	}
 	else
 	{
-		portable::HostParallelForOrdered(n, [&](size_t i)
+		VOLT::HostParallelFor("rich.hydro.motion", n, [&](size_t i)
 		{
 			thread_local vector<size_t> neigh;
 			if (nomove[i] == 0)
@@ -312,8 +327,7 @@ void RoundCells3D::ApplyFix(Tessellation3D const& tess, vector<ComputationalCell
 	}
 #ifdef RICH_MPI
 	MPI_exchange_data(tess, velocities, true);
-	for (size_t i = 0; i < n; ++i)
-		SlowDown(velocities[i], tess, tess.GetWidth(i), i, velocities, nomove, slowdown_neigh_buf_);
+	SlowDownAll(tess, velocities, nomove);
 #endif
 	velocities.resize(n);
 	CorrectPointsOverShoot(velocities, dt, tess);

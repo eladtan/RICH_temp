@@ -1,7 +1,7 @@
 #include <cmath>
 #include "ideal_gas.hpp"
+#include "VOLT/VOLT.hpp"
 #include "../../misc/universal_error.hpp"
-#include "utils/Portable.hpp"
 #include <limits>
 
 IdealGas::IdealGas(double const AdiabaticIndex) : g_(AdiabaticIndex), f_(std::numeric_limits<double>::signaling_NaN()), 
@@ -97,75 +97,66 @@ double IdealGas::de2c(double d, double e, tvector const& tracers, vector<string>
 
 namespace
 {
-	// Applies a formula to every item: a functor, so that it can run on the device
+	// Applies a formula to every item, in a VOLT loop of the arrays' feature
 	template<typename Formula>
-	struct ForEachItem
+	void ForEachItem(EosArrays const& arrays, double g)
 	{
-		static constexpr bool onDevice = true;
-		EosArrays arrays;
-		double g = 0;
-
-		RICH_INLINE_FUNCTION void operator()(std::size_t i) const
+		VOLT::Stage stage(arrays.feature);
+		const VOLT::Span<const double> values = stage.Read(*arrays.values);
+		const VOLT::Span<double> result = stage.Write(*arrays.result);
+		const VOLT::Span<std::uint8_t> status = arrays.status != nullptr ? stage.Write(*arrays.status)
+			: VOLT::Span<std::uint8_t>();
+		const bool hasStatus = not status.empty();
+		const std::size_t stride = arrays.stride, density = arrays.density, second = arrays.second;
+		const std::size_t resultStride = arrays.resultStride, resultOffset = arrays.resultOffset;
+		const std::uint8_t failure = arrays.failure;
+		stage.For(arrays.n, VOLT_LAMBDA(std::size_t i)
 		{
-			if(this->arrays.status != nullptr and this->arrays.status[i] != 0)
+			if(hasStatus and status[i] != 0)
 			{
 				return;
 			}
-			const std::size_t k = i * this->arrays.stride;
-			if(not Formula::Apply(this->g, this->arrays.density[k], this->arrays.second[k], this->arrays.result[i * this->arrays.resultStride])
-				and this->arrays.status != nullptr)
+			const std::size_t k = i * stride;
+			if(not Formula::Apply(g, values[k + density], values[k + second], result[i * resultStride + resultOffset])
+				and hasStatus)
 			{
-				this->arrays.status[i] = this->arrays.failure;
+				status[i] = failure;
 			}
-		}
-	};
-
+		});
+	}
 	struct Dp2e
 	{
-		RICH_INLINE_FUNCTION static bool Apply(double g, double d, double p, double &e) { return ideal_gas::dp2e(g, d, p, e); }
+		VOLT_INLINE_FUNCTION static bool Apply(double g, double d, double p, double &e) { return ideal_gas::dp2e(g, d, p, e); }
 	};
-
 	struct De2p
 	{
-		RICH_INLINE_FUNCTION static bool Apply(double g, double d, double e, double &p) { return ideal_gas::de2p(g, d, e, p); }
+		VOLT_INLINE_FUNCTION static bool Apply(double g, double d, double e, double &p) { return ideal_gas::de2p(g, d, e, p); }
 	};
-
 	struct Dp2c
 	{
-		RICH_INLINE_FUNCTION static bool Apply(double g, double d, double p, double &c) { return ideal_gas::dp2c(g, d, p, c); }
+		VOLT_INLINE_FUNCTION static bool Apply(double g, double d, double p, double &c) { return ideal_gas::dp2c(g, d, p, c); }
 	};
-
 	struct De2c
 	{
-		RICH_INLINE_FUNCTION static bool Apply(double g, double d, double e, double &c) { return ideal_gas::de2c(g, d, e, c); }
+		VOLT_INLINE_FUNCTION static bool Apply(double g, double d, double e, double &c) { return ideal_gas::de2c(g, d, e, c); }
 	};
 }
-
-void IdealGas::dp2eArrays(EosArrays const& arrays, portable::Where where) const
+void IdealGas::dp2eArrays(EosArrays const& arrays) const
 {
-	portable::ParallelFor(where, "IdealGas::dp2e", arrays.n, ForEachItem<Dp2e>{arrays, g_});
+	ForEachItem<Dp2e>(arrays, g_);
 }
-
-void IdealGas::de2pArrays(EosArrays const& arrays, portable::Where where) const
+void IdealGas::de2pArrays(EosArrays const& arrays) const
 {
-	portable::ParallelFor(where, "IdealGas::de2p", arrays.n, ForEachItem<De2p>{arrays, g_});
+	ForEachItem<De2p>(arrays, g_);
 }
-
-void IdealGas::dp2cArrays(EosArrays const& arrays, portable::Where where) const
+void IdealGas::dp2cArrays(EosArrays const& arrays) const
 {
-	portable::ParallelFor(where, "IdealGas::dp2c", arrays.n, ForEachItem<Dp2c>{arrays, g_});
+	ForEachItem<Dp2c>(arrays, g_);
 }
-
-void IdealGas::de2cArrays(EosArrays const& arrays, portable::Where where) const
+void IdealGas::de2cArrays(EosArrays const& arrays) const
 {
-	portable::ParallelFor(where, "IdealGas::de2c", arrays.n, ForEachItem<De2c>{arrays, g_});
+	ForEachItem<De2c>(arrays, g_);
 }
-
-bool IdealGas::RunsOnDevice(void) const
-{
-	return true;
-}
-
 bool IdealGas::ThreadSafe(void) const
 {
 	return true;

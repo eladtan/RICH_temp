@@ -3,8 +3,9 @@
 #include <iostream>
 #include <cfloat>
 #include <algorithm>
+#include <utility>
 #include "ExtensiveUpdaterKernels.hpp"
-#include "utils/Portable.hpp"
+#include "VOLT/VOLT.hpp"
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
 #endif
@@ -16,14 +17,16 @@ ConditionExtensiveUpdater3D::Action3D::~Action3D() {}
 ConditionExtensiveUpdater3D::~ConditionExtensiveUpdater3D() {}
 
 ConditionExtensiveUpdater3D::ConditionExtensiveUpdater3D(const vector<pair<const Condition3D*, const Action3D*> >& sequence) :
-	sequence_(sequence), onDevice_(false) {}
+	sequence_(sequence) {}
 
 // The flat arrays of the update (ExtensiveUpdaterKernels.hpp), kept between calls
 struct ConditionExtensiveUpdaterArrays
 {
-	portable::Buffer<std::size_t> faceOffsets, faces;
-	portable::Buffer<std::uint8_t> first, status;
-	portable::Buffer<double> deltas, velocities, extensives;
+	TessellationStamp meshStamp; // the tessellation the cells' faces (faceOffsets, faces, first) are from
+	std::size_t meshFluxes = 0; // and the number of fluxes
+	VOLT::vector<std::size_t> faceOffsets, faces;
+	VOLT::vector<std::uint8_t> first, status;
+	VOLT::vector<double> deltas, velocities, extensives;
 };
 
 namespace
@@ -180,11 +183,6 @@ namespace
 	}
 }
 
-void ConditionExtensiveUpdater3D::RunOnDevice(bool onDevice)
-{
-	onDevice_ = onDevice;
-}
-
 void ConditionExtensiveUpdater3D::operator()(const vector<Conserved3D>& fluxes, const Tessellation3D& tess,
 	const double dt, const vector<ComputationalCell3D>& cells, vector<Conserved3D>& extensives, double time,
 	 const vector<Vector3D>& edge_velocities,
@@ -197,19 +195,18 @@ void ConditionExtensiveUpdater3D::operator()(const vector<Conserved3D>& fluxes, 
 	size_t entropy_index = static_cast<size_t>(std::find(ComputationalCell3D::tracerNames.begin(),
 							     ComputationalCell3D::tracerNames.end(), std::string("Entropy")) - ComputationalCell3D::tracerNames.begin());
 	size_t Nfluxes = fluxes.size();
-	const portable::Where where = onDevice_ ? portable::Where::Device : portable::Where::Host;
 	if (not arrays_)
 		arrays_ = std::make_shared<ConditionExtensiveUpdaterArrays>();
 	ConditionExtensiveUpdaterArrays &data = *arrays_;
 	const size_t K = extensive::fields;
 
-	vector<double> &velocities = data.velocities.Host();
-	vector<double> &flat_extensives = data.extensives.Host();
-	vector<std::uint8_t> &statuses = data.status.Host();
-	velocities.resize(3 * N);
-	flat_extensives.resize(N * K);
-	statuses.resize(N);
-	portable::HostParallelFor(N, [&](size_t i)
+	data.velocities.resize(3 * N, VOLT::uninitialized);
+	data.extensives.resize(N * K, VOLT::uninitialized);
+	data.status.clear(); // the update writes every status
+	data.status.resize(N, VOLT::uninitialized);
+	VOLT::vector<double> &velocities = data.velocities;
+	VOLT::vector<double> &flat_extensives = data.extensives;
+	VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
 	{
 		velocities[3 * i] = cells[i].velocity.x;
 		velocities[3 * i + 1] = cells[i].velocity.y;
@@ -219,33 +216,13 @@ void ConditionExtensiveUpdater3D::operator()(const vector<Conserved3D>& fluxes, 
 	// with conditions and actions, the cells are checked after them, below
 	const bool check = sequence_.empty();
 
-	if (where == portable::Where::Host and portable::HostThreads() == 1)
+	// Each cell's faces in increasing face index, the order the faces' fluxes are added in (when the tessellation changed)
+	if (data.meshStamp.Changed(tess) or data.meshFluxes != Nfluxes)
 	{
-		// One thread: the original loop over faces, each updating its two neighbors
-		for (size_t i = 0; i < Nfluxes; ++i)
-		{
-			double delta[extensive::fields];
-			ToFields(fluxes[i], delta);
-			extensive::FaceDelta(delta, dt, tess.GetArea(i));
-			size_t n0 = tess.GetFaceNeighbors(i).first;
-			size_t n1 = tess.GetFaceNeighbors(i).second;
-			if (n0 < N)
-				extensive::ApplyFace(flat_extensives.data() + n0 * K, delta, velocities[3 * n0], velocities[3 * n0 + 1],
-					velocities[3 * n0 + 2], true);
-			if (n1 < N)
-				extensive::ApplyFace(flat_extensives.data() + n1 * K, delta, velocities[3 * n1], velocities[3 * n1 + 1],
-					velocities[3 * n1 + 2], false);
-		}
-		for (size_t i = 0; i < N; ++i)
-			statuses[i] = extensive::FinishCell(flat_extensives.data() + i * K, check, entropy, entropy_index);
-	}
-	else
-	{
-		// Each cell's faces in increasing face index, the order the faces' fluxes used to be added in
-		vector<size_t> &offsets = data.faceOffsets.Host();
-		offsets.resize(N + 1);
+		data.faceOffsets.resize(N + 1, VOLT::uninitialized);
+		VOLT::vector<size_t> &offsets = data.faceOffsets;
 		offsets[0] = 0;
-		portable::HostParallelFor(N, [&](size_t i)
+		VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
 		{
 			face_vec const& cellFaces = tess.GetCellFaces(i);
 			offsets[i + 1] = static_cast<size_t>(std::count_if(cellFaces.begin(), cellFaces.end(),
@@ -253,11 +230,11 @@ void ConditionExtensiveUpdater3D::operator()(const vector<Conserved3D>& fluxes, 
 		});
 		for (size_t i = 0; i < N; ++i)
 			offsets[i + 1] += offsets[i];
-		vector<size_t> &faces = data.faces.Host();
-		vector<std::uint8_t> &first = data.first.Host();
-		faces.resize(offsets[N]);
-		first.resize(offsets[N]);
-		portable::HostParallelFor(N, [&](size_t i)
+		data.faces.resize(offsets[N], VOLT::uninitialized);
+		data.first.resize(offsets[N], VOLT::uninitialized);
+		VOLT::vector<size_t> &faces = data.faces;
+		VOLT::vector<std::uint8_t> &first = data.first;
+		VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
 		{
 			face_vec const& cellFaces = tess.GetCellFaces(i);
 			std::copy_if(cellFaces.begin(), cellFaces.end(), faces.begin() + static_cast<std::ptrdiff_t>(offsets[i]),
@@ -266,45 +243,38 @@ void ConditionExtensiveUpdater3D::operator()(const vector<Conserved3D>& fluxes, 
 			for (size_t k = offsets[i]; k < offsets[i + 1]; ++k)
 				first[k] = tess.GetFaceNeighbors(faces[k]).first == i ? 1 : 0;
 		});
+		data.meshFluxes = Nfluxes;
+	}
 
-		vector<double> &deltas = data.deltas.Host();
-		deltas.resize(Nfluxes * K);
-		portable::HostParallelFor(Nfluxes, [&](size_t i)
-		{
-			ToFields(fluxes[i], deltas.data() + i * K);
-			extensive::FaceDelta(deltas.data() + i * K, dt, tess.GetArea(i));
-		});
-		if (where == portable::Where::Device)
-		{
-			data.faceOffsets.ToDevice();
-			data.faces.ToDevice();
-			data.first.ToDevice();
-			data.deltas.ToDevice();
-			data.velocities.ToDevice();
-			data.extensives.ToDevice();
-			data.status.AllocateDevice();
-		}
+	data.deltas.resize(Nfluxes * K, VOLT::uninitialized);
+	VOLT::vector<double> &deltas = data.deltas;
+	VOLT::HostParallelFor("rich.hydro.update", Nfluxes, [&](size_t i)
+	{
+		ToFields(fluxes[i], deltas.data() + i * K);
+		extensive::FaceDelta(deltas.data() + i * K, dt, tess.GetArea(i));
+	});
+
+	// Each cell gathers its faces' fluxes
+	{
+		VOLT::Stage stage("rich.hydro.update");
 		extensive::CellUpdates kernel;
-		kernel.faceOffsets = data.faceOffsets.Data(where);
-		kernel.faces = data.faces.Data(where);
-		kernel.first = data.first.Data(where);
-		kernel.deltas = data.deltas.Data(where);
-		kernel.velocities = data.velocities.Data(where);
-		kernel.extensives = data.extensives.Data(where);
-		kernel.status = data.status.Data(where);
+		kernel.faceOffsets = stage.Read(data.faceOffsets).data();
+		kernel.faces = stage.Read(data.faces).data();
+		kernel.first = stage.Read(data.first).data();
+		kernel.deltas = stage.Read(data.deltas).data();
+		kernel.velocities = stage.Read(data.velocities).data();
+		kernel.extensives = stage.Write(data.extensives).data();
+		kernel.status = stage.Write(data.status).data();
 		kernel.check = check;
 		kernel.entropy = entropy;
 		kernel.entropyTracer = entropy_index;
-		portable::ParallelFor(where, "ConditionExtensiveUpdater3D::CellUpdates", N, kernel);
-		if (where == portable::Where::Device)
-		{
-			data.extensives.ToHost();
-			data.status.ToHost();
-		}
+		stage.For(N, kernel);
 	}
-	portable::HostParallelFor(N, [&](size_t i)
+	const VOLT::vector<double> &updated = data.extensives;
+	const VOLT::vector<std::uint8_t> &statuses = data.status;
+	VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
 	{
-		FromFields(flat_extensives.data() + i * K, extensives[i]);
+		FromFields(updated.data() + i * K, extensives[i]);
 	});
 
 	for (size_t i = 0; i < N; ++i)

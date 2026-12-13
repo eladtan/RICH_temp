@@ -747,12 +747,13 @@ void executeDirectPatchPair(FmmLocalPatch& target,
 {
     std::vector<double>* potential =
         target.potential.empty() ? nullptr : &target.potential;
+    FmmKernels::P2PSources sources;
     FmmKernels::accumulateP2P(
         target.positions, source.positions, source.masses,
         target.tree.particleOrder(), source.tree.particleOrder(),
         0, target.tree.particleOrder().size(),
         0, source.tree.particleOrder().size(), false,
-        target.acceleration, potential, stats.p2pPairCount);
+        target.acceleration, potential, stats.p2pPairCount, sources);
     ++stats.p2pBlockCount;
 }
 

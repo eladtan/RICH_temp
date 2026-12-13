@@ -9,6 +9,7 @@
 
 #include "newtonian/three_dimensional/ConservativeForce3D.hpp"
 #include "misc/memory_profile.hpp"
+#include "VOLT/Host.hpp"
 
 class GravityAcceleration3D : public Acceleration3D
 {
@@ -26,11 +27,11 @@ public:
         size_t N = tess.GetPointNo();
         this->points_.resize(N);
         this->masses_.resize(N);
-        for(size_t cellIdx = 0; cellIdx < N; cellIdx++)
+        VOLT::HostParallelFor("rich.gravity.tree", N, [&](size_t cellIdx)
         {
             this->points_[cellIdx] = tess.GetCellCM(cellIdx);
             this->masses_[cellIdx] = (cells[cellIdx].density) * (tess.GetVolume(cellIdx));
-        }
+        });
         #ifdef RICH_MPI
             DistributedGravityCalculator agent(tess, this->masses_, this->theta, this->quadrupole);
             acc = agent.getAcceleration(this->points_);
@@ -51,15 +52,14 @@ public:
             
             double wt0 = std::chrono::duration<double>(std::chrono::high_resolution_clock::now().time_since_epoch()).count();
             acc.resize(N);
-            for(size_t pointIdx = 0; pointIdx < N; pointIdx++)
+            VOLT::HostParallelFor("rich.gravity.walk", N, [&](size_t pointIdx)
             {
                 acc[pointIdx] = gravTree.gravity(this->points_[pointIdx]);
-            }
+            }, true, VOLT::Sched::Dynamic);
             lastWalkTime_ = std::chrono::duration<double>(std::chrono::high_resolution_clock::now().time_since_epoch()).count() - wt0;
         #endif // RICH_MPI
 
-        for(size_t i = 0; i < N; ++i)
-            acc[i] *= this->G;
+        VOLT::HostParallelFor("rich.gravity.walk", N, [&](size_t i) { acc[i] *= this->G; });
     }
 
 private:

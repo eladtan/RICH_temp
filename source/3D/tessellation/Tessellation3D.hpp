@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <numeric>
 #include <limits>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
@@ -557,6 +558,29 @@ public:
   */
   template<typename T>
   void SyncPartialBuildData(std::vector<T> &partialBuildData, std::vector<T> &allBuildData) const;
+};
+
+/*! \brief The tessellation, and the build of it, that arrays were made from. Changed tells whether a tessellation is
+  another one or was rebuilt since the last call, so that arrays that depend only on the mesh are made again only then.
+  Moving the points does not count: the time advances rebuild right after.
+*/
+class TessellationStamp
+{
+public:
+  //! \brief Whether tess differs from the last call's (always, the first time); remembers tess
+  bool Changed(Tessellation3D const& tess)
+  {
+    const Key key(&tess, tess.GetBuildGeneration(), tess.GetTotalPointNumber(), tess.GetTotalFacesNumber());
+    const bool changed = not (valid_ and key == key_);
+    key_ = key;
+    valid_ = true;
+    return changed;
+  }
+
+private:
+  using Key = std::tuple<const Tessellation3D*, size_t, size_t, size_t>;
+  Key key_;
+  bool valid_ = false;
 };
 
 /*! \brief Create a subset of a vector of points

@@ -3,13 +3,16 @@
 #include "HllcKernels.hpp"
 #include "LinearGauss3D.hpp"
 #include "LinearGaussArrays.hpp"
-#include "utils/Portable.hpp"
+#include "VOLT/VOLT.hpp"
+#include <algorithm>
+#include <utility>
 
 // The flat arrays of the flux kernel, kept between calls
 struct ConditionActionFluxArrays
 {
-	portable::Buffer<double> normals, faceVelocities, soundSpeeds, fluxes;
-	portable::Buffer<std::uint8_t> action, aux, sideStatus, status;
+	TessellationStamp meshStamp; // the tessellation the normals (and actions that depend on it only) are from
+	VOLT::vector<double> normals, faceVelocities, soundSpeeds, fluxes;
+	VOLT::vector<std::uint8_t> action, aux, sideStatus, status;
 	std::vector<std::uint8_t> actionKinds; // per action in the sequence: what the kernel does with it (FaceKind)
 };
 
@@ -84,7 +87,6 @@ namespace
 	// Each face's flux by HLLC, as RegularFlux3D and RigidWallFlux3D with Hllc3D compute it
 	struct FaceFluxes
 	{
-		static constexpr bool onDevice = true;
 		const double *values = nullptr; // LinearGauss3D's face sides, `fields` each
 		std::size_t fields = 0;
 		const std::uint8_t *sideStatus = nullptr; // per side: not 0 if the side or its sound speed is missing
@@ -98,14 +100,14 @@ namespace
 		double *fluxes = nullptr; // 5 per face: mass, momentum, energy
 		std::uint8_t *status = nullptr; // per face: 0 if computed here
 
-		RICH_INLINE_FUNCTION hllc::Primitive Side(std::size_t face, std::size_t side) const
+		VOLT_INLINE_FUNCTION hllc::Primitive Side(std::size_t face, std::size_t side) const
 		{
 			const double *v = this->values + (2 * face + side) * this->fields;
 			return hllc::Primitive{v[gauss::Density], v[gauss::Pressure], v[gauss::InternalEnergy], v[gauss::VelocityX],
 				v[gauss::VelocityY], v[gauss::VelocityZ]};
 		}
 
-		RICH_INLINE_FUNCTION void operator()(std::size_t face) const
+		VOLT_INLINE_FUNCTION void operator()(std::size_t face) const
 		{
 			this->status[face] = 1;
 			const std::uint8_t a = this->action[face];
@@ -124,10 +126,10 @@ namespace
 				{
 					return;
 				}
-				hllc::Primitive mirror = this->Side(face, own);
-				hllc::Reflect(mirror.vx, mirror.vy, mirror.vz, nx, ny, nz);
-				left = own == 0 ? this->Side(face, 0) : mirror;
-				right = own == 0 ? mirror : this->Side(face, 1);
+				(own == 0 ? left : right) = this->Side(face, own);
+				hllc::RigidWallStates(left, right, own == 0, [nx, ny, nz](hllc::Primitive &state) {
+					hllc::Reflect(state.vx, state.vy, state.vz, nx, ny, nz);
+				});
 				cl = this->soundSpeeds[2 * face + own];
 				cr = cl;
 			}
@@ -211,107 +213,90 @@ const ConditionActionFluxArrays *ConditionActionFlux1::KernelFluxes(const Tessel
 
 	data.actionKinds.assign(kernel.kinds, kernel.kinds + maxKernelActions);
 
-	// Each face's action, as choose_action finds it; on the host's threads if the conditions only read the
-	// tessellation (IsBoundaryFace3D, IsBulkFace3D), otherwise one face after another
-	vector<std::uint8_t> &action = data.action.Host();
-	vector<std::uint8_t> &aux = data.aux.Host();
-	action.assign(faces, noAction);
-	aux.assign(faces, 0);
-	const auto findAction = [&](size_t face)
-	{
-		for(size_t i = 0; i < sequence_.size(); ++i)
-		{
-			const pair<bool, bool> flag_aux = (*sequence_[i].first)(face, tess, cells);
-			if(flag_aux.first)
-			{
-				action[face] = i < maxKernelActions ? static_cast<std::uint8_t>(i) : noAction;
-				aux[face] = flag_aux.second ? 1 : 0;
-				break;
-			}
-		}
-	};
-	bool parallelConditions = true;
+	/* Each face's action, as choose_action finds it, on the host's threads if the conditions are thread safe. If the
+	   conditions only read the tessellation (IsBoundaryFace3D, IsBulkFace3D), only when it changed. The normals too
+	   are found only when the tessellation changed. */
+	bool meshConditions = true;
 	for(const pair<const Condition3D*, const Action3D*> &step : sequence_)
 	{
 		if(dynamic_cast<const IsBoundaryFace3D*>(step.first) == nullptr and dynamic_cast<const IsBulkFace3D*>(step.first) == nullptr)
 		{
-			parallelConditions = false;
+			meshConditions = false;
 		}
 	}
-	if(parallelConditions)
+	const bool meshChanged = data.meshStamp.Changed(tess);
+	if(meshChanged or not meshConditions)
 	{
-		portable::HostParallelFor(faces, findAction);
-	}
-	else
-	{
-		for(size_t face = 0; face < faces; ++face)
+		data.action.assign(faces, noAction);
+		data.aux.assign(faces, 0);
+		VOLT::vector<std::uint8_t> &action = data.action;
+		VOLT::vector<std::uint8_t> &aux = data.aux;
+		VOLT::HostParallelFor("rich.hydro.fluxes", faces, [&](size_t face)
 		{
-			findAction(face);
-		}
+			for(size_t i = 0; i < sequence_.size(); ++i)
+			{
+				const pair<bool, bool> flag_aux = (*sequence_[i].first)(face, tess, cells);
+				if(flag_aux.first)
+				{
+					action[face] = i < maxKernelActions ? static_cast<std::uint8_t>(i) : noAction;
+					aux[face] = flag_aux.second ? 1 : 0;
+					break;
+				}
+			}
+		}, ConditionsThreadSafe());
 	}
-	vector<double> &normals = data.normals.Host();
-	vector<double> &velocities = data.faceVelocities.Host();
-	normals.resize(3 * faces);
-	velocities.resize(3 * faces);
-	portable::HostParallelFor(faces, [&](size_t face)
+	if(meshChanged)
 	{
-		const Vector3D normal = normalize(tess.Normal(face));
-		normals[3 * face] = normal.x;
-		normals[3 * face + 1] = normal.y;
-		normals[3 * face + 2] = normal.z;
+		data.normals.resize(3 * faces, VOLT::uninitialized);
+		VOLT::vector<double> &normals = data.normals;
+		VOLT::HostParallelFor("rich.hydro.fluxes", faces, [&](size_t face)
+		{
+			const Vector3D normal = normalize(tess.Normal(face));
+			normals[3 * face] = normal.x;
+			normals[3 * face + 1] = normal.y;
+			normals[3 * face + 2] = normal.z;
+		});
+	}
+	data.faceVelocities.resize(3 * faces, VOLT::uninitialized);
+	VOLT::vector<double> &velocities = data.faceVelocities;
+	VOLT::HostParallelFor("rich.hydro.fluxes", faces, [&](size_t face)
+	{
 		velocities[3 * face] = face_velocities[face].x;
 		velocities[3 * face + 1] = face_velocities[face].y;
 		velocities[3 * face + 2] = face_velocities[face].z;
 	});
 
 	// The sides' sound speeds (a side LinearGauss3D did not compute stays missing)
-	const portable::Where where = sides->faceValuesWhere == portable::Where::Device and eos.RunsOnDevice() ?
-		portable::Where::Device : portable::Where::Host;
-	data.sideStatus.Host() = sides->faceStatus.Host();
-	data.soundSpeeds.Host().resize(2 * faces);
-	data.fluxes.Host().resize(5 * faces);
-	data.status.Host().resize(faces);
-	if(where == portable::Where::Device)
-	{
-		data.action.ToDevice();
-		data.aux.ToDevice();
-		data.normals.ToDevice();
-		data.faceVelocities.ToDevice();
-		data.sideStatus.ToDevice();
-		data.soundSpeeds.AllocateDevice();
-		data.fluxes.AllocateDevice();
-		data.status.AllocateDevice();
-	}
+	data.sideStatus = sides->faceStatus;
+	data.soundSpeeds.resize(2 * faces);
+	data.fluxes.clear(); // the kernel writes every flux and status
+	data.fluxes.resize(5 * faces, VOLT::uninitialized);
+	data.status.clear();
+	data.status.resize(faces, VOLT::uninitialized);
 	const size_t fields = sides->config.fields;
-	double *values = sides->faceValues.Data(where);
-	EosArrays arrays;
+	EosArrays arrays(sides->faceValues, data.soundSpeeds, &data.sideStatus);
 	arrays.n = 2 * faces;
 	arrays.stride = fields;
-	arrays.density = values + gauss::Density;
-	arrays.second = values + gauss::Pressure;
-	arrays.tracers = sides->config.tracers > 0 ? values + gauss::FirstTracer : nullptr;
+	arrays.density = gauss::Density;
+	arrays.second = gauss::Pressure;
+	arrays.tracers = gauss::FirstTracer;
 	arrays.tracersNum = sides->config.tracers;
 	arrays.tracerNames = &ComputationalCell3D::tracerNames;
-	arrays.result = data.soundSpeeds.Data(where);
-	arrays.status = data.sideStatus.Data(where);
-	eos.dp2cArrays(arrays, where);
+	arrays.feature = "rich.hydro.fluxes";
+	eos.dp2cArrays(arrays);
 
-	kernel.values = values;
+	VOLT::Stage stage("rich.hydro.fluxes");
+	kernel.values = stage.Read(sides->faceValues).data();
 	kernel.fields = fields;
-	kernel.sideStatus = data.sideStatus.Data(where);
-	kernel.soundSpeeds = data.soundSpeeds.Data(where);
-	kernel.normals = data.normals.Data(where);
-	kernel.faceVelocities = data.faceVelocities.Data(where);
-	kernel.action = data.action.Data(where);
-	kernel.aux = data.aux.Data(where);
-	kernel.fluxes = data.fluxes.Data(where);
-	kernel.status = data.status.Data(where);
-	portable::ParallelFor(where, "ConditionActionFlux1::FaceFluxes", faces, kernel);
-	if(where == portable::Where::Device)
-	{
-		data.fluxes.ToHost();
-		data.status.ToHost();
-	}
+	kernel.sideStatus = stage.Read(data.sideStatus).data();
+	kernel.soundSpeeds = stage.Read(data.soundSpeeds).data();
+	kernel.normals = stage.Read(data.normals).data();
+	kernel.faceVelocities = stage.Read(data.faceVelocities).data();
+	kernel.action = stage.Read(data.action).data();
+	kernel.aux = stage.Read(data.aux).data();
+	kernel.fluxes = stage.Write(data.fluxes).data();
+	kernel.status = stage.Write(data.status).data();
+	stage.For(faces, kernel);
 	return &data;
 }
 
@@ -329,7 +314,7 @@ void ConditionActionFlux1::Calculate(vector<Conserved3D> &fluxes, const Tessella
 	const double time, const double /*dt*/, std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> > &face_values) const
 {
 	for (size_t i = 0; i < sequence_.size(); ++i)
-		sequence_[i].second->Reset();
+		sequence_[i].second->Reset(tess.GetTotalFacesNumber());
 	// LinearGauss3D rewrites every face value, so the vector keeps its elements between steps
 	if (dynamic_cast<const LinearGauss3D*>(&interp_) == nullptr)
 		face_values.clear();
@@ -341,7 +326,11 @@ void ConditionActionFlux1::Calculate(vector<Conserved3D> &fluxes, const Tessella
 	   below then goes through the others in order: bad inputs (thrown) and faces left to the actions. */
 	enum : std::uint8_t { KernelDone = 0, BadInput, HostAction };
 	vector<std::uint8_t> remaining(Nloop);
-	portable::HostParallelFor(Nloop, [&](size_t i)
+	const std::uint8_t *kernelStatus = flat != nullptr ? flat->status.data() : nullptr;
+	const double *kernelFluxes = flat != nullptr ? flat->fluxes.data() : nullptr;
+	const std::uint8_t *kernelActions = flat != nullptr ? flat->action.data() : nullptr;
+	const std::uint8_t *kernelAux = flat != nullptr ? flat->aux.data() : nullptr;
+	VOLT::HostParallelFor("rich.hydro.fluxes", Nloop, [&](size_t i)
 	{
 		if (face_values[i].first.density < 0 ||  face_values[i].first.internal_energy < 0
 			|| face_values[i].second.density < 0  || face_values[i].second.internal_energy < 0)
@@ -349,32 +338,34 @@ void ConditionActionFlux1::Calculate(vector<Conserved3D> &fluxes, const Tessella
 			remaining[i] = BadInput;
 			return;
 		}
-		if (flat == nullptr || flat->status.Host()[i] != 0)
+		if (flat == nullptr || kernelStatus[i] != 0)
 		{
 			remaining[i] = HostAction;
 			return;
 		}
 		remaining[i] = KernelDone;
 		// a wall's two sides advect the face's own side
-		const double *f = flat->fluxes.Host().data() + 5 * i;
+		const double *f = kernelFluxes + 5 * i;
 		Conserved3D &res = fluxes[i];
 		res = Conserved3D();
 		res.mass = f[0];
 		res.momentum = Vector3D(f[1], f[2], f[3]);
 		res.energy = f[4];
 		res.internal_energy = 0;
-		if (flat->actionKinds[flat->action.Host()[i]] == WallFace)
+		if (flat->actionKinds[kernelActions[i]] == WallFace)
 		{
-			const ComputationalCell3D &own = flat->aux.Host()[i] ? face_values[i].first : face_values[i].second;
+			const ComputationalCell3D &own = kernelAux[i] ? face_values[i].first : face_values[i].second;
 			AddTracers3D(own, own, res);
 		}
 		else
 			AddTracers3D(face_values[i].first, face_values[i].second, res);
 	});
-	for (size_t i = 0; i < Nloop; ++i)
+	// The faces the kernel did not compute, on the host's threads if every condition and action is thread safe (the
+	// lowest failing face's error is thrown, as one loop over the faces finds it)
+	VOLT::HostParallelFor("rich.hydro.fluxes", Nloop, [&](size_t i)
 	{
 		if (remaining[i] == KernelDone)
-			continue;
+			return;
 		if (remaining[i] == BadInput)
 		{
 			UniversalError eo("Bad input to flux calculator");
@@ -411,7 +402,19 @@ void ConditionActionFlux1::Calculate(vector<Conserved3D> &fluxes, const Tessella
 			throw eo;
 		}
 		choose_action(i, tess, cells, eos, face_velocities[i], sequence_, fluxes[i], time, face_values[i]);
-	}
+	}, ActionsThreadSafe(eos));
+}
+
+bool ConditionActionFlux1::ConditionsThreadSafe(void) const
+{
+	return std::all_of(sequence_.begin(), sequence_.end(),
+		[](const pair<const Condition3D*, const Action3D*> &step) { return step.first->ThreadSafe(); });
+}
+
+bool ConditionActionFlux1::ActionsThreadSafe(const EquationOfState& eos) const
+{
+	return eos.ThreadSafe() and ConditionsThreadSafe() and std::all_of(sequence_.begin(), sequence_.end(),
+		[](const pair<const Condition3D*, const Action3D*> &step) { return step.second->ThreadSafe(); });
 }
 
 ConditionActionFlux1::Condition3D::~Condition3D(void) {}
@@ -442,16 +445,7 @@ namespace
 	void rigid_wall_states(std::pair<ComputationalCell3D, ComputationalCell3D> &res,
 		Vector3D const& normal, const bool aux)
 	{
-		if (aux)
-		{
-			res.second = res.first;
-			reflect(res.second, normal);
-		}
-		else
-		{
-			res.first = res.second;
-			reflect(res.first, normal);
-		}
+		hllc::RigidWallStates(res.first, res.second, aux, [&normal](ComputationalCell3D &cell) { reflect(cell, normal); });
 	}
 }
 
@@ -528,37 +522,32 @@ pair<bool, bool> RegularSpecialEdge3D::operator()(size_t face_index, const Tesse
 
 LagrangianFlux3D::LagrangianFlux3D(const LagrangianHLLC3D & rs, const LagrangianHLLC3D & rs2, 
 	LagrangianCriteria3D const & criteria):ws_(std::vector<double>()), edge_vel_(std::vector<double>()),
-	Lag_calc_(std::vector<bool>()), rs_(rs), rs2_(rs2), criteria_(criteria) {}
+	Lag_calc_(std::vector<char>()), rs_(rs), rs2_(rs2), criteria_(criteria) {}
 
 void LagrangianFlux3D::operator()(size_t face_index, const Tessellation3D & tess, const Vector3D & face_velocity, 
 	const vector<ComputationalCell3D>& cells, const EquationOfState & eos, const bool aux, Conserved3D & res, double time, 
 	 std::pair<ComputationalCell3D, ComputationalCell3D> const & face_values) const
 {
-	size_t N = tess.GetTotalFacesNumber();
-	ws_.resize(N, 0.0);
-	edge_vel_.resize(N, 0.0);
-	Lag_calc_.resize(N, false);
 	const Vector3D normal = normalize(tess.Normal(face_index));
 	if (criteria_(face_index, tess, face_velocity, cells, eos, aux, face_values, time))
 	{
-		RotateSolveBack3D(normal, face_values.first, face_values.second, face_velocity, rs_, res, eos);
-		ws_[face_index] = rs_.ws;
-		Lag_calc_[face_index] = true;
+		RotateSolveBack3D(normal, face_values.first, face_values.second, face_velocity, rs_, res, eos, ws_[face_index]);
+		Lag_calc_[face_index] = 1;
 	}
 	else
 	{
 		RotateSolveBack3D(normal, face_values.first, face_values.second, face_velocity, rs2_, res, eos);
 		ws_[face_index] = 0;
-		Lag_calc_[face_index] = false;
+		Lag_calc_[face_index] = 0;
 	}
 	edge_vel_[face_index] = ScalarProd(normal, face_velocity);
 }
 
-void LagrangianFlux3D::Reset(void) const
+void LagrangianFlux3D::Reset(size_t faces) const
 {
-	ws_.assign(ws_.size(), 0);
-	edge_vel_.assign(edge_vel_.size(), 0);
-	Lag_calc_.assign(Lag_calc_.size(), false);
+	ws_.assign(faces, 0);
+	edge_vel_.assign(faces, 0);
+	Lag_calc_.assign(faces, 0);
 }
 
 LagrangianFlux3D::LagrangianCriteria3D::~LagrangianCriteria3D(){}

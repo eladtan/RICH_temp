@@ -1,6 +1,6 @@
 #include "default_cell_updater.hpp"
 #include "../../misc/utils.hpp"
-#include "utils/Portable.hpp"
+#include "VOLT/Host.hpp"
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
 #endif
@@ -122,7 +122,7 @@ namespace
 			unfloored.mass.resize(Nloop);
 			unfloored.momentum.resize(Nloop);
 		}
-		portable::HostParallelFor(Nloop, [&](size_t i)
+		VOLT::HostParallelFor("rich.hydro.update", Nloop, [&](size_t i)
 		{
 			if(res[i].ID == print_id)
 				std::cout<<"Entered cell update "<<res[i]<<std::endl;
@@ -147,7 +147,7 @@ namespace
 					extensive.tracers[j] *= d_factor;
 			}
 		});
-		portable::HostParallelForOrdered(Nloop, [&](size_t i)
+		VOLT::HostParallelFor("rich.hydro.update", Nloop, [&](size_t i)
 		{
 			try
 			{
@@ -326,7 +326,7 @@ namespace
 	{
 		size_t Nloop = tess.GetPointNo();
 		size_t Ntracers = ComputationalCell3D::tracerNames.size();
-		portable::HostParallelForOrdered(Nloop, [&](size_t i)
+		VOLT::HostParallelFor("rich.hydro.update", Nloop, [&](size_t i)
 		{
 			try
 			{

@@ -54,7 +54,11 @@ private:
 	const double dt_speed_;
 	const vector<std::string> no_move_;
 	const double max_velocity_;
-	mutable vector<size_t> slowdown_neigh_buf_;
+	// The velocities before a SlowDown pass, which each cell's correction reads its neighbors' from
+	mutable vector<Vector3D> slowdown_velocities_;
+
+	//! \brief Slows down the points that come too close to a neighbor (the last correction of the velocities)
+	void SlowDownAll(Tessellation3D const& tess, vector<Vector3D> &velocities, vector<char> const& nomove) const;
 };
 
 #endif // ROUND_CELLS3D_HPP

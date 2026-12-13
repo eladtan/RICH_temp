@@ -12,6 +12,8 @@
 #include "../common/equation_of_state.hpp"
 #include "RiemannSolver3D.hpp"
 
+class LagrangianHLLC3D;
+
 //! \brief Abstract class for flux calculator
 class FluxCalculator3D
 {
@@ -62,5 +64,12 @@ void AddTracers3D(ComputationalCell3D const& left, ComputationalCell3D const& ri
  */
 void RotateSolveBack3D(Vector3D const& normal, ComputationalCell3D const& left, ComputationalCell3D const& right,
 	Vector3D const& face_velocity,RiemannSolver3D const& rs, Conserved3D &res,EquationOfState const& eos);
+
+/*! \brief As RotateSolveBack3D, with a LagrangianHLLC3D, also giving the speed of its contact wave
+  \param contactSpeed The speed of the contact wave
+ */
+void RotateSolveBack3D(Vector3D const& normal, ComputationalCell3D const& left, ComputationalCell3D const& right,
+	Vector3D const& face_velocity, LagrangianHLLC3D const& rs, Conserved3D &res, EquationOfState const& eos,
+	double &contactSpeed);
 
 #endif // FLUX_CALCULATOR_HPP

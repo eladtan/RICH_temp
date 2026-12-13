@@ -1,71 +1,84 @@
 #include "Ghost3D.hpp"
 #include "misc/utils.hpp"
+#include "VOLT/Host.hpp"
 
 Ghost3D::~Ghost3D(void) {}
 
 vector<std::pair<size_t, size_t> > Ghost3D::GetOuterFacesIndeces(Tessellation3D const& tess)const
 {
-	size_t N = tess.GetTotalFacesNumber();
-	size_t Npoints = tess.GetPointNo();
+	// Each face's ghost side (0 when it is not an outer face) on the host's threads, then the outer faces in order
+	const size_t N = tess.GetTotalFacesNumber();
+	const size_t Npoints = tess.GetPointNo();
+	vector<char> side(N);
+	VOLT::HostParallelFor("rich.hydro.slopes", N, [&](size_t i)
+	{
+		side[i] = !tess.BoundaryFace(i) ? 0 : (tess.GetFaceNeighbors(i).first >= Npoints ? 1 : 2);
+	});
 	vector<std::pair<size_t, size_t> > res;
 	for (size_t i = 0; i < N; ++i)
 	{
-		if (tess.BoundaryFace(i))
-		{
-			if(tess.GetFaceNeighbors(i).first>=Npoints)
-				res.push_back(std::pair<size_t, size_t>(i, 1));
-			else
-				res.push_back(std::pair<size_t, size_t>(i, 2));
-		}
+		if (side[i] != 0)
+			res.push_back(std::pair<size_t, size_t>(i, static_cast<size_t>(side[i])));
 	}
 	return res;
 }
 
+void Ghost3D::BuildGhostCells(Tessellation3D const& tess, const vector<ComputationalCell3D>& cells,
+	std::function<ComputationalCell3D(size_t ghost, size_t real)> const& ghostCell,
+	boost::container::flat_map<size_t, ComputationalCell3D> &res) const
+{
+	const vector<std::pair<size_t, size_t> > faces = GetOuterFacesIndeces(tess);
+	const size_t N = faces.size();
+	vector<size_t> ghosts(N), reals(N);
+	vector<ComputationalCell3D> ghostCells(N);
+	VOLT::HostParallelFor("rich.hydro.slopes", N, [&](size_t i)
+	{
+		const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(faces[i].first);
+		ghosts[i] = faces[i].second == 1 ? neighbors.first : neighbors.second;
+		reals[i] = faces[i].second == 1 ? neighbors.second : neighbors.first;
+		ghostCells[i] = ghostCell(ghosts[i], reals[i]);
+	});
+	vector<size_t> order;
+	sort_index(ghosts, order);
+	vector<std::pair<size_t, ComputationalCell3D> > sorted(N);
+	VOLT::HostParallelFor("rich.hydro.slopes", N, [&](size_t i)
+	{
+		sorted[i] = std::pair<size_t, ComputationalCell3D>(ghosts[order[i]], ghostCells[order[i]]);
+	});
+	// A ghost point on two outer faces would get two cells
+	for (size_t i = 1; i < N; ++i)
+	{
+		if (sorted[i].first == sorted[i - 1].first)
+		{
+			UniversalError eo("bad insert in ghost generator");
+			eo.addEntry("ID", cells[reals[order[i]]].ID);
+			eo.addEntry("Ghost point", static_cast<double>(sorted[i].first));
+			// The two faces, each with its real cell, vertices and area
+			for (const size_t k : {order[i - 1], order[i]})
+			{
+				eo.addEntry("Face", static_cast<double>(faces[k].first));
+				eo.addEntry("Real cell", static_cast<double>(reals[k]));
+				eo.addEntry("Real cell ID", static_cast<double>(cells[reals[k]].ID));
+				eo.addEntry("Face vertices", static_cast<double>(tess.GetPointsInFace(faces[k].first).size()));
+				eo.addEntry("Face area", tess.GetArea(faces[k].first));
+			}
+			throw eo;
+		}
+	}
+	res.clear();
+	res.insert(boost::container::ordered_unique_range, sorted.begin(), sorted.end());
+}
 
 void RigidWallGenerator3D::operator()(const Tessellation3D& tess,
 	const vector<ComputationalCell3D>& cells, double /*time*/, boost::container::flat_map<size_t, ComputationalCell3D> &res) const
 {
-	vector<std::pair<size_t, size_t> > ghosts = GetOuterFacesIndeces(tess);
-	size_t N = ghosts.size();
-	vector<std::pair<size_t, ComputationalCell3D> > temp(N);
-	vector<size_t> indeces(N);
-	for (size_t i = 0; i < N; ++i)
+	BuildGhostCells(tess, cells, [&](size_t ghost, size_t real)
 	{
-		size_t ghost_index = 0, real_index = 0;
-		if (ghosts[i].second == 1)
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-		}
-		else
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-		}
-		Vector3D normal = normalize(tess.GetMeshPoint(ghost_index) - tess.GetMeshPoint(real_index));
-		temp[i] = std::pair<size_t, ComputationalCell3D>(ghost_index, cells[real_index]);
-		temp[i].second.velocity -= 2*normal*ScalarProd(normal, temp[i].second.velocity);
-		indeces[i] = ghost_index;
-	}
-	vector<size_t> indeces2;
-	sort_index(indeces, indeces2);
-	res.clear();
-	res.reserve(N);
-	auto itr = res.begin();
-	for (size_t i = 0; i < N; ++i)
-	{
-		res.insert(itr, temp[indeces2[i]]);
-		++itr;
-		if(itr != res.end())
-		{
-			UniversalError eo("bad insert in rigidghost");
-			if(ghosts[indeces2[i]].second == 1)
-				eo.addEntry("ID", cells[tess.GetFaceNeighbors(ghosts[indeces2[i]].first).second].ID);
-			else
-				eo.addEntry("ID", cells[tess.GetFaceNeighbors(ghosts[indeces2[i]].first).first].ID);
-			throw eo;
-		}
-	}
+		ComputationalCell3D cell = cells[real];
+		const Vector3D normal = normalize(tess.GetMeshPoint(ghost) - tess.GetMeshPoint(real));
+		cell.velocity -= 2 * normal * ScalarProd(normal, cell.velocity);
+		return cell;
+	}, res);
 }
 
 Slope3D RigidWallGenerator3D::GetGhostGradient(const Tessellation3D& /*tess*/, const vector<ComputationalCell3D>& /*cells*/,
@@ -81,35 +94,7 @@ Slope3D RigidWallGenerator3D::GetGhostGradient(const Tessellation3D& /*tess*/, c
 void FreeFlowGenerator3D::operator()(const Tessellation3D& tess,
 	const vector<ComputationalCell3D>& cells, double /*time*/, boost::container::flat_map<size_t, ComputationalCell3D> &res) const
 {
-	vector<std::pair<size_t, size_t> > ghosts = GetOuterFacesIndeces(tess);
-	size_t N = ghosts.size();
-	vector<std::pair<size_t, ComputationalCell3D> > temp(N);
-	vector<size_t> indeces(N);
-	for (size_t i = 0; i < N; ++i)
-	{
-		size_t ghost_index = 0, real_index = 0;
-		if (ghosts[i].second == 1)
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-		}
-		else
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-		}
-		temp[i] = std::pair<size_t, ComputationalCell3D>(ghost_index, cells[real_index]);
-		indeces[i] = ghost_index;
-	}
-	vector<size_t> indeces2;
-	sort_index(indeces, indeces2);
-	res.clear();
-	res.reserve(N);
-	auto itr = res.begin();
-	for (size_t i = 0; i < N; ++i){
-		res.insert(itr, temp[indeces2[i]]);
-		++itr;
-	}
+	BuildGhostCells(tess, cells, [&](size_t /*ghost*/, size_t real) { return cells[real]; }, res);
 }
 
 Slope3D FreeFlowGenerator3D::GetGhostGradient(const Tessellation3D& /*tess*/, const vector<ComputationalCell3D>& /*cells*/,
@@ -124,42 +109,11 @@ Slope3D FreeFlowGenerator3D::GetGhostGradient(const Tessellation3D& /*tess*/, co
 
 ConstantPrimitiveGenerator3D::ConstantPrimitiveGenerator3D(ComputationalCell3D const & cell):cell_(cell) {}
 
-void ConstantPrimitiveGenerator3D::operator()(const Tessellation3D & tess, const vector<ComputationalCell3D>&/*cells*/, 
+void ConstantPrimitiveGenerator3D::operator()(const Tessellation3D & tess, const vector<ComputationalCell3D>& cells,
 	double /*time*/, boost::container::flat_map<size_t, 
 	ComputationalCell3D>& res) const
 {
-	vector<std::pair<size_t, size_t> > ghosts = GetOuterFacesIndeces(tess);
-	size_t N = ghosts.size();
-	vector<std::pair<size_t, ComputationalCell3D> > temp(N);
-	vector<size_t> indeces(N);
-	for (size_t i = 0; i < N; ++i)
-	{
-		size_t ghost_index = 0, real_index = 0;
-		if (ghosts[i].second == 1)
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-		}
-		else
-		{
-			ghost_index = tess.GetFaceNeighbors(ghosts[i].first).second;
-			real_index = tess.GetFaceNeighbors(ghosts[i].first).first;
-		}
-		Vector3D normal = normalize(tess.GetMeshPoint(ghost_index) - tess.GetMeshPoint(real_index));
-		temp[i] = std::pair<size_t, ComputationalCell3D>(ghost_index, cell_);
-		indeces[i] = ghost_index;
-	}
-	vector<size_t> indeces2;
-	sort_index(indeces, indeces2);
-	res.clear();
-	res.reserve(N);
-	auto itr = res.begin();
-	for (size_t i = 0; i < N; ++i){
-	  res.insert(itr,temp[indeces2[i]]);
-	  ++itr;
-	}
-	  //	  res.insert(res.begin() + i, temp[indeces2[i]]);
-
+	BuildGhostCells(tess, cells, [&](size_t /*ghost*/, size_t /*real*/) { return cell_; }, res);
 }
 
 Slope3D ConstantPrimitiveGenerator3D::GetGhostGradient(const Tessellation3D & /*tess*/, 

@@ -9,6 +9,13 @@
 #include <spatial_ds/OctTree/OctTree.hpp>
 #include "misc/universal_error.hpp"
 #include "MassedValue.hpp"
+#include "VOLT/Host.hpp"
+
+//! \brief The loop the gravity trees are built and cleared with: on the host's threads ("rich.gravity.tree")
+inline constexpr auto GravityTreeParallelFor = [](size_t n, const auto &task)
+{
+    VOLT::HostParallelFor("rich.gravity.tree", n, task, true, VOLT::Sched::Dynamic);
+};
 
 template<typename T>
 class GravityTree;
@@ -76,11 +83,11 @@ private:
     // void gravityHelper(const Node *node, const std::vector<T> &points, std::vector<bool> &considerPoints, std::vector<Vector3D> &results) const;
 
     void calculateMassHelper(Node *node);
+    void combineChildren(Node *node);
 
     OctTree<MassedValue<T>> *octTree;
     double theta, thetaSquared;
     bool quadrupole;
-    mutable std::vector<std::pair<const Node*, bool>> stack;
 
 public:
     GravityTree(const T &ll, const T &ur, double theta, bool quadrupole = false): 
@@ -88,9 +95,13 @@ public:
             theta(theta), thetaSquared(theta * theta),
             quadrupole(quadrupole){};
 
-    ~GravityTree(){delete this->octTree;};
+    ~GravityTree()
+    {
+        this->octTree->clearParallel(GravityTreeParallelFor);
+        delete this->octTree;
+    };
 
-    inline void calculateMasses(){this->calculateMassHelper(this->octTree->getRoot());};
+    void calculateMasses();
 
     bool build(const std::vector<MassedPoint<T>> &points);
 
@@ -119,16 +130,13 @@ public:
 template<typename T>
 bool GravityTree<T>::build(const std::vector<MassedPoint<T>> &points)
 {
-    for(const MassedPoint<T> &_point : points)
+    // On the host's threads: the same tree as inserting the points one by one
+    std::vector<MassedValue<T>> values(points.size());
+    VOLT::HostParallelFor("rich.gravity.tree", points.size(), [&](size_t k)
     {
-        MassedValue<T> value(_point.point, _point.mass);
-        if(!this->octTree->insert(value))
-        {
-            UniversalError eo("Could not add a point to the gravity tree");
-            eo.addEntry("Point", value);
-            throw eo;
-        }
-    }
+        values[k] = MassedValue<T>(points[k].point, points[k].mass);
+    });
+    this->octTree->insertParallel(values, GravityTreeParallelFor);
     this->calculateMasses();
     return true;
 
@@ -175,6 +183,7 @@ std::vector<std::pair<octnode_id_t, MassedValue<T>>> GravityTree<T>::getOpenNode
 {
     std::vector<std::pair<octnode_id_t, MassedValue<T>>> values;
     const Node *startingNode = this->octTree->getRoot();
+    std::vector<std::pair<const Node*, bool>> stack; // per call: walks run on several threads
     stack.push_back({startingNode, startingNode->boundingBox.contains(point)});
 
     while(!stack.empty())
@@ -216,13 +225,52 @@ std::vector<std::pair<octnode_id_t, MassedValue<T>>> GravityTree<T>::getOpenNode
 }
 
 template<typename T>
+void GravityTree<T>::calculateMasses()
+{
+    // The subtrees below depth 2 on the host's threads, then the nodes above them, children before parents
+    Node *root = this->octTree->getRoot();
+    std::vector<Node*> upper; // depths 0 and 1, parents first
+    std::vector<Node*> subtrees; // depth 2
+    if(root != nullptr)
+    {
+        upper.push_back(root);
+    }
+    for(size_t k = 0; k < upper.size(); ++k)
+    {
+        Node *node = upper[k];
+        for(Node *child : node->children)
+        {
+            if(child != nullptr)
+            {
+                (node == root ? upper : subtrees).push_back(child);
+            }
+        }
+    }
+    GravityTreeParallelFor(subtrees.size(), [&](size_t k) { this->calculateMassHelper(subtrees[k]); });
+    for(auto node = upper.rbegin(); node != upper.rend(); ++node)
+    {
+        this->combineChildren(*node);
+    }
+}
+
+template<typename T>
 void GravityTree<T>::calculateMassHelper(Node *node)
 {
     if(node == nullptr)
     {
         return;
     }
+    for(Node *child : node->children)
+    {
+        this->calculateMassHelper(child);
+    }
+    this->combineChildren(node);
+}
 
+//! \brief An internal node's mass, center of mass and quadrupole, from its children's (a leaf keeps its own)
+template<typename T>
+void GravityTree<T>::combineChildren(Node *node)
+{
     MassedValue<T> &value = node->value;
     std::array<typename MassedValue<T>::coord_type, 6> &Q = value.Q;
 
@@ -238,7 +286,6 @@ void GravityTree<T>::calculateMassHelper(Node *node)
             if(child != nullptr)
             {
                 const MassedValue<T> &childValue = child->value;
-                this->calculateMassHelper(child);
                 value.CM += (childValue.CM) * (childValue.mass);
                 value.mass += childValue.mass;
             }
@@ -282,7 +329,8 @@ T GravityTree<T>::gravity(const T &point, const direction_t *directions) const
 {
     T gravity;
     const Node *startingNode = this->octTree->getNodeByDirections(directions);
-    this->stack.reserve(this->octTree->getDepth() * CHILDREN);
+    std::vector<std::pair<const Node*, bool>> stack; // per call: walks run on several threads
+    stack.reserve(this->octTree->getDepth() * CHILDREN);
     stack.push_back({startingNode, startingNode->boundingBox.contains(point)});
     
     while(!stack.empty())

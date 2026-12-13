@@ -216,6 +216,14 @@ public:
                       geometry.integerKey};
     }
 
+    // The cached operator of a prepared geometry, or null. It only reads, so
+    // several threads may look up together (while nothing inserts).
+    const std::vector<double>* findPrepared(const PreparedGeometry& geometry) const
+    {
+        const auto found = entries_.find(preparedKey(geometry));
+        return found == entries_.end() ? nullptr : &found->second;
+    }
+
     // Resolve one stable coefficient pointer per prepared geometry.  The
     // caller can then execute interactions in their original order without a
     // hash lookup for every M2L pair.

@@ -39,11 +39,6 @@ public:
 		double theta = 0.5,double delta_P = 0.7,bool SR=false,const vector<string>& calc_tracers = vector<string>(),
 		const string& skip_key = string(),bool pressure_calc=true, bool apply_principal_limit=false);
 
-	/*! \brief Runs the slopes and face values on Kokkos' default execution space (e.g. a GPU), when the equation of
-	    state runs there too (EquationOfState::RunsOnDevice); otherwise, and by default, on the host's threads
-	\param onDevice Whether to use the device
-	*/
-	void RunOnDevice(bool onDevice);
 
 	/*! \brief The flat arrays of the last call, or null before the first (the flux kernels read the face values)
 	\return The arrays
@@ -107,7 +102,6 @@ private:
 	mutable vector<size_t> to_skip_;
 	const bool pressure_calc_;
 	const bool apply_principal_limit_;
-	bool onDevice_;
 	mutable std::shared_ptr<LinearGaussArrays> arrays_;
 
 	LinearGauss3D(const LinearGauss3D& origin);

@@ -9,7 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "utils/PortableFunction.hpp"
+#include "VOLT/Host.hpp"
 #include "../two_dimensional/computational_cell_2d.hpp"
 
 namespace gauss
@@ -45,7 +45,7 @@ enum Status : std::uint8_t
 	ManyNeighbors = 0x80
 };
 
-RICH_INLINE_FUNCTION std::uint8_t Failure(std::uint8_t status)
+VOLT_INLINE_FUNCTION std::uint8_t Failure(std::uint8_t status)
 {
 	return static_cast<std::uint8_t>(status & ~ManyNeighbors);
 }
@@ -97,18 +97,18 @@ struct Vec3
 	double z = 0;
 };
 
-RICH_INLINE_FUNCTION Vec3 Load(const double *p)
+VOLT_INLINE_FUNCTION Vec3 Load(const double *p)
 {
 	return Vec3{p[0], p[1], p[2]};
 }
 
-RICH_INLINE_FUNCTION double Dot(const Vec3 &a, const Vec3 &b)
+VOLT_INLINE_FUNCTION double Dot(const Vec3 &a, const Vec3 &b)
 {
 	return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
 //! \brief value + slope . offset, one derivative after the other (as ComputationalCellAddMult)
-RICH_INLINE_FUNCTION double InterpolateSequential(double value, double dx, double dy, double dz, double ox, double oy, double oz)
+VOLT_INLINE_FUNCTION double InterpolateSequential(double value, double dx, double dy, double dz, double ox, double oy, double oz)
 {
 	value += dx * ox;
 	value += dy * oy;
@@ -117,27 +117,27 @@ RICH_INLINE_FUNCTION double InterpolateSequential(double value, double dx, doubl
 }
 
 //! \brief value + slope . offset, the three derivatives at once (as ComputationalCellAddMult3)
-RICH_INLINE_FUNCTION double InterpolateFused(double value, double dx, double dy, double dz, double ox, double oy, double oz)
+VOLT_INLINE_FUNCTION double InterpolateFused(double value, double dx, double dy, double dz, double ox, double oy, double oz)
 {
 	value += dx * ox + dy * oy + dz * oz;
 	return value;
 }
 
-RICH_INLINE_FUNCTION std::size_t OtherPoint(const Mesh &mesh, std::size_t face, std::size_t point)
+VOLT_INLINE_FUNCTION std::size_t OtherPoint(const Mesh &mesh, std::size_t face, std::size_t point)
 {
 	return mesh.faceNeighbors[2 * face] == point ? mesh.faceNeighbors[2 * face + 1] : mesh.faceNeighbors[2 * face];
 }
 
 // An orthonormal frame whose first vector is v (Duff et al. 2017), or false for a vanishing v
-RICH_INLINE_FUNCTION bool BuildPrincipalFrame(const Vec3 &velocity, Vec3 &e1, Vec3 &e2, Vec3 &e3)
+VOLT_INLINE_FUNCTION bool BuildPrincipalFrame(const Vec3 &velocity, Vec3 &e1, Vec3 &e2, Vec3 &e3)
 {
-	const double vmag = portable::Sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z);
+	const double vmag = VOLT::Sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z);
 	if(vmag < 1e-14)
 	{
 		return false;
 	}
 	e1 = Vec3{velocity.x / vmag, velocity.y / vmag, velocity.z / vmag};
-	const double sign_z = portable::CopySign(1.0, e1.z);
+	const double sign_z = VOLT::CopySign(1.0, e1.z);
 	const double a = -1.0 / (sign_z + e1.z);
 	const double b = e1.x * e1.y * a;
 	e2 = Vec3{1.0 + sign_z * e1.x * e1.x * a, sign_z * b, -sign_z * e1.x};
@@ -145,7 +145,7 @@ RICH_INLINE_FUNCTION bool BuildPrincipalFrame(const Vec3 &velocity, Vec3 &e1, Ve
 	return true;
 }
 
-RICH_INLINE_FUNCTION void ApplyPrincipalLimit(double &x, double &y, double &z, const Vec3 &e1, const Vec3 &e2,
+VOLT_INLINE_FUNCTION void ApplyPrincipalLimit(double &x, double &y, double &z, const Vec3 &e1, const Vec3 &e2,
 	const Vec3 &e3, double psi1, double psi2, double psi3)
 {
 	const Vec3 sv{x, y, z};
@@ -160,42 +160,42 @@ RICH_INLINE_FUNCTION void ApplyPrincipalLimit(double &x, double &y, double &z, c
 /* One field's limiter at one face: the blend of its Barth-Jespersen and shock bounds. The original code has three
    variants: density, pressure and energy (absThreshold false, shockSkip 1e-9), velocities (true, 1e-9) and tracers
    (true, 0.001). */
-RICH_INLINE_FUNCTION double FieldPsi(double dphi, double centroid, double value, double neighbor, double maxdiff,
+VOLT_INLINE_FUNCTION double FieldPsi(double dphi, double centroid, double value, double neighbor, double maxdiff,
 	double mindiff, double cmax, double cmin, bool absThreshold, double shockSkip, double diffuseCoeff, double w,
 	double w1)
 {
 	const double skipfactor = 1e-3;
-	const double threshold = absThreshold ? portable::Abs(1e-9 * value) : 1e-9 * value;
+	const double threshold = absThreshold ? VOLT::Abs(1e-9 * value) : 1e-9 * value;
 	double psi_bj = 1.0, psi_sh = 1.0;
-	if(portable::Abs(dphi) > skipfactor * portable::Max(portable::Abs(maxdiff), portable::Abs(mindiff)) || centroid * value < 0)
+	if(VOLT::Abs(dphi) > skipfactor * VOLT::Max(VOLT::Abs(maxdiff), VOLT::Abs(mindiff)) || centroid * value < 0)
 	{
 		if(dphi > threshold)
 		{
-			psi_bj = portable::Max(maxdiff / dphi, 0.0);
+			psi_bj = VOLT::Max(maxdiff / dphi, 0.0);
 		}
 		else if(dphi < -threshold)
 		{
-			psi_bj = portable::Max(mindiff / dphi, 0.0);
+			psi_bj = VOLT::Max(mindiff / dphi, 0.0);
 		}
 	}
-	if(portable::Abs(dphi) > shockSkip * portable::Max(portable::Abs(cmax), portable::Abs(cmin)) || centroid * value < 0)
+	if(VOLT::Abs(dphi) > shockSkip * VOLT::Max(VOLT::Abs(cmax), VOLT::Abs(cmin)) || centroid * value < 0)
 	{
-		if(portable::Abs(dphi) > threshold)
+		if(VOLT::Abs(dphi) > threshold)
 		{
-			psi_sh = portable::Max(diffuseCoeff * (neighbor - value) / dphi, 0.0);
+			psi_sh = VOLT::Max(diffuseCoeff * (neighbor - value) / dphi, 0.0);
 		}
 	}
 	return w1 * psi_bj + w * psi_sh;
 }
 
 // The shock weight of a cell from its unlimited slope (in [0, 1]; 1 in a strong shock)
-RICH_INLINE_FUNCTION double ShockWeight(const Mesh &mesh, const State &state, const Config &config, std::size_t cell,
+VOLT_INLINE_FUNCTION double ShockWeight(const Mesh &mesh, const State &state, const Config &config, std::size_t cell,
 	const double *slope, double soundSpeed)
 {
 	const std::size_t fields = config.fields;
 	const double *c = state.values + cell * fields;
 	const double div_v = (slope[VelocityX] + slope[fields + VelocityY] + slope[2 * fields + VelocityZ]) * mesh.width[cell];
-	const double t_div = portable::Max(0.0, portable::Min(1.0, -div_v / (config.shockRatio * soundSpeed)));
+	const double t_div = VOLT::Max(0.0, VOLT::Min(1.0, -div_v / (config.shockRatio * soundSpeed)));
 	double p_ratio = 1.0;
 	const double p = c[Pressure];
 	for(std::size_t k = mesh.cellFaceOffsets[cell]; k < mesh.cellFaceOffsets[cell + 1]; ++k)
@@ -203,19 +203,19 @@ RICH_INLINE_FUNCTION double ShockWeight(const Mesh &mesh, const State &state, co
 		const double np = state.values[mesh.stateIndex[OtherPoint(mesh, mesh.cellFaces[k], cell)] * fields + Pressure];
 		if(p > np)
 		{
-			p_ratio = portable::Min(p_ratio, np / p);
+			p_ratio = VOLT::Min(p_ratio, np / p);
 		}
 		else
 		{
-			p_ratio = portable::Min(p_ratio, p / np);
+			p_ratio = VOLT::Min(p_ratio, p / np);
 		}
 	}
-	const double t_pres = portable::Max(0.0, portable::Min(1.0, (config.pressureRatio - 0.8 * p_ratio) / (0.4 * config.pressureRatio)));
-	return portable::Max(t_div, t_pres);
+	const double t_pres = VOLT::Max(0.0, VOLT::Min(1.0, (config.pressureRatio - 0.8 * p_ratio) / (0.4 * config.pressureRatio)));
+	return VOLT::Max(t_div, t_pres);
 }
 
 // Limits a cell's slope (x, y and z derivatives, `fields` each) in place
-RICH_INLINE_FUNCTION void LimitSlope(const Mesh &mesh, const State &state, const Config &config, std::size_t cell,
+VOLT_INLINE_FUNCTION void LimitSlope(const Mesh &mesh, const State &state, const Config &config, std::size_t cell,
 	double shockWeight, double *slope)
 {
 	const std::size_t fields = config.fields;
@@ -255,8 +255,8 @@ RICH_INLINE_FUNCTION void LimitSlope(const Mesh &mesh, const State &state, const
 		const double *n = state.values + neighbor * fields;
 		for(const std::size_t f : scalars)
 		{
-			cmax[f] = portable::Max(cmax[f], n[f]);
-			cmin[f] = portable::Min(cmin[f], n[f]);
+			cmax[f] = VOLT::Max(cmax[f], n[f]);
+			cmin[f] = VOLT::Min(cmin[f], n[f]);
 		}
 		if(hasFrame)
 		{
@@ -264,25 +264,25 @@ RICH_INLINE_FUNCTION void LimitSlope(const Mesh &mesh, const State &state, const
 			const double nv1 = Dot(nv, e1);
 			const double nv2 = Dot(nv, e2);
 			const double nv3 = Dot(nv, e3);
-			v1_max = portable::Max(v1_max, nv1);
-			v1_min = portable::Min(v1_min, nv1);
-			v2_max = portable::Max(v2_max, nv2);
-			v2_min = portable::Min(v2_min, nv2);
-			v3_max = portable::Max(v3_max, nv3);
-			v3_min = portable::Min(v3_min, nv3);
+			v1_max = VOLT::Max(v1_max, nv1);
+			v1_min = VOLT::Min(v1_min, nv1);
+			v2_max = VOLT::Max(v2_max, nv2);
+			v2_min = VOLT::Min(v2_min, nv2);
+			v3_max = VOLT::Max(v3_max, nv3);
+			v3_min = VOLT::Min(v3_min, nv3);
 		}
 		else
 		{
 			for(std::size_t f = VelocityX; f <= VelocityZ; ++f)
 			{
-				cmax[f] = portable::Max(cmax[f], n[f]);
-				cmin[f] = portable::Min(cmin[f], n[f]);
+				cmax[f] = VOLT::Max(cmax[f], n[f]);
+				cmin[f] = VOLT::Min(cmin[f], n[f]);
 			}
 		}
 		for(std::size_t j = 0; j < tracers; ++j)
 		{
-			cmax[FirstTracer + j] = portable::Max(cmax[FirstTracer + j], n[FirstTracer + j]);
-			cmin[FirstTracer + j] = portable::Min(cmin[FirstTracer + j], n[FirstTracer + j]);
+			cmax[FirstTracer + j] = VOLT::Max(cmax[FirstTracer + j], n[FirstTracer + j]);
+			cmin[FirstTracer + j] = VOLT::Min(cmin[FirstTracer + j], n[FirstTracer + j]);
 		}
 	}
 	double maxdiff[maxFields], mindiff[maxFields];
@@ -320,11 +320,11 @@ RICH_INLINE_FUNCTION void LimitSlope(const Mesh &mesh, const State &state, const
 				InterpolateFused(c[f], sx[f], sy[f], sz[f], ox, oy, oz);
 			dphi[f] = centroid[f] - c[f];
 		}
-		psi[0] = portable::Min(psi[0], FieldPsi(dphi[Density], centroid[Density], c[Density], n[Density], maxdiff[Density],
+		psi[0] = VOLT::Min(psi[0], FieldPsi(dphi[Density], centroid[Density], c[Density], n[Density], maxdiff[Density],
 			mindiff[Density], cmax[Density], cmin[Density], false, sf, config.diffuseCoeff, w, w1));
-		psi[1] = portable::Min(psi[1], FieldPsi(dphi[Pressure], centroid[Pressure], c[Pressure], n[Pressure], maxdiff[Pressure],
+		psi[1] = VOLT::Min(psi[1], FieldPsi(dphi[Pressure], centroid[Pressure], c[Pressure], n[Pressure], maxdiff[Pressure],
 			mindiff[Pressure], cmax[Pressure], cmin[Pressure], false, sf, config.diffuseCoeff, w, w1));
-		psi[5] = portable::Min(psi[5], FieldPsi(dphi[InternalEnergy], centroid[InternalEnergy], c[InternalEnergy],
+		psi[5] = VOLT::Min(psi[5], FieldPsi(dphi[InternalEnergy], centroid[InternalEnergy], c[InternalEnergy],
 			n[InternalEnergy], maxdiff[InternalEnergy], mindiff[InternalEnergy], cmax[InternalEnergy], cmin[InternalEnergy],
 			false, sf, config.diffuseCoeff, w, w1));
 		if(hasFrame)
@@ -332,42 +332,42 @@ RICH_INLINE_FUNCTION void LimitSlope(const Mesh &mesh, const State &state, const
 			const Vec3 iv{centroid[VelocityX], centroid[VelocityY], centroid[VelocityZ]};
 			const Vec3 nv{n[VelocityX], n[VelocityY], n[VelocityZ]};
 			const double iv1 = Dot(iv, e1), iv2 = Dot(iv, e2), iv3 = Dot(iv, e3);
-			psi_v1 = portable::Min(psi_v1, FieldPsi(iv1 - cell_v1, iv1, cell_v1, Dot(nv, e1), v1_maxdiff, v1_mindiff, v1_max,
+			psi_v1 = VOLT::Min(psi_v1, FieldPsi(iv1 - cell_v1, iv1, cell_v1, Dot(nv, e1), v1_maxdiff, v1_mindiff, v1_max,
 				v1_min, true, sf, config.diffuseCoeff, w, w1));
-			psi_v2 = portable::Min(psi_v2, FieldPsi(iv2 - cell_v2, iv2, cell_v2, Dot(nv, e2), v2_maxdiff, v2_mindiff, v2_max,
+			psi_v2 = VOLT::Min(psi_v2, FieldPsi(iv2 - cell_v2, iv2, cell_v2, Dot(nv, e2), v2_maxdiff, v2_mindiff, v2_max,
 				v2_min, true, sf, config.diffuseCoeff, w, w1));
-			psi_v3 = portable::Min(psi_v3, FieldPsi(iv3 - cell_v3, iv3, cell_v3, Dot(nv, e3), v3_maxdiff, v3_mindiff, v3_max,
+			psi_v3 = VOLT::Min(psi_v3, FieldPsi(iv3 - cell_v3, iv3, cell_v3, Dot(nv, e3), v3_maxdiff, v3_mindiff, v3_max,
 				v3_min, true, sf, config.diffuseCoeff, w, w1));
 		}
 		else
 		{
 			for(std::size_t f = VelocityX; f <= VelocityZ; ++f)
 			{
-				psi[2 + f - VelocityX] = portable::Min(psi[2 + f - VelocityX], FieldPsi(dphi[f], centroid[f], c[f], n[f],
+				psi[2 + f - VelocityX] = VOLT::Min(psi[2 + f - VelocityX], FieldPsi(dphi[f], centroid[f], c[f], n[f],
 					maxdiff[f], mindiff[f], cmax[f], cmin[f], true, sf, config.diffuseCoeff, w, w1));
 			}
 		}
 		for(std::size_t j = 0; j < tracers; ++j)
 		{
 			const std::size_t f = FirstTracer + j;
-			psi[6 + j] = portable::Min(psi[6 + j], FieldPsi(dphi[f], centroid[f], c[f], n[f], maxdiff[f], mindiff[f],
+			psi[6 + j] = VOLT::Min(psi[6 + j], FieldPsi(dphi[f], centroid[f], c[f], n[f], maxdiff[f], mindiff[f],
 				cmax[f], cmin[f], true, 0.001, config.diffuseCoeff, w, w1));
 		}
 	}
-	psi[1] = portable::Min(psi[1], psi[5]);
+	psi[1] = VOLT::Min(psi[1], psi[5]);
 	psi[5] = psi[1];
 	if(shockWeight > 0.85)
 	{
-		const double psi_scalar_min = portable::Min(psi[1], psi[5]);
-		psi[0] = portable::Min(psi[0], psi_scalar_min);
-		psi[2] = portable::Min(psi[2], psi_scalar_min);
-		psi[3] = portable::Min(psi[3], psi_scalar_min);
-		psi[4] = portable::Min(psi[4], psi_scalar_min);
+		const double psi_scalar_min = VOLT::Min(psi[1], psi[5]);
+		psi[0] = VOLT::Min(psi[0], psi_scalar_min);
+		psi[2] = VOLT::Min(psi[2], psi_scalar_min);
+		psi[3] = VOLT::Min(psi[3], psi_scalar_min);
+		psi[4] = VOLT::Min(psi[4], psi_scalar_min);
 		if(hasFrame)
 		{
-			psi_v1 = portable::Min(psi_v1, psi_scalar_min);
-			psi_v2 = portable::Min(psi_v2, psi_scalar_min);
-			psi_v3 = portable::Min(psi_v3, psi_scalar_min);
+			psi_v1 = VOLT::Min(psi_v1, psi_scalar_min);
+			psi_v2 = VOLT::Min(psi_v2, psi_scalar_min);
+			psi_v3 = VOLT::Min(psi_v3, psi_scalar_min);
 		}
 	}
 	for(double *s : derivatives)
@@ -400,7 +400,7 @@ RICH_INLINE_FUNCTION void LimitSlope(const Mesh &mesh, const State &state, const
 		maxDv *= mesh.width[cell] * mesh.width[cell];
 		if(maxDv > 100 * Dot(cellVelocity, cellVelocity))
 		{
-			const double sfactor = portable::Sqrt(100 * Dot(cellVelocity, cellVelocity) / maxDv);
+			const double sfactor = VOLT::Sqrt(100 * Dot(cellVelocity, cellVelocity) / maxDv);
 			for(double *s : derivatives)
 			{
 				s[VelocityX] *= sfactor;
@@ -417,7 +417,7 @@ RICH_INLINE_FUNCTION void LimitSlope(const Mesh &mesh, const State &state, const
   \param soundSpeed The cell's sound speed (for the limiter), and whether the equation of state failed to give it
   \param matrix Out, if not null: the normalized 3x3 matrix and its determinant (for error reports)
 */
-RICH_INLINE_FUNCTION std::uint8_t CellSlope(const Mesh &mesh, const State &state, const Config &config, std::size_t cell,
+VOLT_INLINE_FUNCTION std::uint8_t CellSlope(const Mesh &mesh, const State &state, const Config &config, std::size_t cell,
 	double soundSpeed, bool soundSpeedFailed, double *slope, double *naive, double *matrix = nullptr)
 {
 	const std::size_t fields = config.fields;
@@ -430,7 +430,7 @@ RICH_INLINE_FUNCTION std::uint8_t CellSlope(const Mesh &mesh, const State &state
 		{
 			return UnresolvedNeighbor;
 		}
-		if(not portable::IsFinite(state.values[neighbor * fields + Density]))
+		if(not VOLT::IsFinite(state.values[neighbor * fields + Density]))
 		{
 			return BadNeighborDensity;
 		}
@@ -463,7 +463,7 @@ RICH_INLINE_FUNCTION std::uint8_t CellSlope(const Mesh &mesh, const State &state
 		c_ij.z += faceCM.z;
 		const Vec3 neighborCenter = Load(mesh.meshPoint + 3 * other);
 		const Vec3 d{neighborCenter.x - center.x, neighborCenter.y - center.y, neighborCenter.z - center.z};
-		const double l = portable::Sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+		const double l = VOLT::Sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
 		const Vec3 r_ij{d.x / l, d.y / l, d.z / l};
 		const double A = mesh.faceArea[face];
 		m[0] -= c_ij.x * r_ij.x * A;
@@ -511,7 +511,7 @@ RICH_INLINE_FUNCTION std::uint8_t CellSlope(const Mesh &mesh, const State &state
 		}
 		matrix[9] = det;
 	}
-	if(portable::Abs(det) < 1e-10)
+	if(VOLT::Abs(det) < 1e-10)
 	{
 		return static_cast<std::uint8_t>(SingularMatrix | warning);
 	}
@@ -539,7 +539,7 @@ RICH_INLINE_FUNCTION std::uint8_t CellSlope(const Mesh &mesh, const State &state
 			out[f] += t[2][f] * m_inv[3 * dim + 2];
 		}
 	}
-	if(not portable::IsFinite(slope[Density]))
+	if(not VOLT::IsFinite(slope[Density]))
 	{
 		return static_cast<std::uint8_t>(BadSlope | warning);
 	}
@@ -564,7 +564,7 @@ RICH_INLINE_FUNCTION std::uint8_t CellSlope(const Mesh &mesh, const State &state
 			return static_cast<std::uint8_t>(BadEos | warning);
 		}
 		LimitSlope(mesh, state, config, cell, ShockWeight(mesh, state, config, cell, slope, soundSpeed), slope);
-		if(not portable::IsFinite(slope[Density]))
+		if(not VOLT::IsFinite(slope[Density]))
 		{
 			return static_cast<std::uint8_t>(BadLimitedSlope | warning);
 		}
@@ -573,11 +573,13 @@ RICH_INLINE_FUNCTION std::uint8_t CellSlope(const Mesh &mesh, const State &state
 }
 
 /*! \brief The value of one side of a face: its point's state and slope at the face's centroid (the equation of state
-  comes after). A ghost has the slope of the point whose state it has, or (at the box) the wall's slope (zero if null).
+  comes after). A ghost has the slope of the point whose state it has (a cell's in slopes, a ghost's in ghostSlopes), or
+  (at the box) the wall's slope (zero if null).
   \param out The side's fields
 */
-RICH_INLINE_FUNCTION std::uint8_t FaceSide(const Mesh &mesh, const State &state, const Config &config,
-	const double *slopes, const double *wallSlopes, std::size_t face, std::size_t side, double *out)
+VOLT_INLINE_FUNCTION std::uint8_t FaceSide(const Mesh &mesh, const State &state, const Config &config,
+	const double *slopes, const double *ghostSlopes, const double *wallSlopes, std::size_t face, std::size_t side,
+	double *out)
 {
 	const std::size_t fields = config.fields;
 	const std::size_t point = mesh.faceNeighbors[2 * face + side];
@@ -587,7 +589,8 @@ RICH_INLINE_FUNCTION std::uint8_t FaceSide(const Mesh &mesh, const State &state,
 	}
 	const std::size_t source = point < mesh.cellsNum ? point : mesh.stateIndex[point];
 	const double *base = state.values + source * fields;
-	const double *slope = slopes + source * 3 * fields;
+	const double *slope = source < mesh.cellsNum ? slopes + source * 3 * fields :
+		ghostSlopes + (source - mesh.cellsNum) * 3 * fields;
 	if(point >= mesh.cellsNum and mesh.wallSlot[face] != 0)
 	{
 		slope = wallSlopes == nullptr ? nullptr : wallSlopes + (mesh.wallSlot[face] - 1) * 3 * fields;
@@ -608,14 +611,14 @@ RICH_INLINE_FUNCTION std::uint8_t FaceSide(const Mesh &mesh, const State &state,
 /*! \brief A face side after the equation of state: the energy tracer (without Config::pressureCalc), then the
   check that the value is physical
 */
-RICH_INLINE_FUNCTION std::uint8_t CheckFaceSide(const Config &config, double *out)
+VOLT_INLINE_FUNCTION std::uint8_t CheckFaceSide(const Config &config, double *out)
 {
 	if(not config.pressureCalc and config.energyTracer < config.tracers)
 	{
 		out[FirstTracer + config.energyTracer] = out[InternalEnergy];
 	}
-	if((!(out[Density] > 0)) || (!(out[InternalEnergy] > 0)) || (!portable::IsFinite(out[VelocityX])) ||
-		(!portable::IsFinite(out[VelocityY])) || (!portable::IsFinite(out[VelocityZ])))
+	if((!(out[Density] > 0)) || (!(out[InternalEnergy] > 0)) || (!VOLT::IsFinite(out[VelocityX])) ||
+		(!VOLT::IsFinite(out[VelocityY])) || (!VOLT::IsFinite(out[VelocityZ])))
 	{
 		return BadFace;
 	}
@@ -625,17 +628,16 @@ RICH_INLINE_FUNCTION std::uint8_t CheckFaceSide(const Config &config, double *ou
 //! \brief Computes each cell's slope
 struct CellSlopes
 {
-	static constexpr bool onDevice = true;
 	Mesh mesh;
 	State state;
 	Config config;
 	const double *soundSpeeds = nullptr; // per cell (with Config::limit)
 	const std::uint8_t *soundSpeedStatus = nullptr; // per cell (with Config::limit): not 0 where the equation of state failed
-	double *slopes = nullptr; // 3 * fields per point (the cells' are written)
+	double *slopes = nullptr; // 3 * fields per cell
 	double *naive = nullptr; // 3 * fields per cell
 	std::uint8_t *status = nullptr; // per cell
 
-	RICH_INLINE_FUNCTION void operator()(std::size_t cell) const
+	VOLT_INLINE_FUNCTION void operator()(std::size_t cell) const
 	{
 		const std::size_t size = 3 * this->config.fields;
 		const double soundSpeed = this->config.limit ? this->soundSpeeds[cell] : 0.0;
@@ -648,21 +650,21 @@ struct CellSlopes
 //! \brief Interpolates both sides of each face
 struct FaceSides
 {
-	static constexpr bool onDevice = true;
 	Mesh mesh;
 	State state;
 	Config config;
-	const double *slopes = nullptr; // 3 * fields per point, ghosts included
+	const double *slopes = nullptr; // 3 * fields per cell
+	const double *ghostSlopes = nullptr; // 3 * fields per ghost point (point - cells)
 	const double *wallSlopes = nullptr; // 3 * fields per box face (Mesh::wallSlot), or null for zero
 	double *values = nullptr; // fields per face side
 	std::uint8_t *status = nullptr; // per face side
 
-	RICH_INLINE_FUNCTION void operator()(std::size_t face) const
+	VOLT_INLINE_FUNCTION void operator()(std::size_t face) const
 	{
 		for(std::size_t side = 0; side < 2; ++side)
 		{
-			this->status[2 * face + side] = FaceSide(this->mesh, this->state, this->config, this->slopes, this->wallSlopes,
-				face, side, this->values + (2 * face + side) * this->config.fields);
+			this->status[2 * face + side] = FaceSide(this->mesh, this->state, this->config, this->slopes, this->ghostSlopes,
+				this->wallSlopes, face, side, this->values + (2 * face + side) * this->config.fields);
 		}
 	}
 };
@@ -670,12 +672,11 @@ struct FaceSides
 //! \brief Checks each face side that the equation of state did not fail
 struct FaceChecks
 {
-	static constexpr bool onDevice = true;
 	Config config;
 	double *values = nullptr; // fields per face side
 	std::uint8_t *status = nullptr; // per face side
 
-	RICH_INLINE_FUNCTION void operator()(std::size_t side) const
+	VOLT_INLINE_FUNCTION void operator()(std::size_t side) const
 	{
 		if(this->status[side] == Ok)
 		{

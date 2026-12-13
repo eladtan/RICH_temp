@@ -6,10 +6,13 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "utils/Portable.hpp"
+#include "VOLT/Host.hpp"
 #include "LinearGaussKernels.hpp"
+#include "3D/tessellation/Tessellation3D.hpp"
 
-// The flat arrays the kernels use (see LinearGaussKernels.hpp), kept between calls
+/* The flat arrays the kernels use (see LinearGaussKernels.hpp), kept between calls, in VOLT vectors. MeshView() and
+   StateView() are the kernels' views of the host's elements; MeshView(stage) and StateView(stage) their views where a
+   stage of the feature rich.hydro.slopes runs. */
 struct LinearGaussArrays
 {
 	gauss::Config config;
@@ -17,59 +20,68 @@ struct LinearGaussArrays
 	std::size_t pointsNum = 0;
 	std::size_t facesNum = 0;
 	std::size_t wallsNum = 0; // box faces with a ghost
-	portable::Buffer<std::size_t> cellFaceOffsets, cellFaces, faceNeighbors, stateIndex, wallSlot;
-	portable::Buffer<double> faceCM, faceArea, meshPoint, pointCM, volume, width;
-	portable::Buffer<double> states;
-	portable::Buffer<std::uint8_t> skip;
-	portable::Buffer<double> soundSpeeds, slopes, naive, wallSlopes, faceValues;
-	portable::Buffer<std::uint8_t> soundSpeedStatus, cellStatus, faceStatus;
-	bool inputsOnDevice = false;
-	std::size_t slopesOnDevice = 0; // points whose slopes the device array holds
+	TessellationStamp meshStamp; // the tessellation the mesh arrays (cellFaceOffsets ... width) were packed from
+	VOLT::vector<std::size_t> cellFaceOffsets, cellFaces, faceNeighbors, stateIndex, wallSlot;
+	VOLT::vector<double> faceCM, faceArea, meshPoint, pointCM, volume, width;
+	VOLT::vector<double> states;
+	VOLT::vector<std::uint8_t> skip;
+	/* The cells' slopes stay where the slopes' stage wrote them; the ghosts' (exchanged on the host) have their own
+	   array, so that writing them does not send the cells' slopes again */
+	VOLT::vector<double> soundSpeeds, slopes, naive, ghostSlopes, wallSlopes, faceValues;
+	VOLT::vector<std::uint8_t> soundSpeedStatus, cellStatus, faceStatus;
 	bool naivePending = false; // the unlimited slopes are not yet in naive_rslopes_ (GetSlopesUnlimited unpacks them)
-	bool naiveOnDevice = false; // and are still on the device
-	portable::Where faceValuesWhere = portable::Where::Host; // where the last face values were computed
 	bool sr = false; // the face values' velocities are the special-relativistic u = gamma v
 
-	gauss::Mesh MeshView(portable::Where where)
+	gauss::Mesh MeshView(void) const
+	{
+		return this->MakeMesh([](const auto &values) { return values.data(); });
+	}
+
+	template<typename Stage>
+	gauss::Mesh MeshView(Stage &stage) const
+	{
+		return this->MakeMesh([&stage](const auto &values) { return stage.Read(values).data(); });
+	}
+
+	gauss::State StateView(void) const
+	{
+		return this->MakeState([](const auto &values) { return values.data(); });
+	}
+
+	template<typename Stage>
+	gauss::State StateView(Stage &stage) const
+	{
+		return this->MakeState([&stage](const auto &values) { return stage.Read(values).data(); });
+	}
+
+private:
+	template<typename Elements>
+	gauss::Mesh MakeMesh(const Elements &elements) const
 	{
 		gauss::Mesh mesh;
-		mesh.cellFaceOffsets = this->cellFaceOffsets.Data(where);
-		mesh.cellFaces = this->cellFaces.Data(where);
-		mesh.faceNeighbors = this->faceNeighbors.Data(where);
-		mesh.faceCM = this->faceCM.Data(where);
-		mesh.faceArea = this->faceArea.Data(where);
-		mesh.wallSlot = this->wallSlot.Data(where);
-		mesh.meshPoint = this->meshPoint.Data(where);
-		mesh.pointCM = this->pointCM.Data(where);
-		mesh.volume = this->volume.Data(where);
-		mesh.width = this->width.Data(where);
-		mesh.stateIndex = this->stateIndex.Data(where);
+		mesh.cellFaceOffsets = elements(this->cellFaceOffsets);
+		mesh.cellFaces = elements(this->cellFaces);
+		mesh.faceNeighbors = elements(this->faceNeighbors);
+		mesh.faceCM = elements(this->faceCM);
+		mesh.faceArea = elements(this->faceArea);
+		mesh.wallSlot = elements(this->wallSlot);
+		mesh.meshPoint = elements(this->meshPoint);
+		mesh.pointCM = elements(this->pointCM);
+		mesh.volume = elements(this->volume);
+		mesh.width = elements(this->width);
+		mesh.stateIndex = elements(this->stateIndex);
 		mesh.cellsNum = this->cellsNum;
 		mesh.pointsNum = this->pointsNum;
 		return mesh;
 	}
 
-	gauss::State StateView(portable::Where where)
+	template<typename Elements>
+	gauss::State MakeState(const Elements &elements) const
 	{
 		gauss::State state;
-		state.values = this->states.Data(where);
-		state.skip = this->skip.Data(where);
+		state.values = elements(this->states);
+		state.skip = elements(this->skip);
 		return state;
-	}
-
-	void InputsToDevice(void)
-	{
-		for(portable::Buffer<std::size_t> *buffer : {&this->cellFaceOffsets, &this->cellFaces, &this->faceNeighbors, &this->stateIndex, &this->wallSlot})
-		{
-			buffer->ToDevice();
-		}
-		for(portable::Buffer<double> *buffer : {&this->faceCM, &this->faceArea, &this->meshPoint, &this->pointCM, &this->volume,
-			&this->width, &this->states})
-		{
-			buffer->ToDevice();
-		}
-		this->skip.ToDevice();
-		this->inputsOnDevice = true;
 	}
 };
 

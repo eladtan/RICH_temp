@@ -26,6 +26,7 @@
 #include "3D/gravity/fmm/mpi/FmmPackets.hpp"
 #include <MeshDecomposer3D/hilbert/HilbertOrder3D.hpp>
 #include "misc/universal_error.hpp"
+#include "VOLT/Host.hpp"
 
 namespace
 {
@@ -1174,11 +1175,10 @@ void DistributedFmmGravityCalculator::solveRedistributed(
     const int keyLevel = std::min(20, FMM_MAX_TREE_DEPTH);
     HilbertCurve3D<Vector3D> hilbertCurve;
     const Vector3D domainExtent = domainUpper - domainLower;
-    std::vector<GravityOwnerParticle> localParticles;
-    localParticles.reserve(positions.size());
-    for(std::size_t index = 0; index < positions.size(); ++index)
+    std::vector<GravityOwnerParticle> localParticles(positions.size());
+    VOLT::HostParallelFor("rich.gravity.fmm", positions.size(), [&](std::size_t index)
     {
-        GravityOwnerParticle particle;
+        GravityOwnerParticle& particle = localParticles[index];
         particle.position[0] = positions[index].x;
         particle.position[1] = positions[index].y;
         particle.position[2] = positions[index].z;
@@ -1203,8 +1203,7 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                 positions[index], keyLevel);
         }
         particle.originRank = rank_;
-        localParticles.push_back(particle);
-    }
+    });
     std::sort(localParticles.begin(), localParticles.end(),
         [](const GravityOwnerParticle& first,
            const GravityOwnerParticle& second) {
@@ -1382,19 +1381,17 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                             second.originRank, second.originIndex);
         });
 
-    std::vector<Vector3D> ownedPositions;
-    std::vector<double> ownedMasses;
-    std::vector<std::uint64_t> ownedCellIds;
-    ownedPositions.reserve(localParticles.size());
-    ownedMasses.reserve(localParticles.size());
-    ownedCellIds.reserve(localParticles.size());
-    for(const GravityOwnerParticle& particle : localParticles)
+    std::vector<Vector3D> ownedPositions(localParticles.size());
+    std::vector<double> ownedMasses(localParticles.size());
+    std::vector<std::uint64_t> ownedCellIds(localParticles.size());
+    VOLT::HostParallelFor("rich.gravity.fmm", localParticles.size(), [&](std::size_t index)
     {
-        ownedPositions.push_back(Vector3D(
-            particle.position[0], particle.position[1], particle.position[2]));
-        ownedMasses.push_back(particle.mass);
-        ownedCellIds.push_back(particle.cellId);
-    }
+        const GravityOwnerParticle& particle = localParticles[index];
+        ownedPositions[index] = Vector3D(
+            particle.position[0], particle.position[1], particle.position[2]);
+        ownedMasses[index] = particle.mass;
+        ownedCellIds[index] = particle.cellId;
+    });
     const double beforeSolveRedistributionSeconds = elapsed(
         redistributionStart);
     std::vector<Vector3D> ownedAcceleration;

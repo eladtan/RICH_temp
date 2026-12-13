@@ -156,10 +156,17 @@ namespace
 
 }
 
-LagrangianHLLC3D::LagrangianHLLC3D(bool mass_flux) :massflux_(mass_flux), ws(0) {}
+LagrangianHLLC3D::LagrangianHLLC3D(bool mass_flux) :massflux_(mass_flux) {}
 
 Conserved3D LagrangianHLLC3D::operator()(ComputationalCell3D const& left, ComputationalCell3D const& right, double velocity,
 	EquationOfState const& eos, Vector3D const& normaldir) const
+{
+	double contactSpeed = 0;
+	return this->Solve(left, right, velocity, eos, normaldir, contactSpeed);
+}
+
+Conserved3D LagrangianHLLC3D::Solve(ComputationalCell3D const& left, ComputationalCell3D const& right, double velocity,
+	EquationOfState const& eos, Vector3D const& normaldir, double &contactSpeed) const
 {
 
 	ComputationalCell3D local_left = left;
@@ -204,10 +211,10 @@ Conserved3D LagrangianHLLC3D::operator()(ComputationalCell3D const& left, Comput
 		assert(counter < 55);
 	}
 
+	contactSpeed = ws2.center;
 	if (!massflux_)
 	{
-		ws = ws2.center;
-		f_gr.energy = ws2.ps*ws;
+		f_gr.energy = ws2.ps*contactSpeed;
 		f_gr.momentum.Set(ws2.ps, 0, 0);
 		f_gr.mass = 0;
 	}

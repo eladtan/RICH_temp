@@ -1,7 +1,7 @@
 #include "CourantFriedrichsLewy.hpp"
 #include "../../misc/utils.hpp"
 #include "../../misc/lazy_list.hpp"
-#include "utils/Portable.hpp"
+#include "VOLT/Host.hpp"
 #include <limits>
 #ifdef RICH_MPI
 #include <mpi.h>
@@ -29,7 +29,7 @@ double CourantFriedrichsLewy::operator()(const Tessellation3D& tess, const vecto
 		// Each cell's time step on the host's threads, then the smallest, in order, as one loop over the cells finds it
 		vector<double> cell_dt(N);
 		vector<char> skipped(N, 0);
-		portable::HostParallelForOrdered(N, [&](size_t i)
+		VOLT::HostParallelFor("rich.hydro.timestep", N, [&](size_t i)
 		{
 			const ComputationalCell3D &cell = cells[i];
 			if(std::any_of(no_calc_indeces.cbegin(), no_calc_indeces.cend(), [&cell](const size_t &idx){return cell.stickers[idx];}))

@@ -9,6 +9,7 @@
 
 #include "misc/memory_profile.hpp"
 #include "misc/universal_error.hpp"
+#include "VOLT/Host.hpp"
 
 namespace
 {
@@ -469,7 +470,7 @@ void FastMultipoleAcceleration3D::operator()(const Tessellation3D& tess,
 #ifdef RICH_MPI
     cellIds_.resize(N);
 #endif
-    for(std::size_t cellIdx = 0; cellIdx < N; ++cellIdx)
+    VOLT::HostParallelFor("rich.gravity.fmm", N, [&](std::size_t cellIdx)
     {
         points_[cellIdx] = tess.GetCellCM(cellIdx);
         masses_[cellIdx] = cells[cellIdx].density * tess.GetVolume(cellIdx);
@@ -483,7 +484,7 @@ void FastMultipoleAcceleration3D::operator()(const Tessellation3D& tess,
             throw error;
         }
 #endif
-    }
+    });
 
     const std::pair<Vector3D, Vector3D> boundaries = tess.GetBoxCoordinates();
 #ifdef RICH_MPI

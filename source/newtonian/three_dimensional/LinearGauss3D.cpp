@@ -1,5 +1,6 @@
 #include "LinearGauss3D.hpp"
 #include "Hllc3D.hpp"
+#include "VOLT/VOLT.hpp"
 #include "../../misc/utils.hpp"
 #include <array>
 #include <iostream>
@@ -8,24 +9,24 @@
 #include <cassert>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include "LinearGaussKernels.hpp"
 #include "LinearGaussArrays.hpp"
-#include "utils/Portable.hpp"
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
 #endif
 
-using portable::Buffer;
-using portable::Where;
 
 namespace
 {
-	// new_cells = cells, then default cells up to `total` (as assign and resize), copied in parallel into the kept vector
-	void CopyCells(vector<ComputationalCell3D> &new_cells, vector<ComputationalCell3D> const& cells, size_t total)
+	// new_cells = cells, then default cells up to `total` (as assign and resize), then the ghosts' cells at their
+	// points, copied in parallel into the kept vector
+	void CopyCells(vector<ComputationalCell3D> &new_cells, vector<ComputationalCell3D> const& cells, size_t total,
+		boost::container::flat_map<size_t, ComputationalCell3D> const& ghost_cells)
 	{
 		new_cells.resize(total);
 		const size_t copied = std::min(cells.size(), total);
-		portable::HostParallelFor(total, [&](size_t i)
+		VOLT::HostParallelFor("rich.hydro.slopes", total, [&](size_t i)
 		{
 			if(i < copied)
 			{
@@ -36,6 +37,12 @@ namespace
 				new_cells[i] = ComputationalCell3D();
 			}
 		});
+		// Each ghost point is a distinct key
+		VOLT::HostParallelFor("rich.hydro.slopes", ghost_cells.size(), [&](size_t i)
+		{
+			const auto &ghost = *(ghost_cells.begin() + static_cast<std::ptrdiff_t>(i));
+			new_cells[ghost.first] = ghost.second;
+		});
 	}
 
 	// The arrays kept between calls, made on first use
@@ -45,8 +52,6 @@ namespace
 		{
 			arrays = std::make_shared<LinearGaussArrays>();
 		}
-		arrays->inputsOnDevice = false;
-		arrays->slopesOnDevice = 0;
 		return *arrays;
 	}
 
@@ -157,29 +162,25 @@ namespace
 		return res;
 	}
 
-	// The kernels run on the device only if the equation of state, which runs between them, does too
-	Where WhereToRun(bool onDevice, EquationOfState const& eos)
-	{
-		return onDevice and eos.RunsOnDevice() ? Where::Device : Where::Host;
-	}
-
 	/* The equation of state's arrays for the items of a flat array with `fields` values each: density and `second`
-	   (a field) are inputs, `result` (a field, or its own array with resultStride 1) the output */
-	EosArrays FieldArrays(size_t n, size_t fields, size_t tracers, const double *values, size_t second,
-		double *result, size_t resultStride, std::uint8_t *status, std::uint8_t failure)
+	   (a field) are inputs; the output is field resultOffset of `result` with resultStride `fields`, or an array of
+	   its own (resultOffset 0, resultStride 1). The call runs where "rich.hydro.slopes" does. */
+	EosArrays FieldArrays(size_t n, size_t fields, size_t tracers, VOLT::vector<double> &values, size_t second,
+		VOLT::vector<double> &result, size_t resultOffset, size_t resultStride, VOLT::vector<std::uint8_t> &status,
+		std::uint8_t failure)
 	{
-		EosArrays arrays;
+		EosArrays arrays(values, result, &status);
 		arrays.n = n;
 		arrays.stride = fields;
-		arrays.density = values + gauss::Density;
-		arrays.second = values + second;
-		arrays.tracers = tracers > 0 ? values + gauss::FirstTracer : nullptr;
+		arrays.density = gauss::Density;
+		arrays.second = second;
+		arrays.tracers = gauss::FirstTracer;
 		arrays.tracersNum = tracers;
 		arrays.tracerNames = &ComputationalCell3D::tracerNames;
-		arrays.result = result;
+		arrays.resultOffset = resultOffset;
 		arrays.resultStride = resultStride;
-		arrays.status = status;
 		arrays.failure = failure;
+		arrays.feature = "rich.hydro.slopes";
 		return arrays;
 	}
 
@@ -266,38 +267,37 @@ namespace
 		return config;
 	}
 
-	// The flat mesh, and the states of all points (cells, then ghosts) from new_cells
-	void PackMeshAndStates(LinearGaussArrays &data, Tessellation3D const& tess, vector<ComputationalCell3D> const& new_cells,
-		const vector<bool> &mpiGhostMask, const string &skip_key)
+	// The flat mesh (the arrays stay on the device while the tessellation is not rebuilt)
+	void PackMesh(LinearGaussArrays &data, Tessellation3D const& tess, const vector<bool> &mpiGhostMask)
 	{
 		const size_t CellNumber = tess.GetPointNo();
-		const size_t total = new_cells.size();
+		const size_t total = tess.GetTotalPointNumber();
 		const size_t faces = tess.GetTotalFacesNumber();
 		data.cellsNum = CellNumber;
 		data.pointsNum = total;
 		data.facesNum = faces;
-		vector<size_t> &offsets = data.cellFaceOffsets.Host();
-		offsets.resize(CellNumber + 1);
+		data.cellFaceOffsets.resize(CellNumber + 1, VOLT::uninitialized);
+		VOLT::vector<size_t> &offsets = data.cellFaceOffsets;
 		offsets[0] = 0;
 		for(size_t i = 0; i < CellNumber; ++i)
 		{
 			offsets[i + 1] = offsets[i] + tess.GetCellFaces(i).size();
 		}
-		vector<size_t> &cellFaces = data.cellFaces.Host();
-		cellFaces.resize(offsets[CellNumber]);
-		portable::HostParallelFor(CellNumber, [&](size_t i)
+		data.cellFaces.resize(offsets[CellNumber], VOLT::uninitialized);
+		VOLT::vector<size_t> &cellFaces = data.cellFaces;
+		VOLT::HostParallelFor("rich.hydro.slopes", CellNumber, [&](size_t i)
 		{
 			std::copy(tess.GetCellFaces(i).begin(), tess.GetCellFaces(i).end(), cellFaces.begin() + static_cast<std::ptrdiff_t>(offsets[i]));
 		});
-		vector<size_t> &faceNeighbors = data.faceNeighbors.Host();
-		vector<double> &faceCM = data.faceCM.Host();
-		vector<double> &faceArea = data.faceArea.Host();
-		vector<size_t> &wallSlot = data.wallSlot.Host();
-		faceNeighbors.resize(2 * faces);
-		faceCM.resize(3 * faces);
-		faceArea.resize(faces);
-		wallSlot.resize(faces);
-		portable::HostParallelFor(faces, [&](size_t f)
+		data.faceNeighbors.resize(2 * faces, VOLT::uninitialized);
+		data.faceCM.resize(3 * faces, VOLT::uninitialized);
+		data.faceArea.resize(faces, VOLT::uninitialized);
+		data.wallSlot.resize(faces, VOLT::uninitialized);
+		VOLT::vector<size_t> &faceNeighbors = data.faceNeighbors;
+		VOLT::vector<double> &faceCM = data.faceCM;
+		VOLT::vector<double> &faceArea = data.faceArea;
+		VOLT::vector<size_t> &wallSlot = data.wallSlot;
+		VOLT::HostParallelFor("rich.hydro.slopes", faces, [&](size_t f)
 		{
 			const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(f);
 			faceNeighbors[2 * f] = neighbors.first;
@@ -318,13 +318,13 @@ namespace
 				wallSlot[f] = ++data.wallsNum;
 			}
 		}
-		vector<double> &meshPoint = data.meshPoint.Host();
-		vector<double> &pointCM = data.pointCM.Host();
-		vector<size_t> &stateIndex = data.stateIndex.Host();
-		meshPoint.resize(3 * total);
-		pointCM.resize(3 * total);
-		stateIndex.resize(total);
-		portable::HostParallelFor(total, [&](size_t p)
+		data.meshPoint.resize(3 * total, VOLT::uninitialized);
+		data.pointCM.resize(3 * total, VOLT::uninitialized);
+		data.stateIndex.resize(total, VOLT::uninitialized);
+		VOLT::vector<double> &meshPoint = data.meshPoint;
+		VOLT::vector<double> &pointCM = data.pointCM;
+		VOLT::vector<size_t> &stateIndex = data.stateIndex;
+		VOLT::HostParallelFor("rich.hydro.slopes", total, [&](size_t p)
 		{
 			const Vector3D &point = tess.GetMeshPoint(p);
 			const Vector3D &cm = tess.GetCellCM(p);
@@ -339,20 +339,31 @@ namespace
 		{
 			stateIndex[p] = ResolveStateIndex(tess, p, CellNumber, mpiGhostMask);
 		}
-		vector<double> &volume = data.volume.Host();
-		vector<double> &width = data.width.Host();
-		volume.resize(CellNumber);
-		width.resize(CellNumber);
-		portable::HostParallelFor(CellNumber, [&](size_t i)
+		data.volume.resize(CellNumber, VOLT::uninitialized);
+		data.width.resize(CellNumber, VOLT::uninitialized);
+		VOLT::vector<double> &volume = data.volume;
+		VOLT::vector<double> &width = data.width;
+		VOLT::HostParallelFor("rich.hydro.slopes", CellNumber, [&](size_t i)
 		{
 			volume[i] = tess.GetVolume(i);
 			width[i] = tess.GetWidth(i);
 		});
+	}
 
+	// The flat mesh when the tessellation changed, and the states of all points (cells, then ghosts) from new_cells
+	void PackMeshAndStates(LinearGaussArrays &data, Tessellation3D const& tess, vector<ComputationalCell3D> const& new_cells,
+		const vector<bool> &mpiGhostMask, const string &skip_key)
+	{
+		if(data.meshStamp.Changed(tess))
+		{
+			PackMesh(data, tess, mpiGhostMask);
+		}
+		const size_t total = data.pointsNum;
+		assert(new_cells.size() == total);
 		const size_t fields = data.config.fields;
-		vector<double> &states = data.states.Host();
-		states.resize(total * fields);
-		portable::HostParallelFor(total, [&](size_t p)
+		data.states.resize(total * fields, VOLT::uninitialized);
+		VOLT::vector<double> &states = data.states;
+		VOLT::HostParallelFor("rich.hydro.slopes", total, [&](size_t p)
 		{
 			const ComputationalCell3D &cell = new_cells[p];
 			double *values = states.data() + p * fields;
@@ -369,8 +380,8 @@ namespace
 				values[gauss::FirstTracer + j] = cell.tracers[j];
 			}
 		});
-		vector<std::uint8_t> &skip = data.skip.Host();
-		skip.assign(data.config.skip ? total : 0, 0);
+		data.skip.assign(data.config.skip ? total : 0, 0);
+		VOLT::vector<std::uint8_t> &skip = data.skip;
 		if(data.config.skip)
 		{
 			const vector<string> &stickerNames = ComputationalCell3D::stickerNames;
@@ -400,51 +411,39 @@ namespace
 	}
 
 	// Each cell's slope and unlimited slope, in the flat arrays; throws the first failure, in the cells' order
-	void ComputeSlopes(LinearGaussArrays &data, Tessellation3D const& tess, EquationOfState const& eos, Where where,
+	void ComputeSlopes(LinearGaussArrays &data, Tessellation3D const& tess, EquationOfState const& eos,
 		vector<ComputationalCell3D> const& new_cells)
 	{
 		const gauss::Config &config = data.config;
 		const size_t CellNumber = data.cellsNum;
 		const size_t size = 3 * config.fields;
-		data.slopes.Host().resize(data.pointsNum * size);
-		data.naive.Host().resize(CellNumber * size);
-		data.cellStatus.Host().resize(CellNumber);
-		data.soundSpeeds.Host().resize(config.limit ? CellNumber : 0);
-		data.soundSpeedStatus.Host().assign(config.limit ? CellNumber : 0, 0);
-		if(where == Where::Device)
-		{
-			data.InputsToDevice();
-			data.slopes.AllocateDevice();
-			data.naive.AllocateDevice();
-			data.cellStatus.AllocateDevice();
-			data.soundSpeeds.AllocateDevice();
-			data.soundSpeedStatus.ToDevice();
-		}
+		data.slopes.resize(CellNumber * size);
+		data.naive.resize(CellNumber * size);
+		data.cellStatus.clear(); // the slopes' stage writes every status
+		data.cellStatus.resize(CellNumber, VOLT::uninitialized);
+		data.soundSpeeds.resize(config.limit ? CellNumber : 0);
+		data.soundSpeedStatus.assign(config.limit ? CellNumber : 0, 0);
 		// The cells' sound speeds, for the limiter
 		if(config.limit)
 		{
-			eos.de2cArrays(FieldArrays(CellNumber, config.fields, config.tracers, data.states.Data(where), gauss::InternalEnergy,
-				data.soundSpeeds.Data(where), 1, data.soundSpeedStatus.Data(where), 1), where);
+			eos.de2cArrays(FieldArrays(CellNumber, config.fields, config.tracers, data.states, gauss::InternalEnergy,
+				data.soundSpeeds, 0, 1, data.soundSpeedStatus, 1));
 		}
-		gauss::CellSlopes kernel;
-		kernel.mesh = data.MeshView(where);
-		kernel.state = data.StateView(where);
-		kernel.config = config;
-		kernel.soundSpeeds = data.soundSpeeds.Data(where);
-		kernel.soundSpeedStatus = data.soundSpeedStatus.Data(where);
-		kernel.slopes = data.slopes.Data(where);
-		kernel.naive = data.naive.Data(where);
-		kernel.status = data.cellStatus.Data(where);
-		portable::ParallelFor(where, "LinearGauss3D::CellSlopes", CellNumber, kernel);
-		if(where == Where::Device)
 		{
-			data.slopes.ToHost(0, CellNumber * size);
-			data.slopesOnDevice = CellNumber;
-			data.cellStatus.ToHost();
+			VOLT::Stage stage("rich.hydro.slopes");
+			gauss::CellSlopes kernel;
+			kernel.mesh = data.MeshView(stage);
+			kernel.state = data.StateView(stage);
+			kernel.config = data.config;
+			kernel.soundSpeeds = stage.Read(data.soundSpeeds).data();
+			kernel.soundSpeedStatus = stage.Read(data.soundSpeedStatus).data();
+			kernel.slopes = stage.Write(data.slopes).data();
+			kernel.naive = stage.Write(data.naive).data();
+			kernel.status = stage.Write(data.cellStatus).data();
+			stage.For(CellNumber, kernel);
 		}
-		data.naiveOnDevice = where == Where::Device;
 
-		const vector<std::uint8_t> &status = data.cellStatus.Host();
+		const VOLT::vector<std::uint8_t> &status = data.cellStatus;
 		for(size_t i = 0; i < CellNumber; ++i)
 		{
 			if(status[i] == gauss::Ok)
@@ -467,7 +466,7 @@ namespace
 					{
 						const size_t neighbor = tess.GetFaceNeighbors(face).first == i ? tess.GetFaceNeighbors(face).second :
 							tess.GetFaceNeighbors(face).first;
-						const size_t other_cell = data.stateIndex.Host()[neighbor];
+						const size_t other_cell = std::as_const(data.stateIndex)[neighbor];
 						if(other_cell >= new_cells.size())
 						{
 							UniversalError error("Unable to resolve periodic neighbor in LinearGauss3D");
@@ -486,7 +485,7 @@ namespace
 					// The matrix, again, for the report
 					std::vector<double> slope(size), naive(size);
 					std::array<double, 10> matrix{};
-					gauss::CellSlope(data.MeshView(Where::Host), data.StateView(Where::Host), config, i, 0.0, false,
+					gauss::CellSlope(data.MeshView(), data.StateView(), config, i, 0.0, false,
 						slope.data(), naive.data(), matrix.data());
 					const Vector3D &cell_cm = tess.GetCellCM(i);
 					UniversalError eo("Singular matrix");
@@ -561,9 +560,10 @@ namespace
 	void UnpackSlopes(LinearGaussArrays &data, vector<Slope3D> &rslopes)
 	{
 		const size_t size = 3 * data.config.fields;
-		portable::HostParallelFor(data.cellsNum, [&](size_t i)
+		const VOLT::vector<double> &slopes = data.slopes;
+		VOLT::HostParallelFor("rich.hydro.slopes", data.cellsNum, [&](size_t i)
 		{
-			SetSlope(rslopes[i], data.slopes.Host().data() + i * size, data.config.fields, data.config.tracers);
+			SetSlope(rslopes[i], slopes.data() + i * size, data.config.fields, data.config.tracers);
 		});
 		data.naivePending = true;
 	}
@@ -571,35 +571,41 @@ namespace
 	// Copies the cells' unlimited slopes into naive_rslopes (sized for the cells)
 	void UnpackNaiveSlopes(LinearGaussArrays &data, vector<Slope3D> &naive_rslopes)
 	{
-		if(data.naiveOnDevice)
-		{
-			data.naive.ToHost(0, data.naive.Host().size());
-			data.naiveOnDevice = false;
-		}
 		const size_t size = 3 * data.config.fields;
-		portable::HostParallelFor(data.cellsNum, [&](size_t i)
+		const VOLT::vector<double> &naive = data.naive;
+		VOLT::HostParallelFor("rich.hydro.slopes", data.cellsNum, [&](size_t i)
 		{
-			SetSlope(naive_rslopes[i], data.naive.Host().data() + i * size, data.config.fields, data.config.tracers);
+			SetSlope(naive_rslopes[i], naive.data() + i * size, data.config.fields, data.config.tracers);
 		});
 		data.naivePending = false;
 	}
 
-	// The flat slopes of the points from `first` on, from rslopes (which has the exchanged ghosts)
-	void PackSlopes(LinearGaussArrays &data, vector<Slope3D> const& rslopes, size_t first)
+	/* The flat slopes from rslopes (which has the exchanged ghosts): the ghosts' (zero past rslopes), and with cells
+	   the cells' too */
+	void PackSlopes(LinearGaussArrays &data, vector<Slope3D> const& rslopes, bool cells)
 	{
 		const size_t size = 3 * data.config.fields;
-		data.slopes.Host().resize(data.pointsNum * size, 0.0);
-		const size_t end = std::max(first, std::min(data.pointsNum, rslopes.size()));
-		portable::HostParallelFor(end - first, [&](size_t k)
+		const auto pack = [&](VOLT::vector<double> &flat, size_t first, size_t count)
 		{
-			GetSlope(rslopes[first + k], data.slopes.Host().data() + (first + k) * size, data.config.fields, data.config.tracers);
-		});
-		std::fill(data.slopes.Host().begin() + static_cast<std::ptrdiff_t>(end * size), data.slopes.Host().end(), 0.0);
+			flat.resize(count * size, VOLT::uninitialized);
+			VOLT::vector<double> &slopes = flat;
+			const size_t known = std::min(count, rslopes.size() > first ? rslopes.size() - first : 0);
+			VOLT::HostParallelFor("rich.hydro.slopes", known, [&](size_t k)
+			{
+				GetSlope(rslopes[first + k], slopes.data() + k * size, data.config.fields, data.config.tracers);
+			});
+			std::fill(slopes.begin() + static_cast<std::ptrdiff_t>(known * size), slopes.end(), 0.0);
+		};
+		if(cells)
+		{
+			pack(data.slopes, 0, data.cellsNum);
+		}
+		pack(data.ghostSlopes, data.cellsNum, data.pointsNum - data.cellsNum);
 	}
 
 	// Both sides of each face (where it has a cell) in the flat arrays, with the equation of state applied
 	void ComputeFaceValues(LinearGaussArrays &data, Tessellation3D const& tess, EquationOfState const& eos, Ghost3D const& ghost,
-		vector<ComputationalCell3D> const& cells, vector<Slope3D> const& rslopes, double time, Where where)
+		vector<ComputationalCell3D> const& cells, vector<Slope3D> const& rslopes, double time)
 	{
 		const gauss::Config &config = data.config;
 		const size_t CellNumber = data.cellsNum;
@@ -607,11 +613,12 @@ namespace
 		const size_t size = 3 * config.fields;
 
 		// The ghosts' slopes at the box
-		vector<double> &wallSlopes = data.wallSlopes.Host();
-		wallSlopes.resize(data.wallsNum * size);
+		data.wallSlopes.resize(data.wallsNum * size);
+		VOLT::vector<double> &wallSlopes = data.wallSlopes;
+		const VOLT::vector<size_t> &wallSlot = data.wallSlot;
 		for(size_t f = 0; f < faces; ++f)
 		{
-			const size_t slot = data.wallSlot.Host()[f];
+			const size_t slot = wallSlot[f];
 			if(slot == 0)
 			{
 				continue;
@@ -622,63 +629,51 @@ namespace
 				config.fields, config.tracers);
 		}
 
-		data.faceValues.Host().resize(2 * faces * config.fields);
-		data.faceStatus.Host().resize(2 * faces);
-		if(where == Where::Device)
+		data.faceValues.resize(2 * faces * config.fields);
+		data.faceStatus.clear(); // the sides' stage writes every status
+		data.faceStatus.resize(2 * faces, VOLT::uninitialized);
 		{
-			if(not data.inputsOnDevice)
-			{
-				data.InputsToDevice();
-			}
-			data.slopes.ToDevice(data.slopesOnDevice * size, (data.pointsNum - data.slopesOnDevice) * size);
-			data.slopesOnDevice = data.pointsNum;
-			data.wallSlopes.ToDevice();
-			data.faceValues.AllocateDevice();
-			data.faceStatus.AllocateDevice();
+			VOLT::Stage stage("rich.hydro.slopes");
+			gauss::FaceSides sides;
+			sides.mesh = data.MeshView(stage);
+			sides.state = data.StateView(stage);
+			sides.config = data.config;
+			sides.slopes = stage.Read(data.slopes).data();
+			sides.ghostSlopes = stage.Read(data.ghostSlopes).data();
+			sides.wallSlopes = stage.Read(data.wallSlopes).data();
+			sides.values = stage.Write(data.faceValues).data();
+			sides.status = stage.Write(data.faceStatus).data();
+			stage.For(faces, sides);
 		}
-		gauss::FaceSides sides;
-		sides.mesh = data.MeshView(where);
-		sides.state = data.StateView(where);
-		sides.config = config;
-		sides.slopes = data.slopes.Data(where);
-		sides.wallSlopes = data.wallSlopes.Data(where);
-		sides.values = data.faceValues.Data(where);
-		sides.status = data.faceStatus.Data(where);
-		portable::ParallelFor(where, "LinearGauss3D::FaceSides", faces, sides);
 		// The equation of state of the sides, then their checks
 		if(config.pressureCalc)
 		{
-			eos.dp2eArrays(FieldArrays(2 * faces, config.fields, config.tracers, sides.values, gauss::Pressure,
-				sides.values + gauss::InternalEnergy, config.fields, sides.status, gauss::BadEos), where);
+			eos.dp2eArrays(FieldArrays(2 * faces, config.fields, config.tracers, data.faceValues, gauss::Pressure,
+				data.faceValues, gauss::InternalEnergy, config.fields, data.faceStatus, gauss::BadEos));
 		}
 		else
 		{
-			eos.de2pArrays(FieldArrays(2 * faces, config.fields, config.tracers, sides.values, gauss::InternalEnergy,
-				sides.values + gauss::Pressure, config.fields, sides.status, gauss::BadEos), where);
+			eos.de2pArrays(FieldArrays(2 * faces, config.fields, config.tracers, data.faceValues, gauss::InternalEnergy,
+				data.faceValues, gauss::Pressure, config.fields, data.faceStatus, gauss::BadEos));
 		}
+		VOLT::Stage stage("rich.hydro.slopes");
 		gauss::FaceChecks checks;
-		checks.config = config;
-		checks.values = sides.values;
-		checks.status = sides.status;
-		portable::ParallelFor(where, "LinearGauss3D::FaceChecks", 2 * faces, checks);
-		data.faceValuesWhere = where;
-		if(where == Where::Device)
-		{
-			data.faceValues.ToHost();
-			data.faceStatus.ToHost();
-		}
+		checks.config = data.config;
+		checks.values = stage.Write(data.faceValues).data();
+		checks.status = stage.Write(data.faceStatus).data();
+		stage.For(2 * faces, checks);
 	}
 
 	// A face side as a cell: its point's state, with the interpolated fields
-	void SetSide(LinearGaussArrays &data, vector<ComputationalCell3D> const& new_cells, size_t face, size_t side,
+	void SetSide(const LinearGaussArrays &data, vector<ComputationalCell3D> const& new_cells, size_t face, size_t side,
 		ComputationalCell3D &value)
 	{
-		const size_t point = data.faceNeighbors.Host()[2 * face + side];
-		ReplaceComputationalCell(value, new_cells[point < data.cellsNum ? point : data.stateIndex.Host()[point]]);
-		SetFields(value, data.faceValues.Host().data() + (2 * face + side) * data.config.fields, data.config.tracers);
+		const size_t point = data.faceNeighbors[2 * face + side];
+		ReplaceComputationalCell(value, new_cells[point < data.cellsNum ? point : data.stateIndex[point]]);
+		SetFields(value, data.faceValues.data() + (2 * face + side) * data.config.fields, data.config.tracers);
 	}
 
-	ComputationalCell3D SideCell(LinearGaussArrays &data, vector<ComputationalCell3D> const& new_cells, size_t face, size_t side)
+	ComputationalCell3D SideCell(const LinearGaussArrays &data, vector<ComputationalCell3D> const& new_cells, size_t face, size_t side)
 	{
 		ComputationalCell3D value;
 		SetSide(data, new_cells, face, side, value);
@@ -714,10 +709,10 @@ namespace
 	}
 
 	// Throws the first failed face side, in the order of the original loops: each cell's own faces, then the ghosts' sides
-	void ReportFaceErrors(LinearGaussArrays &data, Tessellation3D const& tess, EquationOfState const& eos, bool pressure_calc,
+	void ReportFaceErrors(const LinearGaussArrays &data, Tessellation3D const& tess, EquationOfState const& eos, bool pressure_calc,
 		vector<ComputationalCell3D> const& new_cells, vector<Slope3D> const& rslopes)
 	{
-		const vector<std::uint8_t> &status = data.faceStatus.Host();
+		const VOLT::vector<std::uint8_t> &status = data.faceStatus;
 		const auto failed = [](std::uint8_t s) { return s == gauss::BadEos or s == gauss::BadFace; };
 		if(std::none_of(status.begin(), status.end(), failed))
 		{
@@ -768,7 +763,7 @@ namespace
 				{
 					continue;
 				}
-				const size_t stateIndex = data.stateIndex.Host()[N0];
+				const size_t stateIndex = data.stateIndex[N0];
 				const ComputationalCell3D value = SideCell(data, new_cells, face, side);
 				UniversalError eo = status[2 * face + side] == gauss::BadEos ? FaceEosError(eos, pressure_calc, value) :
 					UniversalError("Bad cell after interpolation in LinearGauss3D");
@@ -860,12 +855,7 @@ LinearGauss3D::LinearGauss3D(EquationOfState const& eos, Ghost3D const& ghost, b
 	bool pressure_calc, bool apply_principal_limit) : eos_(eos), ghost_(ghost), rslopes_(),
 	naive_rslopes_(), slf_(slf), shockratio_(delta_v), diffusecoeff_(theta), pressure_ratio_(delta_P), SR_(SR),
 	calc_tracers_(calc_tracers), skip_key_(skip_key), to_skip_(), pressure_calc_(pressure_calc),
-	apply_principal_limit_(apply_principal_limit), onDevice_(false) {}
-
-void LinearGauss3D::RunOnDevice(bool onDevice)
-{
-	onDevice_ = onDevice;
-}
+	apply_principal_limit_(apply_principal_limit) {}
 
 void LinearGauss3D::BuildSlopes(Tessellation3D const& tess, std::vector<ComputationalCell3D> const& cells, double time) 
 {
@@ -874,10 +864,7 @@ void LinearGauss3D::BuildSlopes(Tessellation3D const& tess, std::vector<Computat
 	boost::container::flat_map<size_t, ComputationalCell3D> ghost_cells;
 	ghost_.operator()(tess, cells, time, ghost_cells);
 	// Reuse persistent buffer instead of allocating a new vector each call
-	CopyCells(new_cells_, cells, tess.GetTotalPointNumber());
-	for (boost::container::flat_map<size_t, ComputationalCell3D>::const_iterator it = ghost_cells.begin(); it !=
-		ghost_cells.end(); ++it)
-		new_cells_[it->first] = it->second;
+	CopyCells(new_cells_, cells, tess.GetTotalPointNumber(), ghost_cells);
 	const vector<bool> mpiGhostMask = BuildMPIGhostMask(tess);
 	FillLocalPeriodicImagePrimitives(tess, CellNumber, mpiGhostMask, new_cells_);
 	if (SR_)
@@ -900,7 +887,7 @@ void LinearGauss3D::BuildSlopes(Tessellation3D const& tess, std::vector<Computat
 	data.config = MakeConfig(calc_tracers_, slf_, shockratio_, diffusecoeff_, pressure_ratio_, skip_key_, pressure_calc_,
 		apply_principal_limit_);
 	PackMeshAndStates(data, tess, new_cells_, mpiGhostMask, skip_key_);
-	ComputeSlopes(data, tess, eos_, WhereToRun(onDevice_, eos_), new_cells_);
+	ComputeSlopes(data, tess, eos_, new_cells_);
 	UnpackSlopes(data, rslopes_);
 #ifdef RICH_MPI
 	// communicate ghost slopes
@@ -916,10 +903,7 @@ void LinearGauss3D::operator()(const Tessellation3D& tess, const vector<Computat
 	boost::container::flat_map<size_t, ComputationalCell3D> ghost_cells;
 	ghost_.operator()(tess, cells, time, ghost_cells);
 	// Reuse persistent buffer instead of allocating a new vector each call
-	CopyCells(new_cells_, cells, tess.GetTotalPointNumber());
-	for (boost::container::flat_map<size_t, ComputationalCell3D>::const_iterator it = ghost_cells.begin(); it !=
-		ghost_cells.end(); ++it)
-		new_cells_[it->first] = it->second;
+	CopyCells(new_cells_, cells, tess.GetTotalPointNumber(), ghost_cells);
 	const vector<bool> mpiGhostMask = BuildMPIGhostMask(tess);
 	FillLocalPeriodicImagePrimitives(tess, CellNumber, mpiGhostMask, new_cells_);
 	if (SR_)
@@ -938,19 +922,18 @@ void LinearGauss3D::operator()(const Tessellation3D& tess, const vector<Computat
 	conditional_shrink(rslopes_);
 	naive_rslopes_.resize(CellNumber);
 	conditional_shrink(naive_rslopes_);
-	const Where where = WhereToRun(onDevice_, eos_);
 	LinearGaussArrays &data = KeptArrays(arrays_);
 	data.config = MakeConfig(calc_tracers_, slf_, shockratio_, diffusecoeff_, pressure_ratio_, skip_key_, pressure_calc_,
 		apply_principal_limit_);
 	PackMeshAndStates(data, tess, new_cells_, mpiGhostMask, skip_key_);
-	ComputeSlopes(data, tess, eos_, where, new_cells_);
+	ComputeSlopes(data, tess, eos_, new_cells_);
 	UnpackSlopes(data, rslopes_);
 #ifdef RICH_MPI
 	// communicate ghost slopes
 	exchange_ghost_slopes(tess, rslopes_);
 #endif //RICH_MPI
-	PackSlopes(data, rslopes_, CellNumber);
-	ComputeFaceValues(data, tess, eos_, ghost_, cells, rslopes_, time, where);
+	PackSlopes(data, rslopes_, false);
+	ComputeFaceValues(data, tess, eos_, ghost_, cells, rslopes_, time);
 	data.sr = SR_;
 	ReportFaceErrors(data, tess, eos_, pressure_calc_, new_cells_, rslopes_);
 
@@ -959,13 +942,14 @@ void LinearGauss3D::operator()(const Tessellation3D& tess, const vector<Computat
 	else
 		res.clear();
 	// Every side is written, those without a value as a new element (res may hold the last call's face values)
-	portable::HostParallelFor(data.facesNum, [&](size_t face)
+	const LinearGaussArrays &flat = data;
+	VOLT::HostParallelFor("rich.hydro.slopes", data.facesNum, [&](size_t face)
 	{
 		for (size_t side = 0; side < 2; ++side)
 		{
 			ComputationalCell3D &value = side == 0 ? res[face].first : res[face].second;
-			if (data.faceStatus.Host()[2 * face + side] != gauss::NoSide)
-				SetSide(data, new_cells_, face, side, value);
+			if (flat.faceStatus[2 * face + side] != gauss::NoSide)
+				SetSide(flat, new_cells_, face, side, value);
 			else
 				value = cells[0];
 		}
@@ -1013,14 +997,15 @@ std::vector<double> LinearGauss3D::CalcDissipationStreamingFromPreparedSlopes(
 	data.config = MakeConfig(calc_tracers_, slf_, shockratio_, diffusecoeff_, pressure_ratio_, skip_key_, pressure_calc_,
 		apply_principal_limit_);
 	PackMeshAndStates(data, tess, new_cells_, mpiGhostMask, skip_key_);
-	PackSlopes(data, rslopes_, 0);
-	ComputeFaceValues(data, tess, eos_, ghost_, cells, rslopes_, time, WhereToRun(onDevice_, eos_));
+	PackSlopes(data, rslopes_, true);
+	ComputeFaceValues(data, tess, eos_, ghost_, cells, rslopes_, time);
 
+	const LinearGaussArrays &flat = data;
 	auto reconstruct_side = [&](ComputationalCell3D& out, size_t face_idx, size_t cell_idx)
 	{
-		const size_t side = data.faceNeighbors.Host()[2 * face_idx] == cell_idx ? 0 : 1;
-		out = SideCell(data, new_cells_, face_idx, side);
-		if(data.faceStatus.Host()[2 * face_idx + side] == gauss::BadEos)
+		const size_t side = flat.faceNeighbors[2 * face_idx] == cell_idx ? 0 : 1;
+		out = SideCell(flat, new_cells_, face_idx, side);
+		if(flat.faceStatus[2 * face_idx + side] == gauss::BadEos)
 			throw FaceEosError(eos_, pressure_calc_, out);
 	};
 

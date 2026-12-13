@@ -1,4 +1,5 @@
 #include "ConservativeForce3D.hpp"
+#include "VOLT/Host.hpp"
 #ifdef RICH_MPI
 #include <mpi.h>
 #endif
@@ -42,14 +43,12 @@ void ConservativeForce3D::operator()(const Tessellation3D& tess,const vector<Com
  #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
-	for (size_t i = 0; i < N; ++i)
+	// Each cell's update and inverse time step on the host's threads, then the largest, in order, as one loop over
+	// the cells finds it
+	vector<double> inverse_dt(N);
+	VOLT::HostParallelFor("rich.hydro.sources", N, [&](size_t i)
 	{
-		double const res_temp = fastsqrt(fastabs(acc_buf_[i])/ tess.GetWidth(i));
-		if (res_temp > dt_)
-		{
-			dt_ = res_temp;
-			loc = i;
-		}
+		inverse_dt[i] = fastsqrt(fastabs(acc_buf_[i])/ tess.GetWidth(i));
 		double volume = tess.GetVolume(i);
 		double Ek = 0.5 * ScalarProd(extensives[i].momentum, extensives[i].momentum) / extensives[i].mass;
 		extensives[i].momentum += volume*cells[i].density*acc_buf_[i]*dt;
@@ -63,6 +62,14 @@ void ConservativeForce3D::operator()(const Tessellation3D& tess,const vector<Com
 		{
 			double Eknew = 0.5 * ScalarProd(extensives[i].momentum, extensives[i].momentum) / extensives[i].mass;
 			extensives[i].energy += Eknew - Ek;
+		}
+	});
+	for (size_t i = 0; i < N; ++i)
+	{
+		if (inverse_dt[i] > dt_)
+		{
+			dt_ = inverse_dt[i];
+			loc = i;
 		}
 	}
 	struct
@@ -96,6 +103,8 @@ void ConstantAcceleration3D::operator()(const Tessellation3D& tess,
 {
 	size_t const N = tess.GetPointNo();
 	acc.resize(N);
-	for (size_t i = 0; i < N; ++i)
+	VOLT::HostParallelFor("rich.hydro.sources", N, [&](size_t i)
+	{
 		acc[i] = g_;
+	});
 }

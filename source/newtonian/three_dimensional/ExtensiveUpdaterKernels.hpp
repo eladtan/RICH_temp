@@ -9,7 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "utils/PortableFunction.hpp"
+#include "VOLT/Host.hpp"
 #include "computational_cell.hpp"
 
 namespace extensive
@@ -41,7 +41,7 @@ enum Status : std::uint8_t
 };
 
 //! \brief A face's change of its neighbors' extensives, in place of its flux: delta = flux * dt * area (no internal energy)
-RICH_INLINE_FUNCTION void FaceDelta(double *flux, double dt, double area)
+VOLT_INLINE_FUNCTION void FaceDelta(double *flux, double dt, double area)
 {
 	for(std::size_t k = 0; k < fields; ++k)
 	{
@@ -54,7 +54,7 @@ RICH_INLINE_FUNCTION void FaceDelta(double *flux, double dt, double area)
   if its second, then the internal energy's correction by the cell's velocity v. Adding -delta is subtracting delta
   exactly (IEEE 754 defines x - y as x + (-y)).
 */
-RICH_INLINE_FUNCTION void ApplyFace(double *e, const double *delta, double vx, double vy, double vz, bool first)
+VOLT_INLINE_FUNCTION void ApplyFace(double *e, const double *delta, double vx, double vy, double vz, bool first)
 {
 	const double correction = delta[Energy] - (vx * delta[MomentumX] + vy * delta[MomentumY] + vz * delta[MomentumZ]) +
 		0.5 * (vx * vx + vy * vy + vz * vz) * delta[Mass];
@@ -67,7 +67,7 @@ RICH_INLINE_FUNCTION void ApplyFace(double *e, const double *delta, double vx, d
 }
 
 //! \brief The internal energy as the total minus the kinetic
-RICH_INLINE_FUNCTION void FixEnergy(double *e)
+VOLT_INLINE_FUNCTION void FixEnergy(double *e)
 {
 	const double Eknew = 0.5 * (e[MomentumX] * e[MomentumX] + e[MomentumY] * e[MomentumY] + e[MomentumZ] * e[MomentumZ]) /
 		e[Mass];
@@ -75,7 +75,7 @@ RICH_INLINE_FUNCTION void FixEnergy(double *e)
 }
 
 //! \brief Whether an updated cell is physical (with an "Entropy" tracer, its internal energy may be negative)
-RICH_INLINE_FUNCTION std::uint8_t CheckCell(const double *e, bool entropy, std::size_t entropyTracer)
+VOLT_INLINE_FUNCTION std::uint8_t CheckCell(const double *e, bool entropy, std::size_t entropyTracer)
 {
 	for(std::size_t j = 0; j < ENERGY_GROUPS_NUM; ++j)
 	{
@@ -84,9 +84,9 @@ RICH_INLINE_FUNCTION std::uint8_t CheckCell(const double *e, bool entropy, std::
 			return NegativeGroup;
 		}
 	}
-	const double momentum = portable::Sqrt(e[MomentumX] * e[MomentumX] + e[MomentumY] * e[MomentumY] +
+	const double momentum = VOLT::Sqrt(e[MomentumX] * e[MomentumX] + e[MomentumY] * e[MomentumY] +
 		e[MomentumZ] * e[MomentumZ]);
-	if(!(e[Mass] > 0) || !(e[Energy] > 0) || (!(e[InternalEnergy] > 0) && (!entropy)) || (!portable::IsFinite(momentum)) ||
+	if(!(e[Mass] > 0) || !(e[Energy] > 0) || (!(e[InternalEnergy] > 0) && (!entropy)) || (!VOLT::IsFinite(momentum)) ||
 		(entropy && e[FirstTracer + entropyTracer] < 0))
 	{
 		return BadCell;
@@ -95,7 +95,7 @@ RICH_INLINE_FUNCTION std::uint8_t CheckCell(const double *e, bool entropy, std::
 }
 
 //! \brief A cell's end of the update: fixes its internal energy and (with check) checks it
-RICH_INLINE_FUNCTION std::uint8_t FinishCell(double *e, bool check, bool entropy, std::size_t entropyTracer)
+VOLT_INLINE_FUNCTION std::uint8_t FinishCell(double *e, bool check, bool entropy, std::size_t entropyTracer)
 {
 	FixEnergy(e);
 	return check ? CheckCell(e, entropy, entropyTracer) : static_cast<std::uint8_t>(Ok);
@@ -104,7 +104,6 @@ RICH_INLINE_FUNCTION std::uint8_t FinishCell(double *e, bool check, bool entropy
 //! \brief Updates each cell's extensives by its faces' fluxes, then FinishCell
 struct CellUpdates
 {
-	static constexpr bool onDevice = true;
 	const std::size_t *faceOffsets = nullptr; // cell c's faces: entries faceOffsets[c] ... faceOffsets[c + 1] - 1
 	const std::size_t *faces = nullptr; // per entry: the face
 	const std::uint8_t *first = nullptr; // per entry: whether the cell is the face's first neighbor
@@ -116,7 +115,7 @@ struct CellUpdates
 	bool entropy = false;
 	std::size_t entropyTracer = 0;
 
-	RICH_INLINE_FUNCTION void operator()(std::size_t cell) const
+	VOLT_INLINE_FUNCTION void operator()(std::size_t cell) const
 	{
 		// the cell's extensives stay local while its faces are added
 		double *out = this->extensives + cell * fields;

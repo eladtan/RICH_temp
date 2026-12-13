@@ -38,27 +38,6 @@ double binomial(int n, int k)
     return result;
 }
 
-double convolution(const FmmMultiIndex& alpha,
-                   const FmmTaylorExpansion& layout,
-                   const std::vector<double>& coefficients)
-{
-    double result = 0.0;
-    for(int x = 0; x <= alpha.x; ++x)
-    {
-        for(int y = 0; y <= alpha.y; ++y)
-        {
-            for(int z = 0; z <= alpha.z; ++z)
-            {
-                result += coefficients[layout.index(x, y, z)] *
-                    coefficients[layout.index(alpha.x - x,
-                                              alpha.y - y,
-                                              alpha.z - z)];
-            }
-        }
-    }
-    return result;
-}
-
 void computeKernelDerivativesImpl(const Vector3D& displacement,
                                   const FmmTaylorExpansion& layout,
                                   std::vector<double>& derivatives)
@@ -69,63 +48,36 @@ void computeKernelDerivativesImpl(const Vector3D& displacement,
     if(!(r2 > 0.0) || !std::isfinite(r2))
         throw UniversalError("FmmKernels::computeKernelDerivatives: invalid center separation");
 
+    // First the Taylor coefficients a_n = D^n(1/r) / n!, lowest degree first, by their recurrence
+    //   |n| r^2 a_n = -(2|n| - 1) sum_i x_i a_{n - e_i} - (|n| - 1) sum_i a_{n - 2 e_i}
     derivatives.assign(layout.coefficientCount(), 0.0);
     derivatives[layout.index(0, 0, 0)] = 1.0 / std::sqrt(r2);
+    const double offset[3] = {displacement.x, displacement.y, displacement.z};
     for(std::size_t i = 1; i < layout.coefficientCount(); ++i)
     {
         const FmmMultiIndex alpha = layout.multiIndex(i);
-        double knownSquare = 0.0;
-        for(int x = 0; x <= alpha.x; ++x)
-        {
-            for(int y = 0; y <= alpha.y; ++y)
-            {
-                for(int z = 0; z <= alpha.z; ++z)
-                {
-                    if((x == 0 && y == 0 && z == 0) ||
-                       (x == alpha.x && y == alpha.y && z == alpha.z))
-                        continue;
-                    knownSquare += derivatives[layout.index(x, y, z)] *
-                        derivatives[layout.index(alpha.x - x,
-                                                 alpha.y - y,
-                                                 alpha.z - z)];
-                }
-            }
-        }
-
-        double rightHandSide = r2 * knownSquare;
-        const double linear[3] = {
-            2.0 * displacement.x, 2.0 * displacement.y, 2.0 * displacement.z};
+        const int component[3] = {alpha.x, alpha.y, alpha.z};
+        const int degree = alpha.x + alpha.y + alpha.z;
+        double firstOrder = 0.0;
+        double secondOrder = 0.0;
         for(int axis = 0; axis < 3; ++axis)
         {
-            const int component = axis == 0 ? alpha.x :
-                                  (axis == 1 ? alpha.y : alpha.z);
-            if(component >= 1)
+            int lower[3] = {alpha.x, alpha.y, alpha.z};
+            if(component[axis] >= 1)
             {
-                FmmMultiIndex lower = alpha;
-                if(axis == 0)
-                    --lower.x;
-                else if(axis == 1)
-                    --lower.y;
-                else
-                    --lower.z;
-                rightHandSide += linear[axis] * convolution(lower, layout, derivatives);
+                --lower[axis];
+                firstOrder += offset[axis] * derivatives[layout.index(lower[0], lower[1], lower[2])];
             }
-            if(component >= 2)
+            if(component[axis] >= 2)
             {
-                FmmMultiIndex lower = alpha;
-                if(axis == 0)
-                    lower.x -= 2;
-                else if(axis == 1)
-                    lower.y -= 2;
-                else
-                    lower.z -= 2;
-                rightHandSide += convolution(lower, layout, derivatives);
+                --lower[axis];
+                secondOrder += derivatives[layout.index(lower[0], lower[1], lower[2])];
             }
         }
-        derivatives[i] = -rightHandSide /
-            (2.0 * r2 * derivatives[layout.index(0, 0, 0)]);
+        derivatives[i] = -((2 * degree - 1) * firstOrder + (degree - 1) * secondOrder) / (degree * r2);
     }
 
+    // Then the derivatives themselves
     for(std::size_t i = 0; i < layout.coefficientCount(); ++i)
         derivatives[i] /= layout.inverseFactorial(i);
 }
@@ -560,40 +512,62 @@ void FmmKernels::accumulateP2P(const std::vector<Vector3D>& targetPositions,
                                bool sameParticleSet,
                                std::vector<Vector3D>& acceleration,
                                std::vector<double>* positiveKernelPotential,
-                               std::uint64_t& evaluatedPairs)
+                               std::uint64_t& evaluatedPairs,
+                               P2PSources& sources)
 {
+    sources.resize(sourceEnd - sourceBegin);
+    for(std::size_t sj = sourceBegin; sj < sourceEnd; ++sj)
+        sources.set(sj - sourceBegin, sourcePositions[sourceOrder[sj]], sourceMasses[sourceOrder[sj]]);
     for(std::size_t ti = targetBegin; ti < targetEnd; ++ti)
     {
         const std::size_t target = targetOrder[ti];
-        const Vector3D targetPosition = targetPositions[target];
-        Vector3D targetAcceleration = acceleration[target];
-        double targetPotential = positiveKernelPotential == nullptr ? 0.0 :
-            (*positiveKernelPotential)[target];
-        for(std::size_t sj = sourceBegin; sj < sourceEnd; ++sj)
+        // With one particle set, the target is among the sources when its leaf is theirs
+        const bool targetAmongSources = sameParticleSet && ti >= sourceBegin && ti < sourceEnd;
+        const std::size_t coincident = accumulateP2PGathered(targetPositions[target], sources, acceleration[target],
+            positiveKernelPotential == nullptr ? nullptr : &(*positiveKernelPotential)[target]);
+        if(coincident != (targetAmongSources ? 1 : 0))
         {
-            const std::size_t source = sourceOrder[sj];
-            if(sameParticleSet && target == source)
-                continue;
-
-            const Vector3D delta = targetPosition - sourcePositions[source];
-            const double r2 = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
-            if(r2 == 0.0)
-            {
-                UniversalError eo("FmmKernels::accumulateP2P: coincident source and target positions");
-                eo.addEntry("target_index", target);
-                eo.addEntry("source_index", source);
-                throw eo;
-            }
-
-            const double invR = 1.0 / std::sqrt(r2);
-            const double invR3 = invR * invR * invR;
-            targetAcceleration -= sourceMasses[source] * delta * invR3;
-            if(positiveKernelPotential != nullptr)
-                targetPotential += sourceMasses[source] * invR;
-            ++evaluatedPairs;
+            UniversalError eo("FmmKernels::accumulateP2P: coincident source and target positions");
+            eo.addEntry("target_index", target);
+            throw eo;
         }
-        acceleration[target] = targetAcceleration;
-        if(positiveKernelPotential != nullptr)
-            (*positiveKernelPotential)[target] = targetPotential;
+        evaluatedPairs += sources.size() - coincident;
     }
+}
+
+std::size_t FmmKernels::accumulateP2PGathered(const Vector3D& targetPosition,
+                                              const P2PSources& sources,
+                                              Vector3D& acceleration,
+                                              double* positiveKernelPotential)
+{
+    const double* x = sources.x.data();
+    const double* y = sources.y.data();
+    const double* z = sources.z.data();
+    const double* mass = sources.mass.data();
+    double accelerationX = 0;
+    double accelerationY = 0;
+    double accelerationZ = 0;
+    double potential = 0;
+    double coincident = 0;
+    // No branches, so that it vectorizes: a source at zero distance gets a zero inverse distance (and is counted)
+    #pragma omp simd reduction(+ : accelerationX, accelerationY, accelerationZ, potential, coincident)
+    for(std::size_t j = 0; j < sources.size(); ++j)
+    {
+        const double dx = targetPosition.x - x[j];
+        const double dy = targetPosition.y - y[j];
+        const double dz = targetPosition.z - z[j];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        const double atZero = r2 == 0.0;
+        const double invR = (1.0 - atZero) / std::sqrt(r2 + atZero);
+        const double massInvR3 = mass[j] * invR * invR * invR;
+        accelerationX += massInvR3 * dx;
+        accelerationY += massInvR3 * dy;
+        accelerationZ += massInvR3 * dz;
+        potential += mass[j] * invR;
+        coincident += atZero;
+    }
+    acceleration -= Vector3D(accelerationX, accelerationY, accelerationZ);
+    if(positiveKernelPotential != nullptr)
+        *positiveKernelPotential += potential;
+    return static_cast<std::size_t>(coincident);
 }

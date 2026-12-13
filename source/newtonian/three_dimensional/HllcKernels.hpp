@@ -8,7 +8,7 @@
 #define HLLC_KERNELS_HPP 1
 
 #include <cstdint>
-#include "utils/PortableFunction.hpp"
+#include "VOLT/Host.hpp"
 
 namespace hllc
 {
@@ -49,13 +49,13 @@ enum Status : std::uint8_t
 };
 
 //! \brief The velocity of a face along its normal n (RotateSolveBack3D)
-RICH_INLINE_FUNCTION double NormalVelocity(double nx, double ny, double nz, double ux, double uy, double uz)
+VOLT_INLINE_FUNCTION double NormalVelocity(double nx, double ny, double nz, double ux, double uy, double uz)
 {
 	return nx * ux + ny * uy + nz * uz;
 }
 
 //! \brief Reflects a velocity on the plane with normal n, v -= 2 (v . n) n (RigidWallFlux3D)
-RICH_INLINE_FUNCTION void Reflect(double &vx, double &vy, double &vz, double nx, double ny, double nz)
+VOLT_INLINE_FUNCTION void Reflect(double &vx, double &vy, double &vz, double nx, double ny, double nz)
 {
 	const double s = 2 * (vx * nx + vy * ny + vz * nz);
 	vx -= nx * s;
@@ -63,29 +63,47 @@ RICH_INLINE_FUNCTION void Reflect(double &vx, double &vy, double &vz, double nx,
 	vz -= nz * s;
 }
 
+/*! \brief The states on the two sides of a rigid wall: the face's own side on both sides, the other's velocity reflected
+  by `reflect` (RigidWallFlux3D, and the flux kernel on the states it reads)
+  \param ownIsLeft Whether `left` is the face's own side (it is copied into `right`; otherwise `right` into `left`) */
+template<typename State, typename ReflectFn>
+VOLT_INLINE_FUNCTION void RigidWallStates(State &left, State &right, bool ownIsLeft, const ReflectFn &reflect)
+{
+	if(ownIsLeft)
+	{
+		right = left;
+		reflect(right);
+	}
+	else
+	{
+		left = right;
+		reflect(left);
+	}
+}
+
 // Conserved3D's arithmetic on its mass, momentum and energy
-RICH_INLINE_FUNCTION Flux Add(const Flux &a, const Flux &b)
+VOLT_INLINE_FUNCTION Flux Add(const Flux &a, const Flux &b)
 {
 	return Flux{a.mass + b.mass, a.mx + b.mx, a.my + b.my, a.mz + b.mz, a.energy + b.energy};
 }
 
-RICH_INLINE_FUNCTION Flux Subtract(const Flux &a, const Flux &b)
+VOLT_INLINE_FUNCTION Flux Subtract(const Flux &a, const Flux &b)
 {
 	return Flux{a.mass - b.mass, a.mx - b.mx, a.my - b.my, a.mz - b.mz, a.energy - b.energy};
 }
 
-RICH_INLINE_FUNCTION Flux Scale(double s, const Flux &c)
+VOLT_INLINE_FUNCTION Flux Scale(double s, const Flux &c)
 {
 	return Flux{s * c.mass, c.mx * s, c.my * s, c.mz * s, s * c.energy};
 }
 
-RICH_INLINE_FUNCTION double TotalEnergyDensity(const Primitive &p)
+VOLT_INLINE_FUNCTION double TotalEnergyDensity(const Primitive &p)
 {
 	return p.density * (0.5 * (p.vx * p.vx + p.vy * p.vy + p.vz * p.vz) + p.internal_energy);
 }
 
 // PrimitiveToConserved(p, 1, res)
-RICH_INLINE_FUNCTION Flux Conserved(const Primitive &p)
+VOLT_INLINE_FUNCTION Flux Conserved(const Primitive &p)
 {
 	const double mass = p.density * 1;
 	const double internal_energy = mass * p.internal_energy;
@@ -94,14 +112,14 @@ RICH_INLINE_FUNCTION Flux Conserved(const Primitive &p)
 }
 
 // The flux of a state through a face normal to x
-RICH_INLINE_FUNCTION Flux PrimitiveToFlux(const Primitive &p)
+VOLT_INLINE_FUNCTION Flux PrimitiveToFlux(const Primitive &p)
 {
 	const double dvx = p.density * p.vx;
 	return Flux{p.density * p.vx, 1.0 * p.pressure + p.vx * dvx, 0.0 * p.pressure + p.vy * dvx,
 		0.0 * p.pressure + p.vz * dvx, (TotalEnergyDensity(p) + p.pressure) * p.vx};
 }
 
-RICH_INLINE_FUNCTION Flux StarredState(const Primitive &state, double sk, double ss)
+VOLT_INLINE_FUNCTION Flux StarredState(const Primitive &state, double sk, double ss)
 {
 	const double dk = state.density;
 	const double pk = state.pressure;
@@ -113,7 +131,7 @@ RICH_INLINE_FUNCTION Flux StarredState(const Primitive &state, double sk, double
 	return Flux{ds, ds * ss, ds * vk, ds * wk, ek * ds / dk + ds * (ss - uk) * (ss + pk / dk / (sk - uk))};
 }
 
-RICH_INLINE_FUNCTION Flux HllStarredState(const Primitive &left, const Primitive &right, double sl, double sr)
+VOLT_INLINE_FUNCTION Flux HllStarredState(const Primitive &left, const Primitive &right, double sl, double sr)
 {
 	const Flux Fl = PrimitiveToFlux(left), Fr = PrimitiveToFlux(right);
 	const double denom = 1.0 / (sr - sl);
@@ -127,29 +145,29 @@ RICH_INLINE_FUNCTION Flux HllStarredState(const Primitive &left, const Primitive
 
 /* The wave speeds of a Riemann problem along x (cl, cr the sound speeds). With gamma > 0.001, the estimate is
    iterated; iterations counts them. */
-RICH_INLINE_FUNCTION WaveSpeeds EstimateWaveSpeeds(double dl, double pl, double vl, double cl, double dr, double pr,
+VOLT_INLINE_FUNCTION WaveSpeeds EstimateWaveSpeeds(double dl, double pl, double vl, double cl, double dr, double pr,
 	double vr, double cr, double gamma, int &iterations)
 {
-	double sl = portable::Min(vr - cr, vl - cl);
-	double sr = portable::Max(vr + cr, vl + cl);
+	double sl = VOLT::Min(vr - cr, vl - cl);
+	double sr = VOLT::Max(vr + cr, vl + cl);
 	double pstar = 0;
 	double denom = 1.0 / (dl * (sl - vl) - dr * (sr - vr));
-	double ps = portable::Max(0.0, dl * (sl - vl) * (pr - dr * (vr - vl) * (sr - vr)) * denom - pl * dr * (sr - vr) * denom);
+	double ps = VOLT::Max(0.0, dl * (sl - vl) * (pr - dr * (vr - vl) * (sr - vr)) * denom - pl * dr * (sr - vr) * denom);
 	iterations = 0;
 	while((ps > 1.1 * pstar || pstar > 1.1 * ps) && gamma > 0.001)
 	{
 		pstar = ps;
-		const double al = (pstar > pl ? portable::Sqrt(1 + gamma * (pstar / pl - 1)) : 1);
-		const double ar = (pstar > pr ? portable::Sqrt(1 + gamma * (pstar / pr - 1)) : 1);
+		const double al = (pstar > pl ? VOLT::Sqrt(1 + gamma * (pstar / pl - 1)) : 1);
+		const double ar = (pstar > pr ? VOLT::Sqrt(1 + gamma * (pstar / pr - 1)) : 1);
 		sl = vl - cl * al;
 		sr = vr + cr * ar;
 		if(sl > sr)
 		{
-			sl = portable::Min(vr - cr * ar, vl - cl * al);
-			sr = portable::Max(vr + cr * ar, vl + cl * al);
+			sl = VOLT::Min(vr - cr * ar, vl - cl * al);
+			sr = VOLT::Max(vr + cr * ar, vl + cl * al);
 		}
 		denom = 1.0 / (dl * (sl - vl) - dr * (sr - vr));
-		ps = portable::Max(0.0, dl * (sl - vl) * (pr - dr * (vr - vl) * (sr - vr)) * denom - pl * dr * (sr - vr) * denom);
+		ps = VOLT::Max(0.0, dl * (sl - vl) * (pr - dr * (vr - vl) * (sr - vr)) * denom - pl * dr * (sr - vr) * denom);
 		++iterations;
 	}
 	const double ss = (pr - pl + dl * vl * (sl - vl) - dr * vr * (sr - vr)) * denom;
@@ -157,7 +175,7 @@ RICH_INLINE_FUNCTION WaveSpeeds EstimateWaveSpeeds(double dl, double pl, double 
 }
 
 // The flux's momentum along the normal, plus each side's tangential velocity times the mass flux (upwind)
-RICH_INLINE_FUNCTION void AddTangential(Flux &f_gr, double nx, double ny, double nz, const Primitive &left,
+VOLT_INLINE_FUNCTION void AddTangential(Flux &f_gr, double nx, double ny, double nz, const Primitive &left,
 	const Primitive &right)
 {
 	const Primitive &upwind = f_gr.mass > 0 ? left : right;
@@ -171,14 +189,14 @@ RICH_INLINE_FUNCTION void AddTangential(Flux &f_gr, double nx, double ny, double
   iteration factor, cl and cr: the sound speeds). The local states, wave speeds and the velocity of the frame the
   problem is solved in are also returned, for errors.
 */
-RICH_INLINE_FUNCTION std::uint8_t Solve(const Primitive &left, const Primitive &right, double velocity, double nx,
+VOLT_INLINE_FUNCTION std::uint8_t Solve(const Primitive &left, const Primitive &right, double velocity, double nx,
 	double ny, double nz, double cl, double cr, double gamma, Flux &f_gr, Primitive &local_left,
 	Primitive &local_right, WaveSpeeds &ws, double &frame_velocity)
 {
 	double face_v = 0;
-	const double minv = portable::Min(portable::Sqrt(left.vx * left.vx + left.vy * left.vy + left.vz * left.vz),
-		portable::Sqrt(right.vx * right.vx + right.vy * right.vy + right.vz * right.vz));
-	const bool fast_flow = minv < portable::Abs(velocity) * 1e-3;
+	const double minv = VOLT::Min(VOLT::Sqrt(left.vx * left.vx + left.vy * left.vy + left.vz * left.vz),
+		VOLT::Sqrt(right.vx * right.vx + right.vy * right.vy + right.vz * right.vz));
+	const bool fast_flow = minv < VOLT::Abs(velocity) * 1e-3;
 	if(fast_flow)
 	{
 		face_v = velocity;
@@ -200,7 +218,7 @@ RICH_INLINE_FUNCTION std::uint8_t Solve(const Primitive &left, const Primitive &
 	{
 		const double dot = local->vx * nx + local->vy * ny + local->vz * nz;
 		const double px = local->vx - nx * dot, py = local->vy - ny * dot, pz = local->vz - nz * dot;
-		const double par = portable::Sqrt(px * px + py * py + pz * pz);
+		const double par = VOLT::Sqrt(px * px + py * py + pz * pz);
 		local->vx = dot;
 		local->vy = par;
 		local->vz = 0;

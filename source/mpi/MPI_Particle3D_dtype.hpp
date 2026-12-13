@@ -23,7 +23,7 @@ private:
     {
         Particle3D dummy{};
 
-        constexpr int base_count = 19;
+        constexpr int base_count = 18;
         #ifdef MONTECARLO_POLARIZATION
         constexpr int polarization_count = 5;
         #else
@@ -85,7 +85,6 @@ private:
         add_field(dummy.radiationState.pendingMeanScatterings, MPI_DOUBLE);
         #endif
         add_field(dummy.steps, MPI_UNSIGNED_LONG_LONG);
-        add_field(dummy.on_track, MPI_UINT8_T);
         add_field(dummy.sent, MPI_UINT8_T);
 
         #ifdef STORM_DEBUG

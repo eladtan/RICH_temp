@@ -23,6 +23,8 @@ public:
 	Conserved3D operator()(ComputationalCell3D const& left,	ComputationalCell3D const& right,double velocity,
 		EquationOfState const& eos, Vector3D const& normaldir) const override;
 
+	bool ThreadSafe(void) const override { return true; }
+
 	//! \brief The factor of the iterated wave speed estimate, (gamma + 1) / (2 gamma) (not iterated if not above 0.001)
 	double GetIterationFactor(void) const { return gamma_; }
 

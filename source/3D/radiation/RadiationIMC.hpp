@@ -483,17 +483,17 @@ public:
 
     Particle generateSingleParticle(std::size_t cellIndex, const ComputationalCell3D &cell) const override
     {
-        return const_cast<RadiationIMC *>(this)->impl_.generateSingleParticle(cellIndex, cell);
+        return this->impl_.sourceProcess_->generateSingleParticle(cellIndex, cell);
     }
 
     std::vector<Particle> generateInitialParticles(std::size_t particlesPerCell) override
     {
-        return this->impl_.generateInitialParticles(particlesPerCell);
+        return this->impl_.sourceProcess_->generateInitialParticles(particlesPerCell);
     }
 
     void adjustExistingParticles(std::vector<Particle> &particles, double fullDt) override
     {
-        this->impl_.adjustExistingParticles(particles, fullDt);
+        this->impl_.sourceProcess_->adjustExistingParticles(particles, fullDt);
     }
 
     const std::vector<double> &getEradTimeAvg(void) const override { return this->impl_.getEradTimeAvg(); }
@@ -513,24 +513,23 @@ public:
     {
         return this->impl_.requiresHostParticleAdjustment();
     }
-#ifdef STORM_WITH_GPU
-    bool UsesDeviceTransport() const
+    bool UsesWaveTransport() const
     {
-        return this->impl_.UsesDeviceTransport();
+        return this->impl_.UsesWaveTransport();
     }
 
-    STORM::gpu::GreyIMCViews<STORM::gpu::DeviceVec3> GetDeviceTransportViews() const
+    STORM::wave::GreyIMCViews<STORM::wave::WaveVec3> GetWaveTransportViews() const
     {
-        return this->impl_.GetDeviceTransportViews();
+        return this->impl_.GetWaveTransportViews();
     }
 
-    // STORM detects these by signature (gpu::HasDeviceCensusPostStep and
-    // gpu::HasDeviceSourceGeneration); without them its device emission, device comb
+    // STORM detects these by signature (wave::HasWaveCensusPostStep and
+    // wave::HasWaveSourceGeneration); without them its device emission, device comb
     // and resident census paths are compiled out and every step round-trips the
     // whole population through serial host code.
-    bool SupportsDeviceCensusPostStep() const
+    bool SupportsWaveCensusPostStep() const
     {
-        return this->impl_.SupportsDeviceCensusPostStep();
+        return this->impl_.SupportsWaveCensusPostStep();
     }
 
     void postStepWithDeviceCensus(const std::vector<Particle> &hostParticles, double fullDt)
@@ -538,16 +537,15 @@ public:
         this->impl_.postStepWithDeviceCensus(hostParticles, fullDt);
     }
 
-    bool SupportsDeviceSourceGeneration() const
+    bool SupportsWaveSourceGeneration() const
     {
-        return this->impl_.SupportsDeviceSourceGeneration();
+        return this->impl_.SupportsWaveSourceGeneration();
     }
 
-    std::vector<Particle> preStepOnDevice(STORM::gpu::DeviceSourceContext &context)
+    std::vector<Particle> preStepWave(STORM::wave::WaveSourceContext &context)
     {
-        return this->impl_.preStepOnDevice(context);
+        return this->impl_.preStepWave(context);
     }
-#endif
 
     void setObserver(std::shared_ptr<SphericalObserver> observer)
     {
@@ -569,7 +567,7 @@ public:
         this->impl_.setObserver(observerAdapter_);
     }
 
-    void setNewPhotonsPerCell(std::size_t n) { this->impl_.setNewPhotonsPerCell(n); }
+    void setNewPhotonsPerCell(std::size_t n) { this->impl_.lifecycleProcess_->setNewPhotonsPerCell(n); }
 
     void reseedRNG(std::uint64_t seed)
     {
@@ -620,13 +618,13 @@ public:
 
     std::string getDDMCFaceDiagnosticsTSV(double xMin, double xMax) const
     {
-        return this->impl_.getDDMCFaceDiagnosticsTSV(xMin, xMax);
+        return this->impl_.ddmcEngine_->getDDMCFaceDiagnosticsTSV(xMin, xMax);
     }
 
     std::string getDDMCInterfaceEventDiagnosticsTSV(
         double xMin, double xMax) const
     {
-        return this->impl_.getDDMCInterfaceEventDiagnosticsTSV(xMin, xMax);
+        return this->impl_.ddmcEngine_->getDDMCInterfaceEventDiagnosticsTSV(xMin, xMax);
     }
 
     void setAdaptiveSourceCellScores(std::unordered_map<std::size_t, double> scores,
@@ -639,20 +637,20 @@ public:
                                      std::size_t learnedMaxPhotons = 0,
                                      double scorePower = 1.0)
     {
-        this->impl_.setAdaptiveSourceCellScores(std::move(scores),
-                                                strength,
-                                                maxFactor,
-                                                learnedReserveFrac,
-                                                learnedMinFactor,
-                                                observerBudgetMultiplier,
-                                                learnedMinPhotons,
-                                                learnedMaxPhotons,
-                                                scorePower);
+        this->impl_.lifecycleProcess_->setAdaptiveSourceCellScores(std::move(scores),
+                                                                   strength,
+                                                                   maxFactor,
+                                                                   learnedReserveFrac,
+                                                                   learnedMinFactor,
+                                                                   observerBudgetMultiplier,
+                                                                   learnedMinPhotons,
+                                                                   learnedMaxPhotons,
+                                                                   scorePower);
     }
 
     void clearAdaptiveSourceCellScores()
     {
-        this->impl_.clearAdaptiveSourceCellScores();
+        this->impl_.lifecycleProcess_->clearAdaptiveSourceCellScores();
     }
 
     void setAdaptiveSourceCellGroupScores(std::unordered_map<std::size_t, GroupArray> scores,
@@ -661,16 +659,16 @@ public:
                                           double maxBias,
                                           double maxWeightCorrection)
     {
-        this->impl_.setAdaptiveSourceCellGroupScores(std::move(scores),
-                                                     strength,
-                                                     pdfFloor,
-                                                     maxBias,
-                                                     maxWeightCorrection);
+        this->impl_.lifecycleProcess_->setAdaptiveSourceCellGroupScores(std::move(scores),
+                                                                        strength,
+                                                                        pdfFloor,
+                                                                        maxBias,
+                                                                        maxWeightCorrection);
     }
 
     void clearAdaptiveSourceCellGroupScores()
     {
-        this->impl_.clearAdaptiveSourceCellGroupScores();
+        this->impl_.lifecycleProcess_->clearAdaptiveSourceCellGroupScores();
     }
 
     GroupSamplingDiagnostics getLastGroupSamplingDiagnostics() const
@@ -685,16 +683,16 @@ public:
                                   std::size_t learnedBoostFactor = 20,
                                   std::size_t learnedExtraBudget = 0)
     {
-        this->impl_.setSourceEmissionControl(useLearnedScores,
-                                             includeUniformBase,
-                                             baseMultiplier,
-                                             learnedBoostFactor,
-                                             learnedExtraBudget);
+        this->impl_.lifecycleProcess_->setSourceEmissionControl(useLearnedScores,
+                                                                includeUniformBase,
+                                                                baseMultiplier,
+                                                                learnedBoostFactor,
+                                                                learnedExtraBudget);
     }
 
     void clearSourceEmissionControl()
     {
-        this->impl_.clearSourceEmissionControl();
+        this->impl_.lifecycleProcess_->clearSourceEmissionControl();
     }
 
     SourceAllocationSummary getLastSourceAllocationSummary() const
@@ -724,12 +722,12 @@ public:
             target.luminosity = source.luminosity;
             converted.push_back(target);
         }
-        this->impl_.setPostProcessExternalSources(std::move(converted));
+        this->impl_.observerProcess_->setPostProcessExternalSources(std::move(converted));
     }
 
     void clearPostProcessExternalSources()
     {
-        this->impl_.clearPostProcessExternalSources();
+        this->impl_.observerProcess_->clearPostProcessExternalSources();
     }
 
     bool hasPostProcessExternalSources() const
