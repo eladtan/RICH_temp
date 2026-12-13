@@ -41,7 +41,7 @@ if(DEFINED MPI)
     rich_select_mpi_toolchain(REQUIRED FORTRAN_REQUIRED)
     set(CMAKE_C_COMPILER "${MPI_C_COMPILER}" CACHE FILEPATH
         "C compiler from the selected MPI suite" FORCE)
-    if(NOT STORM_WITH_GPU)
+    if(NOT VOLT_WITH_KOKKOS)
         set(CMAKE_CXX_COMPILER "${MPI_CXX_COMPILER}" CACHE FILEPATH
             "C++ compiler from the selected MPI suite" FORCE)
     endif()

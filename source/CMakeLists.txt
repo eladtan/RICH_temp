@@ -81,6 +81,7 @@ set(RICH_EXTERNAL_SOURCE_DIRS
     "${PROJECT_SOURCE_DIR}/3D/tessellation/MeshDecomposer3D"
     "${PROJECT_SOURCE_DIR}/utils/mpi_utils"
     "${PROJECT_SOURCE_DIR}/utils/spatial_ds"
+    "${PROJECT_SOURCE_DIR}/utils/VOLT"
     "${PROJECT_SOURCE_DIR}/utils/rma"
 )
 foreach(_external_source_dir IN LISTS RICH_EXTERNAL_SOURCE_DIRS)
@@ -263,7 +264,6 @@ else()
     set(STORM_WITH_MPI OFF)
 endif()
 set(MADVORO_BUILD_EXAMPLES OFF)
-set(MADVORO_WITH_GPU ${STORM_WITH_GPU})
 set(MADCART_BUILD_EXAMPLES OFF)
 option(STORM_BUILD_EXAMPLES "Build STORM standalone example programs" OFF)
 set(STORM_WITH_COMPTON ON)
@@ -275,13 +275,18 @@ set(STORM_MADVORO_DIR "${MADVORO_DIR}")
 set(STORM_MADCART_DIR "${MADCART_DIR}")
 set(STORM_MESH_DECOMPOSER_DIR "${MESH_DECOMP_DIR}")
 
-# Find Kokkos here, before MadVoro and STORM, so that both share this
-# Kokkos::kokkos target and the HIP adjustments below reach them. If Kokkos is
-# missing, STORM reports it with a hint about Kokkos_ROOT.
-if(STORM_WITH_GPU)
-    find_package(Kokkos CONFIG QUIET COMPONENTS launch_compiler)
+# VOLT runs the loops of RICH, MadVoro and STORM serially, on host threads or (with Kokkos) on a GPU, as each
+# feature is configured at run time (VOLT_CONFIG). Kokkos is in the build only with VOLT_WITH_KOKKOS=ON
+# (build_rich.sh --with-gpu).
+if(NOT DEFINED VOLT_WITH_KOKKOS)
+    set(VOLT_WITH_KOKKOS OFF CACHE STRING "The GPU backend of VOLT, through Kokkos: ON or OFF")
 endif()
-if(STORM_WITH_GPU AND Kokkos_FOUND)
+# Find Kokkos here, before VOLT, MadVoro and STORM, so that they share this Kokkos::kokkos target and the HIP
+# adjustments below reach them.
+if(VOLT_WITH_KOKKOS)
+    find_package(Kokkos CONFIG REQUIRED COMPONENTS launch_compiler)
+endif()
+if(VOLT_WITH_KOKKOS AND Kokkos_FOUND)
     # launch_compiler hands every compile and link that depends on Kokkos to
     # hipcc. hipcc (clang) otherwise picks the newest GCC it finds for its
     # libstdc++ headers and libraries, which need not be the host g++'s; with
@@ -317,6 +322,8 @@ if(STORM_WITH_GPU AND Kokkos_FOUND)
     endif()
 endif()
 
+add_subdirectory("${PROJECT_SOURCE_DIR}/utils/VOLT" "${CMAKE_BINARY_DIR}/dependencies/VOLT"
+                 EXCLUDE_FROM_ALL)
 add_subdirectory("${MPI_UTILS_DIR}" "${CMAKE_BINARY_DIR}/dependencies/mpi_utils"
                  EXCLUDE_FROM_ALL)
 add_subdirectory("${MADVORO_DIR}" "${CMAKE_BINARY_DIR}/dependencies/madvoro"
@@ -339,6 +346,24 @@ message(STATUS "Dependency targets: madvoro madcart storm mpi_utils spatial_ds m
 # =============================================
 # RICH executable
 # =============================================
+# The files that run VOLT stages (those that include VOLT/VOLT.hpp; headers include VOLT/Host.hpp) are compiled
+# with VOLT::volt, so with a CUDA or HIP Kokkos they alone go through Kokkos' compiler; the others see VOLT::volt_host.
+# A file this misses (its include came after the configure, or through a header) does not compile in a device build:
+# VOLT/VOLT.hpp checks that it is compiled with VOLT::volt.
+set(RICH_STAGE_SRC "")
+foreach(_source IN LISTS RICH_SRC TEST_SRC)
+    file(STRINGS "${_source}" _runs_stages REGEX "^[ \t]*#[ \t]*include[ \t]*[\"<]VOLT/VOLT\\.hpp[\">]" LIMIT_COUNT 1)
+    if(_runs_stages)
+        list(APPEND RICH_STAGE_SRC "${_source}")
+    endif()
+endforeach()
+list(REMOVE_ITEM RICH_SRC ${RICH_STAGE_SRC})
+list(REMOVE_ITEM TEST_SRC ${RICH_STAGE_SRC})
+set(RICH_LIBRARIES madvoro madcart storm mpi_utils spatial_ds mesh_decomposer)
+add_library(rich_stages OBJECT ${RICH_STAGE_SRC})
+target_link_libraries(rich_stages PRIVATE VOLT::volt ${RICH_LIBRARIES})
+message(STATUS "RICH files that run VOLT stages: ${RICH_STAGE_SRC}")
+
 add_executable(${EXE_NAME} ${TEST_SRC} ${RICH_SRC})
 
 if(${MIXED_BUILD})
@@ -362,7 +387,7 @@ find_package(ZLIB REQUIRED)
 target_link_libraries(
     ${EXE_NAME} 
     PRIVATE
-    madvoro madcart storm mpi_utils spatial_ds mesh_decomposer
+    rich_stages VOLT::volt_host ${RICH_LIBRARIES}
     ZLIB::ZLIB
     ${HDF5_LIBS} 
     ${VTK_LIBRARIES}
@@ -370,14 +395,15 @@ target_link_libraries(
 )
 target_link_options(${EXE_NAME} PRIVATE -rdynamic)
 
-# RICH's own Kokkos initializer (utils/KokkosInitializer.hpp) is used only when the
-# build has Kokkos, which today comes through STORM's GPU transport.
-if(STORM_WITH_GPU)
-    target_compile_definitions(${EXE_NAME} PRIVATE RICH_WITH_KOKKOS)
+# Without Kokkos nothing links OpenMP after the objects: the static -lgomp in
+# CMAKE_CXX_FLAGS comes before them, so OpenMP loops (VOLT's, and a test's own) would
+# not link. Kokkos builds link -fopenmp through Kokkos.
+if(DEFINED GNU AND NOT VOLT_WITH_KOKKOS)
+    target_link_libraries(${EXE_NAME} PRIVATE -Wl,-Bstatic -lgomp -Wl,-Bdynamic)
 endif()
 
 # ROCTx is AMD-only; Kokkos_DEVICES comes from find_package(Kokkos) in STORM
-if(STORM_WITH_GPU AND "HIP" IN_LIST Kokkos_DEVICES)
+if(VOLT_WITH_KOKKOS AND "HIP" IN_LIST Kokkos_DEVICES)
     set(_rocm_root "$ENV{ROCM_PATH}")
     if(NOT _rocm_root)
         set(_rocm_root "/opt/rocm")

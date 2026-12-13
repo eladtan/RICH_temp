@@ -5,18 +5,19 @@
 #include <mpi.h>
 #endif
 
-// Finalizes MPI automatically at program exit. Unlike KokkosInitializer it never
-// initializes MPI: the driver still calls MPI_Init, and the destructor calls
+// Finalizes MPI automatically at program exit. Unlike VOLT (which starts Kokkos itself) it
+// never initializes MPI: the driver still calls MPI_Init, and the destructor calls
 // MPI_Finalize only if MPI was initialized and has not been finalized yet (so an
 // explicit MPI_Finalize in the driver remains valid).
 //
 // The single instance is a function-local static created by the first call to
-// Instance() (see KokkosInitializer.hpp for why it is not a namespace-scope
-// global or a variable in an anonymous namespace). Static objects are destroyed
+// Instance(), not a namespace-scope global or a variable in an anonymous namespace (whose
+// order of construction across files is unspecified). Static objects are destroyed
 // in reverse order of construction, so the object whose Instance() is first called
 // earlier is destroyed later. Objects that own MPI resources (communicators,
 // windows, requests) must be destroyed before this; objects created in main are
-// destroyed when main returns, before it.
+// destroyed when main returns, before it. VOLT starts Kokkos at its first device loop,
+// after this is created, so Kokkos stops before MPI does.
 //
 // Without MPI (neither RICH_MPI nor STORM_WITH_MPI) this is a no-op.
 class MPIInitializer
