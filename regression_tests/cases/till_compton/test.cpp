@@ -163,6 +163,7 @@ int main(int argc, char* argv[]) {
   MPI_Init(NULL, NULL);
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
+  feclearexcept(FE_ALL_EXCEPT);
   feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
 
   std::size_t const G = ENERGY_GROUPS_NUM;

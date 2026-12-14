@@ -108,6 +108,7 @@ int ws = 1;
 #endif
 
 	// Enable floating-point exceptions for division by zero, invalid operations, and overflow
+feclearexcept(FE_ALL_EXCEPT);
 feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
 
 // Constants for the central object's radius, mass, and gravitational constant

@@ -42,6 +42,7 @@ namespace fs = std::filesystem;
 
 int main(void)
 {
+	feclearexcept(FE_ALL_EXCEPT);
 	feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
 	Vector3D ll(0, -1, -1), ur(2, 1, 1);
     GrayPowerLawOpacity opacity(1e-100, 0, 0, 1e-100, 0, 0);

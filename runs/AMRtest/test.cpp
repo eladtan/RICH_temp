@@ -225,6 +225,7 @@ int main(void)
 	MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 	MPI_Comm_size(MPI_COMM_WORLD, &ws);
 #endif
+	feclearexcept(FE_ALL_EXCEPT);
 	feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
 	double const Tmin_eos = 0.2;
 	double const Tmax_eos = 8.0;

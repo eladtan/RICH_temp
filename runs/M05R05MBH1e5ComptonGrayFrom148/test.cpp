@@ -945,6 +945,7 @@ namespace
 int main(void)
 {
 	// std::cout<<"Here1"<<std::endl;
+	feclearexcept(FE_ALL_EXCEPT);
 	feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
 	// std::cout<<"Here2"<<std::endl;
 	int rank = 0;

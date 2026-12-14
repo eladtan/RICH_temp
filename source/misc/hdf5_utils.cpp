@@ -1,5 +1,27 @@
 #include "hdf5_utils.hpp"
 #include "utils.hpp"
+#include <cfenv>
+
+namespace
+{
+// HDF5 >= 1.14.3 runtime float-type probing (H5T__init_native_float_types) runs
+// during libhdf5_cpp static initialization before main() and can leave sticky
+// x87 IE/PE/ES exception flags set. Clear all pending FP flags right before
+// main() so drivers calling feenableexcept() do not trap on the first
+// subsequent long-double instruction.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor(65535), used))
+void clear_startup_fpu_exceptions()
+{
+	std::feclearexcept(FE_ALL_EXCEPT);
+}
+#else
+struct ClearStartupFpuExceptions
+{
+	ClearStartupFpuExceptions() { std::feclearexcept(FE_ALL_EXCEPT); }
+} const clear_startup_fpu_exceptions{};
+#endif
+}
 
 using namespace H5;
 

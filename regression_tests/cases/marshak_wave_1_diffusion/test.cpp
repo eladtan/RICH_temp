@@ -101,6 +101,7 @@ namespace
 
 int main(void)
 {
+	feclearexcept(FE_ALL_EXCEPT);
 	feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
 
 	double const keV_K = 1.602176634e-9 / 1.380649e-16;

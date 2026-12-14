@@ -167,6 +167,7 @@ void RestoreCanonicalMeshIfNeeded(Voronoi3D& tess, Simulation const& simulation)
 
 int main(void)
 {
+    feclearexcept(FE_ALL_EXCEPT);
     feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
 
     IdealGas eos(5.0 / 3.0);

@@ -1730,6 +1730,7 @@ int main(int argc, char* argv[])
 #endif
 		return 2;
 	}
+	feclearexcept(FE_ALL_EXCEPT);
 	feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);
 	char const* configured_run_directory = std::getenv("RICH_TDE_RUN_DIRECTORY");
 	std::string run_directory =
