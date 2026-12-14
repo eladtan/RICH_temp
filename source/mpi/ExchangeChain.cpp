@@ -10,18 +10,14 @@ ExchangeChain::ExchangeChain(const MPI_Comm &comm) : comm(comm)
 
 void ExchangeChain::Reset(size_t num)
 {
-    this->globalTransfer.clear();
-    this->globalTransferOrigins.clear();
-    this->lastTransfer.clear();
-    this->origins.clear();
-
+    this->lastTransfer.resize(num);
     for(size_t i = 0; i < num; i++)
     {
         this->lastTransfer[i] = {this->rank, i};
-        this->globalTransfer[i] = {this->rank, i};
-        this->globalTransferOrigins[i] = {this->rank, i};
-        this->origins[i] = {this->rank, i};
     }
+    this->globalTransfer = this->lastTransfer;
+    this->globalTransferOrigins = this->lastTransfer;
+    this->origins = this->lastTransfer;
 }
 
 void ExchangeChain::UpdateTransferMap(const std::vector<rank_t> &ranks, const std::vector<std::vector<size_t>> &indices, const std::vector<size_t> &localIndices)
@@ -48,11 +44,17 @@ void ExchangeChain::UpdateTransferMap(const std::vector<rank_t> &ranks, const st
     std::vector<size_t> otherRanksOffsets(this->size, 0);
     MPI_Alltoall(offsets.data(), 1, MPI_UNSIGNED_LONG_LONG, otherRanksOffsets.data(), 1, MPI_UNSIGNED_LONG_LONG, comm);
 
-    this->lastTransfer.clear();
+    // Every point before the transfer either stays or is sent
+    size_t pointsBefore = localIndices.size();
+    for(const std::vector<size_t> &sent : indices)
+    {
+        pointsBefore += sent.size();
+    }
+    this->lastTransfer.resize(pointsBefore);
     for(size_t i = 0; i < localIndices.size(); i++)
     {
         size_t index = localIndices[i];
-        this->lastTransfer[index] = std::make_pair(this->rank, i);
+        this->lastTransfer.at(index) = std::make_pair(this->rank, i);
     }
     for(size_t i = 0; i < ranks.size(); i++)
     {
@@ -61,7 +63,7 @@ void ExchangeChain::UpdateTransferMap(const std::vector<rank_t> &ranks, const st
         for(size_t j = 0; j < indices[i].size(); j++)
         {
             size_t index = indices[i][j];
-            this->lastTransfer[index] = std::make_pair(_rank, rankOffset + j);
+            this->lastTransfer.at(index) = std::make_pair(_rank, rankOffset + j);
         }
     }
 }
@@ -76,7 +78,48 @@ ExchangeChain ExchangeChain::Reverse(void) const
     return reversed;
 }
 
+// On one rank, when no point moved (the local indices are 0, 1, ...) and the last
+// transfer did not move any either, Exchange would rebuild the same maps: the last
+// transfer and the origins stay the identity and the global maps stay as they are
+bool ExchangeChain::KeepsMaps(const std::vector<rank_t> &ranks, const std::vector<size_t> &localIndices) const
+{
+    const size_t n = localIndices.size();
+    if(this->size != 1 or not ranks.empty() or this->lastTransfer.size() != n or this->origins.size() != n or
+       this->globalTransferOrigins.size() != n or this->globalTransfer.size() != n)
+    {
+        return false;
+    }
+    for(size_t i = 0; i < n; ++i)
+    {
+        if(localIndices[i] != i)
+        {
+            return false;
+        }
+    }
+    const auto isIdentity = [this](const Transfers &transfers)
+    {
+        for(size_t i = 0; i < transfers.size(); ++i)
+        {
+            if(transfers[i].first != this->rank or transfers[i].second != i)
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    return isIdentity(this->lastTransfer) and isIdentity(this->origins);
+}
+
 void ExchangeChain::Exchange(const std::vector<rank_t> &ranks, const std::vector<std::vector<size_t>> &indices, const std::vector<size_t> &localIndices)
+{
+    if(this->KeepsMaps(ranks, localIndices))
+    {
+        return;
+    }
+    this->ExchangeAll(ranks, indices, localIndices);
+}
+
+void ExchangeChain::ExchangeAll(const std::vector<rank_t> &ranks, const std::vector<std::vector<size_t>> &indices, const std::vector<size_t> &localIndices)
 {
     this->UpdateTransferMap(ranks, indices, localIndices);
     {
@@ -89,11 +132,9 @@ void ExchangeChain::Exchange(const std::vector<rank_t> &ranks, const std::vector
         };
 
         std::vector<std::vector<ForwardInformation>> toSend(this->size);
-        for(const std::pair<size_t, std::pair<rank_t, size_t>> &entry : this->lastTransfer)
+        for(size_t previousIndex = 0; previousIndex < this->lastTransfer.size(); ++previousIndex)
         {
-            size_t previousIndex = entry.first;
-            rank_t currentRank = entry.second.first;
-            size_t currentIndex = entry.second.second;
+            const auto [currentRank, currentIndex] = this->lastTransfer[previousIndex];
 
             auto [globalOriginalRank, globalOriginalIndex] = this->globalTransferOrigins.at(previousIndex);
             ForwardInformation &info = toSend[currentRank].emplace_back();
@@ -104,21 +145,26 @@ void ExchangeChain::Exchange(const std::vector<rank_t> &ranks, const std::vector
         }
 
         std::vector<std::vector<ForwardInformation>> received = MPI_Exchange_all_to_all(toSend, this->comm);
-        this->origins.clear();
-        this->globalTransferOrigins.clear();
+        // The rank's points after the transfer: each received once
+        size_t pointsAfter = 0;
+        for(const std::vector<ForwardInformation> &vec : received)
+        {
+            pointsAfter += vec.size();
+        }
+        this->origins.resize(pointsAfter);
+        this->globalTransferOrigins.resize(pointsAfter);
         for(rank_t _rank = 0; _rank < this->size; _rank++)
         {
             const std::vector<ForwardInformation> &vec = received[_rank];
             for(const ForwardInformation &info : vec)
             {
-                this->globalTransferOrigins[info.newIndex] = std::make_pair(info.globalOriginalRank, info.globalOriginalIndex);
-                this->origins[info.newIndex] = std::make_pair(_rank, info.previousIndexInSender);
+                this->globalTransferOrigins.at(info.newIndex) = std::make_pair(info.globalOriginalRank, info.globalOriginalIndex);
+                this->origins.at(info.newIndex) = std::make_pair(_rank, info.previousIndexInSender);
             }
         }
     }
 
     {
-        this->globalTransfer.clear();
         struct UpdateOriginalInformation
         {
             size_t originalIndex;
@@ -126,11 +172,9 @@ void ExchangeChain::Exchange(const std::vector<rank_t> &ranks, const std::vector
         };
     
         std::vector<std::vector<UpdateOriginalInformation>> toSend(this->size);
-        for(const std::pair<rank_t, std::pair<rank_t, size_t>> &entry : this->globalTransferOrigins)
+        for(size_t currentIndex = 0; currentIndex < this->globalTransferOrigins.size(); ++currentIndex)
         {
-            size_t currentIndex = entry.first;
-            rank_t originalRank = entry.second.first;
-            size_t originalIndex = entry.second.second;
+            const auto [originalRank, originalIndex] = this->globalTransferOrigins[currentIndex];
 
             UpdateOriginalInformation &info = toSend[originalRank].emplace_back();
             info.originalIndex = originalIndex;
@@ -138,12 +182,19 @@ void ExchangeChain::Exchange(const std::vector<rank_t> &ranks, const std::vector
         }
 
         std::vector<std::vector<UpdateOriginalInformation>> received = MPI_Exchange_all_to_all(toSend, this->comm);
+        // The rank's original points: each reported once by the rank that now holds it
+        size_t originalPoints = 0;
+        for(const std::vector<UpdateOriginalInformation> &vec : received)
+        {
+            originalPoints += vec.size();
+        }
+        this->globalTransfer.resize(originalPoints);
         for(rank_t _rank = 0; _rank < this->size; _rank++)
         {
             const std::vector<UpdateOriginalInformation> &vec = received[_rank];
             for(const UpdateOriginalInformation &info : vec)
             {
-                this->globalTransfer[info.originalIndex] = std::make_pair(_rank, info.newIndex);
+                this->globalTransfer.at(info.originalIndex) = std::make_pair(_rank, info.newIndex);
             }
         }
     }

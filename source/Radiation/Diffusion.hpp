@@ -1,6 +1,9 @@
 #ifndef DIFFUSION_HPP
 #define DIFFUSION_HPP 1
 
+#include <typeinfo>
+#include <cmath>
+
 #include "conj_grad_solve.hpp"
 #include "RadiationDriver.hpp"
 #include "newtonian/common/equation_of_state.hpp"
@@ -217,8 +220,28 @@ public:
 
     double GetLengthScale() const override {return length_scale_;}
 
+    double GetConvergenceFloorFactor() const override { return convergence_floor_factor_; }
+
+    bool supportsIndividualTimeSteps() const override { return !implicit_enthalpy_advection_; }
+
+    bool supportsAllActiveIndividualGlobalStep() const override { return !implicit_enthalpy_advection_; }
+
     bool prestep(Tessellation3D const& tess,
                  std::vector<ComputationalCell3D> const& cells) const override;
+
+    // Uses the base stepIndividual, whose single canonical write is journalled.
+    // Exact type only: a subclass may override stepIndividual and must opt in itself.
+    bool JournalsAllCanonicalWrites() const override { return typeid(*this) == typeid(Diffusion); }
+    // Diffusion::PostCG skips every inactive row (individualCellActive) and writes only row i.
+    bool PostCGWritesActiveRowsOnly() const override { return typeid(*this) == typeid(Diffusion); }
+    bool prestepIndividual(
+        Tessellation3D const& tess,
+        std::vector<ComputationalCell3D> const& cells,
+        IndividualStepContext const& context) const override;
+
+    void prepareIndividualCandidate(
+        Tessellation3D const& tess,
+        std::vector<ComputationalCell3D> const& cells) const override;
 
     bool step(double const tolerance, 
               int& total_iters, 
@@ -231,8 +254,22 @@ public:
     bool poststep() const override;
 
     double calculate_dt(double const dt,
-                        Tessellation3D& tess, 
+                        Tessellation3D& tess,
                         std::vector<ComputationalCell3D>& cells) const override;
+
+    std::vector<double> const* lastCellTimeStepLimits() const override
+    {
+        return &last_cell_dt_limits_;
+    }
+
+    void calculateIndividualTimeSteps(
+        IndividualStepContext const& context,
+        Tessellation3D& tess,
+        std::vector<ComputationalCell3D>& cells,
+        std::vector<double>& time_step_limits,
+        std::vector<ComputationalCell3D> const* canonical_owned_cells,
+        std::vector<std::size_t> const* local_to_global) const override;
+
 
     void BuildMatrix(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces, std::vector<ComputationalCell3D> const& cells, 
             double const dt, std::vector<double>& b, std::vector<double>& x0, double const current_time) const override;
@@ -259,15 +296,129 @@ public:
     mutable std::vector<double> D; 
     mutable std::vector<double> R2; 
     mutable std::vector<double> cell_flux_limiter;
+    // RICH_RADIATION_MOMENTUM_POSITIVITY: per owned cell and GetCellFaces slot,
+    // the lumped fraction w of the face's velocity term (0: central face value);
+    // rebuilt by every BuildMatrix, consumed by the following PostCG.
+    mutable std::vector<std::vector<double> > momentum_face_weight_;
+    // Per owned cell: the matrix's v_ratio (PostCG reuses it so both sides
+    // carry the same alpha) and whether the row has a boundary face.
+    mutable std::vector<double> momentum_v_ratio_;
+    mutable std::vector<char> momentum_row_boundary_;
+    // Per owned cell and face slot: the assembled velocity coefficient T_f (0 on
+    // boundary faces), for PostCG's independent closure check.
+    mutable std::vector<std::vector<double> > momentum_face_term_;
+    // Per owned cell and face slot: the lumped excess e moved to the diagonal,
+    // stored on the first face of its column (0 elsewhere).
+    mutable std::vector<std::vector<double> > momentum_face_excess_;
+    // Smallest physical verification RHS of the last individual candidate
+    // (interior rows; +inf when none), reported with the exchange record.
+    mutable double momentum_minimum_verification_rhs_ = std::numeric_limits<double>::infinity();
+    mutable bool momentum_positivity_reject_ = false;
+    mutable std::string momentum_positivity_reason_;
+    mutable std::size_t momentum_positivity_reject_cell_ = std::numeric_limits<std::size_t>::max();
     mutable std::vector<double> new_Er;
     mutable std::vector<double> new_Er_full;
-    mutable std::vector<double> old_Er;
-    mutable std::vector<double> old_T;
+	    mutable std::vector<double> old_Er;
+	    mutable std::vector<double> old_T;
+	    // Event baselines remain fixed across accepted fractional retry
+	    // candidates. BuildMatrix rebuilds all grey coefficients from the latest
+	    // accepted cells for every candidate.
+	    mutable std::vector<double> individual_event_old_Er;
+	    mutable std::vector<double> individual_event_old_T;
+	    // calculate_dt's limit per owned cell, dt * 0.15 / diff (lastCellTimeStepLimits).
+	    mutable std::vector<double> last_cell_dt_limits_;
     mutable std::vector<ComputationalCell3D> cells_temp;
     mutable std::vector<Conserved3D> extensives_temp;
     mutable CG::BiCGSTABWorkspace cg_workspace_;
     bool const cooling_time_limiter_on_;
     double const max_planck_opacity_factor_;
+    //! \brief Solver convergence floor (see CG::MatrixBuilder::GetConvergenceFloorFactor); 4e-5 keeps the old behavior
+    double convergence_floor_factor_ = 4e-5;
+    /*! \brief Off by default. When set, a negative conservative solution (new_Er_full = x + r/V) whose magnitude is
+        below the solver's floor (convergence_floor_factor_ * max E_rad, i.e. a value the solve does not resolve) is
+        replaced by the clamped solver value new_Er. Such cells otherwise get a negative stored E_rad, which PostCG
+        rejects at every retry. One rank-0 line per step reports the number of cells and the summed change.
+    */
+    bool clamp_conservative_negative_ = false;
+    /*! \brief Tracer index that must exceed 0.5 for the implicit Compton term in the matrix ("prevented compton cooling on
+    fluff", 2024: tracer 1 was the fluff flag of those runs); -1 applies it in every cell. The energy update after the solve
+    applies Compton in every cell either way, so a run whose tracer 1 is not such a flag should set -1.
+    */
+    int compton_tracer_gate_ = 1;
+    /*! \brief Off by default (global-step opt-in only; throws if enabled with individual time steps). When set, the
+    radiation enthalpy flux (the isotropic radiation pressure carried by the gas, (1 - R2) / 2 E v.n per face, upwind,
+    with the lab-frame gas velocity; the hydro step already advects E with the mass) is part of the implicit solve in
+    BuildMatrix, and DiffusionForce does not apply its explicit version.
+    */
+    bool implicit_enthalpy_advection_ = false;
+
+    void ReleaseDormantGlobalSolverStorage() const override;
+
+    bool validateIndividualCoefficients(
+        IndividualStepContext const& context,
+        std::vector<ComputationalCell3D> const& cells) const override
+    {
+        for(std::size_t i : context.active_indices)
+            if(!std::isfinite(fleck_factor.at(i)) || fleck_factor.at(i) <= 0) {
+                setStepFailure("non-positive grey Fleck factor", cells.at(i).ID);
+                return false;
+            }
+        // RICH_RADIATION_MOMENTUM_POSITIVITY: the last BuildMatrix could not
+        // certify the assembled matrix (a positive coupling the velocity term
+        // does not explain, or a non-positive row sum).
+        if(momentum_positivity_reject_) {
+            setStepFailure(momentum_positivity_reason_, momentum_positivity_reject_cell_);
+            return false;
+        }
+        return true;
+    }
+
+    // RICH_RADIATION_MOMENTUM_POSITIVITY: the certificate also needs a
+    // non-negative physical right-hand side on every certified (interior-only)
+    // row; rows with boundary faces are excluded from the certificate.
+    bool validateIndividualVerificationRhs(
+        std::vector<std::size_t> const& local_to_global,
+        std::size_t const unknowns_per_cell,
+        std::vector<double> const& verification_rhs,
+        std::vector<ComputationalCell3D> const& cells) const override
+    {
+        if(momentum_row_boundary_.empty() || unknowns_per_cell == 0)
+            return true;
+        std::size_t failing_cell = std::numeric_limits<std::size_t>::max();
+        for(std::size_t row = 0; row < local_to_global.size() && row < verification_rhs.size(); ++row) {
+            std::size_t const cell = local_to_global[row] / unknowns_per_cell;
+            if(cell >= momentum_row_boundary_.size() || momentum_row_boundary_[cell] != 0)
+                continue;
+            momentum_minimum_verification_rhs_ = std::min(momentum_minimum_verification_rhs_, verification_rhs[row]);
+            if(!(verification_rhs[row] >= 0) && failing_cell == std::numeric_limits<std::size_t>::max())
+                failing_cell = cell;
+        }
+        if(failing_cell == std::numeric_limits<std::size_t>::max())
+            return true;
+        setStepFailure("momentum positivity: negative physical right-hand side",
+            failing_cell < cells.size() ? cells[failing_cell].ID : std::numeric_limits<std::size_t>::max());
+        return false;
+    }
+
+    bool MatrixBuildRejected() const override;
+
+    // RICH_RADIATION_MOMENTUM_POSITIVITY=1 (default off): positivity-preserving,
+    // energy-consistent treatment of the velocity (momentum/relativity) term
+    // of the gray matrix on interior faces with hydro on.  Agreed across ranks
+    // at first (collective) use.  See docs/fixes/radiation-momentum-positivity-design-2026-09-30.md.
+    static bool MomentumPositivityEnabled();
+
+private:
+    bool PrestepCore(Tessellation3D const& tess, std::vector<ComputationalCell3D> const& cells,
+        bool const AllocateStepTemps) const;
+
+    void BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
+        std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b,
+        std::vector<double>& x0, double const current_time) const;
+
+    void BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& A_indeces,
+        std::vector<ComputationalCell3D> const& cells, double const dt, std::vector<double>& b,
+        std::vector<double>& x0, double const current_time) const;
 };
 
 //! D=D0*rho^alpha*T^beta, sigma_planck=sigma_planck0*rho^alpha_planck*T^beta_planck
@@ -284,6 +435,7 @@ public:
     double CalcDiffusionCoefficient(ComputationalCell3D const& cell) const override;
 
     double CalcPlanckOpacity(ComputationalCell3D const& cell) const override;
+    double CalcPlanckOpacityAtTemperature(ComputationalCell3D const& cell, double temperature) const override;
 };
 //! \brief Class with constant states on the x sides and zero flux on other sides
 class DiffusionXInflowBoundary : public DiffusionBoundaryCalculator

@@ -1,0 +1,101 @@
+{
+  "project": "storm",
+  "title": "STORM Monte Carlo radiation",
+  "features": [
+    {
+      "id": "storm.transport",
+      "title": "Monte Carlo transport",
+      "description": "IMC/DDMC transport: the wave transport's VOLT stages (sources, waves, census, comb, tallies) all run as storm.transport itself, since they share their pointers; its host-only loops below are features of their own.",
+      "default": "serial",
+      "backends": {
+        "serial": {
+          "threads": "feature"
+        },
+        "openmp": {
+          "threads": "feature"
+        },
+        "gpu": {
+          "build": [
+            {
+              "kokkos": "device"
+            }
+          ],
+          "max_gpus": 1
+        }
+      },
+      "subfeatures": [
+        {
+          "id": "storm.transport.remap",
+          "title": "Census remap",
+          "description": "Each census particle's new cell after the mesh moves (VoronoiMeshMovement). Host loops.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "storm.transport.sources",
+          "title": "Boundary sources",
+          "description": "The boundary particles' initialization (IMCLifecycleProcess). Host loop.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "storm.transport.comb",
+          "title": "Comb shuffle",
+          "description": "The comb's per-cell shuffle (WaveComb). Host loop.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "storm.transport.staging",
+          "title": "Staging",
+          "description": "Packing the host's particles for the wave pool (WaveTransport::Ingest). Host loop.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "when": {
+        "storm.transport": [
+          "gpu"
+        ]
+      },
+      "level": "note",
+      "message": "STORM falls back to host transport for Compton, polarization, observers, post-processing and tracing runs."
+    }
+  ]
+}

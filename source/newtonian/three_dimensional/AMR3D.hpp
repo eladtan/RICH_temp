@@ -14,6 +14,9 @@
 #include "3D/tessellation/utils/PolyClip.hpp"
 #include "LinearGauss3D.hpp"
 #include "newtonian/three_dimensional/simulation/Simulation.hpp"
+#include <string>
+#include <utility>
+#include <vector>
 
 //! \brief Abstract class for cell update scheme in amr
 class AMRCellUpdater3D
@@ -196,6 +199,9 @@ private:
 	AMRCellUpdater3D* cu_;
 	AMRExtensiveUpdater3D* eu_;
 	bool distribute_clips_;
+	bool absolute_refine_positions_;
+	double removal_partition_limit_;
+	IndividualAMRChangeSet last_change_set_;
 	AMR3D(AMR3D const& amr);
 	AMR3D& operator=(AMR3D const&);
 	
@@ -206,6 +212,17 @@ public:
 	*/
 	void operator() (Simulation &sim);
 
+	//! Topology changes accepted by the most recent AMR call on this rank.
+	IndividualAMRChangeSet const& GetLastChangeSet(void) const
+	{return last_change_set_;}
+
+	/*! \brief Run AMR for cells active in one accepted individual-timestep event.
+	 *
+	 * Returns the stable-ID topology map used by the individual scheduler.
+	 */
+	IndividualAMRChangeSet ApplyIndividual(Simulation &sim,
+		IndividualStepContext const& context);
+
 	/*! \brief Class constructor
 	\param refine Refinement scheme
 	\param remove Removal scheme
@@ -214,15 +231,30 @@ public:
 	\param eos Equation of state
 	\param interp Interpolation scheme
 	\param distribute_clips Whether to distribute clip work across idle MPI ranks
+	\param absolute_refine_positions When true, the vectors returned by CellsToRefine3D::ToRefine are the
+	positions of the new mesh points themselves instead of split directions. Use this for strongly
+	anisotropic cells (e.g. 1D slabs), where the default offset of a quarter of the cell radius is
+	unrelated to the cell extent along the split direction.
 	*/
 	AMR3D(EquationOfState const& eos, CellsToRefine3D const& refine, CellsToRemove3D const& remove,SpatialReconstruction3D &interp, AMRCellUpdater3D* cu = nullptr,
-		AMRExtensiveUpdater3D* eu = nullptr, bool distribute_clips = true);
+		AMRExtensiveUpdater3D* eu = nullptr, bool distribute_clips = true, bool absolute_refine_positions = false);
 
 	//! \brief Enable or disable distributed clip offloading
 	void SetDistributeClips(bool v) { distribute_clips_ = v; }
 
+	/*! \brief Largest relative mismatch between a removed cell's volume and the overlaps that receive it before the removal
+	remap throws (default 1e-5); below it the overlaps are rescaled to conserve exactly. Thin cells next to the axis of a
+	wedge miss by ~1e-5 from clipping tolerances.
+	*/
+	void SetRemovalPartitionLimit(double limit) { removal_partition_limit_ = limit; }
+
 	//! Class destructor
 	~AMR3D();
+
+private:
+	IndividualAMRChangeSet Apply(Simulation &sim,
+		vector<size_t> const* active_indices,
+		vector<Vector3D> const* canonical_points);
 };
 
 #endif // AMR3D_HPP

@@ -10,12 +10,15 @@
 [submodule "source/utils/mpi_utils"]
 	path = source/utils/mpi_utils
 	url = git@github.com:maormizrachi/mpi_utils.git
+	branch = main
 [submodule "source/utils/spatial_ds"]
 	path = source/utils/spatial_ds
 	url = git@github.com:maormizrachi/spatial_ds.git
+	branch = master
 [submodule "source/3D/tessellation/MeshDecomposer3D"]
 	path = source/3D/tessellation/MeshDecomposer3D
 	url = git@github.com:maormizrachi/MeshDecomposer3D.git
+	branch = master
 [submodule "source/3D/tessellation/voronoi"]
 	path = source/3D/tessellation/voronoi
 	url = git@github.com:maormizrachi/MadVoro.git
@@ -26,6 +29,7 @@
 [submodule "source/monte"]
 	path = source/monte
 	url = git@github.com:maormizrachi/STORM.git
+	branch = main
 [submodule "regression_tests/THUNDER"]
 	path = regression_tests/THUNDER
 	url = git@github.com:maormizrachi/THUNDER.git
@@ -33,3 +37,7 @@
 [submodule "source/Radiation/planck_integral"]
 	path = source/Radiation/planck_integral
 	url = git@github.com:ItamarShmelo/planck_integral.git
+[submodule "source/utils/VOLT"]
+	path = source/utils/VOLT
+	url = git@github.com:maormizrachi/VOLT.git
+	branch = main

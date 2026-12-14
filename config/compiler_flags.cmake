@@ -88,7 +88,15 @@ else()
     add_definitions("-DOMPI_SKIP_MPICXX")
 endif()
 
-list(APPEND CMAKE_CXX_FLAGS_RELEASE "-O2")
+set(RICH_CXX_OPTIMIZATION "-O2" CACHE STRING
+    "C++ optimization level for non-debug RICH targets (-O2 or -O3)")
+set_property(CACHE RICH_CXX_OPTIMIZATION PROPERTY STRINGS "-O2" "-O3")
+if(NOT RICH_CXX_OPTIMIZATION STREQUAL "-O2" AND
+   NOT RICH_CXX_OPTIMIZATION STREQUAL "-O3")
+    message(FATAL_ERROR
+        "RICH_CXX_OPTIMIZATION must be -O2 or -O3; fast-math modes are unsupported")
+endif()
+list(APPEND CMAKE_CXX_FLAGS_RELEASE "${RICH_CXX_OPTIMIZATION}")
 list(APPEND CMAKE_CXX_FLAGS_DEBUG
         "-O0"
         "-gdwarf-3"
@@ -99,13 +107,17 @@ if(DEFINED GNU)
     list(APPEND CMAKE_CXX_FLAGS
             "-static-libgcc"
             "-static-libstdc++"
-            "-Wl,-Bstatic -lgomp -Wl,-Bdynamic"
             "-Wdouble-promotion"
             "-rdynamic"
             "-fstrict-aliasing"
             "-Wno-deprecated-copy"
             "-Wno-double-promotion"
-            "-Wno-shadow")
+            "-Wno-shadow"
+            # GCC fuses a*b+c into FMA by default where the ISA has it (always on aarch64),
+            # which breaks the exact-arithmetic Delaunay predicates in MadVoro
+            "-ffp-contract=off"
+            # sqrt and the like do not set errno (nothing reads it), so loops with them can vectorize
+            "-fno-math-errno")
 
     list(APPEND CMAKE_Fortran_FLAGS
             "-fall-intrinsics"
@@ -127,9 +139,22 @@ if(DEFINED GNU)
             "-Wextra"
             "-Wsurprising"
             "-Wpedantic"
-            "-Wno-uninitialized"
-            "-mcmodel=medium")
-       
+            "-Wno-uninitialized")
+
+    # -mcmodel=medium exists only on x86-64; gfortran on aarch64 rejects it.
+    # compiler_flags.cmake runs before project(), when CMAKE_SYSTEM_PROCESSOR and
+    # CMAKE_HOST_SYSTEM_PROCESSOR are still empty, so fall back to OS_PLATFORM.
+    set(_rich_host_arch "${CMAKE_SYSTEM_PROCESSOR}")
+    if(NOT _rich_host_arch)
+        set(_rich_host_arch "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+    endif()
+    if(NOT _rich_host_arch)
+        cmake_host_system_information(RESULT _rich_host_arch QUERY OS_PLATFORM)
+    endif()
+    if(_rich_host_arch MATCHES "x86_64|AMD64")
+        list(APPEND CMAKE_Fortran_FLAGS "-mcmodel=medium")
+    endif()
+
     list(APPEND CMAKE_Fortran_FLAGS_DEBUG
             "-O0"
             "-fcheck=all"
@@ -185,9 +210,26 @@ if(DEFINED INTEL)
                 "-diag-disable=openmp"
                 "-Wno-unknown-pragmas")
         
-        list(APPEND CMAKE_CXX_FLAGS_RELEASE
-                "-march=core-avx2"
-                "-qopenmp")
+        if(NOT DEFINED RICH_INTEL_ARCH_FLAG)
+                set(_rich_intel_arch "${CMAKE_SYSTEM_PROCESSOR}")
+                if(NOT _rich_intel_arch)
+                        set(_rich_intel_arch "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+                endif()
+                if(NOT _rich_intel_arch)
+                        cmake_host_system_information(RESULT _rich_intel_arch QUERY OS_PLATFORM)
+                endif()
+                if(_rich_intel_arch MATCHES "x86_64|AMD64")
+                        set(RICH_INTEL_ARCH_FLAG "-march=core-avx2" CACHE STRING
+                                "Optional architecture flag for Intel Release builds (empty to disable)")
+                else()
+                        set(RICH_INTEL_ARCH_FLAG "" CACHE STRING
+                                "Optional architecture flag for Intel Release builds (empty to disable)")
+                endif()
+        endif()
+        if(RICH_INTEL_ARCH_FLAG)
+                list(APPEND CMAKE_CXX_FLAGS_RELEASE "${RICH_INTEL_ARCH_FLAG}")
+        endif()
+        list(APPEND CMAKE_CXX_FLAGS_RELEASE "-qopenmp")
 endif()
 
 list(JOIN CMAKE_CXX_FLAGS_RELEASE " " CMAKE_CXX_FLAGS_RELEASE)

@@ -121,6 +121,10 @@ for arg in "${@:2}"; do
         --montecarlo-polarization)
             CMAKE_FLAGS+=" -DRICH_MONTECARLO_POLARIZATION=ON "
             ;;
+        --with-gpu)
+            # Kokkos in VOLT: features may then run on the GPU (VOLT_CONFIG chooses at run time)
+            CMAKE_FLAGS+=" -DVOLT_WITH_KOKKOS=ON "
+            ;;
         --build-subdir=*)
             BUILD_SUBDIR="${arg#--build-subdir=}"
             ;;
@@ -165,12 +169,19 @@ CMAKE_ERR="$BUILD_DIR/${CONFIG}_cmake.err"
 # ==================== Validate arguments ====================
 
 if [[ $# -lt 2 || -z "$TEST_NAME" ]]; then
-    echo -e "${RED}Usage: $0 <config> --test_name=<name> [--with_asan] [--energy_groups_num=<N>] [--mc_debug] [--mc_trace_debug=<N>] [--shared] [--high-res] [--memory_debug] [--memory_profile] [--assert] [--timing] [--montecarlo-polarization] [--build-subdir=<name>] [--jobs=<N>]${NC}"
+    echo -e "${RED}Usage: $0 <config> --test_name=<name> [--with_asan] [--energy_groups_num=<N>] [--mc_debug] [--mc_trace_debug=<N>] [--shared] [--high-res] [--memory_debug] [--memory_profile] [--assert] [--timing] [--montecarlo-polarization] [--with-gpu] [--build-subdir=<name>] [--jobs=<N>]${NC}"
     exit 1
 fi
 
 
 # ==================== Reset Build if Test Name Changed ====================
+
+# Empty a build directory, keeping nested --build-subdir builds (they have
+# their own .build_cmd) so e.g. build/<config>/gpu survives a rebuild of
+# build/<config>.
+clean_build_dir() {
+    find "$1" -mindepth 1 -maxdepth 1 ! -exec test -f '{}/.build_cmd' \; -exec rm -rf '{}' +
+}
 
 # Reset build directory if build-affecting arguments changed
 if [[ -f "$CMD_FILE" ]]; then
@@ -179,7 +190,7 @@ if [[ -f "$CMD_FILE" ]]; then
     OLD_CMD="$(echo "$OLD_CMD" | tr -s '[:space:]' ' ' | sed 's/ *$//')"
     if [[ "$OLD_CMD" != "$NORMALIZED_CMD" ]]; then
         echo -e "${PURPLE}Build command changed. Cleaning $BUILD_DIR...${NC}"
-        rm -rf "$BUILD_DIR"
+        clean_build_dir "$BUILD_DIR"
     fi
 fi
 
@@ -197,7 +208,7 @@ if [[ $MIXED_DEBUG_FILES && -f "$DEBUG_FILES_FILE" ]]; then
     if ! cmp -s "$MIXED_DEBUG_FILES" "$DEBUG_FILES_FILE";
     then
         echo -e "${PURPLE}Debug files list changed. Cleaning $BUILD_DIR...${NC}"
-        rm -rf "$BUILD_DIR"
+        clean_build_dir "$BUILD_DIR"
         mkdir -p "$BUILD_DIR" || { echo -e "${RED}Failed to create $BUILD_DIR${NC}"; exit 1; }
         cd "$BUILD_DIR" || { echo -e "${RED}Failed to cd into $BUILD_DIR${NC}"; exit 1; }
     fi

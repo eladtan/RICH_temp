@@ -1,7 +1,14 @@
 #include "AMR3D.hpp"
 #include <boost/array.hpp>
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <boost/scoped_ptr.hpp>
 #include <limits>
 #include <stack>
@@ -9,7 +16,6 @@
 #include <unordered_set>
 #include <unordered_map>
 #include "3D/tessellation/utils/PolyClip.hpp"
-#include "3D/tessellation/voronoi/Voronoi3D.hpp"
 #include "misc/universal_error.hpp"
 #include "misc/utils.hpp"
 #include "newtonian/three_dimensional/SpatialReconstruction3D.hpp"
@@ -23,12 +29,77 @@ namespace
 {
 	const size_t removal_target_order = 2;
 	const double removal_volume_growth_limit = 3.0;
-	// Multiplies the face-weighted transfer estimate. Larger is stricter.
-	const double removal_volume_claim_safety_factor = 1.5;
 	// Polyhedron reconstruction accumulates roundoff across many planes. The
 	// remap is rescaled to the exact source volume after this consistency check.
 	const double removal_source_geometry_consistency_limit = 1e-8;
+	// Default of AMR3D::SetRemovalPartitionLimit
 	const double removal_partition_correction_limit = 1e-5;
+
+#ifdef RICH_MPI
+	// Records, on the full mesh an individual AMR pass rebuilt, the face neighbours of every owned cell by stable ID
+	// with the owner's rank: the rules of the event-mesh recorder in HDSim3D (mirrors skipped, remote ghosts by the
+	// ID in their exchanged primitive copy), so the records equal those a full event mesh would write.  Requires
+	// the ghost primitives exchanged and not yet trimmed.  Collective: unless every rank passes the checks (owned
+	// count equal to `expected_owned`, ghost slots inside the ghost range and claimed by one peer), no rank keeps
+	// its records.
+	void CaptureAMRAdjacency(Tessellation3D const& tess, vector<ComputationalCell3D> const& cells,
+		size_t expected_owned, int rank, IndividualAMRChangeSet& changes)
+	{
+		size_t const owned = tess.GetPointNo();
+		size_t const mesh_size = tess.getMeshPoints().size();
+		int local_ok = (owned == expected_owned && owned <= cells.size() && owned <= mesh_size) ? 1 : 0;
+		vector<int> ghost_owner(mesh_size, -1);
+		if(local_ok != 0)
+		{
+			vector<int> const duplicate_ranks = tess.GetDuplicatedProcs();
+			vector<vector<size_t> > const& ghost_indices = tess.GetGhostIndeces();
+			if(ghost_indices.size() > duplicate_ranks.size())
+				local_ok = 0;
+			for(size_t peer = 0; local_ok != 0 && peer < ghost_indices.size(); ++peer)
+				for(size_t ghost : ghost_indices[peer])
+				{
+					if(ghost < owned || ghost >= mesh_size || ghost >= cells.size() ||
+					   (ghost_owner[ghost] >= 0 && ghost_owner[ghost] != duplicate_ranks[peer]))
+					{
+						local_ok = 0;
+						break;
+					}
+					ghost_owner[ghost] = duplicate_ranks[peer];
+				}
+		}
+		int global_ok = local_ok;
+		MPI_Allreduce(MPI_IN_PLACE, &global_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+		if(global_ok != 0)
+		{
+			changes.adjacency.resize(owned);
+			vector<size_t> neighbors;
+			for(size_t local = 0; local < owned; ++local)
+			{
+				IndividualAMRChangeSet::AdjacencyEntry& entry = changes.adjacency[local];
+				entry.cell_id = cells[local].ID;
+				tess.GetNeighbors(local, neighbors);
+				entry.neighbor_ids.reserve(neighbors.size());
+				entry.neighbor_owners.reserve(neighbors.size());
+				for(size_t neighbor : neighbors)
+				{
+					if(neighbor >= mesh_size || tess.IsPointOutsideBox(neighbor))
+						continue;
+					if(neighbor < owned)
+					{
+						entry.neighbor_ids.push_back(cells[neighbor].ID);
+						entry.neighbor_owners.push_back(rank);
+						continue;
+					}
+					int const owner = ghost_owner[neighbor];
+					if(owner < 0 || owner == rank || neighbor >= cells.size())
+						continue;
+					entry.neighbor_ids.push_back(cells[neighbor].ID);
+					entry.neighbor_owners.push_back(owner);
+				}
+			}
+		}
+	}
+#endif
 
 		const std::vector<Plane> &CachedPolyPlanes(Tessellation3D const& tess, size_t cell_index,
 			std::unordered_map<size_t, std::vector<Plane> > &cache)
@@ -128,119 +199,22 @@ namespace
 	{
 		if (merits.size() != candidates.size())
 			throw UniversalError("Merits and Candidates don't have same size in GreedyRemoveCandidates");
+#ifndef RICH_MPI
 		size_t N = candidates.size();
-
 		vector<size_t> all_candidates = candidates;
 		vector<double> all_merits = merits;
 		vector<size_t> all_ids;
-		all_ids.reserve(candidates.size());
+		all_ids.reserve(N);
 		for (size_t candidate : candidates)
 			all_ids.push_back(cells[candidate].ID);
 
-#ifdef RICH_MPI
-		size_t Norg = tess.GetPointNo();
-		// Exchange candidate info with MPI neighbor ranks
-		vector<vector<size_t> > duplicated_indeces = tess.GetDuplicatedPoints();
-		vector<vector<size_t> > sort_indeces(duplicated_indeces.size());
-		for (size_t i = 0; i < duplicated_indeces.size(); ++i)
-		{
-			sort_index(duplicated_indeces[i], sort_indeces[i]);
-			std::sort(duplicated_indeces[i].begin(), duplicated_indeces[i].end());
-		}
-		size_t nproc = duplicated_indeces.size();
-		vector<vector<size_t> > indeces(nproc);
-		vector<vector<double> > merit_send(nproc);
-		vector<vector<size_t> > id_send(nproc);
-		vector<vector<size_t> > local_cells_sent(nproc);
-		vector<size_t> neigh_tmp;
-		for (size_t i = 0; i < N; ++i)
-		{
-			tess.GetNeighbors(candidates[i], neigh_tmp);
-			bool has_ghost = false;
-			for (size_t j = 0; j < neigh_tmp.size(); ++j)
-			{
-				if (neigh_tmp[j] >= Norg)
-				{
-					has_ghost = true;
-					break;
-				}
-			}
-			if (has_ghost)
-			{
-				for (size_t k = 0; k < nproc; ++k)
-				{
-					vector<size_t>::const_iterator it = binary_find(duplicated_indeces[k].begin(),
-						duplicated_indeces[k].end(), candidates[i]);
-					if (it != duplicated_indeces[k].end())
-					{
-						indeces[k].push_back(sort_indeces[k][static_cast<size_t>(it - duplicated_indeces[k].begin())]);
-						merit_send[k].push_back(merits[i]);
-						id_send[k].push_back(cells[candidates[i]].ID);
-						local_cells_sent[k].push_back(candidates[i]);
-					}
-				}
-			}
-		}
-
-		// Build adjacency among candidates sent to the same remote rank.
-		// The receiving rank cannot compute this because GetNeighbors is
-		// unavailable for ghost cells (FacesInCell_ only covers local cells).
-		vector<vector<size_t> > adj_send(nproc);
-		for (size_t k = 0; k < nproc; ++k)
-		{
-			size_t M = local_cells_sent[k].size();
-			if (M < 2)
-				continue;
-			std::unordered_map<size_t, size_t> cell_to_batch;
-			for (size_t m = 0; m < M; ++m)
-				cell_to_batch[local_cells_sent[k][m]] = m;
-			for (size_t m = 0; m < M; ++m)
-			{
-				tess.GetNeighbors(local_cells_sent[k][m], neigh_tmp);
-				for (size_t j = 0; j < neigh_tmp.size(); ++j)
-				{
-					std::unordered_map<size_t, size_t>::const_iterator it2 = cell_to_batch.find(neigh_tmp[j]);
-					if (it2 != cell_to_batch.end() && it2->second > m)
-					{
-						adj_send[k].push_back(m);
-						adj_send[k].push_back(it2->second);
-					}
-				}
-			}
-		}
-
-		const std::vector<int> &amr_dupProcs = tess.GetDuplicatedProcs();
-		indeces = MPI_exchange_data(amr_dupProcs, indeces);
-		merit_send = MPI_exchange_data(amr_dupProcs, merit_send);
-		id_send = MPI_exchange_data(amr_dupProcs, id_send);
-		adj_send = MPI_exchange_data(amr_dupProcs, adj_send);
-		for (size_t i = 0; i < nproc; ++i)
-		{
-			if (!indeces[i].empty())
-			{
-				indeces[i] = VectorValues(tess.GetGhostIndeces()[i], indeces[i]);
-				all_candidates.insert(all_candidates.end(), indeces[i].begin(), indeces[i].end());
-				all_merits.insert(all_merits.end(), merit_send[i].begin(), merit_send[i].end());
-				all_ids.insert(all_ids.end(), id_send[i].begin(), id_send[i].end());
-			}
-		}
-#endif // RICH_MPI
-
-		// Build candidate lookup set and adjacency map
 		size_t Nall = all_candidates.size();
 		std::unordered_set<size_t> candidate_set(all_candidates.begin(), all_candidates.end());
-
-		// Build adjacency from local cells' GetNeighbors (captures local-local
-		// and local-ghost edges; ghost-ghost edges are added below from exchange)
 		std::unordered_map<size_t, vector<size_t> > candidate_adj;
 		vector<size_t> neigh;
 		for (size_t k = 0; k < Nall; ++k)
 		{
 			size_t cell = all_candidates[k];
-#ifdef RICH_MPI
-			if (cell >= Norg)
-				continue;
-#endif
 			tess.GetNeighbors(cell, neigh);
 			for (size_t j = 0; j < neigh.size(); ++j)
 			{
@@ -253,23 +227,6 @@ namespace
 			}
 		}
 
-#ifdef RICH_MPI
-		// Add ghost-ghost edges from the exchanged adjacency data
-		for (size_t i = 0; i < nproc; ++i)
-		{
-			for (size_t p = 0; p + 1 < adj_send[i].size(); p += 2)
-			{
-				size_t ghost_a = indeces[i][adj_send[i][p]];
-				size_t ghost_b = indeces[i][adj_send[i][p + 1]];
-				candidate_adj[ghost_a].push_back(ghost_b);
-				candidate_adj[ghost_b].push_back(ghost_a);
-			}
-		}
-#endif
-
-		// Sort by merit descending; break ties by globally stable cell ID.
-		// Local and ghost indices are rank-dependent and cannot be used for an
-		// MPI-consistent tie break.
 		vector<size_t> order(Nall);
 		for (size_t i = 0; i < Nall; ++i)
 			order[i] = i;
@@ -280,7 +237,6 @@ namespace
 			return all_ids[a] < all_ids[b];
 		});
 
-		// Greedy: accept highest-merit candidate, exclude its candidate-neighbors
 		std::unordered_set<size_t> excluded;
 		vector<size_t> result_names;
 		vector<double> result_merits;
@@ -292,17 +248,8 @@ namespace
 			size_t cell = all_candidates[idx];
 			if (excluded.count(cell))
 				continue;
-			// Accept this candidate (only add local cells to result)
-#ifdef RICH_MPI
-			if (cell < Norg)
-			{
-#endif
-				result_names.push_back(cell);
-				result_merits.push_back(all_merits[idx]);
-#ifdef RICH_MPI
-			}
-#endif
-			// Exclude all its candidate-neighbors
+			result_names.push_back(cell);
+			result_merits.push_back(all_merits[idx]);
 			std::unordered_map<size_t, vector<size_t> >::const_iterator adj_it = candidate_adj.find(cell);
 			if (adj_it != candidate_adj.end())
 			{
@@ -311,11 +258,171 @@ namespace
 			}
 		}
 
-		// Sort results by cell index for downstream compatibility
 		vector<size_t> sort_idx = sort_index(result_names);
 		result_names = VectorValues(result_names, sort_idx);
 		result_merits = VectorValues(result_merits, sort_idx);
 		return std::pair<vector<size_t>, vector<double> >(result_names, result_merits);
+#else
+		size_t const N = candidates.size();
+		vector<size_t> AllCandidates = candidates;
+		vector<double> AllMerits = merits;
+		vector<size_t> AllIds;
+		AllIds.reserve(N);
+		for(size_t Candidate : candidates)
+			AllIds.push_back(cells[Candidate].ID);
+
+		size_t const Norg = tess.GetPointNo();
+		vector<vector<size_t> > DuplicatedIndices = tess.GetDuplicatedPoints();
+		vector<vector<size_t> > SortIndices(DuplicatedIndices.size());
+		for(size_t Peer = 0; Peer < DuplicatedIndices.size(); ++Peer) {
+			sort_index(DuplicatedIndices[Peer], SortIndices[Peer]);
+			std::sort(DuplicatedIndices[Peer].begin(), DuplicatedIndices[Peer].end());
+		}
+		size_t const Peers = DuplicatedIndices.size();
+		vector<vector<size_t> > Indices(Peers);
+		vector<vector<double> > MeritSend(Peers);
+		vector<vector<size_t> > IdSend(Peers);
+		vector<vector<size_t> > LocalCellsSent(Peers);
+		vector<size_t> Neighbors;
+		for(size_t i = 0; i < N; ++i) {
+			tess.GetNeighbors(candidates[i], Neighbors);
+			bool HasGhost = false;
+			for(size_t Neighbor : Neighbors) {
+				if(Neighbor >= Norg) {
+					HasGhost = true;
+					break;
+				}
+			}
+			if(!HasGhost)
+				continue;
+			for(size_t Peer = 0; Peer < Peers; ++Peer) {
+				vector<size_t>::const_iterator Found = binary_find(DuplicatedIndices[Peer].begin(),
+					DuplicatedIndices[Peer].end(), candidates[i]);
+				if(Found != DuplicatedIndices[Peer].end()) {
+					Indices[Peer].push_back(SortIndices[Peer][static_cast<size_t>(Found -
+						DuplicatedIndices[Peer].begin())]);
+					MeritSend[Peer].push_back(merits[i]);
+					IdSend[Peer].push_back(cells[candidates[i]].ID);
+					LocalCellsSent[Peer].push_back(candidates[i]);
+				}
+			}
+		}
+		vector<vector<size_t> > AdjSend(Peers);
+		vector<size_t> BatchOf;
+		for(size_t Peer = 0; Peer < Peers; ++Peer) {
+			size_t const M = LocalCellsSent[Peer].size();
+			if(M < 2)
+				continue;
+			for(size_t m = 0; m < M; ++m) {
+				size_t const Cell = LocalCellsSent[Peer][m];
+				if(Cell >= BatchOf.size())
+					BatchOf.resize(Cell + 1, std::numeric_limits<size_t>::max());
+				BatchOf[Cell] = m;
+			}
+			for(size_t m = 0; m < M; ++m) {
+				tess.GetNeighbors(LocalCellsSent[Peer][m], Neighbors);
+				for(size_t Neighbor : Neighbors) {
+					if(Neighbor < BatchOf.size() && BatchOf[Neighbor] != std::numeric_limits<size_t>::max() &&
+					   BatchOf[Neighbor] > m) {
+						AdjSend[Peer].push_back(m);
+						AdjSend[Peer].push_back(BatchOf[Neighbor]);
+					}
+				}
+			}
+			for(size_t m = 0; m < M; ++m)
+				BatchOf[LocalCellsSent[Peer][m]] = std::numeric_limits<size_t>::max();
+		}
+		std::vector<int> const& DupProcs = tess.GetDuplicatedProcs();
+		Indices = MPI_exchange_data(DupProcs, Indices);
+		MeritSend = MPI_exchange_data(DupProcs, MeritSend);
+		IdSend = MPI_exchange_data(DupProcs, IdSend);
+		AdjSend = MPI_exchange_data(DupProcs, AdjSend);
+		for(size_t Peer = 0; Peer < Peers; ++Peer) {
+			if(!Indices[Peer].empty()) {
+				Indices[Peer] = VectorValues(tess.GetGhostIndeces()[Peer], Indices[Peer]);
+				AllCandidates.insert(AllCandidates.end(), Indices[Peer].begin(), Indices[Peer].end());
+				AllMerits.insert(AllMerits.end(), MeritSend[Peer].begin(), MeritSend[Peer].end());
+				AllIds.insert(AllIds.end(), IdSend[Peer].begin(), IdSend[Peer].end());
+			}
+		}
+
+		size_t const Nall = AllCandidates.size();
+		size_t FlagSize = 0;
+		for(size_t Cell : AllCandidates)
+			FlagSize = std::max(FlagSize, Cell + 1);
+		vector<char> IsCandidate(FlagSize, 0);
+		for(size_t Cell : AllCandidates)
+			IsCandidate[Cell] = 1;
+		vector<size_t> EdgeFrom;
+		vector<size_t> EdgeTo;
+		for(size_t k = 0; k < Nall; ++k) {
+			size_t const Cell = AllCandidates[k];
+			if(Cell >= Norg)
+				continue;
+			tess.GetNeighbors(Cell, Neighbors);
+			for(size_t Neighbor : Neighbors) {
+				if(Neighbor >= FlagSize || IsCandidate[Neighbor] == 0)
+					continue;
+				EdgeFrom.push_back(Cell);
+				EdgeTo.push_back(Neighbor);
+				if(Neighbor != Cell) {
+					EdgeFrom.push_back(Neighbor);
+					EdgeTo.push_back(Cell);
+				}
+			}
+		}
+		for(size_t Peer = 0; Peer < Peers; ++Peer) {
+			for(size_t p = 0; p + 1 < AdjSend[Peer].size(); p += 2) {
+				size_t const GhostA = Indices[Peer][AdjSend[Peer][p]];
+				size_t const GhostB = Indices[Peer][AdjSend[Peer][p + 1]];
+				EdgeFrom.push_back(GhostA);
+				EdgeTo.push_back(GhostB);
+				EdgeFrom.push_back(GhostB);
+				EdgeTo.push_back(GhostA);
+			}
+		}
+		vector<size_t> AdjOffsets(FlagSize + 1, 0);
+		for(size_t From : EdgeFrom)
+			++AdjOffsets[From + 1];
+		for(size_t Cell = 0; Cell < FlagSize; ++Cell)
+			AdjOffsets[Cell + 1] += AdjOffsets[Cell];
+		vector<size_t> Adjacent(EdgeTo.size());
+		{
+			vector<size_t> Fill(AdjOffsets.begin(), AdjOffsets.end() - 1);
+			for(size_t Edge = 0; Edge < EdgeFrom.size(); ++Edge)
+				Adjacent[Fill[EdgeFrom[Edge]]++] = EdgeTo[Edge];
+		}
+
+		vector<size_t> Order(Nall);
+		for(size_t i = 0; i < Nall; ++i)
+			Order[i] = i;
+		std::sort(Order.begin(), Order.end(), [&](size_t a, size_t b) {
+			if(AllMerits[a] != AllMerits[b])
+				return AllMerits[a] > AllMerits[b];
+			return AllIds[a] < AllIds[b];
+		});
+		vector<char> Excluded(FlagSize, 0);
+		vector<size_t> ResultNames;
+		vector<double> ResultMerits;
+		ResultNames.reserve(N);
+		ResultMerits.reserve(N);
+		for(size_t k = 0; k < Nall; ++k) {
+			size_t const Index = Order[k];
+			size_t const Cell = AllCandidates[Index];
+			if(Excluded[Cell] != 0)
+				continue;
+			if(Cell < Norg) {
+				ResultNames.push_back(Cell);
+				ResultMerits.push_back(AllMerits[Index]);
+			}
+			for(size_t Edge = AdjOffsets[Cell]; Edge < AdjOffsets[Cell + 1]; ++Edge)
+				Excluded[Adjacent[Edge]] = 1;
+		}
+		vector<size_t> SortIndex = sort_index(ResultNames);
+		ResultNames = VectorValues(ResultNames, SortIndex);
+		ResultMerits = VectorValues(ResultMerits, SortIndex);
+		return std::pair<vector<size_t>, vector<double> >(ResultNames, ResultMerits);
+#endif
 	}
 
 	bool HigherRemovalPriority(double merit_a, size_t id_a, double merit_b, size_t id_b)
@@ -358,7 +465,11 @@ namespace
 #ifdef RICH_MPI
 		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 		MPI_Comm_size(MPI_COMM_WORLD, &world_size);
-		MPI_exchange_data(tess, anchor_flags, true);
+		// Points that are not MPI ghosts (rigid-wall mirrors) would otherwise
+		// take the first entry's value, i.e. become anchors whenever local cell
+		// 0 is one.
+		const char no_anchor = 0;
+		MPI_exchange_data(tess, anchor_flags, true, 1, &no_anchor);
 #endif
 
 		std::vector<std::vector<PairProposal> > proposals(static_cast<size_t>(world_size));
@@ -373,6 +484,10 @@ namespace
 			size_t anchor_count = 0;
 			for (size_t neighbor : neigh)
 			{
+				// A rigid-wall mirror is not a cell: never an anchor, and it has
+				// no owner (GetOwner of a point outside the box throws).
+				if (neighbor >= norg && tess.IsPointOutsideBox(neighbor))
+					continue;
 				if (neighbor < anchor_flags.size() && anchor_flags[neighbor])
 				{
 					anchor_neighbor = neighbor;
@@ -462,101 +577,15 @@ namespace
 		return std::make_pair(result_names, result_merits);
 	}
 
-	std::pair<vector<size_t>, vector<double> > EnforceAdjacentRemovalPairTopology(
-		std::pair<vector<size_t>, vector<double> > const& proposed,
-		Tessellation3D const& tess, vector<ComputationalCell3D> const& cells)
-	{
-		int world_size = 1;
-#ifdef RICH_MPI
-		MPI_Comm_size(MPI_COMM_WORLD, &world_size);
-#endif
-
-		std::vector<size_t> local_source_ids;
-		local_source_ids.reserve(proposed.first.size());
-		for (size_t source : proposed.first)
-			local_source_ids.push_back(cells[source].ID);
-		std::vector<std::vector<size_t> > source_ids_by_rank(
-			static_cast<size_t>(world_size), local_source_ids);
-#ifdef RICH_MPI
-		source_ids_by_rank = MPI_Exchange_all_to_all(source_ids_by_rank, MPI_COMM_WORLD);
-#endif
-		std::unordered_set<size_t> proposed_ids;
-		for (const std::vector<size_t> &rank_ids : source_ids_by_rank)
-			proposed_ids.insert(rank_ids.begin(), rank_ids.end());
-
-		std::pair<vector<size_t>, vector<double> > result;
-		result.first.reserve(proposed.first.size());
-		result.second.reserve(proposed.second.size());
-		for (size_t i = 0; i < proposed.first.size(); ++i)
-		{
-			const size_t source = proposed.first[i];
-			std::unordered_set<size_t> adjacent_source_ids;
-			const face_vec &faces = tess.GetCellFaces(source);
-			for (size_t face : faces)
-			{
-				const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
-				const size_t other = neighbors.first == source ? neighbors.second : neighbors.first;
-				if (other >= cells.size() || tess.IsPointOutsideBox(other))
-					continue;
-				const size_t other_id = cells[other].ID;
-				if (other_id != cells[source].ID && proposed_ids.count(other_id))
-					adjacent_source_ids.insert(other_id);
-			}
-			if (adjacent_source_ids.size() > 1)
-				continue;
-			result.first.push_back(source);
-			result.second.push_back(proposed.second[i]);
-		}
-		return result;
-	}
-
 	struct RemovalVolumeClaim
 	{
+		size_t target_index;
 		int source_rank;
 		size_t source_index;
 		size_t source_id;
-		size_t partner_id;
-		double claimed_volume;
-		double source_merit;
-		bool pair_claim;
-	};
-
-	struct RemovalSourceGeometry
-	{
-		size_t source_id;
-		int source_rank;
-		size_t source_index;
-		size_t partner_id;
 		double source_volume;
 		double source_merit;
-		double singleton_conductance;
-		double pair_external_conductance;
 	};
-
-	double RemovalFaceConductance(Tessellation3D const& tess, size_t face,
-		size_t first, size_t second)
-	{
-		const double area = tess.GetArea(face);
-		const double distance = fastabs(tess.GetMeshPoint(first) - tess.GetMeshPoint(second));
-		if (!(area > 0) || !(distance > std::numeric_limits<double>::min()) ||
-			!std::isfinite(area) || !std::isfinite(distance))
-			return 0;
-		return area / distance;
-	}
-
-	double WeightedRemovalClaim(double source_volume, double boundary_conductance,
-		double total_conductance)
-	{
-		if (!(source_volume > 0) || !(boundary_conductance > 0))
-			return 0;
-		if (!(total_conductance > 0) || !std::isfinite(total_conductance))
-			return source_volume;
-		const double estimate = removal_volume_claim_safety_factor * source_volume *
-			boundary_conductance / total_conductance;
-		if (!std::isfinite(estimate))
-			return source_volume;
-		return std::min(source_volume, estimate);
-	}
 
 	struct RemovalVolumeVeto
 	{
@@ -564,333 +593,492 @@ namespace
 		size_t source_id;
 	};
 
-	std::pair<vector<size_t>, vector<double> > EnforceRemovalVolumeGrowthLimit(
-		std::pair<vector<size_t>, vector<double> > const& proposed,
-		Tessellation3D const& tess, vector<ComputationalCell3D> const& cells,
-		PointsToNeighborsMap &target_map)
-	{
-		target_map.clear();
-		int rank = 0;
-		int world_size = 1;
 #ifdef RICH_MPI
-		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-		MPI_Comm_size(MPI_COMM_WORLD, &world_size);
-		int proposed_global = static_cast<int>(proposed.first.size());
-		MPI_Allreduce(MPI_IN_PLACE, &proposed_global, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-		if (proposed_global == 0)
-			return proposed;
-		target_map = GetKOrderNeighbors(
-			tess, proposed.first, removal_target_order, true, MPI_COMM_WORLD);
+    // Two-hop target set of every source, as GetKOrderNeighbors(tess, Sources, 2, true) defines it but without
+    // distances: the source and, for every face neighbour n that is not a box mirror, n and the non-mirror face
+    // neighbours of n, each named by (owning rank, index on that rank).  A ghost is named the way GetKOrderNeighbors
+    // names it: its owner resolves the ghost's position in the owner's duplicated-point list through the input index
+    // to a local index, and a ghost duplicated from this rank itself is named by its position.  Each set is sorted
+    // by (rank, index), the order of NeighborsList.  One exchange names the ghosts and one request/reply exchange
+    // brings the neighbour lists of the ghost neighbours.  Collective; throws on every rank on a non-owned source or
+    // inconsistent ghost metadata, as GetKOrderNeighbors does.
+    void TwoHopTargets(Tessellation3D const& Tess, vector<size_t> const& Sources, vector<size_t>& Offsets,
+        vector<std::pair<int, size_t> >& Targets) {
+        size_t const None = std::numeric_limits<size_t>::max();
+        int Rank = 0;
+        int Size = 1;
+        MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
+        MPI_Comm_size(MPI_COMM_WORLD, &Size);
+        size_t const Norg = Tess.GetPointNo();
+        int InvalidSource = 0;
+        for(size_t Source : Sources)
+            if(Source >= Norg)
+                InvalidSource = 1;
+        int Error = 0;
+        std::vector<int> const& DupProcs = Tess.GetDuplicatedProcs();
+        std::vector<std::vector<size_t> > const& GhostIndices = Tess.GetGhostIndeces();
+        std::vector<std::vector<size_t> > const& DupPoints = Tess.GetDuplicatedPoints();
+        if(DupProcs.size() != GhostIndices.size())
+            Error = 1;
+        std::unordered_map<size_t, std::pair<size_t, size_t> > GhostLookup;
+        {
+            size_t GhostCount = 0;
+            for(std::vector<size_t> const& PeerGhosts : GhostIndices)
+                GhostCount += PeerGhosts.size();
+            GhostLookup.reserve(GhostCount);
+        }
+        for(size_t Peer = 0; Peer < GhostIndices.size(); ++Peer)
+            for(size_t Position = 0; Position < GhostIndices[Peer].size(); ++Position)
+                if(!GhostLookup.emplace(GhostIndices[Peer][Position], std::make_pair(Peer, Position)).second)
+                    Error = 1;
+
+        // The local index each duplicated point resolves to on this rank (None when it does not resolve), sent to
+        // the peer it is duplicated to; the first list for a peer is used, as std::find does.
+        std::unordered_map<size_t, size_t> InputToLocal;
+        InputToLocal.reserve(Norg);
+        for(auto const& Mapping : Tess.GetIndicesInAllPoints())
+            if(Mapping.first < Norg)
+                InputToLocal.emplace(Mapping.second, Mapping.first);
+        size_t const AllPointCount = Tess.getAllPoints().size();
+        std::vector<std::vector<size_t> > OwnerLocalOut(static_cast<size_t>(Size));
+        std::vector<char> Assigned(static_cast<size_t>(Size), 0);
+        for(size_t Peer = 0; Peer < DupProcs.size() && Peer < DupPoints.size(); ++Peer) {
+            int const PeerRank = DupProcs[Peer];
+            if(PeerRank < 0 || PeerRank >= Size || PeerRank == Rank || Assigned[static_cast<size_t>(PeerRank)] != 0)
+                continue;
+            Assigned[static_cast<size_t>(PeerRank)] = 1;
+            std::vector<size_t>& Out = OwnerLocalOut[static_cast<size_t>(PeerRank)];
+            Out.reserve(DupPoints[Peer].size());
+            for(size_t Compact : DupPoints[Peer]) {
+                size_t Local = None;
+                if(Compact < AllPointCount) {
+                    auto const Found = InputToLocal.find(Tess.GetInputIndexForAllPoint(Compact));
+                    if(Found != InputToLocal.end())
+                        Local = Found->second;
+                }
+                Out.push_back(Local);
+            }
+        }
+        std::vector<std::vector<size_t> > const OwnerLocalIn = MPI_Exchange_all_to_all(OwnerLocalOut, MPI_COMM_WORLD);
+
+        // (rank, index) of a non-mirror point of the local mesh; false when the ghost metadata does not resolve it.
+        auto Name = [&](size_t Point, std::pair<int, size_t>& Result) -> bool {
+            if(Point < Norg) {
+                Result = std::make_pair(Rank, Point);
+                return true;
+            }
+            auto const Found = GhostLookup.find(Point);
+            if(Found == GhostLookup.end() || Found->second.first >= DupProcs.size())
+                return false;
+            int const Owner = DupProcs[Found->second.first];
+            size_t const Position = Found->second.second;
+            if(Owner < 0 || Owner >= Size)
+                return false;
+            if(Owner == Rank) {
+                if(Position >= Norg)
+                    return false;
+                Result = std::make_pair(Rank, Position);
+                return true;
+            }
+            std::vector<size_t> const& Resolved = OwnerLocalIn[static_cast<size_t>(Owner)];
+            if(Position >= Resolved.size() || Resolved[Position] == None)
+                return false;
+            Result = std::make_pair(Owner, Resolved[Position]);
+            return true;
+        };
+
+        // One-hop lists of local points ({point} and its named non-mirror neighbours), built on first use.
+        std::vector<size_t> HopStart(Norg, None);
+        std::vector<size_t> HopLength(Norg, 0);
+        std::vector<std::pair<int, size_t> > HopData;
+        std::vector<size_t> Neighbors;
+        auto LocalHop = [&](size_t Point) {
+            if(HopStart[Point] != None)
+                return;
+            HopStart[Point] = HopData.size();
+            HopData.push_back(std::make_pair(Rank, Point));
+            Tess.GetNeighbors(Point, Neighbors);
+            for(size_t Neighbor : Neighbors) {
+                if(Tess.IsPointOutsideBox(Neighbor))
+                    continue;
+                std::pair<int, size_t> Named;
+                if(Name(Neighbor, Named))
+                    HopData.push_back(Named);
+                else
+                    Error = 1;
+            }
+            HopLength[Point] = HopData.size() - HopStart[Point];
+        };
+
+        // Requests for the one-hop lists of the ghost neighbours of the sources, by owner.
+        std::vector<std::vector<size_t> > Requests(static_cast<size_t>(Size));
+        if(InvalidSource == 0) {
+            for(size_t Source : Sources) {
+                Tess.GetNeighbors(Source, Neighbors);
+                std::vector<size_t> const SourceNeighbors = Neighbors;
+                for(size_t Neighbor : SourceNeighbors) {
+                    if(Tess.IsPointOutsideBox(Neighbor))
+                        continue;
+                    std::pair<int, size_t> Named;
+                    if(!Name(Neighbor, Named)) {
+                        Error = 1;
+                        continue;
+                    }
+                    if(Named.first == Rank)
+                        LocalHop(Named.second);
+                    else
+                        Requests[static_cast<size_t>(Named.first)].push_back(Named.second);
+                }
+            }
+        }
+        for(std::vector<size_t>& ToRank : Requests) {
+            std::sort(ToRank.begin(), ToRank.end());
+            ToRank.erase(std::unique(ToRank.begin(), ToRank.end()), ToRank.end());
+        }
+        std::vector<std::vector<size_t> > const Incoming = MPI_Exchange_all_to_all(Requests, MPI_COMM_WORLD);
+        // Replies: per requested point, its list length and then (rank, index) pairs.
+        std::vector<std::vector<size_t> > Replies(static_cast<size_t>(Size));
+        for(size_t From = 0; From < Incoming.size(); ++From) {
+            for(size_t Point : Incoming[From]) {
+                if(Point >= Norg) {
+                    Error = 1;
+                    Replies[From].push_back(0);
+                    continue;
+                }
+                LocalHop(Point);
+                Replies[From].push_back(HopLength[Point]);
+                for(size_t Entry = HopStart[Point]; Entry < HopStart[Point] + HopLength[Point]; ++Entry) {
+                    Replies[From].push_back(static_cast<size_t>(HopData[Entry].first));
+                    Replies[From].push_back(HopData[Entry].second);
+                }
+            }
+        }
+        std::vector<std::vector<size_t> > const Answers = MPI_Exchange_all_to_all(Replies, MPI_COMM_WORLD);
+        // Start of each requested point's list in its owner's answer.
+        std::vector<std::vector<size_t> > AnswerStart(static_cast<size_t>(Size));
+        for(size_t Owner = 0; Owner < Requests.size(); ++Owner) {
+            size_t Position = 0;
+            AnswerStart[Owner].reserve(Requests[Owner].size());
+            for(size_t Request = 0; Request < Requests[Owner].size(); ++Request) {
+                if(Position >= Answers[Owner].size()) {
+                    Error = 1;
+                    AnswerStart[Owner].push_back(None);
+                    continue;
+                }
+                AnswerStart[Owner].push_back(Position);
+                Position += 1 + 2 * Answers[Owner][Position];
+            }
+            if(Position != Answers[Owner].size())
+                Error = 1;
+        }
+
+        // Assemble, sort and deduplicate each source's set.
+        Offsets.assign(1, 0);
+        Targets.clear();
+        std::vector<std::pair<int, size_t> > Gather;
+        if(InvalidSource == 0 && Error == 0) {
+            for(size_t Source : Sources) {
+                Gather.clear();
+                Gather.push_back(std::make_pair(Rank, Source));
+                Tess.GetNeighbors(Source, Neighbors);
+                std::vector<size_t> const SourceNeighbors = Neighbors;
+                for(size_t Neighbor : SourceNeighbors) {
+                    if(Tess.IsPointOutsideBox(Neighbor))
+                        continue;
+                    std::pair<int, size_t> Named;
+                    if(!Name(Neighbor, Named)) {
+                        Error = 1;
+                        continue;
+                    }
+                    if(Named.first == Rank) {
+                        LocalHop(Named.second);
+                        auto const HopBegin = HopData.begin() + static_cast<std::ptrdiff_t>(HopStart[Named.second]);
+                        Gather.insert(Gather.end(), HopBegin,
+                            HopBegin + static_cast<std::ptrdiff_t>(HopLength[Named.second]));
+                        continue;
+                    }
+                    size_t const Owner = static_cast<size_t>(Named.first);
+                    auto const Found = std::lower_bound(Requests[Owner].begin(), Requests[Owner].end(), Named.second);
+                    if(Found == Requests[Owner].end() || *Found != Named.second) {
+                        Error = 1;
+                        continue;
+                    }
+                    size_t const Start = AnswerStart[Owner][static_cast<size_t>(Found - Requests[Owner].begin())];
+                    if(Start == None || Start >= Answers[Owner].size()) {
+                        Error = 1;
+                        continue;
+                    }
+                    size_t const Length = Answers[Owner][Start];
+                    for(size_t Entry = 0; Entry < Length; ++Entry)
+                        Gather.push_back(std::make_pair(static_cast<int>(Answers[Owner][Start + 1 + 2 * Entry]),
+                            Answers[Owner][Start + 2 + 2 * Entry]));
+                }
+                std::sort(Gather.begin(), Gather.end());
+                Gather.erase(std::unique(Gather.begin(), Gather.end()), Gather.end());
+                Targets.insert(Targets.end(), Gather.begin(), Gather.end());
+                Offsets.push_back(Targets.size());
+            }
+        }
+        int Flags[2] = {InvalidSource, Error};
+        MPI_Allreduce(MPI_IN_PLACE, Flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(Flags[0] != 0)
+            throw std::runtime_error("GetKOrderNeighbors received a non-owned local point index");
+        if(Flags[1] != 0)
+            throw std::runtime_error(
+                "AMR3D::TwoHopTargets: inconsistent MPI ghost metadata in the two-hop sets");
+    }
+#endif
+
+    std::pair<vector<size_t>, vector<double> > EnforceRemovalVolumeGrowthLimit(
+        std::pair<vector<size_t>, vector<double> > const& Proposed, Tessellation3D const& tess,
+        vector<ComputationalCell3D> const& cells, PointsToNeighborsMap& TargetMap) {
+        TargetMap.clear();
+#ifndef RICH_MPI
+        if(Proposed.first.empty())
+            return Proposed;
+        TargetMap = GetKOrderNeighbors(tess, Proposed.first, removal_target_order, true);
+
+        std::unordered_map<size_t, double> merit_by_index;
+        for(size_t i = 0; i < Proposed.first.size(); ++i)
+            merit_by_index[Proposed.first[i]] = Proposed.second[i];
+
+        std::vector<char> selected(tess.GetPointNo(), 0);
+        for(size_t source : Proposed.first)
+            selected[source] = 1;
+
+        while(true) {
+            std::map<size_t, std::vector<RemovalVolumeClaim> > claims_by_target;
+            for(size_t source : Proposed.first) {
+                if(!selected[source])
+                    continue;
+                auto map_it = TargetMap.find(source);
+                if(map_it == TargetMap.end())
+                    continue;
+                for(const RemotePoint& target : map_it->second) {
+                    RemovalVolumeClaim claim;
+                    claim.target_index = target.index;
+                    claim.source_rank = 0;
+                    claim.source_index = source;
+                    claim.source_id = cells[source].ID;
+                    claim.source_volume = tess.GetVolume(source);
+                    claim.source_merit = merit_by_index[source];
+                    claims_by_target[claim.target_index].push_back(claim);
+                }
+            }
+
+            std::vector<RemovalVolumeVeto> vetoes;
+            for(auto& target_claims : claims_by_target) {
+                const size_t target = target_claims.first;
+                if(target >= tess.GetPointNo() || selected[target])
+                    continue;
+                double claimed_volume = 0.0;
+                for(const RemovalVolumeClaim& claim : target_claims.second)
+                    claimed_volume += claim.source_volume;
+                const double headroom = (removal_volume_growth_limit - 1.0) * tess.GetVolume(target);
+                if(claimed_volume <= headroom * (1.0 + 1e-12))
+                    continue;
+                std::sort(target_claims.second.begin(), target_claims.second.end(),
+                    [](const RemovalVolumeClaim& a, const RemovalVolumeClaim& b) {
+                        if(a.source_merit != b.source_merit)
+                            return a.source_merit < b.source_merit;
+                        return a.source_id > b.source_id;
+                    });
+                for(const RemovalVolumeClaim& claim : target_claims.second) {
+                    if(claimed_volume <= headroom * (1.0 + 1e-12))
+                        break;
+                    RemovalVolumeVeto veto;
+                    veto.source_index = claim.source_index;
+                    veto.source_id = claim.source_id;
+                    vetoes.push_back(veto);
+                    claimed_volume -= claim.source_volume;
+                }
+            }
+
+            int removed_local = 0;
+            for(const RemovalVolumeVeto& veto : vetoes) {
+                if(veto.source_index < selected.size() && selected[veto.source_index] &&
+                   cells[veto.source_index].ID == veto.source_id) {
+                    selected[veto.source_index] = 0;
+                    ++removed_local;
+                }
+            }
+            if(removed_local == 0)
+                break;
+        }
+
+        vector<size_t> result_names;
+        vector<double> result_merits;
+        for(size_t i = 0; i < Proposed.first.size(); ++i) {
+            if(selected[Proposed.first[i]]) {
+                result_names.push_back(Proposed.first[i]);
+                result_merits.push_back(Proposed.second[i]);
+            }
+        }
+        PointsToNeighborsMap retained_targets;
+        for(size_t source : result_names) {
+            auto found = TargetMap.find(source);
+            if(found == TargetMap.end())
+                throw UniversalError("Missing retained removal target map");
+            retained_targets.emplace(source, found->second);
+        }
+        TargetMap.swap(retained_targets);
+        return std::make_pair(result_names, result_merits);
 #else
-		if (proposed.first.empty())
-			return proposed;
-		target_map = GetKOrderNeighbors(
-			tess, proposed.first, removal_target_order, true);
+        int Rank = 0;
+        int WorldSize = 1;
+        MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
+        MPI_Comm_size(MPI_COMM_WORLD, &WorldSize);
+        int ProposedGlobal = static_cast<int>(Proposed.first.size());
+        MPI_Allreduce(MPI_IN_PLACE, &ProposedGlobal, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        if(ProposedGlobal == 0)
+            return Proposed;
+        vector<size_t> Offsets;
+        vector<std::pair<int, size_t> > Targets;
+        TwoHopTargets(tess, Proposed.first, Offsets, Targets);
+        size_t const Count = Proposed.first.size();
+        size_t const Norg = tess.GetPointNo();
+        vector<double> SourceMerit(Proposed.second.begin(), Proposed.second.begin() +
+            static_cast<std::ptrdiff_t>(std::min(Count, Proposed.second.size())));
+        SourceMerit.resize(Count, 0.0);
+        {
+            std::unordered_map<size_t, double> LastMerit;
+            bool Duplicates = false;
+            for(size_t i = 0; i + 1 < Count && !Duplicates; ++i)
+                Duplicates = Proposed.first[i] >= Proposed.first[i + 1];
+            if(Duplicates) {
+                for(size_t i = 0; i < Count; ++i)
+                    LastMerit[Proposed.first[i]] = Proposed.second[i];
+                for(size_t i = 0; i < Count; ++i)
+                    SourceMerit[i] = LastMerit[Proposed.first[i]];
+            }
+        }
+        std::vector<char> Selected(Norg, 0);
+        for(size_t Source : Proposed.first)
+            Selected[Source] = 1;
+        std::vector<size_t> TargetCount(Norg + 1, 0);
+        std::vector<RemovalVolumeClaim const*> ByTarget;
+        std::vector<RemovalVolumeClaim> TargetClaims;
+        while(true) {
+            std::vector<std::vector<RemovalVolumeClaim> > Claims(static_cast<size_t>(WorldSize));
+            for(size_t i = 0; i < Count; ++i) {
+                size_t const Source = Proposed.first[i];
+                if(!Selected[Source])
+                    continue;
+                for(size_t Entry = Offsets[i]; Entry < Offsets[i + 1]; ++Entry) {
+                    RemovalVolumeClaim Claim;
+                    Claim.target_index = Targets[Entry].second;
+                    Claim.source_rank = Rank;
+                    Claim.source_index = Source;
+                    Claim.source_id = cells[Source].ID;
+                    Claim.source_volume = tess.GetVolume(Source);
+                    Claim.source_merit = SourceMerit[i];
+                    Claims[static_cast<size_t>(Targets[Entry].first)].push_back(Claim);
+                }
+            }
+            std::vector<RemovalVolumeClaim> OwnClaims;
+            OwnClaims.swap(Claims[static_cast<size_t>(Rank)]);
+            Claims = MPI_Exchange_all_to_all(Claims, MPI_COMM_WORLD);
+            Claims[static_cast<size_t>(Rank)].swap(OwnClaims);
+
+            std::fill(TargetCount.begin(), TargetCount.end(), 0);
+            for(std::vector<RemovalVolumeClaim> const& FromRank : Claims)
+                for(RemovalVolumeClaim const& Claim : FromRank)
+                    if(Claim.target_index < Norg)
+                        ++TargetCount[Claim.target_index + 1];
+            for(size_t Target = 0; Target < Norg; ++Target)
+                TargetCount[Target + 1] += TargetCount[Target];
+            ByTarget.assign(TargetCount[Norg], nullptr);
+            {
+                std::vector<size_t> Fill(TargetCount.begin(), TargetCount.end() - 1);
+                for(std::vector<RemovalVolumeClaim> const& FromRank : Claims)
+                    for(RemovalVolumeClaim const& Claim : FromRank)
+                        if(Claim.target_index < Norg)
+                            ByTarget[Fill[Claim.target_index]++] = &Claim;
+            }
+
+            std::vector<std::vector<RemovalVolumeVeto> > Vetoes(static_cast<size_t>(WorldSize));
+            for(size_t Target = 0; Target < Norg; ++Target) {
+                size_t const Begin = TargetCount[Target];
+                size_t const End = TargetCount[Target + 1];
+                if(Begin == End || Selected[Target])
+                    continue;
+                double ClaimedVolume = 0.0;
+                for(size_t Entry = Begin; Entry < End; ++Entry)
+                    ClaimedVolume += ByTarget[Entry]->source_volume;
+                double const Headroom = (removal_volume_growth_limit - 1.0) * tess.GetVolume(Target);
+                if(ClaimedVolume <= Headroom * (1.0 + 1e-12))
+                    continue;
+                TargetClaims.clear();
+                for(size_t Entry = Begin; Entry < End; ++Entry)
+                    TargetClaims.push_back(*ByTarget[Entry]);
+                std::sort(TargetClaims.begin(), TargetClaims.end(),
+                    [](const RemovalVolumeClaim &a, const RemovalVolumeClaim &b) {
+                        if(a.source_merit != b.source_merit)
+                            return a.source_merit < b.source_merit;
+                        return a.source_id > b.source_id;
+                    });
+                for(RemovalVolumeClaim const& Claim : TargetClaims) {
+                    if(ClaimedVolume <= Headroom * (1.0 + 1e-12))
+                        break;
+                    RemovalVolumeVeto Veto;
+                    Veto.source_index = Claim.source_index;
+                    Veto.source_id = Claim.source_id;
+                    Vetoes[static_cast<size_t>(Claim.source_rank)].push_back(Veto);
+                    ClaimedVolume -= Claim.source_volume;
+                }
+            }
+            std::vector<RemovalVolumeVeto> OwnVetoes;
+            OwnVetoes.swap(Vetoes[static_cast<size_t>(Rank)]);
+            Vetoes = MPI_Exchange_all_to_all(Vetoes, MPI_COMM_WORLD);
+            Vetoes[static_cast<size_t>(Rank)].swap(OwnVetoes);
+
+            int RemovedLocal = 0;
+            for(std::vector<RemovalVolumeVeto> const& FromRank : Vetoes) {
+                for(RemovalVolumeVeto const& Veto : FromRank) {
+                    if(Veto.source_index < Selected.size() && Selected[Veto.source_index] &&
+                       cells[Veto.source_index].ID == Veto.source_id) {
+                        Selected[Veto.source_index] = 0;
+                        ++RemovedLocal;
+                    }
+                }
+            }
+            int RemovedGlobal = RemovedLocal;
+            MPI_Allreduce(MPI_IN_PLACE, &RemovedGlobal, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            if(RemovedGlobal == 0)
+                break;
+        }
+
+        vector<size_t> ResultNames;
+        vector<double> ResultMerits;
+        for(size_t i = 0; i < Count; ++i) {
+            if(Selected[Proposed.first[i]]) {
+                ResultNames.push_back(Proposed.first[i]);
+                ResultMerits.push_back(Proposed.second[i]);
+            }
+        }
+        // Collective: every rank calls it, with an empty list where nothing is retained.
+        TargetMap = GetKOrderNeighbors(tess, ResultNames, removal_target_order, true, MPI_COMM_WORLD);
+        for(size_t Source : ResultNames)
+            if(TargetMap.find(Source) == TargetMap.end())
+                throw UniversalError("Missing retained removal target map");
+        return std::make_pair(ResultNames, ResultMerits);
 #endif
+    }
 
-		std::unordered_map<size_t, double> merit_by_index;
-		for (size_t i = 0; i < proposed.first.size(); ++i)
-			merit_by_index[proposed.first[i]] = proposed.second[i];
-
-		const size_t no_partner = std::numeric_limits<size_t>::max();
-		std::vector<size_t> local_source_ids;
-		local_source_ids.reserve(proposed.first.size());
-		for (size_t source : proposed.first)
-			local_source_ids.push_back(cells[source].ID);
-		std::vector<std::vector<size_t> > source_ids_by_rank(
-			static_cast<size_t>(world_size), local_source_ids);
-#ifdef RICH_MPI
-		source_ids_by_rank = MPI_Exchange_all_to_all(source_ids_by_rank, MPI_COMM_WORLD);
-#endif
-		std::unordered_set<size_t> proposed_ids;
-		for (const std::vector<size_t> &rank_ids : source_ids_by_rank)
-			proposed_ids.insert(rank_ids.begin(), rank_ids.end());
-
-		std::vector<RemovalSourceGeometry> local_geometry;
-		local_geometry.reserve(proposed.first.size());
-		for (size_t source : proposed.first)
-		{
-			RemovalSourceGeometry geometry;
-			geometry.source_id = cells[source].ID;
-			geometry.source_rank = rank;
-			geometry.source_index = source;
-			geometry.partner_id = no_partner;
-			geometry.source_volume = tess.GetVolume(source);
-			geometry.source_merit = merit_by_index[source];
-			geometry.singleton_conductance = 0;
-			geometry.pair_external_conductance = 0;
-			const face_vec &faces = tess.GetCellFaces(source);
-			for (size_t face : faces)
-			{
-				const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
-				const size_t other = neighbors.first == source ? neighbors.second : neighbors.first;
-				if (other >= cells.size() || tess.IsPointOutsideBox(other))
-					continue;
-				const double conductance = RemovalFaceConductance(tess, face, source, other);
-				if (!(conductance > 0))
-					continue;
-				geometry.singleton_conductance += conductance;
-				const size_t other_id = cells[other].ID;
-				if (proposed_ids.count(other_id))
-				{
-					if (geometry.partner_id != no_partner && geometry.partner_id != other_id)
-					{
-						UniversalError error("Removal component exceeds adjacent-pair limit");
-						error.addEntry("Source ID", geometry.source_id);
-						error.addEntry("First partner ID", geometry.partner_id);
-						error.addEntry("Second partner ID", other_id);
-						throw error;
-					}
-					geometry.partner_id = other_id;
-				}
-				else
-					geometry.pair_external_conductance += conductance;
-			}
-			local_geometry.push_back(geometry);
-		}
-
-		std::vector<std::vector<RemovalSourceGeometry> > geometry_by_rank(
-			static_cast<size_t>(world_size), local_geometry);
-#ifdef RICH_MPI
-		geometry_by_rank = MPI_Exchange_all_to_all(geometry_by_rank, MPI_COMM_WORLD);
-#endif
-		std::unordered_map<size_t, RemovalSourceGeometry> geometry_by_id;
-		for (const std::vector<RemovalSourceGeometry> &rank_geometry : geometry_by_rank)
-			for (const RemovalSourceGeometry &geometry : rank_geometry)
-				geometry_by_id.emplace(geometry.source_id, geometry);
-
-		// The full two-hop map remains available to the exact overlap remap.  For
-		// this limiter, only inspect targets in that map which actually share a
-		// face with a proposed source or its one proposed adjacent partner.
-		std::vector<std::vector<size_t> > candidate_targets_by_rank(
-			static_cast<size_t>(world_size));
-		for (size_t source : proposed.first)
-		{
-			auto map_it = target_map.find(source);
-			if (map_it == target_map.end())
-				throw UniversalError("Missing removal target map while weighting claims");
-			for (const RemotePoint &target : map_it->second)
-			{
-#ifdef RICH_MPI
-				candidate_targets_by_rank[static_cast<size_t>(target.rank)].push_back(
-					target.indexOnRank);
-#else
-				candidate_targets_by_rank[0].push_back(target.index);
-#endif
-			}
-		}
-#ifdef RICH_MPI
-		candidate_targets_by_rank = MPI_Exchange_all_to_all(
-			candidate_targets_by_rank, MPI_COMM_WORLD);
-#endif
-		std::vector<size_t> candidate_targets;
-		for (const std::vector<size_t> &rank_targets : candidate_targets_by_rank)
-			candidate_targets.insert(candidate_targets.end(), rank_targets.begin(), rank_targets.end());
-		std::sort(candidate_targets.begin(), candidate_targets.end());
-		candidate_targets.erase(std::unique(candidate_targets.begin(), candidate_targets.end()),
-			candidate_targets.end());
-
-		std::map<size_t, std::vector<RemovalVolumeClaim> > potential_claims_by_target;
-		for (size_t target : candidate_targets)
-		{
-			if (target >= tess.GetPointNo())
-				continue;
-			std::unordered_map<size_t, double> singleton_boundary;
-			std::unordered_map<size_t, double> component_boundary;
-			const face_vec &faces = tess.GetCellFaces(target);
-			for (size_t face : faces)
-			{
-				const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
-				const size_t other = neighbors.first == target ? neighbors.second : neighbors.first;
-				if (other >= cells.size() || tess.IsPointOutsideBox(other))
-					continue;
-				auto source_it = geometry_by_id.find(cells[other].ID);
-				if (source_it == geometry_by_id.end())
-					continue;
-				const double conductance = RemovalFaceConductance(tess, face, target, other);
-				if (!(conductance > 0))
-					continue;
-				const RemovalSourceGeometry &source_geometry = source_it->second;
-				singleton_boundary[source_geometry.source_id] += conductance;
-				const size_t component_id = source_geometry.partner_id == no_partner ?
-					source_geometry.source_id :
-					std::min(source_geometry.source_id, source_geometry.partner_id);
-				component_boundary[component_id] += conductance;
-			}
-
-			std::vector<RemovalVolumeClaim> &target_claims = potential_claims_by_target[target];
-			for (const auto &boundary : singleton_boundary)
-			{
-				const RemovalSourceGeometry &source_geometry = geometry_by_id.at(boundary.first);
-				const double claimed = WeightedRemovalClaim(source_geometry.source_volume,
-					boundary.second, source_geometry.singleton_conductance);
-				if (!(claimed > 0))
-					continue;
-				RemovalVolumeClaim claim;
-				claim.source_rank = source_geometry.source_rank;
-				claim.source_index = source_geometry.source_index;
-				claim.source_id = source_geometry.source_id;
-				claim.partner_id = source_geometry.partner_id;
-				claim.claimed_volume = claimed;
-				claim.source_merit = source_geometry.source_merit;
-				claim.pair_claim = false;
-				target_claims.push_back(claim);
-			}
-
-			for (const auto &boundary : component_boundary)
-			{
-				auto first_it = geometry_by_id.find(boundary.first);
-				if (first_it == geometry_by_id.end() || first_it->second.partner_id == no_partner)
-					continue;
-				const RemovalSourceGeometry &first = first_it->second;
-				auto second_it = geometry_by_id.find(first.partner_id);
-				if (second_it == geometry_by_id.end() || second_it->second.partner_id != first.source_id)
-					throw UniversalError("Incomplete adjacent removal-pair geometry");
-				const RemovalSourceGeometry &second = second_it->second;
-				const double component_conductance = first.pair_external_conductance +
-					second.pair_external_conductance;
-				const RemovalSourceGeometry *members[2] = {&first, &second};
-				for (size_t member = 0; member < 2; ++member)
-				{
-					const RemovalSourceGeometry &source_geometry = *members[member];
-					const double claimed = WeightedRemovalClaim(source_geometry.source_volume,
-						boundary.second, component_conductance);
-					if (!(claimed > 0))
-						continue;
-					RemovalVolumeClaim claim;
-					claim.source_rank = source_geometry.source_rank;
-					claim.source_index = source_geometry.source_index;
-					claim.source_id = source_geometry.source_id;
-					claim.partner_id = source_geometry.partner_id;
-					claim.claimed_volume = claimed;
-					claim.source_merit = source_geometry.source_merit;
-					claim.pair_claim = true;
-					target_claims.push_back(claim);
-				}
-			}
-		}
-
-		std::vector<char> selected(tess.GetPointNo(), 0);
-		for (size_t source : proposed.first)
-			selected[source] = 1;
-
-		while (true)
-		{
-			std::vector<size_t> local_active_ids;
-			for (size_t source : proposed.first)
-			{
-				if (selected[source])
-					local_active_ids.push_back(cells[source].ID);
-			}
-			std::vector<std::vector<size_t> > active_ids_by_rank(
-				static_cast<size_t>(world_size), local_active_ids);
-#ifdef RICH_MPI
-			active_ids_by_rank = MPI_Exchange_all_to_all(active_ids_by_rank, MPI_COMM_WORLD);
-#endif
-			std::unordered_set<size_t> active_ids;
-			for (const std::vector<size_t> &rank_ids : active_ids_by_rank)
-				active_ids.insert(rank_ids.begin(), rank_ids.end());
-			std::map<size_t, std::vector<RemovalVolumeClaim> > claims_by_target;
-			for (const auto &target_claims : potential_claims_by_target)
-			{
-				for (const RemovalVolumeClaim &claim : target_claims.second)
-				{
-					if (!active_ids.count(claim.source_id))
-						continue;
-					const bool pair_is_active = claim.partner_id != no_partner &&
-						active_ids.count(claim.partner_id);
-					if (claim.pair_claim != pair_is_active)
-						continue;
-					claims_by_target[target_claims.first].push_back(claim);
-				}
-			}
-
-			std::vector<std::vector<RemovalVolumeVeto> > vetoes(static_cast<size_t>(world_size));
-			for (auto &target_claims : claims_by_target)
-			{
-				const size_t target = target_claims.first;
-				if (target >= tess.GetPointNo() || selected[target])
-					continue;
-
-				double claimed_volume = 0.0;
-				for (const RemovalVolumeClaim &claim : target_claims.second)
-					claimed_volume += claim.claimed_volume;
-				const double headroom =
-					(removal_volume_growth_limit - 1.0) * tess.GetVolume(target);
-				if (claimed_volume <= headroom * (1.0 + 1e-12))
-					continue;
-
-				// Remove the lowest-priority sources until the 1.5-safety-factor,
-				// face-weighted estimate fits below 3 V_old.
-				std::sort(target_claims.second.begin(), target_claims.second.end(),
-					[](const RemovalVolumeClaim &a, const RemovalVolumeClaim &b)
-					{
-						if (a.source_merit != b.source_merit)
-							return a.source_merit < b.source_merit;
-						return a.source_id > b.source_id;
-					});
-				for (const RemovalVolumeClaim &claim : target_claims.second)
-				{
-					if (claimed_volume <= headroom * (1.0 + 1e-12))
-						break;
-					RemovalVolumeVeto veto;
-					veto.source_index = claim.source_index;
-					veto.source_id = claim.source_id;
-					vetoes[static_cast<size_t>(claim.source_rank)].push_back(veto);
-					claimed_volume -= claim.claimed_volume;
-				}
-			}
-
-#ifdef RICH_MPI
-			vetoes = MPI_Exchange_all_to_all(vetoes, MPI_COMM_WORLD);
-#endif
-
-			int removed_local = 0;
-			for (const std::vector<RemovalVolumeVeto> &from_rank : vetoes)
-			{
-				for (const RemovalVolumeVeto &veto : from_rank)
-				{
-					if (veto.source_index < selected.size() && selected[veto.source_index] &&
-						cells[veto.source_index].ID == veto.source_id)
-					{
-						selected[veto.source_index] = 0;
-						++removed_local;
-					}
-				}
-			}
-
-			int removed_global = removed_local;
-#ifdef RICH_MPI
-			MPI_Allreduce(MPI_IN_PLACE, &removed_global, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-#endif
-			if (removed_global == 0)
-				break;
-		}
-
-		vector<size_t> result_names;
-		vector<double> result_merits;
-		for (size_t i = 0; i < proposed.first.size(); ++i)
-		{
-			if (selected[proposed.first[i]])
-			{
-				result_names.push_back(proposed.first[i]);
-				result_merits.push_back(proposed.second[i]);
-			}
-		}
-		PointsToNeighborsMap retained_targets;
-		for (size_t source : result_names)
-		{
-			auto found = target_map.find(source);
-			if (found == target_map.end())
-				throw UniversalError("Missing retained removal target map");
-			retained_targets.emplace(source, found->second);
-		}
-		target_map.swap(retained_targets);
-		return std::make_pair(result_names, result_merits);
-	}
+    // The removal selection: greedy anchors, at most one partner per anchor, then the volume-growth limit over the
+    // two-hop targets.  Collective.
+    std::pair<vector<size_t>, vector<double> > SelectRemovals(
+        std::pair<vector<size_t>, vector<double> > const& Candidates, Tessellation3D const& tess,
+        vector<ComputationalCell3D> const& cells, PointsToNeighborsMap& Targets) {
+        std::pair<vector<size_t>, vector<double> > const Anchors =
+            GreedyRemoveCandidates(Candidates.second, Candidates.first, tess, cells);
+        std::pair<vector<size_t>, vector<double> > const Proposed =
+            AddNeighborRemovalPartners(Anchors, Candidates.first, Candidates.second, tess, cells);
+        return EnforceRemovalVolumeGrowthLimit(Proposed, tess, cells, Targets);
+    }
 
 	std::vector<Vector3D> GetNewPoints(Tessellation3D const& tess, std::pair<vector<size_t>,
-		vector<Vector3D> > &ToRefine)
+		vector<Vector3D> > &ToRefine, bool absolute_positions)
 	{
 #ifdef RICH_MPI
 		int rank = 0;
@@ -901,8 +1089,20 @@ namespace
 		size_t Nrefine = ToRefine.first.size();
 		std::vector<Vector3D> res;
 		res.reserve(Nrefine);
+		if (absolute_positions)
+		{
+			// The refinement scheme supplied the new mesh points explicitly.
+			if (ToRefine.second.size() != Nrefine)
+			{
+				UniversalError eo("AMR3D: absolute refine positions require one position per refined cell");
+				eo.addEntry("cells to refine", static_cast<double>(Nrefine));
+				eo.addEntry("positions", static_cast<double>(ToRefine.second.size()));
+				throw eo;
+			}
+			res = ToRefine.second;
+		}
 		// Do we have a prefred direction?
-		if (!ToRefine.second.empty())
+		else if (!ToRefine.second.empty())
 		{
 			for (size_t i = 0; i < Nrefine; ++i)
 			{
@@ -1838,6 +2038,19 @@ namespace
 				Vertex += Shift;
 	}
 
+	// The faces of a cell carry their own copies of the vertices they share, and the copies differ by round-off of the
+	// absolute coordinates (1.7e-15 at x ~ 2.65, a wedge cell at the axis). After the shift to the source frame the clip's
+	// tolerances follow the small local coordinates, keep the copies apart, and lost a cap face of the clip (removal remap 5%
+	// short, 2026-10-23). Weld them in the absolute frame first.
+	void WeldSourcePolyhedron(std::vector<Face> &Polyhedron)
+	{
+		double Magnitude = 0;
+		for (const Face &CurrentFace : Polyhedron)
+			for (const Vector3D &Vertex : CurrentFace.vertices)
+				Magnitude = std::max({Magnitude, std::abs(Vertex.x), std::abs(Vertex.y), std::abs(Vertex.z)});
+		WeldPolyhedronVertices(Polyhedron, 64 * std::numeric_limits<double>::epsilon() * Magnitude);
+	}
+
 	void CanonicalizePolyhedron(std::vector<Face> &Polyhedron)
 	{
 		for (Face &CurrentFace : Polyhedron)
@@ -1877,11 +2090,12 @@ namespace
 		std::vector<size_t> const& ToRemove, PointsToNeighborsMap const& target_map,
 		AMRExtensiveUpdater3D const& eu, std::vector<ComputationalCell3D> const& cells,
 		EquationOfState const& eos, std::vector<Conserved3D> &extensives,
-		SpatialReconstruction3D &interp)
+		SpatialReconstruction3D &interp, double partition_limit, IndividualAMRChangeSet &changes)
 	{
 		struct LocalRemovalContribution
 		{
 			size_t target;
+			size_t recipient_cell_id;
 			double volume;
 			Vector3D center;
 		};
@@ -1897,6 +2111,7 @@ namespace
 			const Vector3D SourceCenter = oldtess.GetCellCM(Source);
 			const Vector3D ToLocal = -1.0 * SourceCenter;
 			CreatePolyFaces(oldtess, Source, SourcePolyhedron);
+			WeldSourcePolyhedron(SourcePolyhedron);
 			ShiftPolyhedron(SourcePolyhedron, ToLocal);
 			CanonicalizePolyhedron(SourcePolyhedron);
 			const ClipBounds SourceBounds = computeBounds(SourcePolyhedron);
@@ -1932,15 +2147,19 @@ namespace
 					continue;
 				OverlapSum += Volume;
 				OverlapMoment += Volume * Center;
-				PendingContributions.push_back({Target, Volume, Center});
+				PendingContributions.push_back({Target, cells[OldTarget].ID, Volume, Center});
 			}
-			const double GeometryRelativeError = std::abs(SourceGeometryVolume - SourceVolume) /
-				std::max(SourceVolume, std::numeric_limits<double>::min());
-			const double PartitionRelativeError = std::abs(OverlapSum - SourceGeometryVolume) /
-				std::max(SourceGeometryVolume, std::numeric_limits<double>::min());
-			if (!(SourceGeometryVolume > 0) || !(OverlapSum > 0) ||
-				GeometryRelativeError > removal_source_geometry_consistency_limit ||
-				PartitionRelativeError > removal_partition_correction_limit)
+			const bool PositiveVolumes =
+				std::isfinite(SourceVolume) && SourceVolume > 0 &&
+				std::isfinite(SourceGeometryVolume) && SourceGeometryVolume > 0 &&
+				std::isfinite(OverlapSum) && OverlapSum > 0;
+			const bool GeometryExceeded = !PositiveVolumes ||
+				std::abs(SourceGeometryVolume - SourceVolume) >
+					removal_source_geometry_consistency_limit * SourceVolume;
+			const bool PartitionExceeded = !PositiveVolumes ||
+				std::abs(OverlapSum - SourceGeometryVolume) >
+					partition_limit * SourceGeometryVolume;
+			if (GeometryExceeded || PartitionExceeded)
 			{
 				UniversalError Error("Removal remap geometry exceeds conservative correction limit");
 				Error.addEntry("Source index", Source);
@@ -1948,8 +2167,16 @@ namespace
 				Error.addEntry("Source volume", SourceVolume);
 				Error.addEntry("Source geometry volume", SourceGeometryVolume);
 				Error.addEntry("Clipped volume", OverlapSum);
-				Error.addEntry("Source geometry relative error", GeometryRelativeError);
-				Error.addEntry("Partition relative error", PartitionRelativeError);
+				if (PositiveVolumes &&
+					(SourceVolume >= 1.0 || std::abs(SourceGeometryVolume - SourceVolume) <=
+						0.5 * std::numeric_limits<double>::max() * SourceVolume))
+					Error.addEntry("Source geometry relative error",
+						std::abs(SourceGeometryVolume - SourceVolume) / SourceVolume);
+				if (PositiveVolumes &&
+					(SourceGeometryVolume >= 1.0 || std::abs(OverlapSum - SourceGeometryVolume) <=
+						0.5 * std::numeric_limits<double>::max() * SourceGeometryVolume))
+					Error.addEntry("Partition relative error",
+						std::abs(OverlapSum - SourceGeometryVolume) / SourceGeometryVolume);
 				throw Error;
 			}
 			const double VolumeScale = SourceVolume / OverlapSum;
@@ -1958,6 +2185,8 @@ namespace
 			{
 				const double CorrectedVolume = Pending.volume * VolumeScale;
 				const Vector3D CorrectedCenter = Pending.center + CenterShift;
+				if (CorrectedVolume > 0)
+					changes.merge_targets.push_back({cells[Source].ID, Pending.recipient_cell_id, 0});
 				Conserved3D ToAdd = eu.ConvertPrimitveToExtensive3D(cells[Source], eos, CorrectedVolume,
 					interp.GetSlopes()[Source], SourceCenter, CorrectedCenter + SourceCenter);
 				extensives[Pending.target] += ToAdd;
@@ -1970,7 +2199,8 @@ namespace
 		std::vector<size_t> const& ToRemove, PointsToNeighborsMap const& target_map,
 		AMRExtensiveUpdater3D const& eu, std::vector<ComputationalCell3D> const& cells,
 		EquationOfState const& eos, std::vector<Conserved3D> &extensives,
-		SpatialReconstruction3D &interp, bool distribute_clips)
+		SpatialReconstruction3D &interp, bool distribute_clips, double partition_limit,
+		IndividualAMRChangeSet &changes)
 	{
 		int rank = 0;
 		int world_size = 1;
@@ -1992,6 +2222,7 @@ namespace
 			std::vector<double> PackedSourcePolyhedron;
 			const Vector3D SourceCenter = oldtess.GetCellCM(source);
 			CreatePolyFaces(oldtess, source, SourcePolyhedron);
+			WeldSourcePolyhedron(SourcePolyhedron);
 			ShiftPolyhedron(SourcePolyhedron, -1.0 * SourceCenter);
 			CanonicalizePolyhedron(SourcePolyhedron);
 			source_geometry_volumes[source] = computeVolume(SourcePolyhedron);
@@ -2030,6 +2261,7 @@ namespace
 			int source_rank;
 			size_t packet_index;
 			size_t target_index;
+			size_t recipient_cell_id;
 			double volume;
 			Vector3D center;
 		};
@@ -2042,6 +2274,7 @@ namespace
 				int source_rank;
 				size_t packet_index;
 				size_t target_index;
+				size_t recipient_cell_id;
 			};
 			std::vector<RemovalClipTask> task_info;
 			std::vector<double> packed_tasks;
@@ -2077,7 +2310,9 @@ namespace
 						PackBounds(SourceBounds, packed_tasks);
 						PackBounds(TargetBounds, packed_tasks);
 						source_volumes.push_back(packet.source_volume);
-						task_info.push_back({source_rank, packet_index, target});
+						task_info.push_back({
+							source_rank, packet_index, target,
+							cells[old_target].ID});
 					}
 				}
 			}
@@ -2094,7 +2329,7 @@ namespace
 				overlap_moments[static_cast<size_t>(task.source_rank)][task.packet_index] +=
 					entry.dv * entry.clip_CM;
 				pending_contributions.push_back(
-					{task.source_rank, task.packet_index, task.target_index, entry.dv, entry.clip_CM});
+					{task.source_rank, task.packet_index, task.target_index, task.recipient_cell_id, entry.dv, entry.clip_CM});
 			}
 		}
 		else
@@ -2129,7 +2364,7 @@ namespace
 						overlap_sums[static_cast<size_t>(source_rank)][packet_index] += dv;
 						overlap_moments[static_cast<size_t>(source_rank)][packet_index] += dv * clip_cm;
 						pending_contributions.push_back(
-							{source_rank, packet_index, target, dv, clip_cm});
+							{source_rank, packet_index, target, cells[old_target].ID, dv, clip_cm});
 					}
 				}
 			}
@@ -2174,23 +2409,38 @@ namespace
 			const double source_volume = oldtess.GetVolume(source);
 			const double source_geometry_volume = source_geometry_volumes[source];
 			const double overlap_sum = overlap_by_source[source];
-			const double geometry_relative_error = std::abs(source_geometry_volume - source_volume) /
-				std::max(source_volume, std::numeric_limits<double>::min());
-			const double partition_relative_error = std::abs(overlap_sum - source_geometry_volume) /
-				std::max(source_geometry_volume, std::numeric_limits<double>::min());
-			if (!(source_geometry_volume > 0) || !(overlap_sum > 0) ||
-				geometry_relative_error > removal_source_geometry_consistency_limit ||
-				partition_relative_error > removal_partition_correction_limit)
+			const bool positive_volumes =
+				std::isfinite(source_volume) && source_volume > 0 &&
+				std::isfinite(source_geometry_volume) && source_geometry_volume > 0 &&
+				std::isfinite(overlap_sum) && overlap_sum > 0;
+			const bool geometry_exceeded = !positive_volumes ||
+				std::abs(source_geometry_volume - source_volume) >
+					removal_source_geometry_consistency_limit * source_volume;
+			const bool partition_exceeded = !positive_volumes ||
+				std::abs(overlap_sum - source_geometry_volume) >
+					partition_limit * source_geometry_volume;
+			if (geometry_exceeded || partition_exceeded)
 			{
 				UniversalError eo("MPI removal remap geometry exceeds conservative correction limit");
 				eo.addEntry("Rank", rank);
 				eo.addEntry("Source index", source);
 				eo.addEntry("Source ID", cells[source].ID);
+				eo.addEntry("Source CM x", oldtess.GetCellCM(source).x);
+				eo.addEntry("Source CM y", oldtess.GetCellCM(source).y);
+				eo.addEntry("Source CM z", oldtess.GetCellCM(source).z);
 				eo.addEntry("Source volume", source_volume);
 				eo.addEntry("Source geometry volume", source_geometry_volume);
 				eo.addEntry("Clipped volume", overlap_sum);
-				eo.addEntry("Source geometry relative error", geometry_relative_error);
-				eo.addEntry("Partition relative error", partition_relative_error);
+				if (positive_volumes &&
+					(source_volume >= 1.0 || std::abs(source_geometry_volume - source_volume) <=
+						0.5 * std::numeric_limits<double>::max() * source_volume))
+					eo.addEntry("Source geometry relative error",
+						std::abs(source_geometry_volume - source_volume) / source_volume);
+				if (positive_volumes &&
+					(source_geometry_volume >= 1.0 || std::abs(overlap_sum - source_geometry_volume) <=
+						0.5 * std::numeric_limits<double>::max() * source_geometry_volume))
+					eo.addEntry("Partition relative error",
+						std::abs(overlap_sum - source_geometry_volume) / source_geometry_volume);
 				throw eo;
 			}
 			scale_by_source[source] = source_volume / overlap_sum;
@@ -2233,6 +2483,8 @@ namespace
 			const double CorrectedVolume = Pending.volume * Correction.volume_scale;
 			const Vector3D CorrectedCenter = Pending.center + Vector3D(
 				Correction.center_shift_x, Correction.center_shift_y, Correction.center_shift_z);
+			if (CorrectedVolume > 0)
+				changes.merge_targets.push_back({Packet.source_id, Pending.recipient_cell_id, Pending.source_rank});
 			Conserved3D ToAdd = eu.ConvertPrimitveToExtensive3D(Packet.cell, eos, CorrectedVolume,
 				Packet.slope, Packet.source_cm, CorrectedCenter + Packet.source_cm);
 			extensives[Pending.target_index] += ToAdd;
@@ -2330,9 +2582,9 @@ namespace
 						eo.addEntry("Norg", Norg2);
 						throw;
 					}
-#endif
-				}
-			}
+			#endif
+		}
+	}
 			if(total_dv < std::numeric_limits<double>::min() * 100)
 			{
 				extensives[Norg2 + i] = eu.ConvertPrimitveToExtensive3D(cells[ToRefine[i]], eos, tess.GetVolume(Norg + i), Slope3D(), 
@@ -2836,6 +3088,54 @@ namespace
 			}
 		}
 #endif
+
+    // After the refine remap and before the removals: a cell that gave the new cells more than it held (slope extrapolation
+    // over most of its volume, or clips that took more volume than it has) has negative mass here. Reports the first one on
+    // this rank with what tells the two apart: the volume it lost in the new mesh against the mass it lost.
+    void CheckRefineRemap(Tessellation3D const& OldTess, Tessellation3D const& Tess, std::vector<size_t> const& ToRefine,
+        std::vector<size_t> const& ToRemove, std::vector<ComputationalCell3D> const& Cells, std::vector<Conserved3D> const& Extensives)
+    {
+        size_t const NOld = OldTess.GetPointNo();
+        size_t const NSurvivors = Tess.GetPointNo() - ToRefine.size();
+        std::vector<size_t> Neighbors;
+        for (size_t i = 0; i < NOld + ToRefine.size(); ++i) {
+            if (Extensives[i].mass >= 0)
+                continue;
+            bool const IsNew = i >= NOld;
+            size_t const Old = IsNew ? ToRefine[i - NOld] : i;   // a new cell is reported with its parent
+            bool const Removed = !IsNew && std::binary_search(ToRemove.begin(), ToRemove.end(), Old);
+            UniversalError Error("AMR3D: negative mass after the refine remap");
+            Error.addEntry("Rank-local index", static_cast<double>(i));
+            Error.addEntry("Is a new cell (then the rest is its parent)", IsNew ? 1 : 0);
+            Error.addEntry("ID", static_cast<double>(Cells[Old].ID));
+            Vector3D const Cm = OldTess.GetCellCM(Old);
+            Error.addEntry("Old CM x", Cm.x);
+            Error.addEntry("Old CM y", Cm.y);
+            Error.addEntry("Old CM z", Cm.z);
+            Error.addEntry("Old volume", OldTess.GetVolume(Old));
+            Error.addEntry("Old density", Cells[Old].density);
+            Error.addEntry("Old mass", Cells[Old].density * OldTess.GetVolume(Old));
+            Error.addEntry("Mass after refine", Extensives[i].mass);
+            Error.addEntry("Is refined itself", std::binary_search(ToRefine.begin(), ToRefine.end(), Old) ? 1 : 0);
+            Error.addEntry("Is removed", Removed ? 1 : 0);
+            if (IsNew)
+                Error.addEntry("New volume", Tess.GetVolume(NSurvivors + i - NOld));
+            else if (!Removed) {
+                size_t const RemovedBefore = static_cast<size_t>(std::lower_bound(ToRemove.begin(), ToRemove.end(), Old) - ToRemove.begin());
+                Error.addEntry("New volume", Tess.GetVolume(Old - RemovedBefore));
+            }
+            OldTess.GetNeighbors(Old, Neighbors);
+            size_t RefinedNeighbors = 0, RemovedNeighbors = 0;
+            for (size_t const Neighbor : Neighbors) {
+                RefinedNeighbors += std::binary_search(ToRefine.begin(), ToRefine.end(), Neighbor) ? 1 : 0;
+                RemovedNeighbors += std::binary_search(ToRemove.begin(), ToRemove.end(), Neighbor) ? 1 : 0;
+            }
+            Error.addEntry("Neighbors", static_cast<double>(Neighbors.size()));
+            Error.addEntry("Refined neighbors", static_cast<double>(RefinedNeighbors));
+            Error.addEntry("Removed neighbors", static_cast<double>(RemovedNeighbors));
+            throw Error;
+        }
+    }
 }
 
 AMRCellUpdater3D::AMRCellUpdater3D(void) = default;
@@ -3016,7 +3316,8 @@ AMR3D::AMR3D(EquationOfState const& eos,
 	     SpatialReconstruction3D &interp,
 	     AMRCellUpdater3D* cu,
 	     AMRExtensiveUpdater3D* eu,
-	     bool distribute_clips):
+	     bool distribute_clips,
+	     bool absolute_refine_positions):
   eos_(eos), 
   refine_(refine), 
   remove_(remove),
@@ -3025,7 +3326,9 @@ AMR3D::AMR3D(EquationOfState const& eos,
   interp_(interp), 
   cu_(cu), 
   eu_(eu),
-  distribute_clips_(distribute_clips)
+  distribute_clips_(distribute_clips),
+  absolute_refine_positions_(absolute_refine_positions),
+  removal_partition_limit_(removal_partition_correction_limit)
 {
 	if (!cu)
 		cu_ = &scu_;
@@ -3036,6 +3339,52 @@ AMR3D::AMR3D(EquationOfState const& eos,
 
 void AMR3D::operator() (Simulation &sim)
 {
+	std::uint64_t const local_cells_before = static_cast<std::uint64_t>(
+		sim.getTessellation().GetPointNo());
+	last_change_set_ = Apply(sim, nullptr, nullptr);
+	sim.ReportRuntimeAMREvent(
+		"global", sim.GetCycle(), sim.GetTime(), local_cells_before,
+		static_cast<std::uint64_t>(last_change_set_.child_parent_ids.size()),
+		static_cast<std::uint64_t>(last_change_set_.removed_cell_ids.size()),
+		static_cast<std::uint64_t>(sim.getTessellation().GetPointNo()));
+}
+
+IndividualAMRChangeSet AMR3D::ApplyIndividual(
+    Simulation &sim,
+    IndividualStepContext const& context)
+{
+    // The AMR mesh is built from the committed generators; gravity_source_points
+    // are cell centroids (building from centroids would relax slow generators
+    // without fluxes).  The simulation leaves context.generator_points empty
+    // lazily and ApplyIndividual rebuilds them only when an AMR pass actually
+    // runs; callers that supply committed generators directly are also accepted.
+    std::vector<Vector3D> LazyPoints;
+    std::vector<Vector3D> const* Generators = &context.generator_points;
+    int Flags[2] = {context.generator_points.size() < sim.getCells().size() ? 1 : 0,
+        context.generator_points.empty() ? 0 : 1};
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, Flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+    if(Flags[1] == 0) {
+        LazyPoints = sim.CommittedGeneratorPoints();
+        Generators = &LazyPoints;
+    }
+    else if(Flags[0] != 0)
+        throw UniversalError("AMR3D::ApplyIndividual: the context carries no committed generator positions");
+    IndividualAMRChangeSet result = Apply(sim, &context.active_indices, Generators);
+    // The stored copy leaves out the captured adjacency (one record per owned cell).
+    vector<IndividualAMRChangeSet::AdjacencyEntry> adjacency;
+    adjacency.swap(result.adjacency);
+    last_change_set_ = result;
+    result.adjacency.swap(adjacency);
+    return result;
+}
+
+IndividualAMRChangeSet AMR3D::Apply(
+	Simulation &sim,
+	vector<size_t> const* active_indices,
+	vector<Vector3D> const* canonical_points)
+{
 	int rank = 0;
 #ifdef RICH_MPI
 	int ws = 0;
@@ -3043,37 +3392,150 @@ void AMR3D::operator() (Simulation &sim)
 	MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
 	Tessellation3D &tess = sim.getTessellation();
+	MeshBuildTiming mesh_build_timing;
 	std::vector<ComputationalCell3D> &cells = sim.getCells();
 	std::vector<Conserved3D> &extensives = sim.getExtensives();
 	EquationOfState const& eos = eos_;
 	double time = sim.GetTime();
+	vector<unsigned char> active_mask;
+	std::unordered_set<size_t> active_ids;
+	if(active_indices != nullptr)
+	{
+		active_mask.assign(cells.size(), 0);
+		active_ids.reserve(active_indices->size());
+		for(size_t index : *active_indices)
+		{
+			if(index >= cells.size())
+				throw UniversalError("AMR3D::ApplyIndividual: active index is out of range");
+			active_mask[index] = 1;
+			active_ids.insert(cells[index].ID);
+		}
+
+		bool identity_mesh = tess.GetPointNo() == cells.size();
+		auto const& current_map = tess.GetIndicesInAllPoints();
+		for(size_t i = 0; identity_mesh && i < cells.size(); ++i)
+		{
+			auto const mapped = current_map.find(i);
+			identity_mesh = mapped != current_map.end() && mapped->second == i;
+		}
+#ifdef RICH_MPI
+		// The build below is collective, so every rank must take the same
+		// branch: a rank whose partial target covered all its owned cells has
+		// an identity mesh while the others do not.
+		int identity_flag = identity_mesh ? 1 : 0;
+		MPI_Allreduce(MPI_IN_PLACE, &identity_flag, 1, MPI_INT, MPI_LAND,
+			MPI_COMM_WORLD);
+		identity_mesh = identity_flag != 0;
+#endif
+		if(!identity_mesh)
+		{
+			vector<Vector3D> all_points;
+			if(canonical_points != nullptr &&
+			   canonical_points->size() >= cells.size())
+				all_points.assign(canonical_points->begin(),
+				                  canonical_points->begin() + cells.size());
+			else
+				all_points = tess.getAllPoints();
+			if(all_points.size() < cells.size())
+				throw UniversalError("AMR3D::ApplyIndividual: partial mesh lost canonical generators");
+			all_points.resize(cells.size());
+			{
+				MeshBuildTimer mesh_build_timer(mesh_build_timing);
+				++mesh_build_timing.full_builds;
+		#ifdef RICH_MPI
+				tess.BuildParallel(all_points, true /* no rebalance */, true /* no exchange */);
+		#else
+				tess.Build(all_points);
+		#endif
+			}
+		}
+	#ifdef RICH_MPI
+		// The mesh above is canonical and full.  Use the normal full-mesh ghost
+		// exchange here: partial-build duplicate maps can be empty on ranks with
+		// no active targets, while AMR still needs their current primitive data.
+		MPI_exchange_data(tess, cells, true);
+		active_mask.resize(cells.size(), 0);
+	#endif
+	}
 	// Get remove list
 	std::pair<vector<size_t>, vector<double> > ToRemove = remove_.ToRemove(tess, cells, time);
+	if(active_indices != nullptr)
+	{
+		vector<size_t> filtered_cells;
+		vector<double> filtered_merit;
+		filtered_cells.reserve(ToRemove.first.size());
+		filtered_merit.reserve(ToRemove.second.size());
+		if(ToRemove.first.size() != ToRemove.second.size())
+			throw UniversalError("AMR removal candidates and merits have different sizes");
+		for(size_t i = 0; i < ToRemove.first.size(); ++i)
+		{
+			size_t const index = ToRemove.first[i];
+			if(index >= active_mask.size())
+				throw UniversalError("AMR removal candidate is out of range");
+			if(active_mask[index] != 0)
+			{
+				filtered_cells.push_back(index);
+				filtered_merit.push_back(ToRemove.second[i]);
+			}
+		}
+		ToRemove.first.swap(filtered_cells);
+		ToRemove.second.swap(filtered_merit);
+	}
 	// sort
 	vector<size_t> indeces = sort_index(ToRemove.first);
 	ToRemove.second = VectorValues(ToRemove.second, indeces);
 	ToRemove.first = VectorValues(ToRemove.first, indeces);
 	// Form an MPI-consistent independent anchor set, allow one neighboring
-	// partner per anchor, then limit the face-weighted V_new estimate to
-	// 3 V_old on topologically reachable surviving targets.
-	std::pair<vector<size_t>, vector<double> > RemoveAnchors =
-		GreedyRemoveCandidates(ToRemove.second, ToRemove.first, tess, cells);
-	ToRemove = AddNeighborRemovalPartners(RemoveAnchors, ToRemove.first, ToRemove.second, tess, cells);
-	ToRemove = EnforceAdjacentRemovalPairTopology(ToRemove, tess, cells);
+	// partner per anchor, then conservatively enforce V_new <= 3 V_old for
+	// every possible surviving target in the old two-hop graph.
 	// The limiter retains the accepted sources' two-hop topology. Reuse it for
 	// refinement conflicts and conservative remapping instead of discovering
 	// the same MPI neighborhoods two more times.
 	PointsToNeighborsMap removal_targets;
-	ToRemove = EnforceRemovalVolumeGrowthLimit(ToRemove, tess, cells, removal_targets);
+	ToRemove = SelectRemovals(ToRemove, tess, cells, removal_targets);
 	// Get points to refine
 	std::pair<vector<size_t>, std::vector<Vector3D> > ToRefine = refine_.ToRefine(tess, cells, time);
+	if(active_indices != nullptr)
+	{
+		vector<size_t> filtered_cells;
+		vector<Vector3D> filtered_directions;
+		filtered_cells.reserve(ToRefine.first.size());
+		if(!ToRefine.second.empty())
+		{
+			if(ToRefine.second.size() != ToRefine.first.size())
+				throw UniversalError("AMR refinement candidates and directions have different sizes");
+			filtered_directions.reserve(ToRefine.second.size());
+		}
+		for(size_t i = 0; i < ToRefine.first.size(); ++i)
+		{
+			size_t const index = ToRefine.first[i];
+			if(index >= active_mask.size())
+				throw UniversalError("AMR refinement candidate is out of range");
+			if(active_mask[index] != 0)
+			{
+				filtered_cells.push_back(index);
+				if(!ToRefine.second.empty())
+					filtered_directions.push_back(ToRefine.second[i]);
+			}
+		}
+		ToRefine.first.swap(filtered_cells);
+		ToRefine.second.swap(filtered_directions);
+	}
 	sort_index(ToRefine.first, indeces);
 	sort(ToRefine.first.begin(), ToRefine.first.end());
 	if (!ToRefine.second.empty())
-		VectorValues(ToRefine.second, indeces);
+		ToRefine.second = VectorValues(ToRefine.second, indeces);
 	// remove neighboring refine/remove
 	RemoveRefineNeighborRemove(tess, ToRemove.first, removal_targets,
 		ToRefine.first, ToRefine.second);
+	IndividualAMRChangeSet changes;
+	changes.removed_cell_ids.reserve(ToRemove.first.size());
+	for(size_t index : ToRemove.first)
+		changes.removed_cell_ids.push_back(cells.at(index).ID);
+	vector<size_t> refined_parent_ids;
+	refined_parent_ids.reserve(ToRefine.first.size());
+	for(size_t index : ToRefine.first)
+		refined_parent_ids.push_back(cells.at(index).ID);
 
 	// Do we need to rebuild tess ?
 	int nAMR[2];
@@ -3083,13 +3545,23 @@ void AMR3D::operator() (Simulation &sim)
 	MPI_Allreduce(MPI_IN_PLACE, nAMR, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
 #endif
 	if ((nAMR[0] + nAMR[1]) == 0)
-		return;
+	{
+	#ifdef RICH_MPI
+		if(active_indices != nullptr)
+		{
+			cells.resize(tess.GetPointNo());
+			extensives.resize(tess.GetPointNo());
+		}
+	#endif
+		changes.mesh_build_timing = mesh_build_timing;
+		return changes;
+	}
 	if(rank == 0)
 		std::cout<<"Removing "<<nAMR[0]<<" cells and refining "<<nAMR[1]<<" cells."<<std::endl;
 
 	interp_.BuildSlopes(tess, cells, time);
 	// Get new points from refine
-	std::vector<Vector3D> new_points = GetNewPoints(tess, ToRefine);
+	std::vector<Vector3D> new_points = GetNewPoints(tess, ToRefine, absolute_refine_positions_);
 	// Create copy of old tess
 	boost::scoped_ptr<Tessellation3D> oldtess(tess.clone());
 	// Build new tess
@@ -3104,9 +3576,17 @@ void AMR3D::operator() (Simulation &sim)
 	RemoveVector(mask, ToRemove.first);
 	mask.resize(new_mesh.size(), std::numeric_limits<size_t>::max());
 	tess.PreparePoints(new_mesh, mask);
-	tess.BuildParallel(new_mesh, true /* no rebalance */, true /* no exchange */);
+	{
+		MeshBuildTimer mesh_build_timer(mesh_build_timing);
+		++mesh_build_timing.full_builds;
+		tess.BuildParallel(new_mesh, true /* no rebalance */, true /* no exchange */);
+	}
 #else // RICH_MPI
-	tess.Build(new_mesh);
+	{
+		MeshBuildTimer mesh_build_timer(mesh_build_timing);
+		++mesh_build_timing.full_builds;
+		tess.Build(new_mesh);
+	}
 #endif
 	// Fix extensives for refine
 	extensives.resize(oldtess->GetPointNo() + ToRefine.first.size());
@@ -3124,6 +3604,7 @@ void AMR3D::operator() (Simulation &sim)
 #else
 	LocalRefine(*oldtess, tess, ToRefine.first, cells, eos, *eu_, extensives, interp_);
 #endif
+	CheckRefineRemap(*oldtess, tess, ToRefine.first, ToRemove.first, cells, extensives);
 	// Remove from extensive the remove cells
 	RemoveVector(extensives, ToRemove.first);
 	// Add removed extensives to every geometrically overlapping survivor from
@@ -3131,10 +3612,10 @@ void AMR3D::operator() (Simulation &sim)
 	// retaining a single Voronoi rebuild.
 #ifdef RICH_MPI
 	MPIRemoveWithTargets(*oldtess, tess, ToRemove.first, removal_targets,
-		*eu_, cells, eos_, extensives, interp_, distribute_clips_);
+		*eu_, cells, eos_, extensives, interp_, distribute_clips_, removal_partition_limit_, changes);
 #else
 	LocalRemoveWithTargets(*oldtess, tess, ToRemove.first, removal_targets,
-		*eu_, cells, eos_, extensives, interp_);
+		*eu_, cells, eos_, extensives, interp_, removal_partition_limit_, changes);
 #endif
 	// Recalc cells
 	RemoveVector(cells, ToRemove.first);
@@ -3144,12 +3625,18 @@ void AMR3D::operator() (Simulation &sim)
 	{
 		try
 		{
-			cells[i] = cu_->ConvertExtensiveToPrimitve3D(extensives[i], eos, tess.GetVolume(i), cells[i]);
+			if(active_indices == nullptr || active_ids.count(cells[i].ID) != 0)
+				cells[i] = cu_->ConvertExtensiveToPrimitve3D(extensives[i], eos,
+					tess.GetVolume(i), cells[i]);
 		}
 		catch (UniversalError & eo)
 		{
 			eo.addEntry("First loop", static_cast<double>(i));
 			eo.addEntry("Norg", static_cast<double>(Norg));
+			eo.addEntry("CM x", tess.GetCellCM(i).x);
+			eo.addEntry("CM y", tess.GetCellCM(i).y);
+			eo.addEntry("CM z", tess.GetCellCM(i).z);
+			eo.addEntry("New volume", tess.GetVolume(i));
 			throw;
 		}
 	}
@@ -3175,6 +3662,8 @@ void AMR3D::operator() (Simulation &sim)
 				cells[ToRefine.first[i] - index_remove]);
 			// Add new ID
 			cells[(Norg - ToRemove.first.size()) + i].ID = Nstart + i;
+			changes.child_parent_ids.push_back(
+				std::make_pair(Nstart + i, refined_parent_ids.at(i)));
 		}
 		catch (UniversalError & eo)
 		{
@@ -3191,6 +3680,10 @@ void AMR3D::operator() (Simulation &sim)
 		size_t Nentropy = cells.size();
 		for (size_t i = 0; i < Nentropy; ++i)
 		{
+			if(active_indices != nullptr &&
+			   active_ids.count(cells[i].ID) == 0 &&
+			   i < Norg - ToRemove.first.size())
+				continue;
 		  cells[i].tracers[entropy_index] = eos.dp2s(cells[i].density, cells[i].pressure, cells[i].tracers, ComputationalCell3D::tracerNames);
 			extensives[i].tracers[entropy_index] = cells[i].tracers[entropy_index] * extensives[i].mass;
 		}
@@ -3199,13 +3692,21 @@ void AMR3D::operator() (Simulation &sim)
 #ifdef RICH_MPI
 	// Update cells
 	MPI_exchange_data(tess, cells, true);
-	//#endif
+	if(active_indices != nullptr)
+	{
+		// The ghost primitives (with their stable IDs) are present only until the resize below.
+		CaptureAMRAdjacency(tess, cells, Norg - ToRemove.first.size() + Nrefine, rank, changes);
+		cells.resize(tess.GetPointNo());
+		extensives.resize(tess.GetPointNo());
+	}
 	// Update Max ID
 	for (size_t i = 0; i < static_cast<size_t>(ws); ++i)
 		MaxID += nrecv[i];
 #else
 	MaxID += Nrefine;
 #endif
+	changes.mesh_build_timing = mesh_build_timing;
+	return changes;
 }
 
 AMR3D::~AMR3D(void) {}

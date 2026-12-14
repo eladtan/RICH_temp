@@ -1,13 +1,68 @@
 #include "hdsim_3d.hpp"
+#include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include "CourantFriedrichsLewy.hpp"
 #include "CFL1D.hpp"
 #include "misc/memory_debug.hpp"
 #include "misc/memory_profile.hpp"
+#ifdef RICH_MPI
+#include <MeshDecomposer3D/load_balancing/HilbertLoadBalancer.hpp>
+#endif
+#include "3D/tessellation/voronoi/exception/MadVoroException.hpp"
+#include "3D/tessellation/Voronoi3D.hpp"
+#include "newtonian/three_dimensional/simulation/ActiveMeshView.hpp"
+#include "newtonian/three_dimensional/default_extensive_updater.hpp"
+#include "newtonian/three_dimensional/ConditionActionFlux1.hpp"
+#include "newtonian/three_dimensional/RoundCells3D.hpp"
 #include "spherical_symmetry/SphericalShellProjector3D.hpp"
+#include "VOLT/Host.hpp"
+#include <algorithm>
+#include <tuple>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <typeinfo>
+#include <cstdlib>
+#include <cstdint>
+#include <iomanip>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 
 namespace
 {
+	struct StrictBooleanEnvironment
+	{
+		bool value;
+		bool valid;
+	};
+
+	StrictBooleanEnvironment ReadStrictBooleanEnvironment(char const* name)
+	{
+		char const* const value = std::getenv(name);
+		if(value == nullptr || value[0] == '\0' ||
+		   std::strcmp(value, "0") == 0 ||
+		   std::strcmp(value, "false") == 0 ||
+		   std::strcmp(value, "off") == 0 ||
+		   std::strcmp(value, "no") == 0)
+			return {false, true};
+		if(std::strcmp(value, "1") == 0 ||
+		   std::strcmp(value, "true") == 0 ||
+		   std::strcmp(value, "on") == 0 ||
+		   std::strcmp(value, "yes") == 0)
+			return {true, true};
+		return {false, false};
+	}
+
 	#ifdef RICH_MPI
 	double get_time()
 	{
@@ -23,6 +78,8 @@ namespace
 	template <class T>
 	void DisplayTime(T const& t1, T const& t2, std::string const& msg)
 	{
+		if(!RuntimeLogDetailed())
+			return;
 		#ifdef RICH_MPI
 			int rank = -1;
 			MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -33,24 +90,834 @@ namespace
 		#endif
 	}
 
-	bool HasPositiveThermalMargin(Conserved3D const& state,
-		double mass_threshold)
+	double StepDiagnosticWallTime(void)
 	{
-		if (!(state.mass > 0.0) || !(state.mass > mass_threshold) ||
-			!std::isfinite(state.mass) ||
-			!std::isfinite(state.energy) ||
-			!std::isfinite(abs(state.momentum)))
-			return false;
-		double const kinetic_energy =
-			ScalarProd(state.momentum, state.momentum) /
-			(2.0 * state.mass);
-		double const internal_energy = state.energy - kinetic_energy;
-		double const energy_scale =
-			std::max(std::abs(state.energy), std::abs(kinetic_energy));
-		return internal_energy > 1e-12 * energy_scale &&
-			std::isfinite(internal_energy);
+		return std::chrono::duration<double>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
+
+	double IndividualHydroWallTime()
+	{
+		#ifdef RICH_MPI
+			return MPI_Wtime();
+		#else
+			return std::chrono::duration<double>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+		#endif
+	}
+
+	// Per rank: the wall seconds of each phase, their total, and the active
+	// and canonical cell counts.
+	constexpr size_t individual_hydro_phase_count = 13;
+	constexpr size_t individual_hydro_total_index = individual_hydro_phase_count;
+	constexpr size_t individual_hydro_active_index = individual_hydro_phase_count + 1;
+	constexpr size_t individual_hydro_canonical_index = individual_hydro_phase_count + 2;
+	constexpr size_t individual_hydro_record_count = individual_hydro_canonical_index + 1;
+	using IndividualHydroPhaseRecord =
+		std::array<double, individual_hydro_record_count>;
+
+	void ReportIndividualHydroPhaseTiming(
+		IndividualHydroPhaseRecord const& local_record)
+	{
+		static std::array<char const*, individual_hydro_phase_count> const names = {{
+			"setup", "first_mesh", "first_gather_sync",
+			"first_update_source_scatter", "generator_prediction", "event_mesh",
+			"event_gather_sync", "cell_face", "flux", "extensive", "point_motion",
+			"source", "final_update_scatter_reuse"
+		}};
+		int rank = 0;
+		int rank_count = 1;
+		#ifdef RICH_MPI
+			MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+			MPI_Comm_size(MPI_COMM_WORLD, &rank_count);
+		#endif
+		std::vector<double> gathered;
+		if(rank == 0)
+			gathered.resize(static_cast<size_t>(rank_count) *
+				individual_hydro_record_count);
+		#ifdef RICH_MPI
+			MPI_Gather(local_record.data(),
+				static_cast<int>(individual_hydro_record_count), MPI_DOUBLE,
+				rank == 0 ? gathered.data() : nullptr,
+				static_cast<int>(individual_hydro_record_count), MPI_DOUBLE,
+				0, MPI_COMM_WORLD);
+		#else
+			gathered.assign(local_record.begin(), local_record.end());
+		#endif
+		if(rank != 0)
+			return;
+
+		auto statistic = [&](size_t field, double quantile)
+		{
+			std::vector<double> values(static_cast<size_t>(rank_count));
+			for(int source_rank = 0; source_rank < rank_count; ++source_rank)
+				values[static_cast<size_t>(source_rank)] =
+					gathered[static_cast<size_t>(source_rank) *
+						individual_hydro_record_count + field];
+			std::sort(values.begin(), values.end());
+			if(quantile == 0.5 && values.size() % 2 == 0)
+				return 0.5 * (values[values.size() / 2 - 1] +
+					values[values.size() / 2]);
+			size_t const index = std::min(values.size() - 1,
+				static_cast<size_t>(std::ceil(quantile * values.size())) - 1);
+			return values[index];
+		};
+		double active_cells_global = 0;
+		double canonical_cells_global = 0;
+		for(int source_rank = 0; source_rank < rank_count; ++source_rank)
+		{
+			size_t const offset = static_cast<size_t>(source_rank) *
+				individual_hydro_record_count;
+			active_cells_global += gathered[offset + individual_hydro_active_index];
+			canonical_cells_global +=
+				gathered[offset + individual_hydro_canonical_index];
+		}
+		std::cout << "INDIVIDUAL_HYDRO_PHASE_TIMING"
+			<< " ranks=" << rank_count
+			<< " active_cells_global=" << active_cells_global
+			<< " canonical_cells_global=" << canonical_cells_global;
+		for(size_t phase = 0; phase < individual_hydro_phase_count; ++phase)
+			std::cout << " " << names[phase] << "_median=" << statistic(phase, 0.5)
+				<< " " << names[phase] << "_p95=" << statistic(phase, 0.95)
+				<< " " << names[phase] << "_max=" << statistic(phase, 1.0);
+		std::cout << " total_median=" << statistic(individual_hydro_total_index, 0.5)
+			<< " total_p95=" << statistic(individual_hydro_total_index, 0.95)
+			<< " total_max=" << statistic(individual_hydro_total_index, 1.0)
+			<< std::endl;
+    }
+
+	// Agrees a run-wide value across ranks on first use: every rank must pass
+	// the same value (unset counts as the fallback), else every rank throws.
+	double AgreedIndividualValue(double local, char const* name)
+	{
+		double extrema[2] = {local, -local};
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, extrema, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+#endif
+		if(extrema[0] != -extrema[1])
+			throw std::invalid_argument(std::string(name) + " differs across MPI ranks");
+		return extrema[0];
+	}
+
+	struct IndividualMeshBuildRecord
+	{
+		char const* result = "none";
+		char const* reason = "none";
+		size_t initial_target = 0;
+		size_t final_target = 0;
+		size_t attempts = 0;
+		// Why the partial mesh was rebuilt (collective, traced runs only):
+		// some rank added target cells, or only depths changed; and how many
+		// depth-only rounds were re-expanded on the same mesh instead.
+		size_t rebuilds_for_additions = 0;
+		size_t rebuilds_depth_only = 0;
+		size_t reexpansions = 0;
+		double partial_seconds = 0;
+		double full_seconds = 0;
+		// Closure bookkeeping per attempt (the closure round after build k,
+		// k = 1..4, the last slot also taking later ones), this rank's counts;
+		// summed over ranks in the record.  Slots: new targets added locally at
+		// depth 1 and 2, added at depth 1 and 2 at their owner on a remote
+		// request, added as batched supports, local and remote depth
+		// decreases of existing targets, batch calls without a valid record,
+		// batched neighbours skipped as remote, and whether this rank added any.
+		// This rank's seconds by stage, summed over the partial attempts (RICH_INDIVIDUAL_PERF_TRACE): the seven
+		// MadVoro stages of BuildPartiallyParallel (prepare, Delaunay, point tree, radii, range finder, ghost
+		// points, Voronoi), the ActiveMeshView mapping, and the ghost-point rounds.
+		static constexpr size_t madvoro_stages = 7;
+		double stage_seconds[madvoro_stages] = {};
+		double mapping_seconds = 0;
+		double ghost_rounds = 0;
+		static constexpr size_t closure_slots = 4;
+		static constexpr size_t closure_counts = 10;
+		double closure[closure_slots][closure_counts] = {};
+		double* closureRound(void)
+		{
+			size_t const slot = attempts == 0 ? 0 : std::min(attempts, closure_slots) - 1;
+			return closure[slot];
+		}
+	};
+
+	// Rank-0 record per individual event-mesh build (RICH_INDIVIDUAL_PERF_TRACE):
+	// the result and its reason, the closure threshold, the per-rank target
+	// before and after closure growth (maximum, and the largest fraction of a
+	// rank's owned cells with that rank), the partial attempts, and the
+	// maximum over ranks of the wall time: whole call, partial attempts, full
+	// build.  Result, reason and attempts are decided collectively.
+	// Moves each adjacency record to the slot of the cell with its ID (records
+	// of removed cells are dropped, new cells start empty).  Local, O(cells).
+	template<class Record>
+	void RealignRecordsById(vector<Record>& records, vector<ComputationalCell3D> const& cells, size_t count)
+	{
+		std::unordered_map<size_t, Record> by_id;
+		by_id.reserve(records.size());
+		for(Record& record : records)
+			if(record.cell_id != std::numeric_limits<size_t>::max())
+				by_id.emplace(record.cell_id, std::move(record));
+		records.assign(count, Record());
+		for(size_t index = 0; index < count && index < cells.size(); ++index)
+		{
+			auto const found = by_id.find(cells[index].ID);
+			if(found != by_id.end())
+				records[index] = std::move(found->second);
+		}
+	}
+
+	void ReportIndividualMeshBuild(IndividualMeshBuildRecord const& record,
+		char const* stage, double threshold_fraction, size_t canonical_count,
+		size_t active_count, double seconds)
+	{
+		double const owned = std::max(1.0, static_cast<double>(canonical_count));
+		double maxima[7] = {
+			static_cast<double>(record.initial_target),
+			static_cast<double>(record.final_target),
+			static_cast<double>(record.initial_target) / owned,
+			static_cast<double>(record.final_target) / owned,
+			seconds, record.partial_seconds, record.full_seconds};
+		double sums[3] = {
+			static_cast<double>(record.final_target),
+			static_cast<double>(active_count),
+			static_cast<double>(canonical_count)};
+		int rank = 0;
+		struct
+		{
+			double value;
+			int rank;
+		} hottest = {maxima[3], 0};
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+		hottest.rank = rank;
+		MPI_Allreduce(MPI_IN_PLACE, maxima, 7, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+		MPI_Allreduce(MPI_IN_PLACE, sums, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+		MPI_Allreduce(MPI_IN_PLACE, &hottest, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+#endif
+		// Per-rank split of this call: MadVoro stages, the rest of the build calls, the view mapping, and the
+		// closure/exchange work between builds (the call's time minus the build calls and the mapping); maxima,
+		// sums (for means) and the split of the rank with the most MadVoro compute (Delaunay, tree, radii,
+		// Voronoi).
+		constexpr size_t split_count = IndividualMeshBuildRecord::madvoro_stages + 4;
+		double split[split_count] = {};
+		double madvoro_sum = 0;
+		for(size_t stage = 0; stage < IndividualMeshBuildRecord::madvoro_stages; ++stage)
+		{
+			split[stage] = record.stage_seconds[stage];
+			madvoro_sum += record.stage_seconds[stage];
+		}
+		// Residuals are signed (not clamped) so that an accounting error shows.  The closure residual also holds
+		// untimed full/parity-path mappings when those run (full_seconds is reported separately).
+		split[IndividualMeshBuildRecord::madvoro_stages] = record.partial_seconds - madvoro_sum;
+		split[IndividualMeshBuildRecord::madvoro_stages + 1] = record.mapping_seconds;
+		split[IndividualMeshBuildRecord::madvoro_stages + 2] =
+			seconds - record.partial_seconds - record.full_seconds - record.mapping_seconds;
+		split[IndividualMeshBuildRecord::madvoro_stages + 3] = record.ghost_rounds;
+		double split_max[split_count];
+		double split_sum[split_count];
+		std::copy(split, split + split_count, split_max);
+		std::copy(split, split + split_count, split_sum);
+		struct
+		{
+			double value;
+			int rank;
+		} busiest = {split[1] + split[2] + split[3] + split[6], 0};
+		double busiest_split[split_count];
+		std::copy(split, split + split_count, busiest_split);
+		struct
+		{
+			double value;
+			int rank;
+		} slowest = {seconds, 0};
+		double slowest_split[split_count];
+		std::copy(split, split + split_count, slowest_split);
+#ifdef RICH_MPI
+		slowest.rank = rank;
+		MPI_Allreduce(MPI_IN_PLACE, &slowest, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+		MPI_Bcast(slowest_split, static_cast<int>(split_count), MPI_DOUBLE, slowest.rank, MPI_COMM_WORLD);
+		busiest.rank = rank;
+		MPI_Allreduce(MPI_IN_PLACE, split_max, static_cast<int>(split_count), MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+		MPI_Allreduce(MPI_IN_PLACE, split_sum, static_cast<int>(split_count), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+		MPI_Allreduce(MPI_IN_PLACE, &busiest, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+		MPI_Bcast(busiest_split, static_cast<int>(split_count), MPI_DOUBLE, busiest.rank, MPI_COMM_WORLD);
+		int rank_count = 1;
+		MPI_Comm_size(MPI_COMM_WORLD, &rank_count);
+#else
+		int const rank_count = 1;
+#endif
+		double closure[IndividualMeshBuildRecord::closure_slots][IndividualMeshBuildRecord::closure_counts];
+		std::copy(&record.closure[0][0], &record.closure[0][0] + sizeof(closure) / sizeof(double), &closure[0][0]);
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, &closure[0][0], static_cast<int>(sizeof(closure) / sizeof(double)), MPI_DOUBLE,
+			MPI_SUM, MPI_COMM_WORLD);
+#endif
+		if(rank != 0)
+			return;
+		string const stage_text(stage);
+		char const* const mesh = stage_text.find("first-half") == string::npos ? "event" :
+			(stage_text.find("shadow") == string::npos ? "first_half" : "first_half_shadow");
+		string reason(record.reason);
+		std::replace(reason.begin(), reason.end(), ' ', '_');
+		std::cout << "INDIVIDUAL_MESH_BUILD mesh=" << mesh
+			<< " result=" << record.result << " reason=" << reason
+			<< " attempts=" << record.attempts
+			<< " rebuilds_additions=" << record.rebuilds_for_additions
+			<< " rebuilds_depth_only=" << record.rebuilds_depth_only
+			<< " reexpansions=" << record.reexpansions
+			<< " threshold=" << threshold_fraction
+			<< " active_global=" << sums[1]
+			<< " canonical_global=" << sums[2]
+			<< " target_initial_max=" << maxima[0]
+			<< " target_final_max=" << maxima[1]
+			<< " target_final_sum=" << sums[0]
+			<< " fraction_initial_max=" << maxima[2]
+			<< " fraction_final_max=" << maxima[3]
+			<< " fraction_final_max_rank=" << hottest.rank
+			<< " seconds_max=" << maxima[4]
+			<< " partial_seconds_max=" << maxima[5]
+			<< " full_seconds_max=" << maxima[6];
+		// stages=name:max/mean/busiest over the call; ghost rounds summed over the attempts.
+		static char const* const split_names[split_count] = {"prepare", "delaunay", "tree", "radii", "range",
+			"ghosts", "voronoi", "build_other", "mapping", "closure", "ghost_rounds"};
+		std::cout << " busiest_rank=" << busiest.rank << " slowest_rank=" << slowest.rank
+			<< " full_seconds_max=" << maxima[6] << " stages=";
+		for(size_t item = 0; item < split_count; ++item)
+			std::cout << (item > 0 ? "," : "") << split_names[item] << ":" << split_max[item] << "/"
+				<< split_sum[item] / rank_count << "/" << busiest_split[item] << "/" << slowest_split[item];
+		// closure_a<k>=local_d1,local_d2,remote_d1,remote_d2,batch,promote_local,
+		// promote_remote,batch_invalid,batch_remote_skipped,ranks_adding
+		for(size_t slot = 0; slot < IndividualMeshBuildRecord::closure_slots && slot < record.attempts; ++slot)
+		{
+			std::cout << " closure_a" << slot + 1 << "=";
+			for(size_t count = 0; count < IndividualMeshBuildRecord::closure_counts; ++count)
+				std::cout << (count > 0 ? "," : "") << static_cast<unsigned long long>(closure[slot][count]);
+		}
+		std::cout << std::endl;
+	}
+
+	bool HasPositiveThermalMargin(Conserved3D const& state, double mass_threshold)
+	{
+		if (not (state.mass > 0.0) or not (state.mass > mass_threshold) or not std::isfinite(state.mass) or not std::isfinite(state.energy) or not std::isfinite(abs(state.momentum)))
+		{
+			return false;
+		}
+		double const kinetic_energy = ScalarProd(state.momentum, state.momentum) / (2.0 * state.mass);
+		double const internal_energy = state.energy - kinetic_energy;
+		double const energy_scale = std::max(std::abs(state.energy), std::abs(kinetic_energy));
+		return internal_energy > 1e-12 * energy_scale and std::isfinite(internal_energy);
+	}
+
+	struct IndividualFaceGeometry
+	{
+		size_t neighbor;
+		double area;
+		Vector3D centroid;
+		Vector3D normal;
+	};
+
+	struct IndividualCellGeometry
+	{
+		size_t global;
+		double volume;
+		Vector3D centroid;
+		vector<IndividualFaceGeometry> faces;
+	};
+
+	size_t GlobalNeighbor(Tessellation3D const& tess,
+		size_t local_neighbor,
+		size_t global_cell_count)
+	{
+		auto const& map = tess.GetIndicesInAllPoints();
+		auto const found = map.find(local_neighbor);
+		if(found == map.end() || found->second >= global_cell_count)
+			return std::numeric_limits<size_t>::max();
+		return found->second;
+	}
+
+	IndividualCellGeometry CaptureCellGeometry(Tessellation3D const& tess,
+		size_t local,
+		size_t global,
+		size_t global_cell_count)
+	{
+		IndividualCellGeometry result;
+		result.global = global;
+		result.volume = tess.GetVolume(local);
+		result.centroid = tess.GetCellCM(local);
+		vector<size_t> neighbors;
+		tess.GetNeighbors(local, neighbors);
+		face_vec const& faces = tess.GetCellFaces(local);
+		if(neighbors.size() != faces.size())
+			throw std::logic_error("Voronoi face/neighbor count mismatch during partial parity check");
+		result.faces.reserve(faces.size());
+		for(size_t i = 0; i < faces.size(); ++i)
+		{
+			Vector3D normal = tess.Normal(faces[i]);
+			double const normal_size = abs(normal);
+			if(!(normal_size > 0))
+				throw std::logic_error("Zero Voronoi face normal during partial parity check");
+			normal *= 1.0 / normal_size;
+			if(neighbors[i] < tess.getMeshPoints().size())
+			{
+				Vector3D const outward = tess.GetMeshPoint(neighbors[i]) -
+					tess.GetMeshPoint(local);
+				if(ScalarProd(normal, outward) < 0)
+					normal *= -1;
+			}
+			result.faces.push_back({GlobalNeighbor(tess, neighbors[i], global_cell_count),
+				tess.GetArea(faces[i]), tess.FaceCM(faces[i]), normal});
+		}
+		return result;
+	}
+
+	vector<IndividualCellGeometry> CaptureSelectedGeometry(
+		Tessellation3D const& tess,
+		ActiveMeshView const& view,
+		vector<size_t> const& active,
+		size_t global_cell_count)
+	{
+		vector<IndividualCellGeometry> result;
+		result.reserve(active.size());
+		for(size_t global : active)
+		{
+			if(!view.containsGlobal(global))
+				throw std::logic_error(
+					"Selected cell missing during partial parity check");
+			result.push_back(CaptureCellGeometry(tess, view.globalToLocal(global),
+				global, global_cell_count));
+		}
+		return result;
+	}
+
+	bool GeometryClose(double left, double right, double relative = 2e-8)
+	{
+		return std::abs(left - right) <= relative *
+			std::max({1.0, std::abs(left), std::abs(right)});
+	}
+
+	bool GeometryClose(Vector3D const& left, Vector3D const& right,
+		double relative = 2e-8)
+	{
+		return GeometryClose(left.x, right.x, relative) &&
+			GeometryClose(left.y, right.y, relative) &&
+			GeometryClose(left.z, right.z, relative);
+	}
+
+	bool GeometryCloseAtScale(Vector3D const& left, Vector3D const& right,
+		double scale, double relative = 2e-8)
+	{
+		double const safe_scale = std::max(1.0, std::abs(scale));
+		return GeometryClose(left.x / safe_scale, right.x / safe_scale, relative) &&
+			GeometryClose(left.y / safe_scale, right.y / safe_scale, relative) &&
+			GeometryClose(left.z / safe_scale, right.z / safe_scale, relative);
+	}
+
+	bool ActiveGeometryMatches(vector<IndividualCellGeometry> const& partial,
+		Tessellation3D const& full,
+		ActiveMeshView const& full_view,
+		size_t global_cell_count,
+		bool report_mismatch = true)
+	{
+		for(IndividualCellGeometry const& expected : partial)
+		{
+			size_t const full_local = full_view.globalToLocal(expected.global);
+			IndividualCellGeometry const candidate = CaptureCellGeometry(full,
+				full_local, expected.global,
+				global_cell_count);
+			double const cell_width = full.GetWidth(full_local);
+			if(!GeometryClose(expected.volume, candidate.volume))
+			{
+				if(report_mismatch)
+					std::cout << "Individual partial parity mismatch: cell "
+						<< expected.global << " volume partial=" << expected.volume
+						<< " full=" << candidate.volume << std::endl;
+				return false;
+			}
+			if(!GeometryCloseAtScale(expected.centroid, candidate.centroid,
+				cell_width))
+			{
+				if(report_mismatch)
+					std::cout << "Individual partial parity mismatch: cell "
+						<< expected.global << " centroid partial=" << expected.centroid
+						<< " full=" << candidate.centroid << std::endl;
+				return false;
+			}
+			if(expected.faces.size() != candidate.faces.size())
+			{
+				if(report_mismatch)
+					std::cout << "Individual partial parity mismatch: cell "
+						<< expected.global << " face count partial="
+						<< expected.faces.size() << " full=" << candidate.faces.size()
+						<< std::endl;
+				return false;
+			}
+			vector<unsigned char> used(candidate.faces.size(), 0);
+			for(IndividualFaceGeometry const& expected_face : expected.faces)
+			{
+				size_t best = candidate.faces.size();
+				double best_distance = std::numeric_limits<double>::max();
+				for(size_t i = 0; i < candidate.faces.size(); ++i)
+				{
+					if(used[i] || candidate.faces[i].neighbor != expected_face.neighbor)
+						continue;
+					double const distance = abs(candidate.faces[i].centroid -
+						expected_face.centroid);
+					if(distance < best_distance)
+					{
+						best = i;
+						best_distance = distance;
+					}
+				}
+				if(best == candidate.faces.size())
+				{
+					if(report_mismatch)
+						std::cout << "Individual partial parity mismatch: cell "
+							<< expected.global << " has no full face for neighbor "
+							<< expected_face.neighbor << std::endl;
+					return false;
+				}
+				if(!GeometryClose(expected_face.area, candidate.faces[best].area) ||
+				   !GeometryCloseAtScale(expected_face.centroid,
+					candidate.faces[best].centroid, cell_width) ||
+				   !GeometryClose(expected_face.normal, candidate.faces[best].normal))
+				{
+					if(report_mismatch)
+						std::cout << "Individual partial parity mismatch: cell "
+							<< expected.global << " neighbor " << expected_face.neighbor
+							<< " face area partial=" << expected_face.area
+							<< " full=" << candidate.faces[best].area
+							<< " centroid partial=" << expected_face.centroid
+							<< " full=" << candidate.faces[best].centroid
+							<< " normal partial=" << expected_face.normal
+							<< " full=" << candidate.faces[best].normal << std::endl;
+					return false;
+				}
+				used[best] = 1;
+			}
+		}
+		return true;
+	}
+
+#ifdef RICH_MPI
+	// Identity of every mesh point for one event: (owning rank, canonical index
+	// on that rank); points outside the box are (-2, face-independent sentinel).
+	// Collective (SyncPartialBuildData).
+	vector<std::pair<int, size_t> > MeshPointIdentities(Tessellation3D& tess,
+		ActiveMeshView const& view, size_t canonical_count, int rank)
+	{
+		size_t const mesh_size = tess.getMeshPoints().size();
+		vector<int> owner(mesh_size, -1);
+		auto const& procs = tess.GetDuplicatedProcs();
+		auto const& ghosts = tess.GetGhostIndeces();
+		for(size_t peer = 0; peer < ghosts.size() && peer < procs.size(); ++peer)
+			for(size_t const ghost : ghosts[peer])
+				if(ghost < mesh_size)
+					owner[ghost] = procs[peer];
+		vector<size_t> canonical(canonical_count);
+		std::iota(canonical.begin(), canonical.end(), 0);
+		vector<size_t> mesh_index(tess.GetPointNo(), ActiveMeshView::invalidIndex());
+		for(size_t local = 0; local < view.localSize() && local < mesh_index.size(); ++local)
+			mesh_index[local] = view.localToGlobal(local);
+		tess.SyncPartialBuildData(mesh_index, canonical);
+		vector<std::pair<int, size_t> > identities(mesh_size,
+			std::make_pair(-1, ActiveMeshView::invalidIndex()));
+		for(size_t point = 0; point < mesh_size; ++point)
+		{
+			if(tess.IsPointOutsideBox(point))
+				identities[point] = std::make_pair(-2, std::numeric_limits<size_t>::max());
+			else if(point < mesh_index.size())
+				identities[point] = std::make_pair(point < tess.GetPointNo() ? rank : owner[point],
+					mesh_index[point]);
+		}
+		return identities;
+	}
+
+	struct IdentifiedCellGeometry
+	{
+		size_t global = 0;
+		double volume = 0;
+		double width = 0;
+		Vector3D centroid;
+		// (neighbour identity, area, face centroid, unit normal), stably sorted by identity only; faces sharing an
+		// identity (e.g. physical boundary faces) are matched by nearest face centre in the comparison.
+		vector<std::tuple<std::pair<int, size_t>, double, Vector3D, Vector3D> > faces;
+		// Any non-finite volume, width, centroid, area, face centre, or a normal without a finite positive length.
+		bool invalid = false;
+	};
+
+	vector<IdentifiedCellGeometry> CaptureIdentifiedGeometry(Tessellation3D& tess,
+		ActiveMeshView const& view, vector<size_t> const& cells, size_t canonical_count, int rank)
+	{
+		vector<std::pair<int, size_t> > const identities =
+			MeshPointIdentities(tess, view, canonical_count, rank);
+		vector<IdentifiedCellGeometry> result;
+		result.reserve(cells.size());
+		vector<size_t> neighbors;
+		for(size_t const global : cells)
+		{
+			if(!view.containsGlobal(global))
+				throw std::logic_error("Re-expansion check: selected cell missing from the mesh");
+			size_t const local = view.globalToLocal(global);
+			IdentifiedCellGeometry cell;
+			cell.global = global;
+			cell.volume = tess.GetVolume(local);
+			cell.width = tess.GetWidth(local);
+			cell.centroid = tess.GetCellCM(local);
+			tess.GetNeighbors(local, neighbors);
+			face_vec const& faces = tess.GetCellFaces(local);
+			auto finite = [](Vector3D const& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+			cell.invalid = !(std::isfinite(cell.volume) && std::isfinite(cell.width) && cell.width > 0 &&
+				finite(cell.centroid));
+			for(size_t i = 0; i < faces.size() && i < neighbors.size(); ++i)
+			{
+				// Outward from this cell: the face's own orientation follows its
+				// neighbour order, which two builds need not share.
+				Vector3D normal = tess.GetFaceNeighbors(faces[i]).first == local ?
+					tess.Normal(faces[i]) : -1.0 * tess.Normal(faces[i]);
+				// Scale before normalising so that large finite components cannot overflow the norm.
+				double const scale = std::max({std::abs(normal.x), std::abs(normal.y), std::abs(normal.z)});
+				bool normal_valid = std::isfinite(scale) && scale > 0;
+				if(normal_valid)
+				{
+					normal *= 1.0 / scale;
+					double const length = abs(normal);
+					normal_valid = std::isfinite(length) && length > 0;
+					if(normal_valid)
+						normal *= 1.0 / length;
+				}
+				double const area = tess.GetArea(faces[i]);
+				Vector3D const centre = tess.FaceCM(faces[i]);
+				cell.invalid = cell.invalid || !normal_valid || !std::isfinite(area) || !finite(centre);
+				cell.faces.emplace_back(neighbors[i] < identities.size() ? identities[neighbors[i]] :
+					std::make_pair(-1, ActiveMeshView::invalidIndex()), area, centre, normal);
+			}
+			std::stable_sort(cell.faces.begin(), cell.faces.end(), [](auto const& a, auto const& b)
+				{return std::get<0>(a) < std::get<0>(b);});
+			result.push_back(std::move(cell));
+		}
+		return result;
+	}
+
+	// Collective: compares the kept and the rebuilt mesh cell by cell, prints one
+	// rank-0 line, and returns whether every rank's cells agree.  Topology must
+	// match exactly; with w the cell width, the geometry must satisfy
+	// |dV| <= 1e-12 max(V, w^3), |dA| <= 1e-12 max(A, w^2), a centroid or face
+	// centre shift <= 1e-12 w + 64 DBL_EPSILON max(|x_a|, |x_b|) (coordinate
+	// round-off: TDE cells at |x| ~ 1e3 with w ~ 0.05 differ by ~1.5e-12 w
+	// between two builds), and a face-normal angle <= 1e-10 rad (outward
+	// normals; opposite ones fail).  Any non-finite value fails.  The line
+	// also reports the maxima against the provisional A1 opt-in limits.
+	bool CheckReexpandComparison(vector<IdentifiedCellGeometry> const& kept,
+		vector<IdentifiedCellGeometry> const& rebuilt, std::uint64_t event_tick)
+	{
+		double worst[5] = {0, 0, 0, 0, 0}; // ratios to the tolerances: volume, area, centroid, face centre, normal
+		// The same maxima against the provisional A1 opt-in limits (astra, 2026-09-29): |dV| <= 1e-8 max(|V|, w^3),
+		// |dA| <= 1e-7 max(|A|, w^2), centroid and face-centre shifts <= 1e-8 w + 64 DBL_EPSILON max(|x_a|, |x_b|).
+		double provisional[4] = {0, 0, 0, 0};
+		// cells, topology mismatches, faces, non-finite, cells and faces over any tolerance
+		unsigned long long counts[6] = {kept.size(), 0, 0, 0, 0, 0};
+		// Worst-area face, for the conditioning diagnosis: ratio, area kept, area rebuilt, w, V, smallest face
+		// area of the cell / w^2, face count, cell centroid, |dV| / max(V, w^3), neighbour rank.
+		double worst_face[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+		bool const same_cells = kept.size() == rebuilt.size();
+		for(size_t c = 0; c < kept.size(); ++c)
+		{
+			IdentifiedCellGeometry const& a = kept[c];
+			if(!same_cells || rebuilt[c].global != a.global || rebuilt[c].faces.size() != a.faces.size())
+			{
+				++counts[1];
+				continue;
+			}
+			IdentifiedCellGeometry const& b = rebuilt[c];
+			if(a.invalid || b.invalid)
+			{
+				++counts[3];
+				continue;
+			}
+			double const w = a.width;
+			double const volume_ratio = std::abs(a.volume - b.volume) / (1e-12 * std::max(std::abs(a.volume), w * w * w));
+			worst[0] = std::max(worst[0], volume_ratio);
+			provisional[0] = std::max(provisional[0], std::abs(a.volume - b.volume) /
+				(1e-8 * std::max({std::abs(a.volume), std::abs(b.volume), w * w * w})));
+			auto provisional_scale = [w](Vector3D const& x, Vector3D const& y)
+			{
+				return 1e-8 * w + 64 * std::numeric_limits<double>::epsilon() * std::max(abs(x), abs(y));
+			};
+			bool cell_over = volume_ratio > 1;
+			auto position_scale = [w](Vector3D const& x, Vector3D const& y)
+			{
+				return 1e-12 * w + 64 * std::numeric_limits<double>::epsilon() * std::max(abs(x), abs(y));
+			};
+			double const centroid_ratio = abs(a.centroid - b.centroid) / position_scale(a.centroid, b.centroid);
+			worst[2] = std::max(worst[2], centroid_ratio);
+			provisional[2] = std::max(provisional[2], abs(a.centroid - b.centroid) /
+				provisional_scale(a.centroid, b.centroid));
+			cell_over = cell_over || centroid_ratio > 1;
+			bool topology = true;
+			// Faces are grouped by identity (same order in both lists); within a group each kept face is paired
+			// with the nearest unused rebuilt face centre.
+			vector<size_t> partner(a.faces.size(), a.faces.size());
+			for(size_t first = 0; first < a.faces.size() && topology;)
+			{
+				size_t last = first;
+				while(last < a.faces.size() && std::get<0>(a.faces[last]) == std::get<0>(a.faces[first]))
+					++last;
+				for(size_t f = first; f < last; ++f)
+					if(std::get<0>(b.faces[f]) != std::get<0>(a.faces[first]))
+						topology = false;
+				if(topology)
+				{
+					vector<bool> used(last - first, false);
+					for(size_t f = first; f < last; ++f)
+					{
+						size_t best = last;
+						double best_distance = std::numeric_limits<double>::infinity();
+						for(size_t g = first; g < last; ++g)
+						{
+							// Overflow-resistant distance: scale by the largest component difference.
+							Vector3D const d = std::get<2>(a.faces[f]) - std::get<2>(b.faces[g]);
+							double const scale = std::max({std::abs(d.x), std::abs(d.y), std::abs(d.z)});
+							double const distance = scale > 0 ? scale * abs(d * (1.0 / scale)) : 0;
+							if(!used[g - first] && std::isfinite(distance) && distance < best_distance)
+							{
+								best = g;
+								best_distance = distance;
+							}
+						}
+						if(best == last)
+						{
+							// No finite pairing: counted as a topology mismatch (collective rejection below).
+							topology = false;
+							break;
+						}
+						used[best - first] = true;
+						partner[f] = best;
+					}
+				}
+				first = last;
+			}
+			for(size_t f = 0; f < a.faces.size() && topology; ++f)
+			{
+				size_t const g = partner[f];
+				++counts[2];
+				double const area_a = std::get<1>(a.faces[f]);
+				double const area_b = std::get<1>(b.faces[g]);
+				Vector3D const& centre_a = std::get<2>(a.faces[f]);
+				Vector3D const& centre_b = std::get<2>(b.faces[g]);
+				Vector3D const& normal_a = std::get<3>(a.faces[f]);
+				Vector3D const& normal_b = std::get<3>(b.faces[g]);
+				double const area_ratio = std::abs(area_a - area_b) / (1e-12 * std::max(std::abs(area_a), w * w));
+				worst[1] = std::max(worst[1], area_ratio);
+				provisional[1] = std::max(provisional[1], std::abs(area_a - area_b) /
+					(1e-7 * std::max({std::abs(area_a), std::abs(area_b), w * w})));
+				double const centre_ratio = abs(centre_a - centre_b) / position_scale(centre_a, centre_b);
+				worst[3] = std::max(worst[3], centre_ratio);
+				provisional[3] = std::max(provisional[3], abs(centre_a - centre_b) / provisional_scale(centre_a, centre_b));
+				// Angle between the two outward unit normals; opposite normals count as a full turn.
+				double const angle = ScalarProd(normal_a, normal_b) > 0 ? abs(CrossProduct(normal_a, normal_b)) : 2.0;
+				worst[4] = std::max(worst[4], angle / 1e-10);
+				bool const face_over = area_ratio > 1 || centre_ratio > 1 || angle > 1e-10;
+				counts[5] += face_over ? 1 : 0;
+				cell_over = cell_over || face_over;
+				if(area_ratio > worst_face[0])
+				{
+					double smallest = std::numeric_limits<double>::infinity();
+					for(auto const& face : a.faces)
+						smallest = std::min(smallest, std::get<1>(face));
+					worst_face[0] = area_ratio;
+					worst_face[1] = area_a;
+					worst_face[2] = area_b;
+					worst_face[3] = w;
+					worst_face[4] = a.volume;
+					worst_face[5] = smallest / (w * w);
+					worst_face[6] = static_cast<double>(a.faces.size());
+					worst_face[7] = a.centroid.x;
+					worst_face[8] = a.centroid.y;
+					worst_face[9] = a.centroid.z;
+					worst_face[10] = volume_ratio * 1e-12;
+					worst_face[11] = static_cast<double>(std::get<0>(a.faces[f]).first);
+				}
+			}
+			if(!topology)
+				++counts[1];
+			else if(cell_over)
+				++counts[4];
+		}
+		int rank = 0;
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+		MPI_Allreduce(MPI_IN_PLACE, counts, 6, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+		MPI_Allreduce(MPI_IN_PLACE, worst, 5, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+		MPI_Allreduce(MPI_IN_PLACE, provisional, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+		struct { double value; int rank; } worst_owner = {worst_face[0], rank}, located;
+		MPI_Allreduce(&worst_owner, &located, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+		MPI_Bcast(worst_face, 12, MPI_DOUBLE, located.rank, MPI_COMM_WORLD);
+		bool const agree = counts[1] == 0 && counts[3] == 0 && worst[0] <= 1 && worst[1] <= 1 && worst[2] <= 1 &&
+			worst[3] <= 1 && worst[4] <= 1;
+		if(rank == 0)
+			std::cout << "INDIVIDUAL_REEXPAND_VERIFY event_tick=" << event_tick << " cells=" << counts[0]
+				<< " faces=" << counts[2] << " topology_mismatch_cells=" << counts[1] << " non_finite=" << counts[3]
+				<< std::setprecision(3) << " ratio_volume=" << worst[0] << " ratio_area=" << worst[1]
+				<< " ratio_centroid=" << worst[2] << " ratio_face_centre=" << worst[3] << " ratio_normal=" << worst[4]
+				<< " cells_over=" << counts[4] << " faces_over=" << counts[5]
+				<< " provisional_volume=" << provisional[0] << " provisional_area=" << provisional[1]
+				<< " provisional_centroid=" << provisional[2] << " provisional_face_centre=" << provisional[3]
+				<< " result=" << (agree ? "agree" : "mismatch") << std::endl;
+		if(rank == 0 && worst_face[0] > 1)
+			std::cout << "INDIVIDUAL_REEXPAND_VERIFY_WORST event_tick=" << event_tick << std::setprecision(6)
+				<< " rank=" << located.rank << " area_ratio=" << worst_face[0] << std::setprecision(17)
+				<< " area_kept=" << worst_face[1] << " area_rebuilt=" << worst_face[2] << std::setprecision(6)
+				<< " face_area_over_w2=" << worst_face[1] / (worst_face[3] * worst_face[3])
+				<< " smallest_face_over_w2=" << worst_face[5] << " faces=" << worst_face[6] << " width=" << worst_face[3]
+				<< " volume=" << worst_face[4] << " volume_rel_diff=" << worst_face[10] << " neighbour_rank="
+				<< worst_face[11] << " centroid=" << worst_face[7] << "," << worst_face[8] << "," << worst_face[9]
+				<< std::endl;
+		return agree;
+	}
+#endif
 }
+
+#ifdef RICH_MPI
+bool IndividualClosureTestAccess::retainedMatchesFullBuild(HDSim3D& sim, std::vector<size_t> const& checked,
+	std::uint64_t tick)
+{
+	int rank = 0;
+	MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+	size_t const canonical_count = sim.individual_points_.size();
+	// Each stage can fail on one rank only; agree before the next collective stage.
+	auto all_ok = [](bool ok)
+	{
+		int flag = ok ? 1 : 0;
+		MPI_Allreduce(MPI_IN_PLACE, &flag, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+		return flag != 0;
+	};
+	vector<IdentifiedCellGeometry> kept;
+	bool ok = true;
+	try
+	{
+		ActiveMeshView const view(sim.tess_, canonical_count);
+		for(size_t global : checked)
+			ok = ok && global < canonical_count && view.containsGlobal(global);
+		if(ok)
+			kept = CaptureIdentifiedGeometry(sim.tess_, view, checked, canonical_count, rank);
+	}
+	catch(...)
+	{
+		ok = false;
+	}
+	if(!all_ok(ok))
+		return false;
+	sim.tess_.BuildParallel(sim.individual_points_, true, true);
+	vector<IdentifiedCellGeometry> rebuilt;
+	try
+	{
+		ActiveMeshView const full_view(sim.tess_, canonical_count);
+		rebuilt = CaptureIdentifiedGeometry(sim.tess_, full_view, checked, canonical_count, rank);
+	}
+	catch(...)
+	{
+		ok = false;
+	}
+	if(!all_ok(ok))
+		return false;
+	return CheckReexpandComparison(kept, rebuilt, tick);
+}
+#endif
 
 Tessellation3D& HDSim3D::getTessellation(void)
 {
@@ -77,46 +944,43 @@ void HDSim3D::SetSphericalShellProjector(
 	FluxCalculator3D const& perturbation_flux_calculator)
 {
 	spherical_shell_projector_ = std::move(projector);
-	spherical_shell_geometry_ = spherical_shell_projector_ ?
-		spherical_shell_projector_->GetShellGeometry() : nullptr;
-	spherical_perturbation_flux_calculator_ =
-		spherical_shell_projector_ ? &perturbation_flux_calculator : nullptr;
+	spherical_shell_geometry_ = spherical_shell_projector_ ? spherical_shell_projector_->GetShellGeometry() : nullptr;
+	spherical_perturbation_flux_calculator_ = spherical_shell_projector_ ? &perturbation_flux_calculator : nullptr;
 	RefreshSphericalShellGeometry("initial mesh", true);
 }
 
-void HDSim3D::RefreshSphericalShellGeometry(
-	char const* update_name,
-	bool always_report)
+void HDSim3D::RefreshSphericalShellGeometry(char const* update_name, bool always_report)
 {
-	if (!spherical_shell_geometry_)
+	if(not spherical_shell_geometry_)
+	{
 		return;
+	}
 	bool const mesh_changed = spherical_shell_geometry_->Update(tess_);
-	if (!always_report && !mesh_changed)
+	if(not always_report and not mesh_changed)
+	{
 		return;
+	}
 #ifdef RICH_MPI
 	int rank = -1;
 	MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 	if (rank != 0)
 		return;
 #endif
-	std::cout << "Spherical shell update (" << update_name << "): "
-		<< spherical_shell_geometry_->GetShellRadii().size()
-		<< " shells" << std::endl;
+	std::cout << "Spherical shell update (" << update_name << "): " << spherical_shell_geometry_->GetShellRadii().size() << " shells" << std::endl;
 }
 
-FluxCalculator3D const&
-HDSim3D::GetSphericalPerturbationFluxCalculator(void) const
+FluxCalculator3D const& HDSim3D::GetSphericalPerturbationFluxCalculator(void) const
 {
-	if (!spherical_perturbation_flux_calculator_)
-		throw UniversalError(
-			"Spherical symmetry requires a perturbation flux calculator");
+	if(not spherical_perturbation_flux_calculator_)
+	{
+		throw UniversalError("Spherical symmetry requires a perturbation flux calculator");
+	}
 	return *spherical_perturbation_flux_calculator_;
 }
 
 FluxCalculator3D const& HDSim3D::GetFullStateFluxCalculator(void) const
 {
-	return spherical_shell_projector_ ?
-		GetSphericalPerturbationFluxCalculator() : fc_;
+	return spherical_shell_projector_ ? GetSphericalPerturbationFluxCalculator() : fc_;
 }
 
 void HDSim3D::ApplySphericalBackgroundCorrection(
@@ -157,16 +1021,12 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 			deviation += std::abs(stage_input_extensives[i].tracers[tracer] -
 				background_extensives[i].tracers[tracer]);
 		}
-		maximum_background_deviation =
-			std::max(maximum_background_deviation,
-				deviation / std::max(scale, 1e-300));
+		maximum_background_deviation = std::max(maximum_background_deviation, deviation / std::max(scale, 1e-300));
 	}
 #ifdef RICH_MPI
-	MPI_Allreduce(MPI_IN_PLACE, &maximum_background_deviation, 1,
-		MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+	MPI_Allreduce(MPI_IN_PLACE, &maximum_background_deviation, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 #endif
-	bool const symmetric_to_roundoff =
-		maximum_background_deviation <= 1e-12;
+	bool const symmetric_to_roundoff = maximum_background_deviation <= 1e-12;
 	vector<ComputationalCell3D> background_cells = stage_input_cells;
 	background_extensives.resize(local_count);
 	background_cells.resize(local_count);
@@ -177,16 +1037,17 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 #endif
 
 	vector<Conserved3D> background_fluxes;
-	std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> >
-		background_face_values;
-	fc_.Calculate(background_fluxes, tess_, face_velocities,
-		background_cells, background_extensives, eos_, time, dt,
-		background_face_values);
+	std::vector<std::pair<ComputationalCell3D, ComputationalCell3D>> background_face_values;
+	fc_.Calculate(background_fluxes, tess_, face_velocities, background_cells, background_extensives, eos_, time, dt, background_face_values);
 
 	vector<Conserved3D> background_candidate = background_extensives;
 	if (source_before_extensive_update) {
+		double const source_start = StepDiagnosticWallTime();
 		source_(tess_, background_cells, background_fluxes, point_velocities,
 			time, dt, background_candidate);
+		last_source_step_timing_.second_seconds +=
+			StepDiagnosticWallTime() - source_start;
+		++last_source_step_timing_.calls;
 		eu_(background_fluxes, tess_, dt, background_cells,
 			background_candidate, time, face_velocities,
 			point_velocities, background_face_values);
@@ -195,13 +1056,19 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 		eu_(background_fluxes, tess_, dt, background_cells,
 			background_candidate, time, face_velocities,
 			point_velocities, background_face_values);
+		double const source_start = StepDiagnosticWallTime();
 		source_(tess_, background_cells, background_fluxes, point_velocities,
 			time, dt, background_candidate);
+		last_source_step_timing_.first_seconds +=
+			StepDiagnosticWallTime() - source_start;
+		++last_source_step_timing_.calls;
 	}
 
 	vector<Conserved3D> background_rate = background_candidate;
 	for (size_t i = 0; i < local_count; ++i)
+	{
 		background_rate[i] -= background_extensives[i];
+	}
 	vector<Conserved3D> projected_background_rate;
 	spherical_shell_projector_->ProjectRates(tess_,
 		background_rate, projected_background_rate);
@@ -212,24 +1079,21 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 	if (!symmetric_to_roundoff)
 		++spherical_perturbation_evaluation_count_;
 
-	for (size_t i = 0; i < local_count; ++i) {
-		if (symmetric_to_roundoff) {
-			full_candidate[i] = background_extensives[i] +
-				projected_background_rate[i];
+	for(size_t i = 0; i < local_count; ++i)
+	{
+		if(symmetric_to_roundoff)
+		{
+			full_candidate[i] = background_extensives[i] + projected_background_rate[i];
 		}
-		else {
-			Conserved3D const full_rate =
-				full_candidate[i] - stage_input_extensives[i];
-			full_candidate[i] = stage_input_extensives[i] +
-				projected_background_rate[i] +
-				(full_rate - background_rate[i]);
+		else
+		{
+			Conserved3D const full_rate = full_candidate[i] - stage_input_extensives[i];
+			full_candidate[i] = stage_input_extensives[i] + projected_background_rate[i] + (full_rate - background_rate[i]);
 		}
-		if (full_candidate[i].mass > 0)
-			full_candidate[i].internal_energy =
-				full_candidate[i].energy -
-				ScalarProd(full_candidate[i].momentum,
-					full_candidate[i].momentum) /
-				(2.0 * full_candidate[i].mass);
+		if(full_candidate[i].mass > 0)
+		{
+			full_candidate[i].internal_energy = full_candidate[i].energy - ScalarProd(full_candidate[i].momentum, full_candidate[i].momentum) / (2.0 * full_candidate[i].mass);
+		}
 	}
 }
 
@@ -251,7 +1115,8 @@ HDSim3D::HDSim3D(Tessellation3D& tess,
 	#endif // RICH_MPI
 	) :
 	tess_(tess),
-	eos_(eos), cells_(cells), extensive_(extensives), pm_(pm), tsc_(tsc), fc_(fc), cu_(cu), eu_(eu), source_(source), pt_(pt)
+	eos_(eos), cells_(cells), extensive_(extensives), pm_(pm), tsc_(tsc), fc_(fc), cu_(cu), eu_(eu), source_(source), pt_(pt),
+	special_relativity_(SR)
 	#ifdef RICH_MPI
 	, cost_calc_(cost_calc), exchange_chain_(MPI_COMM_WORLD)
 	#endif // RICH_MPI
@@ -297,7 +1162,7 @@ namespace
 	{
 		size_t N = tess.GetTotalFacesNumber();
 		res.resize(N);
-		for (size_t i = 0; i < N; ++i)
+		VOLT::HostParallelFor("rich.hydro.motion", N, [&](size_t i)
 		{
 			if (tess.BoundaryFace(i))
 				res[i] = Vector3D();
@@ -312,15 +1177,89 @@ namespace
 					throw;
 				}
 			}
-		}
+		});
+	}
+
+	void CalcActiveIncidentFaceVelocities(Tessellation3D const& tess,
+		vector<Vector3D> const& point_vel,
+		vector<unsigned char> const& active_mask,
+		vector<Vector3D>& res)
+	{
+		size_t const N = tess.GetTotalFacesNumber();
+		size_t const MaskSize = active_mask.size();
+		res.resize(N);
+		VOLT::HostParallelFor("rich.hydro.motion", N, [&](size_t i)
+		{
+			if(tess.BoundaryFace(i))
+			{
+				res[i] = Vector3D();
+				return;
+			}
+			auto const& Neighbors = tess.GetFaceNeighbors(i);
+			bool const Active =
+				(Neighbors.first < MaskSize && active_mask[Neighbors.first] != 0) ||
+				(Neighbors.second < MaskSize && active_mask[Neighbors.second] != 0);
+			if(!Active)
+			{
+				res[i] = Vector3D();
+				return;
+			}
+			res[i] = tess.CalcFaceVelocity(i, point_vel[Neighbors.first],
+				point_vel[Neighbors.second]);
+		});
+	}
+
+	void CalcOwnedActiveFaceVelocities(Tessellation3D const& tess,
+		vector<Vector3D> const& point_vel,
+		vector<size_t> const& active_indices,
+		vector<unsigned char> const& active_mask,
+		vector<Vector3D>& res)
+	{
+		size_t const N = tess.GetTotalFacesNumber();
+		size_t const OwnedCount = tess.GetPointNo();
+		size_t const MaskSize = active_mask.size();
+		res.resize(N);
+		VOLT::HostParallelFor("rich.hydro.motion", N, [&](size_t i)
+		{
+			res[i] = Vector3D();
+		});
+		VOLT::HostParallelFor("rich.hydro.motion", active_indices.size(), [&](size_t idx)
+		{
+			size_t const Local = active_indices[idx];
+			face_vec const& Faces = tess.GetCellFaces(Local);
+			for(size_t const Face : Faces)
+			{
+				if(tess.BoundaryFace(Face))
+					continue;
+				auto const& Neighbors = tess.GetFaceNeighbors(Face);
+				if(Neighbors.second == Local && Neighbors.first < OwnedCount &&
+				   Neighbors.first < MaskSize && active_mask[Neighbors.first] != 0)
+					continue;
+				res[Face] = tess.CalcFaceVelocity(Face, point_vel[Neighbors.first],
+					point_vel[Neighbors.second]);
+			}
+		});
 	}
 
 	void MovePoints(Tessellation3D& tess, std::vector<Vector3D> const& point_vel, double const dt)
 	{
 		size_t const N = tess.GetPointNo();
 		std::vector<Vector3D>& points = tess.accessMeshPoints();
-		for(size_t i = 0; i < N; ++i)
+		VOLT::HostParallelFor("rich.hydro.motion", N, [&](size_t i)
+		{
 			points[i] += point_vel[i] * dt;
+		});
+	}
+
+	//! \brief res = other, element by element on the host's threads (res keeps its storage when it is large enough)
+	template<typename T>
+	void ParallelCopy(vector<T>& res, vector<T> const& other)
+	{
+		res.resize(other.size());
+		VOLT::HostParallelFor("rich.hydro.update", other.size(), [&](size_t i)
+		{
+			res[i] = other[i];
+		});
 	}
 
 	#ifdef RICH_MPI
@@ -357,13 +1296,13 @@ namespace
 	{
 		assert(res.size() == other.size());
 		size_t N = res.size();
-		for (size_t i = 0; i < N; ++i)
+		VOLT::HostParallelFor("rich.hydro.update", N, [&](size_t i)
 		{
 			res[i] += other[i];
 			res[i] *= 0.5;
 			double kinetic = 0.5 * ScalarProd(res[i].momentum, res[i].momentum) / res[i].mass;
     		res[i].internal_energy = res[i].energy - kinetic;
-		}
+		});
 	}
 
 	std::pair<std::vector<size_t>, std::vector<size_t>>
@@ -426,16 +1365,13 @@ namespace
 				vacuum_state.velocity = Vector3D(0, 0, 0);
 				vacuum_state.density = cell.density * vac_factor;
 				vacuum_state.pressure = cell.pressure * vac_factor * 0.01;
-				vacuum_state.internal_energy = eos.dp2e(vacuum_state.density,
-					vacuum_state.pressure, cell.tracers, ComputationalCell3D::tracerNames);
-				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(
-					cell, vacuum_state, eos, outward_normal);
+				vacuum_state.internal_energy = eos.dp2e(vacuum_state.density, vacuum_state.pressure, cell.tracers, ComputationalCell3D::tracerNames);
+				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(cell, vacuum_state, eos, outward_normal);
 				contact_speed = ustar_pstar.first;
 			}
 			else
 			{
-				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(
-					cells[interior], *external_state, eos, outward_normal);
+				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(cells[interior], *external_state, eos, outward_normal);
 				contact_speed = ustar_pstar.first;
 			}
 			face_vel[fi] = contact_speed * outward_normal;
@@ -478,21 +1414,17 @@ namespace
 				double vac_factor = 1e-10;
 				vacuum_state.density = cell.density * vac_factor;
 				vacuum_state.pressure = cell.pressure * vac_factor;
-				vacuum_state.internal_energy = eos.dp2e(vacuum_state.density,
-					vacuum_state.pressure, cell.tracers, ComputationalCell3D::tracerNames);
-				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(
-					cell, vacuum_state, eos, outward_normal);
+				vacuum_state.internal_energy = eos.dp2e(vacuum_state.density, vacuum_state.pressure, cell.tracers, ComputationalCell3D::tracerNames);
+				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(cell, vacuum_state, eos, outward_normal);
 				contact_speed = ustar_pstar.first;
 				fluxes[fi] = Conserved3D();
 			}
 			else
 			{
-				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(
-					cells[interior], *external_state, eos, outward_normal);
+				std::pair<double, double> ustar_pstar = hllc.GetUstarPstar(cells[interior], *external_state, eos, outward_normal);
 				contact_speed = ustar_pstar.first;
 				Vector3D fv = contact_speed * outward_normal;
-				RotateSolveBack3D(outward_normal, cells[interior], *external_state,
-					fv, hllc, fluxes[fi], eos);
+				RotateSolveBack3D(outward_normal, cells[interior], *external_state, fv, hllc, fluxes[fi], eos);
 			}
 			face_vel[fi] = contact_speed * outward_normal;
 			double area = tess.GetArea(fi);
@@ -515,17 +1447,106 @@ namespace
 		points_scratch.resize(tess.GetPointNo());
 	#ifdef RICH_MPI
 		tess.BuildParallel(points_scratch);
-		chain.Exchange(tess.GetSentProcs(), tess.GetSentPoints(),
-			tess.GetSelfIndex());
+		chain.Exchange(tess.GetSentProcs(), tess.GetSentPoints(), tess.GetSelfIndex());
 	#else
 		tess.Build(points_scratch);
 	#endif
 	}
 }
 
+void HDSim3D::PrepareIndividualEntryPointVelocities(double next_time_step)
+{
+	individual_entry_point_velocities_.clear();
+	if(!pm_.MovedPoints() || !(std::isfinite(next_time_step) && next_time_step > 0))
+		return;
+	double const time = pt_.getTime();
+	// Owned primitives may have changed since the last exchange (the TDE's
+	// central sink runs after the global step); the point motion reads the
+	// neighbours'.
+#ifdef RICH_MPI
+	MPI_exchange_data(tess_, cells_, true);
+#endif
+	vector<Vector3D> velocities;
+	pm_(tess_, cells_, time, velocities);
+#ifdef RICH_MPI
+	MPI_exchange_data(tess_, velocities, true);
+#endif
+	pm_.ApplyFix(tess_, cells_, time, next_time_step, velocities);
+	// The tightest individual hydro limit on this state with these velocities
+	// (as SynchronizedTimeStepLimits before its drift guard, CFL part: the
+	// source part is in the global suggestion the anchor also takes): the
+	// anchor must not exceed it (TDE job 10233030: thermal-floored cells at
+	// 1.82e-3 against an anchor of 0.9 x the 2.09e-3 global suggestion took
+	// the bin below).  Collective.
+	individual_entry_reference_step_ = 0;
+	if(auto const* cfl = dynamic_cast<CourantFriedrichsLewy const*>(&tsc_))
+	{
+		size_t const N = tess_.GetPointNo();
+		vector<Vector3D> mesh_velocities(velocities.begin(),
+			velocities.begin() + static_cast<std::ptrdiff_t>(std::min(N, velocities.size())));
+		mesh_velocities.resize(N);
+#ifdef RICH_MPI
+		MPI_exchange_data(tess_, mesh_velocities, true);
+#endif
+		vector<Vector3D> face_velocities;
+		CalcFaceVelocities(tess_, mesh_velocities, face_velocities);
+		vector<double> limits;
+		cfl->CellTimeSteps(tess_, cells_, eos_, face_velocities, limits, false);
+		double minimum = std::numeric_limits<double>::infinity();
+		for(size_t local = 0; local < std::min(N, limits.size()); ++local)
+			if(std::isfinite(limits[local]) && limits[local] > 0)
+				minimum = std::min(minimum, limits[local]);
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, &minimum, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+#endif
+		individual_entry_reference_step_ = std::isfinite(minimum) ? minimum : 0;
+	}
+	size_t const owned = std::min(tess_.GetPointNo(), std::min(velocities.size(), cells_.size()));
+	individual_entry_point_velocities_.reserve(owned);
+	for(size_t i = 0; i < owned; ++i)
+		individual_entry_point_velocities_.emplace_back(cells_[i].ID, velocities[i]);
+}
+
+
+
+double HDSim3D::ComputeIndividualEntryIntervalBound(void)
+{
+	// After the scheduler state became owned-only: the limits a synchronized
+	// event takes (wave speed, the entry state's sources after the post-step
+	// sink/AMR callback, the drift guard for the entry velocities), so the
+	// first interval respects all of them.  Collective.  A stationary mesh
+	// (no entry velocities) takes them with generators at rest.
+	size_t const N = tess_.GetPointNo();
+	// By stable ID, as setInitialPointVelocities applies them.
+	std::unordered_map<size_t, Vector3D> by_id;
+	by_id.reserve(individual_entry_point_velocities_.size());
+	for(auto const& entry : individual_entry_point_velocities_)
+		by_id.emplace(entry.first, entry.second);
+	vector<Vector3D> velocities(N, Vector3D());
+	for(size_t i = 0; i < std::min(N, cells_.size()); ++i)
+	{
+		auto const found = by_id.find(cells_[i].ID);
+		if(found != by_id.end())
+			velocities[i] = found->second;
+	}
+	vector<double> limits(N, std::numeric_limits<double>::infinity());
+	vector<Vector3D> accelerations;
+	if(!SynchronizedTimeStepLimits(velocities, limits, accelerations))
+		return 0;
+	double minimum = std::numeric_limits<double>::infinity();
+	for(size_t i = 0; i < std::min(N, limits.size()); ++i)
+		if(std::isfinite(limits[i]) && limits[i] > 0)
+			minimum = std::min(minimum, limits[i]);
+#ifdef RICH_MPI
+	MPI_Allreduce(MPI_IN_PLACE, &minimum, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+#endif
+	return std::isfinite(minimum) ? minimum : 0;
+}
 
 void HDSim3D::timeAdvance2(void)
 {
+	last_source_step_timing_ = SourceStepTiming();
+	last_mesh_build_timing_ = MeshBuildTiming();
 	RefreshSphericalShellGeometry("timeAdvance2 entry");
 	MEMORY_PROFILE_SCOPE("hydro timeAdvance2");
 #ifdef RICH_MPI
@@ -540,8 +1561,8 @@ void HDSim3D::timeAdvance2(void)
 	std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> > &face_values = this->face_values_scratch_;
 	point_vel.clear();
 	face_vel.clear();
+	face_vel_build_generation_ = kNoFaceVelocityGeneration;
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	Vector3D vdummy;
@@ -567,13 +1588,17 @@ void HDSim3D::timeAdvance2(void)
 		fluxes, tess_, face_vel, cells_, extensive_,
 		eos_, time, dt, face_values);
 	MEMORY_DEBUG_PRINT("hydro: after flux calc");
-	mid_extensives = extensive_;
+	ParallelCopy(mid_extensives, extensive_);
 	eu_(fluxes, tess_, dt, cells_, mid_extensives, time,
 		face_vel, point_vel, face_values);
 	MEMORY_DEBUG_PRINT("hydro: after extensive update");
 	t1 = get_time();
+	double const first_source_start = StepDiagnosticWallTime();
 	source_(tess_, cells_, fluxes, point_vel, time, dt,
 		mid_extensives);
+	last_source_step_timing_.first_seconds +=
+		StepDiagnosticWallTime() - first_source_start;
+	++last_source_step_timing_.calls;
 	t2 = get_time();
 	DisplayTime(t1, t2, "Source time ");
 	ApplySphericalBackgroundCorrection(cells_, extensive_, face_vel,
@@ -604,11 +1629,14 @@ void HDSim3D::timeAdvance2(void)
 	{
 		MovePoints(tess_, point_vel, dt);
 		t1 = get_time();
+		{
+			MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
 		#ifdef RICH_MPI
 			UpdateTessellation(tess_, point_vel, dt, this->exchange_chain_, this->tessellation_points_scratch_);
 		#else // RICH_MPI
 			UpdateTessellation(tess_, point_vel, dt, this->tessellation_points_scratch_);
 		#endif // RICH_MPI
+		}
 		RefreshSphericalShellGeometry("timeAdvance2 mesh build", true);
 		t2 = get_time();
 		DisplayTime(t1, t2, "Voronoi build time ");
@@ -628,20 +1656,23 @@ MPI_exchange_data(tess_, cells_, true);
 	MEMORY_DEBUG_PRINT("hydro: after cell update (1st half)");
 
 	CalcFaceVelocities(tess_, point_vel, face_vel);
-	vector<Conserved3D> const stage_two_input_extensives = mid_extensives;
+	face_vel_build_generation_ = tess_.GetBuildGeneration();
+	vector<Conserved3D> &stage_two_input_extensives = this->u1_scratch_;
+	ParallelCopy(stage_two_input_extensives, mid_extensives);
 	GetFullStateFluxCalculator().Calculate(
 		fluxes, tess_, face_vel, cells_,
 		mid_extensives, eos_, time + dt, dt, face_values);
 	t1 = get_time();
+	double const second_source_start = StepDiagnosticWallTime();
 	source_(tess_, cells_, fluxes, point_vel, time + dt, dt,
 		mid_extensives);
+	last_source_step_timing_.second_seconds +=
+		StepDiagnosticWallTime() - second_source_start;
+	++last_source_step_timing_.calls;
 	t2 = get_time();
 	DisplayTime(t1, t2, "Second source time ");
-	eu_(fluxes, tess_, dt, cells_, mid_extensives, time + dt,
-		face_vel, point_vel, face_values);
-	ApplySphericalBackgroundCorrection(cells_,
-		stage_two_input_extensives, face_vel, point_vel,
-		time + dt, dt, true, mid_extensives);
+	eu_(fluxes, tess_, dt, cells_, mid_extensives, time + dt, face_vel, point_vel, face_values);
+	ApplySphericalBackgroundCorrection(cells_, stage_two_input_extensives, face_vel, point_vel, time + dt, dt, true, mid_extensives);
 	ExtensiveAvg(extensive_, mid_extensives);
 cu_(cells_, eos_, tess_, extensive_);
 #ifdef RICH_MPI
@@ -650,10 +1681,2296 @@ MPI_exchange_data(tess_, cells_, true);
 MEMORY_DEBUG_PRINT("hydro: after cell update (2nd half)");
 }
 
+void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
+{
+	last_source_step_timing_ = SourceStepTiming();
+	last_mesh_build_timing_ = MeshBuildTiming();
+	if(special_relativity_ || spherical_shell_projector_ != nullptr)
+		throw std::logic_error("Individual timesteps support only Newtonian Cartesian 3D hydro");
+	if(!eu_.SupportsIndividualTimeSteps())
+		throw std::logic_error("Configured extensive updater does not support individual timesteps");
+	if(!source_.SupportsIndividualTimeSteps())
+		throw std::logic_error("Configured source term does not support individual timesteps");
+	if(!GetFullStateFluxCalculator().SupportsIndividualTimeSteps())
+		throw std::logic_error("Configured flux reconstruction does not support second-order individual timesteps");
+	MEMORY_PROFILE_SCOPE("hydro timeAdvanceIndividual");
+	// Agreed across ranks before any rank rejects it: the flag gates
+	// collectives (the phase and mesh-build reports).
+	static int const phase_trace_agreed = []()
+	{
+		StrictBooleanEnvironment const parsed =
+			ReadStrictBooleanEnvironment("RICH_INDIVIDUAL_PERF_TRACE");
+		int const Code = !parsed.valid ? -1 : (parsed.value ? 1 : 0);
+		return static_cast<int>(AgreedIndividualValue(Code, "RICH_INDIVIDUAL_PERF_TRACE"));
+	}();
+	if(phase_trace_agreed < 0)
+		throw std::invalid_argument(
+			"RICH_INDIVIDUAL_PERF_TRACE must be a strict boolean");
+	bool const phase_trace = phase_trace_agreed != 0;
+	IndividualHydroPhaseRecord phase_record = {{}};
+	double phase_start = phase_trace ? IndividualHydroWallTime() : 0;
+	auto finish_phase = [&](size_t phase)
+	{
+		if(!phase_trace)
+			return;
+		double const finish = IndividualHydroWallTime();
+		phase_record.at(phase) += finish - phase_start;
+		phase_start = finish;
+	};
+	const size_t canonical_count = extensive_.size();
+#ifdef RICH_MPI
+	bool const entropy_fix_enabled = std::find(
+		ComputationalCell3D::tracerNames.begin(),
+		ComputationalCell3D::tracerNames.end(), string("Entropy")) !=
+		ComputationalCell3D::tracerNames.end();
+#endif
+	if(context.active_mask.size() != canonical_count)
+		throw std::logic_error(
+			"Individual hydro context does not match the canonical owned-cell count");
+	auto any_rank = [](bool value)
+	{
+#ifdef RICH_MPI
+		int flag = value ? 1 : 0;
+		MPI_Allreduce(MPI_IN_PLACE, &flag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+		return flag != 0;
+#else
+		return value;
+#endif
+	};
+	auto all_ranks = [](bool value)
+	{
+#ifdef RICH_MPI
+		int flag = value ? 1 : 0;
+		MPI_Allreduce(MPI_IN_PLACE, &flag, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+		return flag != 0;
+#else
+		return value;
+#endif
+	};
+	vector<Vector3D>& point_vel = point_vel_scratch_;
+	vector<Vector3D>& face_vel = face_vel_scratch_;
+	face_vel_build_generation_ = kNoFaceVelocityGeneration;
+	vector<Conserved3D>& fluxes = fluxes_scratch_;
+	auto& face_values = face_values_scratch_;
+	if(context.point_velocities.size() != canonical_count)
+		context.point_velocities.assign(canonical_count, Vector3D());
+	if(context.cached_accelerations.size() != canonical_count)
+		context.cached_accelerations.assign(canonical_count, Vector3D());
+	if(context.gravity_half_kick_pending.size() != canonical_count)
+		context.gravity_half_kick_pending.assign(canonical_count, 0);
+
+	if(individual_points_.size() != canonical_count)
+	{
+		if(tess_.GetPointNo() != canonical_count)
+			throw std::logic_error(
+				"Cannot initialize canonical individual generator positions from a partial mesh");
+		individual_points_.resize(canonical_count);
+		for(size_t global = 0; global < canonical_count; ++global)
+			individual_points_[global] = tess_.GetMeshPoint(global);
+	}
+	if(individual_centroids_.size() != canonical_count)
+	{
+		if(tess_.GetPointNo() != canonical_count)
+			throw std::logic_error(
+				"Cannot initialize canonical individual cell centroids from a partial mesh");
+		individual_centroids_.resize(canonical_count);
+		for(size_t global = 0; global < canonical_count; ++global)
+			individual_centroids_[global] = tess_.GetCellCM(global);
+	}
+	vector<Vector3D> all_points = individual_points_;
+	context.gravity_source_points = individual_centroids_;
+	context.gravity_source_masses.resize(extensive_.size());
+	context.gravity_source_ids.resize(extensive_.size());
+	for(size_t global = 0; global < extensive_.size(); ++global)
+	{
+		context.gravity_source_masses[global] = extensive_[global].mass;
+		context.gravity_source_ids[global] =
+			static_cast<std::uint64_t>(cells_[global].ID);
+	}
+
+	bool const globally_all_active = all_ranks(
+		context.active_indices.size() == canonical_count &&
+		std::all_of(context.active_mask.begin(), context.active_mask.end(),
+			[](unsigned char value) { return value != 0; }));
+	bool const partial_requested =
+		context.mesh_build_policy == IndividualMeshBuildPolicy::AutoPartial &&
+		source_.SupportsPartialMesh() && spherical_shell_projector_ == nullptr &&
+		!globally_all_active;
+	if(individual_mesh_restore_pending_)
+	{
+		bool const globally_has_target = any_rank(!individual_mesh_target_ids_.empty());
+		bool restore_failed = false;
+		vector<size_t> restore_target;
+		if(partial_requested && globally_has_target)
+		{
+			std::unordered_map<size_t, size_t> id_to_global;
+			id_to_global.reserve(cells_.size());
+			for(size_t global = 0; global < cells_.size(); ++global)
+				id_to_global[cells_[global].ID] = global;
+			restore_target.reserve(individual_mesh_target_ids_.size());
+			for(size_t id : individual_mesh_target_ids_)
+			{
+				auto const found = id_to_global.find(id);
+				if(found == id_to_global.end())
+				{
+					restore_failed = true;
+					break;
+				}
+				restore_target.push_back(found->second);
+			}
+
+			if(!any_rank(restore_failed))
+			{
+				try
+				{
+					{
+						MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+#ifdef RICH_MPI
+						tess_.BuildPartiallyParallel(all_points, restore_target, true, true);
+#else
+						tess_.BuildPartially(all_points, restore_target);
+#endif
+					}
+					ActiveMeshView restored_view(tess_, canonical_count);
+					(void)restored_view;
+				}
+				catch(...)
+				{
+					restore_failed = true;
+				}
+			}
+		}
+
+		if(partial_requested && globally_has_target && any_rank(restore_failed))
+		{
+			{
+				MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+				++last_mesh_build_timing_.full_builds;
+#ifdef RICH_MPI
+				tess_.BuildParallel(all_points, true, true);
+#else
+				tess_.Build(all_points);
+#endif
+			}
+			individual_mesh_target_ids_.clear();
+			std::cerr << "Individual partial Voronoi restart fallback: "
+				"saved target closure could not be restored" << std::endl;
+		}
+		else if(!partial_requested)
+			individual_mesh_target_ids_.clear();
+		individual_mesh_restore_pending_ = false;
+	}
+
+	vector<size_t> seed;
+	vector<size_t> seed_depth_two;
+	vector<size_t> warm_target;
+	if(partial_requested)
+	{
+	seed = context.active_indices;
+	vector<unsigned char> seeded(canonical_count, 0);
+	for(size_t global : seed)
+		seeded.at(global) = 1;
+	// Reuse the previous face halo.  Synchronizing the previous activity mask is
+	// essential in MPI: a locally passive cell adjacent to a remote active cell
+	// must be a target so its reconstruction slope can be sent to the face owner.
+	std::unique_ptr<ActiveMeshView> previous_view;
+	bool previous_mapping_failed = false;
+	try
+	{
+		previous_view.reset(new ActiveMeshView(tess_, canonical_count));
+	}
+	catch(...)
+	{
+		previous_mapping_failed = true;
+	}
+	if(!any_rank(previous_mapping_failed))
+	{
+		std::unique_ptr<IndividualStepContext> previous_context;
+		bool previous_sync_failed = false;
+		try
+		{
+			// Only isActive() of the previous mesh points is read below.
+			previous_context.reset(new IndividualStepContext(
+				previous_view->RemapActivity(context)));
+		}
+		catch(...)
+		{
+			previous_sync_failed = true;
+		}
+		if(!any_rank(previous_sync_failed))
+		{
+			for(size_t face = 0; face < tess_.GetTotalFacesNumber(); ++face)
+			{
+				auto const neighbors = tess_.GetFaceNeighbors(face);
+				if(!previous_context->isActive(neighbors.first) &&
+				   !previous_context->isActive(neighbors.second))
+					continue;
+				for(size_t local : {neighbors.first, neighbors.second})
+				{
+					if(local >= tess_.GetPointNo())
+						continue;
+					size_t const global = previous_view->localToGlobal(local);
+					if(global < canonical_count && !seeded[global])
+					{
+						seeded[global] = 1;
+						seed.push_back(global);
+					}
+				}
+			}
+		}
+	}
+	{
+		// Two-shell seed from the adjacency cache.  The closure loop after a
+		// build expands active cells to depth one and those to depth two, and
+		// rebuilds whenever it adds a cell; seeding both shells up front makes
+		// the first build the last one in the common case.  Local neighbours
+		// are resolved by stable ID; remote ones are requested from their
+		// owner, one sparse exchange per depth.  The cache is a predictor
+		// only: the closure check after the build still decides.
+		if(individual_adjacency_realign_pending_)
+			RealignRecordsById(individual_adjacency_, cells_, canonical_count);
+		individual_adjacency_realign_pending_ = false;
+		if(individual_adjacency_.size() != canonical_count)
+			individual_adjacency_.assign(canonical_count,
+				IndividualAdjacencyRecord());
+		// The lookups of emplace(cells_[global].ID, global) over every cell in
+		// index order, rehashed only when the IDs changed since the last use.
+		CanonicalIdIndex& CanonicalIds = SharedCanonicalIdIndex();
+		CanonicalIds.Refresh(cells_, canonical_count);
+		std::unordered_map<size_t, size_t> const& index_by_id = CanonicalIds.Map();
+		int rank = 0;
+		int rank_count = 1;
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+		MPI_Comm_size(MPI_COMM_WORLD, &rank_count);
+#endif
+		vector<unsigned char> depth_two_seeded(canonical_count, 0);
+		auto record_valid = [&](size_t global)
+		{
+			IndividualAdjacencyRecord const& record =
+				individual_adjacency_[global];
+			return record.cell_id == cells_[global].ID &&
+				record.neighbor_ids.size() == record.neighbor_owners.size();
+		};
+		// Expand `sources` by one shell: local neighbours not yet seeded at
+		// this depth or shallower go to `shell`, remote ones to their owner.
+		auto expand = [&](vector<size_t> const& sources,
+			vector<unsigned char>& mark, vector<size_t>& shell,
+			vector<vector<size_t> >& remote)
+		{
+			for(size_t global : sources)
+			{
+				if(!record_valid(global))
+					continue;
+				IndividualAdjacencyRecord const& record =
+					individual_adjacency_[global];
+				for(size_t entry = 0; entry < record.neighbor_ids.size();
+					++entry)
+				{
+					int const owner = record.neighbor_owners[entry];
+					if(owner == rank)
+					{
+						auto const found =
+							index_by_id.find(record.neighbor_ids[entry]);
+						if(found == index_by_id.end() ||
+						   seeded[found->second] || mark[found->second])
+							continue;
+						mark[found->second] = 1;
+						shell.push_back(found->second);
+					}
+					else if(owner >= 0 && owner < rank_count)
+						remote[static_cast<size_t>(owner)].push_back(
+							record.neighbor_ids[entry]);
+				}
+			}
+		};
+		auto receive = [&](vector<vector<size_t> > const& incoming,
+			vector<unsigned char>& mark, vector<size_t>& shell)
+		{
+			for(auto const& requests : incoming)
+				for(size_t id : requests)
+				{
+					auto const found = index_by_id.find(id);
+					if(found == index_by_id.end() ||
+					   seeded[found->second] || mark[found->second])
+						continue;
+					mark[found->second] = 1;
+					shell.push_back(found->second);
+				}
+		};
+		// Depth one: face neighbours of the active cells.  `seeded` already
+		// marks the active cells and the previous-halo seed.
+		vector<size_t> depth_one;
+		vector<vector<size_t> > remote_requests(
+			static_cast<size_t>(rank_count));
+		expand(context.active_indices, seeded, depth_one, remote_requests);
+#ifdef RICH_MPI
+		receive(MPI_Exchange_all_to_all(remote_requests, MPI_COMM_WORLD),
+			seeded, depth_one);
+#endif
+		seed.insert(seed.end(), depth_one.begin(), depth_one.end());
+		// Depth two: neighbours of every depth-one cell, the previous-halo
+		// seed included since the last mesh knew it as depth one.
+		vector<size_t> depth_one_sources;
+		depth_one_sources.reserve(seed.size());
+		for(size_t global : seed)
+			if(!context.isActive(global))
+				depth_one_sources.push_back(global);
+		for(auto& requests : remote_requests)
+			requests.clear();
+		expand(depth_one_sources, depth_two_seeded, seed_depth_two,
+			remote_requests);
+#ifdef RICH_MPI
+		receive(MPI_Exchange_all_to_all(remote_requests, MPI_COMM_WORLD),
+			depth_two_seeded, seed_depth_two);
+#endif
+		// Three shells under segmented Hilbert ownership, two otherwise:
+		// the partition is replicated, so every rank decides alike.
+		int seed_shells = 2;
+#ifdef RICH_MPI
+		std::shared_ptr<HilbertLoadBalancer<Vector3D>> const hilbert =
+			std::dynamic_pointer_cast<HilbertLoadBalancer<Vector3D>>(
+				tess_.GetLoadBalancer());
+		if(hilbert && !hilbert->positionalOwnership())
+			seed_shells = 3;
+#endif
+		if(seed_shells >= 3)
+		{
+			vector<size_t> const depth_two_sources = seed_depth_two;
+			for(auto& requests : remote_requests)
+				requests.clear();
+			expand(depth_two_sources, depth_two_seeded, seed_depth_two,
+				remote_requests);
+#ifdef RICH_MPI
+			receive(MPI_Exchange_all_to_all(remote_requests, MPI_COMM_WORLD),
+				depth_two_seeded, seed_depth_two);
+#endif
+		}
+	}
+	}
+
+	auto remember_partial_target = [&](vector<size_t> const& target)
+	{
+		individual_mesh_target_ids_.clear();
+		individual_mesh_target_ids_.reserve(target.size());
+		for(size_t global : target)
+			individual_mesh_target_ids_.push_back(cells_.at(global).ID);
+	};
+	bool const mesh_trace = phase_trace;
+	bool const mesh_timing = mesh_trace;
+	double const partial_build_fraction = context.partial_build_fraction;
+	IndividualMeshBuildRecord mesh_record;
+	auto build_event_mesh_impl = [&](vector<Vector3D> const& points,
+		vector<size_t> const& initial_seed, vector<size_t> const& depth_two_seed,
+		vector<size_t>& cached_target,
+		char const* stage, bool allow_static_reuse = false) -> ActiveMeshView
+	{
+		auto full_build = [&](char const* reason) -> ActiveMeshView
+		{
+			InvalidateIndividualStaticCanonicalMesh();
+			individual_mesh_target_ids_.clear();
+			cached_target.clear();
+			mesh_record.result = "full";
+			mesh_record.reason = reason;
+			double const full_start = mesh_timing ? IndividualHydroWallTime() : 0;
+			auto const start = get_time();
+			{
+				MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+				++last_mesh_build_timing_.full_builds;
+#ifdef RICH_MPI
+				tess_.BuildParallel(points, true, true);
+#else
+				tess_.Build(points);
+#endif
+			}
+			if(mesh_timing)
+				mesh_record.full_seconds += IndividualHydroWallTime() - full_start;
+			auto const finish = get_time();
+			DisplayTime(start, finish, string("Individual full Voronoi build (") + reason + ") ");
+			RefreshSphericalShellGeometry(stage, true);
+			ActiveMeshView view(tess_, canonical_count);
+			if(!pm_.MovedPoints() && individual_closure_probe_ == nullptr &&
+			   view.localSize() == canonical_count &&
+			   tess_.GetPointNo() == canonical_count &&
+			   points.size() == canonical_count)
+			{
+				individual_static_canonical_mesh_valid_ = true;
+				individual_static_canonical_mesh_generation_ = tess_.GetBuildGeneration();
+				individual_static_canonical_mesh_cached_epoch_ = individual_static_canonical_mesh_epoch_;
+				individual_static_canonical_mesh_count_ = canonical_count;
+				individual_static_canonical_mesh_ids_.resize(canonical_count);
+				for(size_t global = 0; global < canonical_count; ++global)
+					individual_static_canonical_mesh_ids_[global] = cells_[global].ID;
+			}
+			return view;
+		};
+
+		if(allow_static_reuse && !pm_.MovedPoints() && !context.verify_partial_build &&
+		   individual_closure_probe_ == nullptr && !individual_mesh_restore_pending_)
+		{
+			std::unique_ptr<ActiveMeshView> static_view;
+			bool local_static_ok =
+				individual_static_canonical_mesh_valid_ &&
+				individual_mesh_target_ids_.empty() &&
+				tess_.GetBuildGeneration() == individual_static_canonical_mesh_generation_ &&
+				individual_static_canonical_mesh_cached_epoch_ == individual_static_canonical_mesh_epoch_ &&
+				individual_static_canonical_mesh_count_ == canonical_count &&
+				tess_.GetPointNo() == canonical_count &&
+				individual_static_canonical_mesh_ids_.size() == canonical_count &&
+				points.size() == canonical_count;
+			if(local_static_ok)
+			{
+				try
+				{
+					static_view.reset(new ActiveMeshView(tess_, canonical_count));
+					if(static_view->localSize() != canonical_count ||
+					   static_view->globalSize() != canonical_count)
+						local_static_ok = false;
+					for(size_t local = 0; local_static_ok && local < canonical_count; ++local)
+					{
+						size_t const global = static_view->localToGlobal(local);
+						if(global >= canonical_count ||
+						   !static_view->containsGlobal(global) ||
+						   static_view->globalToLocal(global) != local ||
+						   cells_[global].ID != individual_static_canonical_mesh_ids_[global])
+						{
+							local_static_ok = false;
+							break;
+						}
+						Vector3D const& cached = tess_.GetMeshPoint(local);
+						Vector3D const& expected = points[global];
+						if(cached.x != expected.x || cached.y != expected.y ||
+						   cached.z != expected.z)
+						{
+							local_static_ok = false;
+							break;
+						}
+					}
+				}
+				catch(...)
+				{
+					local_static_ok = false;
+					static_view.reset();
+				}
+			}
+			if(all_ranks(local_static_ok))
+			{
+				mesh_record.result = "static-reuse";
+				mesh_record.reason = "unchanged static canonical mesh";
+				return std::move(*static_view);
+			}
+			InvalidateIndividualStaticCanonicalMesh();
+		}
+		if(!partial_requested)
+			return full_build("policy or source requires full geometry");
+
+		vector<unsigned char> included(canonical_count, 0);
+		vector<unsigned char> depth(canonical_count, 255);
+		vector<size_t> target;
+		target.reserve(initial_seed.size() * 2 + 8);
+		for(size_t global : context.active_indices)
+		{
+			included.at(global) = 1;
+			depth[global] = 0;
+			target.push_back(global);
+		}
+		for(size_t global : initial_seed)
+			if(!included.at(global))
+			{
+				included[global] = 1;
+				depth[global] = 1;
+				target.push_back(global);
+			}
+		// Depth-two seeds carry their depth so the closure loop does not
+		// expand them; a cell also seeded at depth one keeps depth one.
+		for(size_t global : depth_two_seed)
+			if(!included.at(global))
+			{
+				included[global] = 1;
+				depth[global] = 2;
+				target.push_back(global);
+			}
+		for(size_t global : cached_target)
+			if(!included.at(global))
+			{
+				included[global] = 1;
+				target.push_back(global);
+			}
+
+		// Per-rank closure threshold: if any rank's partial target exceeds the
+		// configured fraction of its owned cells, fall back to a full build.
+		size_t const full_threshold = static_cast<size_t>(
+			partial_build_fraction * static_cast<double>(canonical_count));
+		auto exceeds_threshold = [&](size_t local_target) -> bool
+		{
+			return any_rank(local_target > full_threshold);
+		};
+		mesh_record.initial_target = target.size();
+		mesh_record.final_target = target.size();
+		if(exceeds_threshold(target.size()))
+			return full_build("closure threshold");
+
+		std::unordered_map<size_t, size_t> const* support_index_by_id = nullptr;
+		// One collectively agreed decision whether the partial/full parity check runs (the settings are rank-local),
+		// used by both closure exits below.  Collective.
+		// The setting is parsed without throwing and validated collectively, so an invalid value on one rank
+		// stops every rank at the same point.
+		static StrictBooleanEnvironment const parity_setting = ReadStrictBooleanEnvironment("RICH_VERIFY_PARTIAL_BUILD");
+		if(any_rank(!parity_setting.valid))
+			throw std::invalid_argument("RICH_VERIFY_PARTIAL_BUILD must be a strict boolean on every rank");
+		bool const parity_requested = any_rank(context.verify_partial_build || parity_setting.value);
+		for(;;)
+		{
+			bool partial_build_failed = false;
+			string partial_build_error;
+			++mesh_record.attempts;
+			// The re-expansion check applies to this attempt's closure only.
+			size_t const reexpansions_at_attempt = mesh_record.reexpansions;
+			double const partial_start = mesh_timing ? IndividualHydroWallTime() : 0;
+			try
+			{
+				InvalidateIndividualStaticCanonicalMesh();
+				auto const start = get_time();
+				{
+					MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+#ifdef RICH_MPI
+					tess_.BuildPartiallyParallel(points, target, true, true);
+#else
+					tess_.BuildPartially(points, target);
+#endif
+				}
+				auto const finish = get_time();
+				DisplayTime(start, finish, "Individual partial Voronoi build ");
+#ifdef RICH_MPI
+				if(Voronoi3D const* const voronoi = dynamic_cast<Voronoi3D const*>(&tess_))
+				{
+					auto const& stages = voronoi->engine().GetPartialBuildStageSeconds();
+					for(size_t stage = 0; stage < IndividualMeshBuildRecord::madvoro_stages; ++stage)
+						mesh_record.stage_seconds[stage] += stages[stage];
+					mesh_record.ghost_rounds += static_cast<double>(voronoi->engine().GetLastGhostIterations());
+				}
+#endif
+			}
+			catch(MadVoro::Exception::MadVoroException const& error)
+			{
+				partial_build_failed = true;
+				partial_build_error = error.getErrorMessage();
+			}
+			catch(UniversalError const& error)
+			{
+				partial_build_failed = true;
+				partial_build_error = error.getErrorMessage();
+			}
+			catch(std::exception const& error)
+			{
+				partial_build_failed = true;
+				partial_build_error = error.what();
+			}
+			catch(...)
+			{
+				partial_build_failed = true;
+				partial_build_error = "non-standard exception";
+			}
+			if(mesh_timing)
+				mesh_record.partial_seconds += IndividualHydroWallTime() - partial_start;
+			if(any_rank(partial_build_failed))
+			{
+#ifdef RICH_MPI
+				int rank = 0;
+				MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+				int reporting_rank = partial_build_failed ?
+					rank : std::numeric_limits<int>::max();
+				MPI_Allreduce(MPI_IN_PLACE, &reporting_rank, 1, MPI_INT,
+					MPI_MIN, MPI_COMM_WORLD);
+				if(rank == reporting_rank)
+#endif
+					std::cerr << "Individual partial Voronoi build failed"
+#ifdef RICH_MPI
+						<< " on rank " << rank
+#endif
+						<< ": " << partial_build_error << std::endl;
+				return full_build("partial build exception");
+			}
+
+			std::unique_ptr<ActiveMeshView> view_ptr;
+			bool mapping_failed = false;
+			double const mapping_start = IndividualHydroWallTime();
+			try
+			{
+				view_ptr.reset(new ActiveMeshView(tess_, canonical_count));
+			}
+			catch(...)
+			{
+				mapping_failed = true;
+			}
+			mesh_record.mapping_seconds += IndividualHydroWallTime() - mapping_start;
+			if(any_rank(mapping_failed))
+				return full_build("partial mapping invariant");
+			ActiveMeshView& view = *view_ptr;
+			vector<size_t> additions;
+			vector<size_t> neighbors;
+			bool closure_changed = false;
+			// Batch cached local neighbours of a new depth-one cell as depth-two
+			// supports in the same rebuild.  The ID lookup is built on first use.
+			auto add_cached_supports = [&](size_t global)
+			{
+				if(global >= individual_adjacency_.size())
+					return;
+				IndividualAdjacencyRecord const& record = individual_adjacency_[global];
+				if(record.cell_id != cells_[global].ID || record.neighbor_ids.size() != record.neighbor_owners.size())
+				{
+					++mesh_record.closureRound()[7];
+					return;
+				}
+				if(support_index_by_id == nullptr)
+				{
+					CanonicalIdIndex& CanonicalIds = SharedCanonicalIdIndex();
+					CanonicalIds.Refresh(cells_, canonical_count);
+					support_index_by_id = &CanonicalIds.Map();
+				}
+				int local_rank = 0;
+#ifdef RICH_MPI
+				MPI_Comm_rank(MPI_COMM_WORLD, &local_rank);
+#endif
+				for(size_t entry = 0; entry < record.neighbor_ids.size(); ++entry)
+				{
+					if(record.neighbor_owners[entry] != local_rank)
+					{
+						++mesh_record.closureRound()[8];
+						continue;
+					}
+					auto const found = support_index_by_id->find(record.neighbor_ids[entry]);
+					if(found == support_index_by_id->end() || included[found->second])
+						continue;
+					included[found->second] = 1;
+					depth[found->second] = 2;
+					additions.push_back(found->second);
+					++mesh_record.closureRound()[4];
+				}
+			};
+#ifdef RICH_MPI
+			// Map each remote ghost to the canonical index on its owning rank.
+			// A newly appearing cross-rank face must make that endpoint a target
+			// on its owner; otherwise its cached centroid can be stale even when
+			// the active cell geometry itself looks complete.
+			int rank = 0;
+			int rank_count = 1;
+			MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+			MPI_Comm_size(MPI_COMM_WORLD, &rank_count);
+			vector<int> ghost_owner(tess_.getMeshPoints().size(), -1);
+			auto const& duplicate_ranks = tess_.GetDuplicatedProcs();
+			auto const& ghost_indices = tess_.GetGhostIndeces();
+			bool ghost_mapping_valid =
+				duplicate_ranks.size() == ghost_indices.size();
+			for(size_t peer = 0; peer < ghost_indices.size(); ++peer)
+			{
+				if(peer >= duplicate_ranks.size())
+				{
+					ghost_mapping_valid = false;
+					continue;
+				}
+				for(size_t ghost : ghost_indices[peer])
+				{
+					if(duplicate_ranks[peer] < 0 ||
+					   duplicate_ranks[peer] >= rank_count ||
+					   ghost >= ghost_owner.size() ||
+					   (ghost_owner[ghost] >= 0 &&
+					    ghost_owner[ghost] != duplicate_ranks[peer]))
+					{
+						ghost_mapping_valid = false;
+						continue;
+					}
+					ghost_owner[ghost] = duplicate_ranks[peer];
+				}
+			}
+			if(!all_ranks(ghost_mapping_valid))
+				return full_build("remote ghost ownership invariant");
+
+			vector<size_t> canonical_indices(canonical_count);
+			std::iota(canonical_indices.begin(), canonical_indices.end(), 0);
+			vector<size_t> mesh_owner_indices(
+				tess_.GetPointNo(), ActiveMeshView::invalidIndex());
+			for(size_t local = 0; local < view.localSize(); ++local)
+				mesh_owner_indices[local] = view.localToGlobal(local);
+			tess_.SyncPartialBuildData(mesh_owner_indices, canonical_indices);
+			vector<unsigned char> canonical_target = included;
+			vector<unsigned char> mesh_target(tess_.GetPointNo(), 0);
+			for(size_t local = 0; local < view.localSize(); ++local)
+				mesh_target[local] = included[view.localToGlobal(local)];
+			tess_.SyncPartialBuildData(mesh_target, canonical_target);
+			vector<vector<size_t> > remote_requests(
+				static_cast<size_t>(rank_count));
+#endif
+			vector<size_t> frontier;
+			frontier.reserve(target.size());
+			for(size_t global : target)
+				if(depth[global] < 2 && view.containsGlobal(global))
+					frontier.push_back(global);
+			vector<unsigned char> expanded_depth(canonical_count, 255);
+#ifdef RICH_MPI
+			bool const closure_reexpand = individual_closure_probe_ != nullptr &&
+				individual_closure_probe_->closure_reexpand >= 0 ? individual_closure_probe_->closure_reexpand != 0 : true;
+#endif
+			// Expansion rounds on this mesh.  A depth decrease requested by
+			// another rank for a cell already built here needs only that cell's
+			// neighbours on this mesh, not a new build: re-expand on this mesh
+			// until no rank changes a depth, rebuilding only if some rank added
+			// a target cell.  Every continuation decision is collective.
+#ifdef RICH_MPI
+			vector<size_t> remote_depth_frontier;
+#endif
+			for(;;)
+			{
+			while(!frontier.empty())
+			{
+				size_t const global = frontier.back();
+				frontier.pop_back();
+				if(depth[global] >= 2 ||
+				   expanded_depth[global] <= depth[global] ||
+				   !view.containsGlobal(global))
+					continue;
+				expanded_depth[global] = depth[global];
+				if(individual_closure_probe_ != nullptr)
+					individual_closure_probe_->expansions.push_back({mesh_record.attempts, mesh_record.reexpansions,
+						global, static_cast<size_t>(depth[global])});
+				size_t const local = view.globalToLocal(global);
+				if(local >= tess_.GetPointNo())
+					continue;
+				tess_.GetNeighbors(local, neighbors);
+				for(size_t neighbor : neighbors)
+				{
+					size_t const neighbor_global = view.meshLocalToGlobal(neighbor);
+					unsigned char const neighbor_depth =
+						static_cast<unsigned char>(depth[global] + 1);
+					if(neighbor_global >= canonical_count)
+					{
+#ifdef RICH_MPI
+						if(neighbor < ghost_owner.size() &&
+						   ghost_owner[neighbor] >= 0 &&
+						   ghost_owner[neighbor] != rank &&
+						   neighbor < mesh_owner_indices.size() &&
+						   mesh_owner_indices[neighbor] !=
+						       ActiveMeshView::invalidIndex())
+						{
+							size_t const owner = static_cast<size_t>(
+								ghost_owner[neighbor]);
+							remote_requests[owner].push_back(
+								mesh_owner_indices[neighbor]);
+							remote_requests[owner].push_back(
+								static_cast<size_t>(neighbor_depth));
+						}
+#endif
+						continue;
+					}
+					if(!included[neighbor_global])
+					{
+						included[neighbor_global] = 1;
+						depth[neighbor_global] = neighbor_depth;
+						additions.push_back(neighbor_global);
+						++mesh_record.closureRound()[neighbor_depth < 2 ? 0 : 1];
+						if(neighbor_depth < 2)
+							add_cached_supports(neighbor_global);
+					}
+					else if(neighbor_depth < depth[neighbor_global])
+					{
+						++mesh_record.closureRound()[5];
+						depth[neighbor_global] = neighbor_depth;
+						if(neighbor_depth < 2 && view.containsGlobal(neighbor_global))
+							frontier.push_back(neighbor_global);
+					}
+				}
+			}
+
+#ifdef RICH_MPI
+			vector<vector<size_t> > const incoming_requests =
+				MPI_Exchange_all_to_all(remote_requests, MPI_COMM_WORLD);
+			bool remote_request_valid =
+				incoming_requests.size() == static_cast<size_t>(rank_count);
+			for(auto const& requests : incoming_requests)
+			{
+				if(requests.size() % 2 != 0)
+				{
+					remote_request_valid = false;
+					continue;
+				}
+				for(size_t request = 0; request < requests.size(); request += 2)
+				{
+					size_t const global = requests[request];
+					size_t const requested_depth = requests[request + 1];
+					if(global >= canonical_count || requested_depth > 2)
+					{
+						remote_request_valid = false;
+						continue;
+					}
+					unsigned char const new_depth =
+						static_cast<unsigned char>(requested_depth);
+					if(!included[global])
+					{
+						included[global] = 1;
+						depth[global] = new_depth;
+						additions.push_back(global);
+						closure_changed = true;
+						++mesh_record.closureRound()[new_depth < 2 ? 2 : 3];
+						if(new_depth < 2)
+							add_cached_supports(global);
+					}
+					else if(new_depth < depth[global])
+					{
+						++mesh_record.closureRound()[6];
+						if(individual_closure_probe_ != nullptr)
+							++individual_closure_probe_->remote_promotions;
+						depth[global] = new_depth;
+						closure_changed = true;
+						remote_depth_frontier.push_back(global);
+					}
+				}
+			}
+			if(!all_ranks(remote_request_valid))
+				return full_build("remote closure request invariant");
+			bool const ReexpandOnThisMesh = closure_reexpand && !any_rank(!additions.empty()) &&
+				any_rank(!remote_depth_frontier.empty());
+			if(ReexpandOnThisMesh)
+			{
+				++mesh_record.reexpansions;
+				if(individual_closure_probe_ != nullptr)
+					individual_closure_probe_->promoted_at_continue.push_back(remote_depth_frontier);
+				for(size_t global : remote_depth_frontier)
+					if(depth[global] < 2 && view.containsGlobal(global))
+						frontier.push_back(global);
+				remote_depth_frontier.clear();
+				for(auto& requests : remote_requests)
+					requests.clear();
+				closure_changed = false;
+				continue;
+			}
+#endif
+			break;
+			}
+			closure_changed = closure_changed || !additions.empty();
+			if(!additions.empty())
+				mesh_record.closureRound()[9] = 1;
+
+			if(!any_rank(closure_changed))
+			{
+				bool closed = true;
+				size_t closure_active = ActiveMeshView::invalidIndex();
+				size_t closure_neighbor = ActiveMeshView::invalidIndex();
+				size_t closure_neighbor_global = ActiveMeshView::invalidIndex();
+				for(size_t global : context.active_indices)
+				{
+					if(!view.containsGlobal(global))
+					{
+						closed = false;
+						closure_active = global;
+						break;
+					}
+					size_t const local = view.globalToLocal(global);
+					tess_.GetNeighbors(local, neighbors);
+					for(size_t neighbor : neighbors)
+					{
+						size_t const neighbor_global = view.meshLocalToGlobal(neighbor);
+						if(neighbor_global < canonical_count &&
+						   neighbor >= tess_.GetPointNo())
+						{
+							closed = false;
+							closure_active = global;
+							closure_neighbor = neighbor;
+							closure_neighbor_global = neighbor_global;
+							break;
+						}
+#ifdef RICH_MPI
+						if(neighbor_global >= canonical_count &&
+						   neighbor < ghost_owner.size() &&
+						   ghost_owner[neighbor] >= 0 &&
+						   (neighbor >= mesh_target.size() ||
+						    mesh_target[neighbor] == 0))
+						{
+							closed = false;
+							closure_active = global;
+							closure_neighbor = neighbor;
+							closure_neighbor_global =
+								neighbor < mesh_owner_indices.size() ?
+								mesh_owner_indices[neighbor] :
+								ActiveMeshView::invalidIndex();
+							break;
+						}
+#endif
+					}
+					if(!closed)
+						break;
+				}
+				bool const globally_closed = all_ranks(closed);
+				if(globally_closed && individual_closure_probe_ != nullptr)
+				{
+					individual_closure_probe_->final_depth = depth;
+					individual_closure_probe_->final_target = target;
+				}
+#ifdef RICH_MPI
+				bool const reexpand_verify = individual_closure_probe_ != nullptr &&
+					individual_closure_probe_->reexpand_verify > 0;
+				if(globally_closed && mesh_record.reexpansions > reexpansions_at_attempt && reexpand_verify)
+				{
+					vector<size_t> checked;
+					for(size_t global = 0; global < canonical_count; ++global)
+						if(included[global] && depth[global] < 2 && view.containsGlobal(global))
+							checked.push_back(global);
+					vector<IdentifiedCellGeometry> const kept =
+						CaptureIdentifiedGeometry(tess_, view, checked, canonical_count, rank);
+					bool rebuild_failed = false;
+					++mesh_record.attempts;
+					try
+					{
+						MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+						tess_.BuildPartiallyParallel(points, target, true, true);
+					}
+					catch(...)
+					{
+						rebuild_failed = true;
+					}
+					if(any_rank(rebuild_failed))
+						return full_build("re-expansion check rebuild failed");
+					std::unique_ptr<ActiveMeshView> rebuilt_view;
+					bool rebuilt_mapping_failed = false;
+					try
+					{
+						rebuilt_view.reset(new ActiveMeshView(tess_, canonical_count));
+					}
+					catch(...)
+					{
+						rebuilt_mapping_failed = true;
+					}
+					if(any_rank(rebuilt_mapping_failed))
+						return full_build("re-expansion check mapping invariant");
+					bool missing = false;
+					for(size_t const global : checked)
+						missing = missing || !rebuilt_view->containsGlobal(global);
+					if(any_rank(missing))
+						return full_build("re-expansion check lost a checked cell");
+					vector<IdentifiedCellGeometry> const rebuilt =
+						CaptureIdentifiedGeometry(tess_, *rebuilt_view, checked, canonical_count, rank);
+					// A mismatch on any rank rejects the kept mesh collectively.
+					if(!CheckReexpandComparison(kept, rebuilt, context.event_tick))
+						return full_build("re-expansion check mismatch");
+					// Continue on the rebuilt mesh; the ordinary partial/full parity
+					// check below still runs when it is requested.
+					view_ptr = std::move(rebuilt_view);
+					if(!parity_requested)
+					{
+						cached_target = target;
+						remember_partial_target(target);
+						mesh_record.result = "partial";
+						mesh_record.reason = "closed after re-expansion check";
+						return std::move(*view_ptr);
+					}
+				}
+#endif
+				if(globally_closed)
+				{
+						if(!parity_requested)
+						{
+							cached_target = target;
+							remember_partial_target(target);
+							mesh_record.result = "partial";
+							mesh_record.reason = "closed";
+							return std::move(*view_ptr);
+					}
+
+					// Active-face reconstruction also consumes slopes from depth-one
+					// neighbors, so parity must cover both source layers.
+					vector<size_t> reconstruction_cells;
+					for(size_t global = 0; global < canonical_count; ++global)
+						if(included[global] && depth[global] < 2)
+							reconstruction_cells.push_back(global);
+					vector<IndividualCellGeometry> const partial_geometry =
+						CaptureSelectedGeometry(tess_, *view_ptr, reconstruction_cells,
+							canonical_count);
+					double const reference_wall_start =
+						mesh_timing ? IndividualHydroWallTime() : 0;
+					auto const reference_start = get_time();
+					{
+						MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+						++last_mesh_build_timing_.full_builds;
+#ifdef RICH_MPI
+						tess_.BuildParallel(points, true, true);
+#else
+						tess_.Build(points);
+#endif
+					}
+					if(mesh_timing)
+						mesh_record.full_seconds +=
+							IndividualHydroWallTime() - reference_wall_start;
+					auto const reference_finish = get_time();
+					DisplayTime(reference_start, reference_finish,
+						"Individual full-reference Voronoi parity build ");
+					std::unique_ptr<ActiveMeshView> full_view;
+					bool full_mapping_failed = false;
+					try
+					{
+						full_view.reset(new ActiveMeshView(tess_, canonical_count));
+					}
+					catch(...)
+					{
+						full_mapping_failed = true;
+					}
+					if(any_rank(full_mapping_failed))
+						return full_build("full-reference mapping invariant");
+					bool const geometry_matches = ActiveGeometryMatches(partial_geometry,
+						tess_, *full_view, canonical_count);
+						if(!all_ranks(geometry_matches))
+						{
+							std::cout << "Individual partial Voronoi fallback: debug parity mismatch"
+								<< std::endl;
+							cached_target.clear();
+							individual_mesh_target_ids_.clear();
+							mesh_record.result = "full";
+							mesh_record.reason = "debug parity mismatch";
+							return std::move(*full_view);
+					}
+					bool rebuild_failed = false;
+					++mesh_record.attempts;
+					double const rebuild_start = mesh_timing ? IndividualHydroWallTime() : 0;
+					try
+					{
+						MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+#ifdef RICH_MPI
+						tess_.BuildPartiallyParallel(points, target, true, true);
+#else
+						tess_.BuildPartially(points, target);
+#endif
+					}
+					catch(...)
+					{
+						rebuild_failed = true;
+					}
+					if(mesh_timing)
+						mesh_record.partial_seconds += IndividualHydroWallTime() - rebuild_start;
+					if(any_rank(rebuild_failed))
+						return full_build("partial rebuild after parity check failed");
+					std::unique_ptr<ActiveMeshView> rebuilt_view;
+					bool rebuilt_mapping_failed = false;
+					try
+					{
+						rebuilt_view.reset(new ActiveMeshView(tess_, canonical_count));
+					}
+					catch(...)
+					{
+						rebuilt_mapping_failed = true;
+					}
+						if(any_rank(rebuilt_mapping_failed))
+							return full_build("partial rebuild mapping invariant");
+						cached_target = target;
+						remember_partial_target(target);
+						mesh_record.result = "partial";
+						mesh_record.reason = "closed after parity check";
+					return std::move(*rebuilt_view);
+				}
+				if(!closed)
+				{
+#ifdef RICH_MPI
+					int rank = 0;
+					MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+					std::cerr << "Individual partial closure incomplete on rank " << rank
+						<< ": active=" << closure_active
+						<< " neighbor_local=" << closure_neighbor
+						<< " neighbor_global=" << closure_neighbor_global
+						<< " target_size=" << target.size();
+					if(closure_neighbor_global < included.size())
+						std::cerr << " included="
+							<< static_cast<int>(included[closure_neighbor_global]);
+					if(closure_neighbor < tess_.getMeshPoints().size())
+						std::cerr << " geometric_owner="
+							<< tess_.GetOwner(tess_.GetMeshPoint(closure_neighbor));
+					std::cerr << std::endl;
+#endif
+				}
+				return full_build("incomplete active reconstruction closure");
+			}
+
+			bool const rebuild_for_additions =
+				mesh_trace && any_rank(!additions.empty());
+			if(individual_closure_probe_ != nullptr)
+				individual_closure_probe_->rebuild_local_additions.push_back(additions.size());
+			target.insert(target.end(), additions.begin(), additions.end());
+			mesh_record.final_target = target.size();
+			if(exceeds_threshold(target.size()))
+				return full_build("expanded closure threshold");
+			if(mesh_trace)
+			{
+				if(rebuild_for_additions)
+					++mesh_record.rebuilds_for_additions;
+				else
+					++mesh_record.rebuilds_depth_only;
+			}
+		}
+	};
+	auto build_event_mesh = [&](vector<Vector3D> const& points,
+		vector<size_t> const& initial_seed, vector<size_t> const& depth_two_seed,
+		vector<size_t>& cached_target,
+		char const* stage, bool allow_static_reuse = false) -> ActiveMeshView
+	{
+		mesh_record = IndividualMeshBuildRecord();
+		double const start = mesh_trace ? IndividualHydroWallTime() : 0;
+		ActiveMeshView view = build_event_mesh_impl(points, initial_seed,
+			depth_two_seed, cached_target, stage, allow_static_reuse);
+		double const BuildSeconds = mesh_trace ? IndividualHydroWallTime() - start : 0;
+		if(mesh_trace)
+			ReportIndividualMeshBuild(mesh_record, stage, partial_build_fraction,
+				canonical_count, context.active_indices.size(),
+				BuildSeconds);
+		return view;
+	};
+
+	// Closure test seam (IndividualClosureTestProbe): build only the event
+	// mesh from the probe's seeds and report; every rank has a probe attached.
+	if(individual_closure_probe_ != nullptr)
+	{
+		IndividualClosureTestProbe& probe = *individual_closure_probe_;
+		probe.clearOutputs();
+		vector<size_t> probe_cached_target;
+		(void)build_event_mesh(all_points, probe.depth_one_seed, probe.depth_two_seed, probe_cached_target,
+			"individual closure test");
+		probe.attempts = mesh_record.attempts;
+		probe.reexpansions = mesh_record.reexpansions;
+		probe.result = mesh_record.result == nullptr ? "" : mesh_record.result;
+		probe.reason = mesh_record.reason == nullptr ? "" : mesh_record.reason;
+		return;
+	}
+
+	// Skip the first-half Voronoi build when every rank's source can apply its
+	// first-half kick from cached accelerations (auto-falls back whenever any
+	// rank needs geometry, e.g. first event or cleared cache).
+	bool const first_half_from_cache =
+		!any_rank(source_.IndividualFirstHalfNeedsGeometry(context));
+	bool const static_mesh_reuse_allowed =
+		!pm_.MovedPoints() &&
+		!context.verify_partial_build &&
+		individual_closure_probe_ == nullptr;
+	finish_phase(0);
+	vector<ComputationalCell3D> local_cells;
+	vector<Conserved3D> local_extensives;
+	const double event_dt = context.event_time - context.previous_event_time;
+	if(first_half_from_cache)
+	{
+		finish_phase(1);
+		finish_phase(2);
+		double const first_source_start = StepDiagnosticWallTime();
+		source_.ApplyIndividualFirstHalfFromCache(cells_,
+			context.point_velocities, context.previous_event_time, context,
+			extensive_);
+		last_source_step_timing_.first_seconds +=
+			StepDiagnosticWallTime() - first_source_start;
+		++last_source_step_timing_.calls;
+		finish_phase(3);
+	}
+	else
+	{
+	ActiveMeshView first_view = build_event_mesh(all_points, seed, seed_depth_two, warm_target,
+		"timeAdvanceIndividual first-half mesh", static_mesh_reuse_allowed);
+	finish_phase(1);
+		for(size_t local = 0; local < first_view.localSize(); ++local)
+		{
+			size_t const global = first_view.localToGlobal(local);
+			if(context.isActive(global))
+				individual_centroids_[global] = tess_.GetCellCM(local);
+		}
+	context.gravity_source_points = individual_centroids_;
+	IndividualStepContext first_context = first_view.RemapContextPacked(context);
+	first_view.gatherOwnedInto(cells_, local_cells);
+	first_view.gatherOwnedInto(extensive_, local_extensives);
+	tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
+	tess_.SyncPartialBuildDataReadOnly(local_extensives, extensive_);
+	finish_phase(2);
+	fluxes.assign(tess_.GetTotalFacesNumber(), Conserved3D());
+	point_vel = first_context.point_velocities;
+	face_vel.clear();
+	double const first_source_start = StepDiagnosticWallTime();
+	source_.ApplyIndividual(tess_, local_cells, fluxes, point_vel,
+		context.previous_event_time, first_context, IndividualSourcePhase::FirstHalf,
+		local_extensives);
+	last_source_step_timing_.first_seconds +=
+		StepDiagnosticWallTime() - first_source_start;
+	++last_source_step_timing_.calls;
+	for(size_t local : first_context.active_indices)
+	{
+		size_t const global = first_view.localToGlobal(local);
+		context.cached_accelerations[global] = first_context.cached_accelerations[local];
+		context.gravity_half_kick_pending[global] =
+			first_context.gravity_half_kick_pending[local];
+	}
+	first_view.scatterOwned(local_cells, cells_);
+	first_view.scatterOwned(local_extensives, extensive_);
+	finish_phase(3);
+	}
+
+	auto const prediction_start = get_time();
+	if(pm_.MovedPoints())
+		for(size_t global = 0; global < all_points.size(); ++global)
+		{
+			all_points[global] += context.point_velocities[global] * event_dt;
+			individual_centroids_[global] +=
+				context.point_velocities[global] * event_dt;
+		}
+	context.gravity_source_points = individual_centroids_;
+	auto const prediction_finish = get_time();
+	DisplayTime(prediction_start, prediction_finish, "Individual generator prediction ");
+	finish_phase(4);
+
+	ActiveMeshView event_view = build_event_mesh(all_points, seed, seed_depth_two, warm_target,
+		"timeAdvanceIndividual event mesh", static_mesh_reuse_allowed);
+		for(size_t local = 0; local < event_view.localSize(); ++local)
+		{
+			size_t const global = event_view.localToGlobal(local);
+			if(context.isActive(global))
+				individual_centroids_[global] = tess_.GetCellCM(local);
+		}
+	context.gravity_source_points = individual_centroids_;
+	finish_phase(5);
+	IndividualStepContext local_context = event_view.RemapContextPacked(context);
+	event_view.gatherOwnedInto(cells_, local_cells);
+	event_view.gatherOwnedInto(extensive_, local_extensives);
+	tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
+	tess_.SyncPartialBuildDataReadOnly(local_extensives, extensive_);
+	{
+		// Record the face neighbours of every owned cell in this event mesh
+		// by stable ID.  Local supports map through the view; remote ghosts
+		// carry their owner's ID in the synced primitive copy.  A full build
+		// refreshes every cell; a partial one refreshes its targets.
+		if(individual_adjacency_realign_pending_)
+			RealignRecordsById(individual_adjacency_, cells_, canonical_count);
+		individual_adjacency_realign_pending_ = false;
+		if(individual_adjacency_.size() != canonical_count)
+			individual_adjacency_.assign(canonical_count,
+				IndividualAdjacencyRecord());
+		size_t const mesh_size = tess_.getMeshPoints().size();
+		vector<int> ghost_owner(mesh_size, -1);
+		int rank = 0;
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+		{
+			auto const& duplicate_ranks = tess_.GetDuplicatedProcs();
+			auto const& ghost_indices = tess_.GetGhostIndeces();
+			for(size_t peer = 0; peer < ghost_indices.size() &&
+				peer < duplicate_ranks.size(); ++peer)
+				for(size_t ghost : ghost_indices[peer])
+					if(ghost < mesh_size)
+						ghost_owner[ghost] = duplicate_ranks[peer];
+		}
+#endif
+		vector<size_t> neighbors;
+		for(size_t local = 0; local < event_view.localSize(); ++local)
+		{
+			size_t const global = event_view.localToGlobal(local);
+			if(global >= canonical_count)
+				continue;
+			IndividualAdjacencyRecord& record = individual_adjacency_[global];
+			record.cell_id = cells_[global].ID;
+			record.neighbor_ids.clear();
+			record.neighbor_owners.clear();
+			tess_.GetNeighbors(local, neighbors);
+			for(size_t neighbor : neighbors)
+			{
+				if(neighbor >= mesh_size || tess_.IsPointOutsideBox(neighbor))
+					continue;
+				size_t const neighbor_global =
+					event_view.meshLocalToGlobal(neighbor);
+				if(neighbor_global < canonical_count)
+				{
+					record.neighbor_ids.push_back(cells_[neighbor_global].ID);
+					record.neighbor_owners.push_back(rank);
+					continue;
+				}
+				int const owner = ghost_owner[neighbor];
+				if(owner < 0 || owner == rank || neighbor >= local_cells.size())
+					continue;
+				record.neighbor_ids.push_back(local_cells[neighbor].ID);
+				record.neighbor_owners.push_back(owner);
+			}
+		}
+	}
+	point_vel = local_context.point_velocities;
+	finish_phase(6);
+
+	fluxes.assign(tess_.GetTotalFacesNumber(), Conserved3D());
+	bool const UseActiveIncidentFaceVel =
+		dynamic_cast<ConditionActionFlux1 const*>(&GetFullStateFluxCalculator()) != nullptr;
+	if(UseActiveIncidentFaceVel &&
+	   local_context.active_indices.size() < event_view.localSize())
+		CalcActiveIncidentFaceVelocities(tess_, point_vel, local_context.active_mask, face_vel);
+	else
+		CalcFaceVelocities(tess_, point_vel, face_vel);
+	if(auto* cfl = dynamic_cast<CourantFriedrichsLewy*>(&tsc_))
+		cfl->SetPointVelocities(&point_vel);
+	else if(auto* cfl1d = dynamic_cast<CFL1D*>(&tsc_))
+		cfl1d->SetPointVelocities(&point_vel);
+	finish_phase(7);
+	GetFullStateFluxCalculator().CalculateIndividual(fluxes, tess_, face_vel,
+		local_cells, local_extensives, eos_, local_context, face_values);
+	finish_phase(8);
+	// Conserved-change accounting: use the updater's forwarded canonical write log when
+	// available (DefaultExtensiveUpdater or empty-condition ConditionExtensiveUpdater3D),
+	// falling back to a pre-flux snapshot otherwise.  ForwardsCanonicalWrites may be
+	// collective on its first call, so every rank calls it.
+    IndividualCanonicalWriteLog const* const WriteLog =
+        dynamic_cast<IndividualCanonicalWriteLog const*>(&eu_);
+    bool const LogForwardable = WriteLog != nullptr && WriteLog->ForwardsCanonicalWrites();
+    bool const ChangeAccountingSized = individual_conserved_change_.size() == canonical_count;
+    IndividualCanonicalWriteLog const* const ForwardedLog =
+        LogForwardable && ChangeAccountingSized ? WriteLog : nullptr;
+	vector<IndividualPreFluxState>& pre_flux = individual_pre_flux_extensives_scratch_;
+	if(ForwardedLog == nullptr)
+	{
+		pre_flux.resize(canonical_count);
+		for(size_t global = 0; global < canonical_count; ++global)
+			pre_flux[global] = IndividualPreFluxState{extensive_[global].mass,
+				extensive_[global].energy, extensive_[global].internal_energy};
+	}
+    // All-active identity transaction: on an event where every rank is all-active and its event mesh holds
+    // the canonical cells in order, use direct canonical indexing and peer-only exchanges.
+    IndividualCanonicalWriteLog const* IdentityUpdater = nullptr;
+    {
+        std::vector<size_t> const& LocalToGlobal = event_view.localToGlobalMapping();
+        bool LocalIdentity = event_view.localSize() == canonical_count &&
+            local_context.active_indices.size() == canonical_count;
+        for(size_t Local = 0; LocalIdentity && Local < LocalToGlobal.size(); ++Local)
+            LocalIdentity = LocalToGlobal[Local] == Local;
+        if(all_ranks(LocalIdentity)) {
+            IdentityUpdater = dynamic_cast<IndividualCanonicalWriteLog const*>(&eu_);
+            if(IdentityUpdater != nullptr && !IdentityUpdater->SetAllActiveIdentity(false))
+                IdentityUpdater = nullptr;
+        }
+    }
+    struct IdentityGuard {
+        IndividualCanonicalWriteLog const* Updater;
+        ~IdentityGuard() {
+            if(Updater != nullptr)
+                Updater->SetAllActiveIdentity(false);
+        }
+    } const IdentityReset{IdentityUpdater};
+    if(IdentityUpdater != nullptr)
+        IdentityUpdater->SetAllActiveIdentity(true);
+	eu_.UpdateIndividual(fluxes, tess_, local_context, local_cells, local_extensives,
+		context.event_time, face_vel, point_vel, face_values, &cells_, &extensive_);
+    if(IdentityUpdater != nullptr)
+        IdentityUpdater->SetAllActiveIdentity(false);
+	if(individual_conserved_change_.size() != canonical_count)
+	{
+		DrainIndividualChangeWakeSamples();
+		individual_conserved_change_.assign(canonical_count,
+			IndividualConservedChange());
+		for(size_t global = 0; global < canonical_count; ++global)
+		{
+			individual_conserved_change_[global].mass_at_activation =
+				pre_flux[global].Mass;
+			individual_conserved_change_[global].energy_at_activation =
+				pre_flux[global].Energy;
+		}
+	}
+	// A woken cell that activates now is sampled before its own update is
+	// added: the wake bounds the change it took while passive.
+	{
+		double const wake_ratio_limit = IndividualChangeWakeRatioLimit();
+		for(size_t global = 0; global < canonical_count; ++global)
+			if(context.isActive(global))
+				individual_change_wake_accounting_.SampleAtActivation(
+					individual_conserved_change_[global], cells_[global].ID, wake_ratio_limit);
+	}
+	auto const AccumulateChange = [this](size_t Global, double PreMass, double PreEnergy, double PreInternalEnergy)
+	{
+		double const dm = extensive_[Global].mass - PreMass;
+		double const de = extensive_[Global].energy - PreEnergy;
+		double const dth = extensive_[Global].internal_energy - PreInternalEnergy;
+		if(dm == 0 && de == 0 && dth == 0)
+			return;
+		IndividualConservedChange& change = individual_conserved_change_[Global];
+		change.mass_abs_change += std::abs(dm);
+		change.mass_loss += std::max(0.0, -dm);
+		change.thermal_loss += std::max(0.0, -dth);
+		change.energy_abs_change += std::abs(de);
+	};
+    if(ForwardedLog != nullptr)
+    {
+        std::vector<IndividualCanonicalWrite> const* const Writes = ForwardedLog->LastForwardedCanonicalWrites();
+        if(Writes == nullptr)
+            throw std::logic_error(
+                "Individual conserved-change accounting: the extensive updater left no complete canonical write log");
+        for(IndividualCanonicalWrite const& Write : *Writes)
+            AccumulateChange(Write.CanonicalIndex, Write.Mass, Write.Energy, Write.InternalEnergy);
+    }
+	else
+		for(size_t global = 0; global < canonical_count; ++global)
+			AccumulateChange(global, pre_flux[global].Mass, pre_flux[global].Energy,
+				pre_flux[global].InternalEnergy);
+	if(local_context.gravity_source_masses.size() != extensive_.size())
+		throw std::logic_error(
+			"Individual gravity source mass cache has the wrong canonical size");
+	for(size_t global = 0; global < extensive_.size(); ++global)
+		local_context.gravity_source_masses[global] = extensive_[global].mass;
+	// Second-half source terms may depend on primitive fields; recover them
+	// from the flux-updated extensive state before source evaluation.
+#ifdef RICH_MPI
+	if(entropy_fix_enabled)
+		tess_.SyncPartialBuildData(local_extensives, extensive_);
+#endif
+	cu_.UpdateIndividual(local_cells, eos_, tess_, local_extensives, local_context);
+	finish_phase(9);
+	// The elapsed intervals are closed.  Choose the velocities that move the
+	// generators of the cells activated here through their coming interval,
+	// from the recovered primitives and the event-mesh geometry.  The same
+	// velocities close that interval's fluxes at its end.
+	{
+		event_view.scatterOwned(local_cells, cells_);
+		vector<Vector3D> next_point_velocities;
+		pm_(tess_, local_cells, context.event_time, next_point_velocities);
+		bool const event_mesh_is_partial = any_rank(
+			event_view.localSize() != canonical_count);
+        RoundCells3D const* const RoundCellsMotion = dynamic_cast<RoundCells3D const*>(&pm_);
+        struct ActiveTargetsGuard {
+            RoundCells3D const* Motion;
+            ~ActiveTargetsGuard() {
+                if(Motion != nullptr)
+                    Motion->SetIndividualActiveTargets(nullptr);
+            }
+        } const ActiveTargetsReset{RoundCellsMotion};
+        if(RoundCellsMotion != nullptr)
+            RoundCellsMotion->SetIndividualActiveTargets(&local_context.active_indices);
+		if(event_mesh_is_partial)
+		{
+			vector<Vector3D> all_next_velocities = context.point_velocities;
+			pm_.ApplyFixIndividual(tess_, local_cells, cells_,
+				context.event_time, event_dt, next_point_velocities,
+				all_next_velocities);
+		}
+		else
+			pm_.ApplyFix(tess_, local_cells, context.event_time, event_dt,
+				next_point_velocities);
+		// Only cells whose interval begins at this event replace their cached
+		// velocity; passive closure cells keep the velocity of their own interval.
+		for(size_t local : local_context.active_indices)
+		{
+			if(local >= next_point_velocities.size())
+				throw std::logic_error(
+					"Individual point-velocity update is outside the event mesh");
+			context.point_velocities.at(event_view.localToGlobal(local)) =
+				next_point_velocities[local];
+		}
+		event_view.gatherOwnedInto(context.point_velocities, point_vel);
+		tess_.SyncPartialBuildDataReadOnly(point_vel, context.point_velocities);
+		// Timestep limits are evaluated from these face velocities.
+		if(local_context.active_indices.size() < event_view.localSize())
+			CalcOwnedActiveFaceVelocities(tess_, point_vel, local_context.active_indices,
+				local_context.active_mask, face_vel);
+		else
+			CalcFaceVelocities(tess_, point_vel, face_vel);
+	}
+	finish_phase(10);
+	double const second_source_start = StepDiagnosticWallTime();
+	source_.ApplyIndividual(tess_, local_cells, fluxes, point_vel,
+		context.event_time, local_context, IndividualSourcePhase::SecondHalf,
+		local_extensives);
+	last_source_step_timing_.second_seconds +=
+		StepDiagnosticWallTime() - second_source_start;
+	++last_source_step_timing_.calls;
+	for(size_t local = 0; local < event_view.localSize(); ++local)
+	{
+		size_t const global = event_view.localToGlobal(local);
+		context.cached_accelerations[global] = local_context.cached_accelerations[local];
+		context.gravity_half_kick_pending[global] =
+			local_context.gravity_half_kick_pending[local];
+	}
+	finish_phase(11);
+#ifdef RICH_MPI
+	if(entropy_fix_enabled)
+		tess_.SyncPartialBuildData(local_extensives, extensive_);
+#endif
+	cu_.UpdateIndividual(local_cells, eos_, tess_, local_extensives, local_context);
+	event_view.scatterOwned(local_cells, cells_);
+	event_view.scatterOwned(local_extensives, extensive_);
+	// all_points is not used after this point.
+	individual_points_.swap(all_points);
+	finish_phase(12);
+	if(phase_trace)
+	{
+		phase_record[individual_hydro_total_index] = std::accumulate(
+			phase_record.begin(),
+			phase_record.begin() + individual_hydro_phase_count, 0.0);
+		phase_record[individual_hydro_active_index] =
+			static_cast<double>(context.active_indices.size());
+		phase_record[individual_hydro_canonical_index] =
+			static_cast<double>(canonical_count);
+		ReportIndividualHydroPhaseTiming(phase_record);
+	}
+}
+
+namespace
+{
+	double IndividualGuardFraction(char const* name, double fallback)
+	{
+		char const* const value = std::getenv(name);
+		if(value == nullptr || value[0] == '\0')
+			return fallback;
+		char* end = nullptr;
+		double const parsed = std::strtod(value, &end);
+		if(end == value || !(parsed > 0) || !(parsed <= 1) || !std::isfinite(parsed))
+			throw std::invalid_argument(std::string(name) +
+				" must be a number in (0, 1]");
+		return parsed;
+	}
+
+	// Fraction of a cell's mass one interval may remove (mass-loss limit).
+	double IndividualMassLossFraction()
+	{
+		static double const value =
+			IndividualGuardFraction("RICH_INDIVIDUAL_MASS_LOSS_FRACTION", 0.25);
+		return value;
+	}
+
+	// Fraction of a cell's thermal energy one interval may remove.  The
+	// radiation retries test the thermal energy, and a cell whose own-face
+	// fluxes were built from its interval-start state can overdraw thermal
+	// content that finer neighbours already removed.
+	double IndividualThermalLossFraction()
+	{
+		static double const value =
+			IndividualGuardFraction("RICH_INDIVIDUAL_THERMAL_LOSS_FRACTION", 0.5);
+		return value;
+	}
+
+	// Relative conserved change that wakes a passive cell.
+	double IndividualWakeChangeFraction()
+	{
+		static double const value =
+			IndividualGuardFraction("RICH_INDIVIDUAL_WAKE_CHANGE_FRACTION", 0.25);
+		return value;
+	}
+
+	// As IndividualGuardFraction, but zero is a legal value meaning "off".
+	double IndividualOptionalFraction(char const* name, double fallback)
+	{
+		char const* const value = std::getenv(name);
+		if(value == nullptr || value[0] == '\0')
+			return fallback;
+		char* end = nullptr;
+		double const parsed = std::strtod(value, &end);
+		if(end == value || !(parsed >= 0) || !(parsed <= 1) || !std::isfinite(parsed))
+			throw std::invalid_argument(std::string(name) +
+				" must be a number in [0, 1]");
+		return parsed;
+	}
+
+	// Fraction of the distance to a neighbouring generator that a cell's own
+	// generator may cover relative to that neighbour within one interval;
+	// 0 = off.  Honouring the assigned bin does not bound this: a RoundCells
+	// kick held for a long interval overshoots the centroid by (G - 1) times
+	// the offset, G = chi c dt / R, and the next kicks drive neighbours into
+	// each other within one legal interval (cell 50107, 2026-09-22: G ~ 7 in
+	// bin 37, then a pair closing at 5.4 in bin 36).  At 0.2 the same restart
+	// passed the abort point (early robustness gate, t >= 0.180) with 0.61x the
+	// events and 0.94x the step wall of the aborting configuration over the
+	// matched window t = 0.141161735..0.174667985 (jobs 10200856 vs 10200855).
+	// That evidence limited the full relative speed |w_i - w_j|; since
+	// 2026-09-24 only the closing speed limits, with the default 0.25.
+	double IndividualMeshDriftFraction()
+	{
+		static double const value =
+			IndividualOptionalFraction("RICH_INDIVIDUAL_MESH_DRIFT_FRACTION", 0.25);
+		return value;
+	}
+
+	// Rank-0 aggregate per event; one representative cell at detailed level.
+	void ReportIndividualConservedGuard(char const* kind,
+		unsigned long long local_count, double local_extreme, size_t local_id,
+		std::uint64_t event_tick)
+	{
+		unsigned long long count = local_count;
+		int rank = 0;
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+		MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+			MPI_COMM_WORLD);
+#endif
+		if(count == 0 || rank != 0)
+			return;
+		std::cout << "INDIVIDUAL_CONSERVED_GUARD event_tick=" << event_tick
+			<< ' ' << kind << '=' << count;
+		if(RuntimeLogDetailed() && local_count > 0)
+			std::cout << std::setprecision(6) << " rank0_example_cell=" << local_id
+				<< " ratio=" << local_extreme;
+		std::cout << std::endl;
+	}
+
+	// Guard floor (applied unconditionally since 2026-09-25: on the TDE the thermal-loss guard held near-vacuum cells at
+	// the central sink's edge at 0.02-0.05 of the global step, and the floor
+	// gave 4.4x the individual throughput with a state closer to the global
+	// run's (guard-floor A/B/G from snap_full_54; the crash-50107 restart passed
+	// with it, the drift guard never below the floor there).  The floor is the
+	// smallest hydro/source limit (CFL and source term, not radiation's cap)
+	// over the owned cells, each cached from the
+	// cell's latest activation or synchronized evaluation: the hydro part of
+	// the step a global step would take, except that inactive cells contribute
+	// Guard limits below the floor in one event and the deepest one:
+	// kind 0 drift, 1 mass loss, 2 thermal loss.
+	struct IndividualGuardFloorTally
+	{
+		unsigned long long below[3] = {0, 0, 0};
+		double ratio = std::numeric_limits<double>::infinity();
+		unsigned long long id = 0;
+		double record[9] = {-1, -1, -1, 0, 0, 0, -1, -1, -1};
+
+		void note(int kind, double guard_limit, double floor, double hydro_limit,
+			size_t cell_id, Vector3D const& position, ComputationalCell3D const& cell)
+		{
+			++below[kind];
+			double const deepest = guard_limit / floor;
+			if(!(deepest < ratio))
+				return;
+			ratio = deepest;
+			id = static_cast<unsigned long long>(cell_id);
+			double const values[9] = {static_cast<double>(kind), guard_limit,
+				hydro_limit, position.x, position.y, position.z,
+				cell.density, fastabs(cell.velocity), cell.pressure};
+			std::copy(values, values + 9, record);
+		}
+	};
+
+	// Fused guard reporting in suggestIndividualTimeSteps: one 16-ull
+	// MPI_Allreduce(SUM), plus wake MAX and floor MINLOC/Bcast only when their
+	// global counts are nonzero.
+	void ReportIndividualGuardsFused(
+		unsigned long long DriftLimited, double DriftTightest, size_t DriftId,
+		unsigned long long Overruns, double WorstOverrun, size_t OverrunId,
+		IndividualChangeWakeAccounting::Tally const& WakeLocal,
+		unsigned long long WakeOutstanding, double WakeLimit,
+		unsigned long long MassLimited, double MassTightest, size_t MassId,
+		unsigned long long ThermalLimited, double ThermalTightest, size_t ThermalId,
+		bool FloorReport, IndividualGuardFloorTally const& FloorTally,
+		double GuardFloor, bool FloorApplied,
+		unsigned long long FloorCovered, unsigned long long OwnedCount,
+		std::uint64_t EventTick)
+	{
+		unsigned long long Counts[16] = {
+			DriftLimited, Overruns,
+			WakeLocal.issued, WakeLocal.sampled, WakeLocal.sampled_above,
+			WakeLocal.censored, WakeLocal.censored_above,
+			WakeLocal.sampled_after_issue_above, WakeOutstanding,
+			MassLimited, ThermalLimited,
+			FloorReport ? FloorTally.below[0] : 0ULL,
+			FloorReport ? FloorTally.below[1] : 0ULL,
+			FloorReport ? FloorTally.below[2] : 0ULL,
+			FloorReport ? FloorCovered : 0ULL,
+			FloorReport ? OwnedCount : 0ULL
+		};
+		int Rank = 0;
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
+		MPI_Allreduce(MPI_IN_PLACE, Counts, 16, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+			MPI_COMM_WORLD);
+#endif
+		auto const PrintConservedGuard = [&](char const* Kind, unsigned long long GlobalCount,
+			unsigned long long LocalCount, double LocalExtreme, size_t LocalId)
+		{
+			if(GlobalCount == 0 || Rank != 0)
+				return;
+			std::cout << "INDIVIDUAL_CONSERVED_GUARD event_tick=" << EventTick
+				<< ' ' << Kind << '=' << GlobalCount;
+			if(RuntimeLogDetailed() && LocalCount > 0)
+				std::cout << std::setprecision(6) << " rank0_example_cell=" << LocalId
+					<< " ratio=" << LocalExtreme;
+			std::cout << std::endl;
+		};
+		PrintConservedGuard("mesh_drift_limited", Counts[0], DriftLimited, DriftTightest, DriftId);
+		PrintConservedGuard("step_overruns", Counts[1], Overruns, WorstOverrun, OverrunId);
+
+		double WakeLargest[4] = {WakeLocal.sampled_largest, WakeLocal.censored_largest,
+			WakeLocal.issued_largest, WakeLocal.sampled_after_issue_largest};
+		bool const WakeActive = Counts[2] != 0 || Counts[3] != 0 || Counts[5] != 0;
+		if(WakeActive)
+		{
+#ifdef RICH_MPI
+			MPI_Allreduce(MPI_IN_PLACE, WakeLargest, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+#endif
+			if(Rank == 0)
+			{
+				std::cout << "INDIVIDUAL_CHANGE_WAKE_ACTIVATION event_tick=" << EventTick
+					<< " issued=" << Counts[2] << " samples=" << Counts[3]
+					<< " above_limit=" << Counts[4] << " censored=" << Counts[5]
+					<< " censored_above_limit=" << Counts[6]
+					<< " after_issue_above_limit=" << Counts[7]
+					<< " outstanding=" << Counts[8]
+					<< std::setprecision(6) << " largest_ratio=" << WakeLargest[0]
+					<< " censored_largest_ratio=" << WakeLargest[1]
+					<< " issued_largest_ratio=" << WakeLargest[2]
+					<< " after_issue_largest_ratio=" << WakeLargest[3]
+					<< " limit=" << WakeLimit;
+				if(RuntimeLogDetailed() && WakeLocal.sampled > 0)
+					std::cout << " rank0_example_cell=" << WakeLocal.sampled_largest_id
+						<< " rank0_ratio=" << WakeLocal.sampled_largest;
+				std::cout << std::endl;
+			}
+		}
+
+		PrintConservedGuard("mass_limited", Counts[9], MassLimited, MassTightest, MassId);
+		PrintConservedGuard("thermal_limited", Counts[10], ThermalLimited, ThermalTightest,
+			ThermalId);
+
+		double FloorRatio = FloorTally.ratio;
+		if(FloorReport && Counts[11] + Counts[12] + Counts[13] > 0)
+		{
+			unsigned long long Id = FloorTally.id;
+			double Record[9];
+			std::copy(FloorTally.record, FloorTally.record + 9, Record);
+#ifdef RICH_MPI
+			struct
+			{
+				double value;
+				int rank;
+			} Deepest = {FloorTally.ratio, Rank};
+			MPI_Allreduce(MPI_IN_PLACE, &Deepest, 1, MPI_DOUBLE_INT, MPI_MINLOC,
+				MPI_COMM_WORLD);
+			MPI_Bcast(Record, 9, MPI_DOUBLE, Deepest.rank, MPI_COMM_WORLD);
+			MPI_Bcast(&Id, 1, MPI_UNSIGNED_LONG_LONG, Deepest.rank, MPI_COMM_WORLD);
+			FloorRatio = Deepest.value;
+#endif
+			if(Rank == 0)
+			{
+				static char const* const Names[3] = {"drift", "mass", "thermal"};
+				int const Kind = static_cast<int>(Record[0]);
+				std::ostringstream Line;
+				Line << std::setprecision(6) << "INDIVIDUAL_GUARD_FLOOR event_tick=" << EventTick
+					<< " floor=" << GuardFloor << " applied=" << (FloorApplied ? 1 : 0)
+					<< " covered=" << Counts[14] << " owned=" << Counts[15]
+					<< " below_drift=" << Counts[11] << " below_mass=" << Counts[12]
+					<< " below_thermal=" << Counts[13];
+				if(Kind >= 0 && Kind < 3)
+					Line << " deepest_ratio=" << FloorRatio
+						<< " example_id=" << Id
+						<< " example_reason=" << Names[Kind]
+						<< " example_guard_limit=" << Record[1]
+						<< " example_hydro_limit=" << Record[2]
+						<< " example_position=" << Record[3] << ',' << Record[4] << ','
+						<< Record[5]
+						<< " example_density=" << Record[6]
+						<< " example_speed=" << Record[7]
+						<< " example_pressure=" << Record[8];
+				std::cout << Line.str() << std::endl;
+			}
+		}
+	}
+}
+
+void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
+	vector<double>& time_step_limits) const
+{
+	ActiveMeshView const view(tess_, context.active_mask.size());
+	IndividualStepContext local_context = view.RemapOwnedActiveOnly(context);
+	vector<double> local_limits(tess_.GetPointNo(),
+		std::numeric_limits<double>::infinity());
+	{
+		vector<ComputationalCell3D> local_cells(view.localSize());
+		for(size_t const local : local_context.active_indices)
+			local_cells[local] = cells_.at(view.localToGlobal(local));
+		tsc_.SuggestIndividualTimeSteps(tess_, local_cells, eos_, face_vel_scratch_,
+			context.event_time, local_context, local_limits);
+	}
+	if(individual_limit_reason_.size() != extensive_.size())
+		individual_limit_reason_.assign(extensive_.size(), 0);
+	for(size_t const local : local_context.active_indices)
+	{
+		size_t const global = view.localToGlobal(local);
+		individual_limit_reason_.at(global) = 0;
+		if(local_limits.at(local) < time_step_limits.at(global))
+			individual_limit_reason_.at(global) = 1;
+		time_step_limits.at(global) = std::min(
+			time_step_limits.at(global), local_limits.at(local));
+	}
+	// Guard floor: the smallest cached hydro/source limit over the owned cells.
+	double guard_floor = std::numeric_limits<double>::infinity();
+	unsigned long long floor_covered = 0;
+	{
+		bool IdsAligned = IndividualHydroLimitIndexedValid_ &&
+			IndividualHydroLimitIds_.size() == cells_.size() &&
+			IndividualHydroLimitValues_.size() == cells_.size();
+		for(size_t Index = 0; IdsAligned && Index < cells_.size(); ++Index)
+			IdsAligned = IndividualHydroLimitIds_[Index] == cells_[Index].ID;
+		if(!IdsAligned)
+		{
+			FlushIndividualHydroLimitCache();
+			if(individual_hydro_limit_by_id_.size() > 2 * cells_.size() + 64)
+			{
+				std::unordered_map<size_t, double> kept;
+				kept.reserve(cells_.size());
+				for(ComputationalCell3D const& cell : cells_)
+				{
+					auto const found = individual_hydro_limit_by_id_.find(cell.ID);
+					if(found != individual_hydro_limit_by_id_.end())
+						kept.insert(*found);
+				}
+				individual_hydro_limit_by_id_.swap(kept);
+			}
+			IndividualHydroLimitIds_.resize(cells_.size());
+			IndividualHydroLimitValues_.assign(cells_.size(),
+				std::numeric_limits<double>::infinity());
+			for(size_t Index = 0; Index < cells_.size(); ++Index)
+			{
+				size_t const CellId = cells_[Index].ID;
+				IndividualHydroLimitIds_[Index] = CellId;
+				auto const Found = individual_hydro_limit_by_id_.find(CellId);
+				if(Found != individual_hydro_limit_by_id_.end())
+					IndividualHydroLimitValues_[Index] = Found->second;
+			}
+			IndividualHydroLimitIndexedValid_ = true;
+		}
+		for(size_t const local : local_context.active_indices)
+		{
+			double const hydro_limit = local_limits.at(local);
+			if(std::isfinite(hydro_limit) && hydro_limit > 0)
+				IndividualHydroLimitValues_[view.localToGlobal(local)] = hydro_limit;
+		}
+		for(double const Value : IndividualHydroLimitValues_)
+		{
+			if(std::isfinite(Value))
+			{
+				guard_floor = std::min(guard_floor, Value);
+				++floor_covered;
+			}
+		}
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, &guard_floor, 1, MPI_DOUBLE, MPI_MIN,
+			MPI_COMM_WORLD);
+#endif
+	}
+	// Kept for drivers that need the global-step reference between events
+	// (GetIndividualGlobalStepReference); the same value on every rank.
+	individual_global_step_reference_ =
+		std::isfinite(guard_floor) && guard_floor > 0 ? guard_floor : 0;
+	bool const apply_floor = std::isfinite(guard_floor) && guard_floor > 0;
+	IndividualGuardFloorTally floor_tally;
+	// A guard limit below the floor and binding is counted and raised to the floor.
+	auto floor_guard = [&](int kind, double& limit, size_t global)
+	{
+		if(!apply_floor || !(limit < guard_floor) || !(limit < time_step_limits.at(global)))
+			return;
+		double hydro_limit = std::numeric_limits<double>::infinity();
+		Vector3D position;
+		if(view.containsGlobal(global))
+		{
+			size_t const local = view.globalToLocal(global);
+			if(local < local_limits.size())
+				hydro_limit = local_limits[local];
+			position = tess_.GetMeshPoint(local);
+		}
+		floor_tally.note(kind, limit, guard_floor, hydro_limit, cells_[global].ID,
+			position, cells_[global]);
+		limit = guard_floor;
+	};
+	// The effective guard settings, once per run on rank 0: nothing else in a
+	// log shows a guard that never binds.
+	static bool guards_reported = false;
+	if(!guards_reported)
+	{
+		guards_reported = true;
+		int guards_rank = 0;
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &guards_rank);
+#endif
+		if(guards_rank == 0)
+			std::cout << "INDIVIDUAL_GUARDS mesh_drift_fraction=" << IndividualMeshDriftFraction()
+				<< " mass_loss_fraction=" << IndividualMassLossFraction()
+				<< " thermal_loss_fraction=" << IndividualThermalLossFraction()
+				<< " wake_change_fraction=" << IndividualWakeChangeFraction() << std::endl;
+	}
+	// Mesh-deformation limit: a generator may not close more than a fraction
+	// of the distance to a neighbouring generator within one interval.  The
+	// CFL bounds gas motion across the faces that exist when an interval opens
+	// and says nothing about the mesh deforming under its own point velocities.
+	// Two neighbours approaching at the closing speed -(w_i - w_j).(x_i - x_j)/d
+	// meet on the timescale d/closing, and can be driven through each other
+	// within one long interval (the negative-mass abort of cell 50107).  A pair
+	// moving apart or sliding past each other cannot cross, so only the
+	// closing component limits (user's decision, 2026-09-24).  Tangential
+	// sliding still rotates faces and can shrink a neighbour's cell or open a
+	// new face within the interval; this guard does not bound that (the
+	// mass-loss and conserved-change wake guards act on its consequences).
+	double const drift_fraction = IndividualMeshDriftFraction();
+	vector<Vector3D> const& local_point_velocities = point_vel_scratch_;
+	unsigned long long drift_limited = 0;
+	double drift_tightest = std::numeric_limits<double>::infinity();
+	size_t drift_id = 0;
+	if(drift_fraction > 0)
+	for(size_t const local : local_context.active_indices)
+	{
+		if(local >= local_point_velocities.size())
+			continue;
+		Vector3D const& point_velocity = local_point_velocities[local];
+		Vector3D const& point = tess_.GetMeshPoint(local);
+		double limit = std::numeric_limits<double>::infinity();
+		auto const& faces = tess_.GetCellFaces(local);
+		for(size_t const face : faces)
+		{
+			if(tess_.BoundaryFace(face))
+				continue;
+			auto const& neighbors = tess_.GetFaceNeighbors(face);
+			size_t const other = neighbors.first == local ?
+				neighbors.second : neighbors.first;
+			if(other >= local_point_velocities.size())
+				continue;
+			Vector3D const separation = point - tess_.GetMeshPoint(other);
+			double const distance = fastabs(separation);
+			if(!(distance > 0))
+				continue;
+			double const closing = -ScalarProd(
+				point_velocity - local_point_velocities[other], separation) / distance;
+			if(!(closing > 0))
+				continue;
+			limit = std::min(limit, drift_fraction * distance / closing);
+		}
+		// A degenerate pair (two generators almost on top of each other)
+		// would otherwise drive the limit to zero and stall the scheduler.
+		// Four bins below this cell's own CFL is as far as mesh drift may
+		// tighten it; closer than that is the regulariser's problem.
+		double const hydro_limit = local_limits.at(local);
+		if(std::isfinite(hydro_limit) && hydro_limit > 0)
+			limit = std::max(limit, 0.0625 * hydro_limit);
+		size_t const global = view.localToGlobal(local);
+		floor_guard(0, limit, global);
+		if(limit < time_step_limits.at(global))
+		{
+			double const interval = context.cellTimeStep(global);
+			time_step_limits.at(global) = limit;
+			individual_limit_reason_.at(global) = 2;
+			++drift_limited;
+			double const ratio = interval > 0 ? limit / interval :
+				std::numeric_limits<double>::infinity();
+			if(ratio < drift_tightest)
+			{
+				drift_tightest = ratio;
+				drift_id = cells_[global].ID;
+			}
+		}
+	}
+	// Step audit: an interval must never outlast the limit in force when it
+	// opened.  A limit that is computed but not honoured buys nothing, and the
+	// crashes so far ran intervals several times longer than the state at
+	// their own start allowed, so report that ratio directly.  The stored
+	// limit is this function's own; limits added after it can only shrink the
+	// interval further, so an overrun reported here is a real one.
+	if(individual_limit_at_activation_.size() != extensive_.size())
+		individual_limit_at_activation_.assign(extensive_.size(),
+			std::numeric_limits<double>::infinity());
+	unsigned long long overruns = 0;
+	double worst_overrun = 0;
+	size_t overrun_id = 0;
+	for(size_t const global : context.active_indices)
+	{
+		if(global >= individual_limit_at_activation_.size())
+			continue;
+		double const opened_with = individual_limit_at_activation_[global];
+		double const interval = context.cellTimeStep(global);
+		if(!(opened_with > 0) || !std::isfinite(opened_with) || !(interval > 0))
+			continue;
+		double const ratio = interval / opened_with;
+		if(!(ratio > 1.000001))
+			continue;
+		++overruns;
+		if(ratio > worst_overrun)
+		{
+			worst_overrun = ratio;
+			overrun_id = cells_[global].ID;
+		}
+	}
+	// Mass-loss limit: no interval may remove more than a fraction of a cell's
+	// mass.  The CFL bounds wave speeds, not the fraction of content a face
+	// flux may carry; every negative-mass abort so far lost ~100% of a cell
+	// with the CFL satisfied.  The rate is the mass lost over the interval
+	// that just closed, from this cell's own faces and its neighbours' faces
+	// alike, so it also covers mesh motion relative to the gas.
+	double const loss_fraction = IndividualMassLossFraction();
+	double const thermal_fraction = IndividualThermalLossFraction();
+	unsigned long long limited = 0;
+	unsigned long long thermal_limited = 0;
+	double tightest_ratio = std::numeric_limits<double>::infinity();
+	size_t tightest_id = 0;
+	double thermal_tightest = std::numeric_limits<double>::infinity();
+	size_t thermal_id = 0;
+	// Cell trace, limits half (the geometry half is printed where the point
+	// velocities are chosen): per traced active cell, the hydro/source limit,
+	// the drift timescale min_j |r_i - r_j| / |w_i - w_j| whatever the drift
+	// fraction (the drift limit is the fraction times it, floored at 1/16 of
+	// the hydro limit), the mass- and thermal-loss limits before this
+	// function resets their accumulators, and the limit this function leaves.
+	double const wake_ratio_limit = IndividualChangeWakeRatioLimit();
+	if(individual_conserved_change_.size() == extensive_.size())
+		for(size_t global : context.active_indices)
+		{
+			if(global >= individual_conserved_change_.size())
+				continue;
+			IndividualConservedChange& change = individual_conserved_change_[global];
+			individual_change_wake_accounting_.SampleAtActivation(change, cells_[global].ID,
+				wake_ratio_limit);
+			double const interval = context.cellTimeStep(global);
+			double const mass = extensive_[global].mass;
+			if(change.mass_loss > 0 && interval > 0 && mass > 0 &&
+				std::isfinite(change.mass_loss))
+			{
+				double limit = loss_fraction * mass * interval / change.mass_loss;
+				floor_guard(1, limit, global);
+				if(limit < time_step_limits.at(global))
+				{
+					time_step_limits.at(global) = limit;
+					individual_limit_reason_.at(global) = 3;
+					++limited;
+					double const ratio = limit / interval;
+					if(ratio < tightest_ratio)
+					{
+						tightest_ratio = ratio;
+						tightest_id = cells_[global].ID;
+					}
+				}
+			}
+			double const thermal = extensive_[global].internal_energy;
+			if(change.thermal_loss > 0 && interval > 0 && thermal > 0 &&
+				std::isfinite(change.thermal_loss))
+			{
+				double limit =
+					thermal_fraction * thermal * interval / change.thermal_loss;
+				floor_guard(2, limit, global);
+				if(limit < time_step_limits.at(global))
+				{
+					time_step_limits.at(global) = limit;
+					individual_limit_reason_.at(global) = 4;
+					++thermal_limited;
+					double const ratio = limit / interval;
+					if(ratio < thermal_tightest)
+					{
+						thermal_tightest = ratio;
+						thermal_id = cells_[global].ID;
+					}
+				}
+			}
+			change.mass_at_activation = mass;
+			change.energy_at_activation = extensive_[global].energy;
+			change.mass_loss = 0;
+			change.thermal_loss = 0;
+			change.mass_abs_change = 0;
+			change.energy_abs_change = 0;
+		}
+	unsigned long long const WakeOutstanding =
+		IndividualChangeWakeAccounting::Outstanding(individual_conserved_change_);
+	ReportIndividualGuardsFused(
+		drift_limited, drift_tightest, drift_id,
+		overruns, worst_overrun, overrun_id,
+		individual_change_wake_accounting_.GetTally(),
+		WakeOutstanding, wake_ratio_limit,
+		limited, tightest_ratio, tightest_id,
+		thermal_limited, thermal_tightest, thermal_id,
+		true, floor_tally, guard_floor, apply_floor,
+		floor_covered, static_cast<unsigned long long>(cells_.size()),
+		context.event_tick);
+	individual_change_wake_accounting_.ClearTally();
+	for(size_t const global : context.active_indices)
+		if(global < individual_limit_at_activation_.size())
+			individual_limit_at_activation_[global] =
+				time_step_limits.at(global);
+}
+
+bool HDSim3D::CellTimeStepLimitsStale(void) const
+{
+	if(dynamic_cast<CourantFriedrichsLewy const*>(&tsc_) == nullptr)
+		return false;
+	return face_vel_build_generation_ != tess_.GetBuildGeneration() ||
+		cells_.size() < tess_.GetPointNo() ||
+		face_vel_scratch_.size() < tess_.GetTotalFacesNumber();
+}
+
+bool HDSim3D::CollectCellTimeStepLimits(vector<double>& limits) const
+{
+	auto const* cfl = dynamic_cast<CourantFriedrichsLewy const*>(&tsc_);
+	if(cfl == nullptr || CellTimeStepLimitsStale())
+		return false;
+	cfl->CellTimeSteps(tess_, cells_, eos_, face_vel_scratch_, limits);
+	return true;
+}
+
+bool HDSim3D::RefreshIndividualAccelerations(
+	vector<Vector3D>& accelerations) const
+{
+	size_t const N = tess_.GetPointNo();
+	int usable = source_.UsesIndividualAccelerationCache() &&
+		source_.SupportsIndividualAccelerationRefresh() &&
+		cells_.size() == N && extensive_.size() == N ? 1 : 0;
+#ifdef RICH_MPI
+	MPI_Allreduce(MPI_IN_PLACE, &usable, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+	accelerations.clear();
+	if(usable == 0)
+		return false;
+	source_.RefreshIndividualAccelerations(tess_, cells_, extensive_,
+		getTime(), accelerations);
+	return true;
+}
+
+bool HDSim3D::SynchronizedTimeStepLimits(
+	vector<Vector3D> const& point_velocities, vector<double>& limits,
+	vector<Vector3D>& accelerations) const
+{
+	auto const* cfl = dynamic_cast<CourantFriedrichsLewy const*>(&tsc_);
+	size_t const N = tess_.GetPointNo();
+	int usable = cfl != nullptr && cells_.size() == N &&
+		extensive_.size() == N && point_velocities.size() >= N ? 1 : 0;
+#ifdef RICH_MPI
+	MPI_Allreduce(MPI_IN_PLACE, &usable, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+	if(usable == 0)
+		return false;
+	vector<Vector3D> mesh_velocities(point_velocities.begin(),
+		point_velocities.begin() + static_cast<std::ptrdiff_t>(N));
+#ifdef RICH_MPI
+	// As the global step: ghosts carry their owners' velocities; boundary
+	// faces move with zero velocity (CalcFaceVelocities).
+	MPI_exchange_data(tess_, mesh_velocities, true);
+#endif
+	vector<Vector3D> face_velocities;
+	CalcFaceVelocities(tess_, mesh_velocities, face_velocities);
+	// As CourantFriedrichsLewy::SuggestIndividualTimeSteps: the wave-speed
+	// rule and the source term's per-cell limits times the source factor.
+	cfl->CellTimeSteps(tess_, cells_, eos_, face_velocities, limits, false);
+	vector<double> source_limits(N, std::numeric_limits<double>::infinity());
+	accelerations.clear();
+	source_.SynchronizedIndividualLimits(tess_, cells_, extensive_, getTime(),
+		source_limits, accelerations);
+	for(size_t local = 0; local < N; ++local)
+		limits[local] = std::min(limits[local],
+			source_limits[local] * cfl->GetSourceCFL());
+	// As suggestIndividualTimeSteps: a generator may close at most a fraction
+	// of the distance to a face neighbour, with the same floor of four bins
+	// below the cell's own limit.  New neighbours (at rest) change this bound.
+	// It also stops at the smallest limit of any cell (the guard floor), here
+	// exact since every cell's limit is at hand; these limits also refresh the
+	// floor's cache.
+	double const drift_fraction = IndividualMeshDriftFraction();
+	FlushIndividualHydroLimitCache();
+	for(size_t local = 0; local < N; ++local)
+		if(std::isfinite(limits[local]) && limits[local] > 0)
+			individual_hydro_limit_by_id_[cells_[local].ID] = limits[local];
+	double guard_floor = std::numeric_limits<double>::infinity();
+	unsigned long long sync_below_floor = 0;
+	for(size_t local = 0; local < N; ++local)
+		if(std::isfinite(limits[local]) && limits[local] > 0)
+			guard_floor = std::min(guard_floor, limits[local]);
+#ifdef RICH_MPI
+	MPI_Allreduce(MPI_IN_PLACE, &guard_floor, 1, MPI_DOUBLE, MPI_MIN,
+		MPI_COMM_WORLD);
+#endif
+	if(!std::isfinite(guard_floor))
+		guard_floor = 0;
+	if(drift_fraction > 0)
+		for(size_t local = 0; local < N; ++local)
+		{
+			Vector3D const& point_velocity = mesh_velocities[local];
+			Vector3D const& point = tess_.GetMeshPoint(local);
+			double limit = std::numeric_limits<double>::infinity();
+			for(size_t const face : tess_.GetCellFaces(local))
+			{
+				if(tess_.BoundaryFace(face))
+					continue;
+				auto const& neighbors = tess_.GetFaceNeighbors(face);
+				size_t const other = neighbors.first == local ?
+					neighbors.second : neighbors.first;
+				if(other >= mesh_velocities.size())
+					continue;
+				Vector3D const separation = point - tess_.GetMeshPoint(other);
+				double const distance = fastabs(separation);
+				if(!(distance > 0))
+					continue;
+				double const closing = -ScalarProd(
+					point_velocity - mesh_velocities[other], separation) / distance;
+				if(closing > 0)
+					limit = std::min(limit, drift_fraction * distance / closing);
+			}
+			double const own_limit = limits[local];
+			if(std::isfinite(own_limit) && own_limit > 0)
+				limit = std::max(limit, 0.0625 * own_limit);
+			if(limit < guard_floor && limit < limits[local])
+			{
+				++sync_below_floor;
+				limit = guard_floor;
+			}
+			limits[local] = std::min(limits[local], limit);
+		}
+	{
+		unsigned long long below = sync_below_floor;
+		int rank = 0;
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+		MPI_Allreduce(MPI_IN_PLACE, &below, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+			MPI_COMM_WORLD);
+#endif
+		if(rank == 0)
+		{
+			std::ostringstream line;
+			line << std::setprecision(6) << "INDIVIDUAL_GUARD_FLOOR_SYNCHRONIZED floor="
+				<< guard_floor << " applied=1"
+				<< " below_drift=" << below << " owned_cells_rank0=" << N;
+			std::cout << line.str() << std::endl;
+		}
+	}
+	return true;
+}
+
+double HDSim3D::IndividualChangeWakeRatioLimit(void) const
+{
+	return 2 * IndividualWakeChangeFraction();
+}
+
+void HDSim3D::DrainIndividualChangeWakeSamples(void) const
+{
+	individual_change_wake_accounting_.Drain(individual_conserved_change_,
+		IndividualChangeWakeRatioLimit());
+}
+
+void HDSim3D::suggestIndividualChangeWakes(const IndividualStepContext& context,
+	vector<double>& change_ratios) const
+{
+	// Conserved-change wake: a passive cell whose mass or energy has moved by
+	// more than a fraction of its activation value ends its interval at the
+	// next event.  Signal-speed wakes cannot see this; a near-vacuum cell fed
+	// by dense neighbours can change by an order of magnitude within one
+	// interval while every wave-speed criterion is satisfied.  The scheduler
+	// sets the deadline (finalizeChangeWakes): it used to be the last event
+	// spacing, a difference of two floating-point times that rounded a
+	// power-of-two spacing just short and so dropped a bin every event.
+	if(individual_conserved_change_.size() != extensive_.size() ||
+		change_ratios.size() != extensive_.size())
+		return;
+	double const change_fraction = IndividualWakeChangeFraction();
+	unsigned long long woken = 0;
+	double largest_ratio = 0;
+	size_t largest_id = 0;
+	for(size_t global = 0; global < extensive_.size(); ++global)
+	{
+		if(context.isActive(global))
+			continue;
+		double const ratio = IndividualConservedChangeRatio(individual_conserved_change_[global]);
+		if(!(ratio > change_fraction))
+			continue;
+		change_ratios[global] = std::max(change_ratios[global], ratio);
+		individual_change_wake_accounting_.Issue(individual_conserved_change_[global]);
+		++woken;
+		if(ratio > largest_ratio)
+		{
+			largest_ratio = ratio;
+			largest_id = cells_[global].ID;
+		}
+	}
+	ReportIndividualConservedGuard("change_wakes", woken, largest_ratio,
+		largest_id, context.event_tick);
+}
+
 void HDSim3D::timeAdvanceLagrangian1D(
 	const ComputationalCell3D* left_external,
 	const ComputationalCell3D* right_external)
 {
+	last_source_step_timing_ = SourceStepTiming();
+	last_mesh_build_timing_ = MeshBuildTiming();
 	RefreshSphericalShellGeometry("timeAdvanceLagrangian1D entry");
 	MEMORY_PROFILE_SCOPE("hydro timeAdvanceLagrangian1D");
 #ifdef RICH_MPI
@@ -662,13 +3979,13 @@ void HDSim3D::timeAdvanceLagrangian1D(
 	const double time = pt_.getTime();
 	vector<Vector3D> &point_vel = this->point_vel_scratch_;
 	vector<Vector3D> &face_vel = this->face_vel_scratch_;
+	face_vel_build_generation_ = kNoFaceVelocityGeneration;
 	vector<Conserved3D> &fluxes = this->fluxes_scratch_;
 	vector<Conserved3D> &mid_extensives = this->mid_extensives_scratch_;
 	std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> > &face_values = this->face_values_scratch_;
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 
 	std::pair<Vector3D, Vector3D> orig_box = tess_.GetBoxCoordinates();
 	Vector3D orig_ll = orig_box.first;
@@ -717,7 +4034,11 @@ void HDSim3D::timeAdvanceLagrangian1D(
 	mid_extensives = extensive_;
 	eu_(fluxes, tess_, dt, cells_, mid_extensives, time, face_vel, point_vel, face_values);
 	auto t1 = get_time();
+	double const first_source_start = StepDiagnosticWallTime();
 	source_(tess_, cells_, fluxes, point_vel, time, dt, mid_extensives);
+	last_source_step_timing_.first_seconds +=
+		StepDiagnosticWallTime() - first_source_start;
+	++last_source_step_timing_.calls;
 	auto t2 = get_time();
 	DisplayTime(t1, t2, "Source time ");
 
@@ -748,9 +4069,15 @@ void HDSim3D::timeAdvanceLagrangian1D(
 	new_ll.x += vx_left_A * dt;
 	new_ur.x += vx_right_A * dt;
 #ifdef RICH_MPI
-	SetBoxAndRebuild(tess_, new_ll, new_ur, this->tessellation_points_scratch_, this->exchange_chain_);
+	{
+		MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+		SetBoxAndRebuild(tess_, new_ll, new_ur, this->tessellation_points_scratch_, this->exchange_chain_);
+	}
 #else
-	SetBoxAndRebuild(tess_, new_ll, new_ur, this->tessellation_points_scratch_);
+	{
+		MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+		SetBoxAndRebuild(tess_, new_ll, new_ur, this->tessellation_points_scratch_);
+	}
 #endif
 	t1 = get_time();
 	t2 = get_time();
@@ -778,17 +4105,19 @@ void HDSim3D::timeAdvanceLagrangian1D(
 	SetBoundaryFaceVelocities(right_faces_B, tess_, cells_, eos_, hllc_local, right_external, face_vel);
 	fc_.Calculate(fluxes, tess_, face_vel, cells_, mid_extensives, eos_, time + dt, dt, face_values);
 
-	double vx_left_B = OverrideBoundaryFluxes(
-		left_faces_B, tess_, cells_, eos_, hllc_local, left_external, fluxes, face_vel);
-	double vx_right_B = OverrideBoundaryFluxes(
-		right_faces_B, tess_, cells_, eos_, hllc_local, right_external, fluxes, face_vel);
+	double vx_left_B = OverrideBoundaryFluxes(left_faces_B, tess_, cells_, eos_, hllc_local, left_external, fluxes, face_vel);
+	double vx_right_B = OverrideBoundaryFluxes(right_faces_B, tess_, cells_, eos_, hllc_local, right_external, fluxes, face_vel);
 #ifdef RICH_MPI
 	MPI_Allreduce(MPI_IN_PLACE, &vx_left_B, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 	MPI_Allreduce(MPI_IN_PLACE, &vx_right_B, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 #endif
 
 	t1 = get_time();
+	double const second_source_start = StepDiagnosticWallTime();
 	source_(tess_, cells_, fluxes, point_vel, time + dt, dt, mid_extensives);
+	last_source_step_timing_.second_seconds +=
+		StepDiagnosticWallTime() - second_source_start;
+	++last_source_step_timing_.calls;
 	t2 = get_time();
 	DisplayTime(t1, t2, "Second source time ");
 	eu_(fluxes, tess_, dt, cells_, mid_extensives, time + dt, face_vel, point_vel, face_values);
@@ -799,9 +4128,15 @@ void HDSim3D::timeAdvanceLagrangian1D(
 	final_ll.x += 0.5 * (vx_left_A + vx_left_B) * dt;
 	final_ur.x += 0.5 * (vx_right_A + vx_right_B) * dt;
 #ifdef RICH_MPI
-	SetBoxAndRebuild(tess_, final_ll, final_ur, this->tessellation_points_scratch_, this->exchange_chain_);
+	{
+		MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+		SetBoxAndRebuild(tess_, final_ll, final_ur, this->tessellation_points_scratch_, this->exchange_chain_);
+	}
 #else
-	SetBoxAndRebuild(tess_, final_ll, final_ur, this->tessellation_points_scratch_);
+	{
+		MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
+		SetBoxAndRebuild(tess_, final_ll, final_ur, this->tessellation_points_scratch_);
+	}
 #endif
 
 #ifdef RICH_MPI
@@ -827,12 +4162,12 @@ void HDSim3D::timeAdvance(void)
 
 	vector<Vector3D> &point_vel = this->point_vel_scratch_;
 	vector<Vector3D> &face_vel = this->face_vel_scratch_;
+	face_vel_build_generation_ = kNoFaceVelocityGeneration;
 	vector<Conserved3D> &fluxes = this->fluxes_scratch_;
 	std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> > &face_values = this->face_values_scratch_;
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	Vector3D vdummy;
@@ -886,6 +4221,7 @@ void HDSim3D::timeAdvance3(void)
 
 	vector<Vector3D> &point_vel = this->point_vel_scratch_;
 	vector<Vector3D> &face_vel = this->face_vel_scratch_;
+	face_vel_build_generation_ = kNoFaceVelocityGeneration;
 	vector<Vector3D> &oldpoints = this->oldpoints_scratch_;
 	vector<Conserved3D> &fluxes = this->fluxes_scratch_;
 	vector<Conserved3D> &mid_extensives = this->mid_extensives_scratch_;
@@ -895,7 +4231,6 @@ void HDSim3D::timeAdvance3(void)
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, point_vel, true);
@@ -1011,6 +4346,7 @@ void HDSim3D::timeAdvance33(void)
 
 	vector<Vector3D> &point_vel = this->point_vel_scratch_;
 	vector<Vector3D> &face_vel = this->face_vel_scratch_;
+	face_vel_build_generation_ = kNoFaceVelocityGeneration;
 	vector<Vector3D> &oldpoints = this->oldpoints_scratch_;
 	vector<Conserved3D> &fluxes = this->fluxes_scratch_;
 	vector<Conserved3D> &mid_extensives = this->mid_extensives_scratch_;
@@ -1018,7 +4354,6 @@ void HDSim3D::timeAdvance33(void)
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, point_vel, true);
@@ -1144,6 +4479,7 @@ void HDSim3D::timeAdvance32(void)
 
 	vector<Vector3D> &point_vel = this->point_vel_scratch_;
 	vector<Vector3D> &face_vel = this->face_vel_scratch_;
+	face_vel_build_generation_ = kNoFaceVelocityGeneration;
 	vector<Conserved3D> &fluxes = this->fluxes_scratch_;
 	vector<Conserved3D> &mid_extensives = this->mid_extensives_scratch_;
 	vector<Conserved3D> &u1 = this->u1_scratch_;
@@ -1151,7 +4487,6 @@ void HDSim3D::timeAdvance32(void)
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, point_vel, true);
@@ -1245,6 +4580,7 @@ void HDSim3D::timeAdvance4(void)
 
 	vector<Vector3D> &point_vel = this->point_vel_scratch_;
 	vector<Vector3D> &face_vel = this->face_vel_scratch_;
+	face_vel_build_generation_ = kNoFaceVelocityGeneration;
 	vector<Vector3D> &oldpoints = this->oldpoints_scratch_;
 	vector<Conserved3D> &fluxes = this->fluxes_scratch_;
 	vector<Conserved3D> &mid_extensives = this->mid_extensives_scratch_;
@@ -1255,7 +4591,6 @@ void HDSim3D::timeAdvance4(void)
 	point_vel.clear();
 	face_vel.clear();
 	fluxes.clear();
-	face_values.clear();
 	pm_(tess_, cells_, time, point_vel);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, point_vel, true);

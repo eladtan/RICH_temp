@@ -25,6 +25,13 @@ struct FmmSolveStats
     double downwardSeconds = 0;
     double totalSeconds = 0;
     double gravityRedistributionSeconds = 0;
+    // gravityRedistributionSeconds split into the sources' trip to their gravity
+    // owners (keys, sorts, splitter decision, exchange) and the results' trip back.
+    double gravityRedistributionForwardSeconds = 0;
+    double gravityRedistributionReturnSeconds = 0;
+    // Results this rank received back from the gravity owners: every particle,
+    // or only the targets of a masked solve.
+    std::uint64_t gravityReturnedResultCount = 0;
     std::size_t directErrorSampleCount = 0;
     double directErrorMeanRelativeAcceleration = 0;
     double directErrorRmsRelativeAcceleration = 0;
@@ -110,6 +117,19 @@ struct FmmSolveStats
     std::uint64_t letInactiveP2PBlockCount = 0;
     std::uint64_t letM2PCount = 0;
     std::uint64_t letInactiveM2PCount = 0;
+    // Target pruning (solve with a target mask): owned target particles,
+    // tree nodes with a target below them, and the interactions and leaf
+    // evaluations skipped because their target subtree holds no target.
+    bool targetPruneActive = false;
+    std::uint64_t targetParticleCount = 0;
+    std::uint64_t targetNodeCount = 0;
+    std::uint64_t localTargetPrunedM2LCount = 0;
+    std::uint64_t localTargetPrunedP2PBlockCount = 0;
+    std::uint64_t letTargetPrunedM2LCount = 0;
+    std::uint64_t letTargetPrunedP2PBlockCount = 0;
+    std::uint64_t letTargetPrunedM2PCount = 0;
+    std::uint64_t downwardTargetPrunedLeafCount = 0;
+    double targetMaskSeconds = 0.0;
     std::size_t letWaveCount = 1;
     std::size_t letLocalWaveCount = 1;
     std::size_t letMaxWavePayloadBytes = 0;
@@ -154,6 +174,21 @@ struct FmmSolveStats
     double letFinalizeSeconds = 0;
     double letSubscriptionSeconds = 0;
     double letPruneCompactSeconds = 0;
+    // let_subscription split: the local record and wave build, the wave-count
+    // Allreduce (time spent waiting for the slowest rank), packing and
+    // reordering, the subscription exchange, and decoding what was received.
+    double letSubscriptionBuildSeconds = 0;
+    double letSubscriptionWaveSyncSeconds = 0;
+    double letSubscriptionPackSeconds = 0;
+    double letSubscriptionExchangeSeconds = 0;
+    double letSubscriptionReceiveSeconds = 0;
+    // let_finalize split: sorting the pending M2L/M2P interactions, building
+    // the multipole source table, grouping M2L geometries, and the P2P tables
+    // plus the cross-kind check.
+    double letFinalizeSortSeconds = 0;
+    double letFinalizeSourceSeconds = 0;
+    double letFinalizeGeometrySeconds = 0;
+    double letFinalizeP2PSeconds = 0;
     double letPayloadLayoutRefreshSeconds = 0;
     double letInvalidationSeconds = 0;
 
@@ -229,6 +264,91 @@ struct FmmSolveStats
     double letP2PSeconds = 0;
     double letM2PSeconds = 0;
     double localTraversalSeconds = 0;
+
+    // Gravity-owner re-sampling (spatiallyRedistributeForGravity).  The
+    // reason is a bit mask of the gravityResample* values below; the straggler
+    // times are the slowest rank's compute time above the mean on this solve,
+    // the baseline it is compared against (set on the first warm solve after a
+    // sampling), the accumulated debt, and the threshold (last measured
+    // process-topology rebuild) at which the debt triggers a re-sampling.
+    static constexpr int gravityResampleMissing = 1;
+    static constexpr int gravityResampleDomain = 2;
+    static constexpr int gravityResampleImbalance = 4;
+    static constexpr int gravityResampleOwnerLimit = 8;
+    bool gravityResampleEnabled = false;
+    int gravityResampleReason = 0;
+    std::uint64_t gravityResampleCount = 0;
+    double gravityStragglerExcessSeconds = 0;
+    double gravityStragglerBaselineSeconds = 0;
+    bool gravityStragglerBaselinePending = false;
+    double gravityStragglerDebtSeconds = 0;
+    double gravityResampleThresholdSeconds = 0;
+    // Order-independent fingerprint of this rank's gravity-owned particles.
+    std::uint64_t gravityOwnershipChecksum = 0;
+
+    // Gravity-owner redistribution (spatiallyRedistributeForGravity), global
+    // values.  The "before" count is the partition the splitters in force at
+    // the start of the solve would have produced; it differs from the used
+    // partition only when this solve resampled them.
+    bool gravityDomainChanged = false;
+    bool gravitySplittersResampled = false;
+    std::uint64_t gravityParticleTotal = 0;
+    std::uint64_t gravityOwnerMaxCount = 0;
+    std::uint64_t gravityOwnerMaxCountBeforeResample = 0;
+    double gravityOwnerMeanCount = 0;
+    std::uint64_t gravitySplitterEpoch = 0;
+
+    // Compat LET reuse diagnostics (one tree per rank only; the patch forest
+    // leaves them, and the let_sub_* and let_fin_* timers, at zero).  Plan ages
+    // and source counts are always set; the rest only with
+    // FmmDistributedOptions::letStalenessDiagnostics.  The planning radius g of
+    // a node is the radius the admissibility tests consume: its retained
+    // radius, or the cube radius when that is zero.
+    std::uint64_t letPlanAgeSolves = 0;
+    std::uint64_t processPlanAgeSolves = 0;
+    std::uint64_t letM2LSourceCount = 0;
+    std::uint64_t letP2PSourceCount = 0;
+    // Whether any local node's g exceeds (1 + eps) times its g at the last LET
+    // rebuild, for eps = 0, 0.1, 0.3 and 0.6.  Not measured, so false, on a
+    // solve that rebuilt the LET plan.
+    bool planningRadiusGrowthBeyond[4] = {false, false, false, false};
+    // The local root's g over its g at the last process rebuild; -1 when the
+    // rank holds no tree now or held none then.
+    double rootRadiusGrowthRatio = 0;
+    // Retained M2L and M2P interactions executed this solve (non-empty target
+    // and source) that fail their build-time admissibility test against the
+    // current target geometry.  The source's current radius is unknown
+    // locally: the optimistic count uses its radius at build (zero when it was
+    // empty then), a lower bound, so it is zero on a solve that rebuilt the
+    // plan; the bound count uses its cube radius, an upper bound.
+    std::uint64_t letM2LOptimisticStaleCount = 0;
+    std::uint64_t letM2LBoundStaleCount = 0;
+    std::uint64_t letM2POptimisticStaleCount = 0;
+    std::uint64_t letM2PBoundStaleCount = 0;
+
+    // Print-only load-balance diagnostics.  Filled only while the solve trace
+    // (RICH_FMM_TRACE) is on; they never influence the solve.
+    bool diagFilled = false;
+    double diagSeconds = 0;
+    std::uint64_t diagSolveIndex = 0;
+    std::uint64_t diagSplitterSolve = 0;
+    std::size_t diagInputParticleCount = 0;
+    std::uint64_t diagFreshOwnedCountMin = 0;
+    std::uint64_t diagFreshOwnedCountMax = 0;
+    double diagDomainLower[3] = {0, 0, 0};
+    double diagDomainUpper[3] = {0, 0, 0};
+    std::uint64_t diagLocalP2PPairCount = 0;
+    std::uint64_t diagLocalM2LCount = 0;
+    std::uint64_t diagLocalP2PBlockCount = 0;
+    std::uint64_t diagLetP2PPairCount = 0;
+    std::size_t diagLeavesOverCapacity = 0;
+    std::size_t diagLeavesOverSplitCapacity = 0;
+    std::size_t diagLeavesAtDepthCap = 0;
+    std::size_t diagMaxLeafAtDepthCap = 0;
+    double diagLeafSquaredOccupancy = 0;
+    double diagRootHalfSize = 0;
+    double diagRootCenter[3] = {0, 0, 0};
+    double diagParticleExtent[3] = {0, 0, 0};
 };
 
 #endif // FMM_DIAGNOSTICS_HPP

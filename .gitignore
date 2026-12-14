@@ -61,3 +61,16 @@ compilation/runs/*/rich*
 !/runs/sedov_3d/
 /runs/sedov_3d/*
 !/runs/sedov_3d/main.cpp
+
+# Crash dumps and NFS silly-rename leftovers
+core
+core.*
+.nfs*
+
+# Profiler output dumps
+runs/*/rocprof_*/
+
+# runner/rich-runner: submitted jobs, saved setups and caches (the runner itself is tracked)
+runner/jobs/
+runner/specs/
+runner/cache/

@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "3D/gravity/fmm/FmmConfig.hpp"
 
@@ -34,8 +35,30 @@ struct FmmDistributedOptions
 
     // Keep persistent-tree controls last for aggregate compatibility.
     bool persistentLocalTreeTopology = true;
+    // An existing leaf splits above persistentLeafSplitFactor * leafCapacity
+    // particles; an existing internal subtree merges back into a leaf at or
+    // below persistentLeafMergeFactor * leafCapacity.  Every split or merge
+    // rebuilds the LET plan.  Zero merges a subtree only once it is empty: on
+    // the moving-mesh TDE workload a positive factor (0.2) merged subtrees
+    // hovering near the threshold on a third of the solves, while zero cut the
+    // LET rebuilds from 212 to 7 over the same 322 cycles with the same force
+    // error, warm-solve cost and memory.
     double persistentLeafSplitFactor = 4.0;
-    double persistentLeafMergeFactor = 0.2;
+    double persistentLeafMergeFactor = 0.0;
+    // A structural leaf change on ONE rank forces EVERY rank to rebuild the
+    // process topology and the LET plan, which costs far more than the change
+    // is worth: measured on the TDE, one rank in 256 splitting one leaf drove
+    // 10.8% of solves into a ~1.7 s rebuild and accounted for the entire
+    // growth of the gravity cost over the run.  Leaf capacity is a performance
+    // parameter, not a correctness one, so capacity-driven splits and merges
+    // are batched into a window: a rank may make them only on a solve at least
+    // this many solves after the last topology rebuild made while the window
+    // was open.  Geometric splits (maxLeafHalfSize), a changed root and the
+    // merge of a completely emptied subtree are never deferred, and the
+    // rebuilds they force while the window is closed do not restart it.  0
+    // disables the batching and restores per-solve splitting.
+    // Overridden at runtime by RICH_FMM_STRUCTURAL_INTERVAL.
+    std::uint64_t minSolvesBetweenStructuralChanges = 32;
 
     // Retained particle subscriptions reserve more than the current leaf
     // occupancy.  This keeps count-only moving-mesh changes from rebuilding the
@@ -150,6 +173,42 @@ struct FmmDistributedOptions
     // an unbounded MPI_Allgatherv allocation.
     std::size_t maxReplicatedDescriptorBytes =
         static_cast<std::size_t>(256) * 1024 * 1024;
+
+    // Re-sample the gravity-owner splitters of spatiallyRedistributeForGravity
+    // when the domain changes (the Hilbert keys are normalized by it) and when
+    // the measured straggler time since the last sampling has paid for the
+    // rebuild a re-sampling costs.  False keeps the first solve's splitters
+    // for the calculator's lifetime (the behaviour before 2026-09-24).
+    // Overridden at runtime by RICH_FMM_GRAVITY_RESPLIT=0|1.
+    bool resampleGravitySplitters = true;
+
+    // Gravity-owner splitters are kept across warm solves, because resampling
+    // every step invalidates the LET plan.  They are always resampled when the
+    // solve domain changes, since the redistribution keys are normalised by it.
+    // They are also resampled when the worst gravity owner would receive more
+    // than this multiple of the worst owner count the latest sampling produced
+    // (at least the mean), so slow drift of particles relative to the frozen
+    // splitters cannot build up.  Must be > 1.
+    double gravityOwnerImbalanceTrigger = 8.0;
+
+    // Most gravity-owner records one rank may receive, in bytes.  Exceeding it
+    // after a resample is a collective error naming the worst owner.  The
+    // default is the MPI int limit of the exchange itself; it bounds only the
+    // temporary gravity ownership, not the return of results to hydro owners.
+    // Must lie in [record size, INT_MAX].
+    std::size_t maxGravityOwnerBytesPerRank =
+        static_cast<std::size_t>(std::numeric_limits<int>::max());
+
+    // Diagnostics only, no effect on results: on every solve, measure how far
+    // the retained compat LET plan has drifted from the current geometry (see
+    // the LET reuse fields of FmmSolveStats).  Costs O(nodes + retained
+    // interactions + M2P target particles) per solve.
+    bool letStalenessDiagnostics = false;
+
+    // With directErrorSampleCount, repeat the direct-sum comparison every
+    // directErrorSamplePeriod solves after the selected solve
+    // (directErrorSampleSolve); zero disables repetition.
+    std::uint64_t directErrorSamplePeriod = 0;
 };
 
 #endif // FMM_DISTRIBUTED_OPTIONS_HPP

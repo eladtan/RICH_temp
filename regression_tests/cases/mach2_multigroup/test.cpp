@@ -19,15 +19,83 @@
 #include "source/Radiation/MultigroupDiffusionCoefficientCalculator.hpp"
 #include "source/monte/deps/CMMC/src/planck_integral/planck_integral.hpp"
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <libgen.h>
 #include <string.h>
 #include <iomanip>
+#include <limits>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 
 namespace
 {
+    size_t EnvironmentSize(char const* name, size_t fallback)
+    {
+        char const* value = std::getenv(name);
+        if(value == nullptr || value[0] == '\0')
+            return fallback;
+        char* end = nullptr;
+        unsigned long long const parsed = std::strtoull(value, &end, 10);
+        if(end == value || *end != '\0' || parsed == 0)
+            throw std::invalid_argument(std::string("Invalid positive integer in ") + name);
+        return static_cast<size_t>(parsed);
+    }
+
+    bool EnvironmentFlag(char const* name)
+    {
+        char const* value = std::getenv(name);
+        return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+    }
+
+    std::string ParseIndividualMode()
+    {
+        char const* value = std::getenv("RICH_INDIVIDUAL_MODE");
+        if(value == nullptr || value[0] == '\0')
+            return std::string();
+        std::string mode(value);
+        if(mode == "global")
+            return std::string();
+        if(mode != "full" && mode != "full-variable" && mode != "partial")
+            throw std::invalid_argument(
+                "RICH_INDIVIDUAL_MODE must be 'global', 'full', 'full-variable', or 'partial'");
+        return mode;
+    }
+
+    bool PrepareIndividualTerminalEvent(Simulation& simulation, double final_time)
+    {
+        IndividualTimeStepScheduler* scheduler =
+            simulation.GetIndividualTimeStepScheduler();
+        if(scheduler == nullptr || !scheduler->initialized())
+            return true;
+
+        long double const origin = static_cast<long double>(scheduler->timeOrigin());
+        long double const quantum = static_cast<long double>(scheduler->timeQuantum());
+        long double const target = static_cast<long double>(final_time);
+        if(!(std::isfinite(origin) && std::isfinite(quantum) && quantum > 0 &&
+             std::isfinite(target)))
+            throw std::runtime_error(
+                "invalid individual timeline parameters for terminal clamp");
+        if(target <= origin)
+            return false;
+        long double const relative_tick = (target - origin) / quantum;
+        if(!(std::isfinite(relative_tick) && relative_tick >= 0) ||
+           relative_tick > static_cast<long double>(
+               std::numeric_limits<std::uint64_t>::max() - 4096))
+            throw std::runtime_error(
+                "requested final time is outside the individual tick timeline");
+        std::uint64_t const terminal_tick = static_cast<std::uint64_t>(
+            std::round(relative_tick));
+        if(terminal_tick <= scheduler->currentTick())
+            return false;
+        scheduler->clampToTerminalTick(terminal_tick);
+        return true;
+    }
+
     class IsPointLeftRightBox3D : public ConditionActionFlux1::Condition3D
     {
     public:
@@ -70,7 +138,7 @@ static constexpr double kev = 1e3 * ev;
 
 int main(void)
 {
-    size_t const Np = 1024;
+    size_t const Np = EnvironmentSize("RICH_TEST_POINT_COUNT", 1024);
     double const box_size = 1e3;
     double const dy = 3 * box_size / (2 * Np);
     Vector3D ll(-box_size, -dy, -dy), ur(2 * box_size, dy, dy);
@@ -199,8 +267,10 @@ int main(void)
     opacity.energy_groups_center = energy_groups_center;
     opacity.energy_groups_boundary = energy_groups_boundary;
     MultigroupDiffusionXInflowBoundary diffusion_boundary(left_cell, right_cell, opacity);
+    bool const doppler_on = std::getenv("RICH_TEST_DOPPLER") != nullptr;
     MultigroupDiffusion diffusion(energy_groups_center, energy_groups_boundary, opacity,
-        diffusion_boundary, eos, std::vector<std::string>(), true, true, false, false, -1, false);
+        diffusion_boundary, eos, std::vector<std::string>(), true, true,
+        false, doppler_on, -1, false);
 
     DefaultCellUpdater cu(false, 0, true, 0, &diffusion);
 
@@ -228,12 +298,76 @@ int main(void)
     simulation.addPhysics(radStep);
     simulation.SetTimeStep(1e-15);
 
-    while (simulation.GetTime() < 0.01)
+    std::string const individual_mode_name = ParseIndividualMode();
+    bool const individual_enabled = !individual_mode_name.empty();
+    if(individual_enabled)
+    {
+        IndividualTimeStepOptions options;
+        bool const synchronized = individual_mode_name == "full";
+        bool const auto_partial = individual_mode_name == "partial";
+        int constexpr start_bin = 4;
+        options.maximum_bin = 60;
+        options.initial_bin = options.maximum_bin;
+        options.force_synchronized = synchronized;
+        options.time_quantum = std::ldexp(1e-15, -start_bin);
+        options.mesh_build_policy = auto_partial ?
+            IndividualMeshBuildPolicy::AutoPartial :
+            IndividualMeshBuildPolicy::FullReference;
+        options.verify_partial_build = EnvironmentFlag(
+            "RICH_VERIFY_PARTIAL_BUILD");
+        simulation.EnableIndividualTimeSteps(options);
+
+        if(EnvironmentFlag("RICH_TEST_SPARSE_INITIAL_BIN"))
+        {
+            if(synchronized)
+                throw std::invalid_argument(
+                    "RICH_TEST_SPARSE_INITIAL_BIN requires variable individual timesteps");
+            IndividualTimeStepScheduler* scheduler =
+                simulation.GetIndividualTimeStepScheduler();
+            scheduler->initialize(simulation.getCells(), simulation.GetTime(),
+                                  simulation.GetTimeStep());
+            std::vector<CellTimeState>& states = scheduler->states();
+            if(states.empty())
+                throw std::logic_error(
+                    "RICH_TEST_SPARSE_INITIAL_BIN requires at least one cell per rank");
+#ifdef RICH_MPI
+            if(rank == 0)
+            {
+                CellTimeState& sparse_state = states.back();
+                if(sparse_state.time_bin < 2)
+                    throw std::invalid_argument(
+                        "RICH_TEST_SPARSE_INITIAL_BIN requires initial time bin >= 2");
+                sparse_state.time_bin = static_cast<std::uint8_t>(
+                    sparse_state.time_bin - 2);
+                sparse_state.end_tick = std::uint64_t(1) << sparse_state.time_bin;
+            }
+#else
+            CellTimeState& sparse_state = states[states.size() / 2];
+            if(sparse_state.time_bin < 2)
+                throw std::invalid_argument(
+                    "RICH_TEST_SPARSE_INITIAL_BIN requires initial time bin >= 2");
+            sparse_state.time_bin = static_cast<std::uint8_t>(
+                sparse_state.time_bin - 2);
+            sparse_state.end_tick = std::uint64_t(1) << sparse_state.time_bin;
+#endif
+        }
+    }
+
+    double const final_time = 0.01;
+    size_t const maximum_cycles = EnvironmentSize(
+        "RICH_TEST_MAX_CYCLES", std::numeric_limits<size_t>::max());
+
+    while (simulation.GetTime() < final_time &&
+           simulation.GetCycle() < maximum_cycles)
     {
         try
         {
             auto step_start = std::chrono::steady_clock::now();
             double old_time = simulation.GetTime();
+
+            if(individual_enabled &&
+               !PrepareIndividualTerminalEvent(simulation, final_time))
+                break;
 
             simulation.step();
 
@@ -273,14 +407,16 @@ int main(void)
     }
     std::string profile_path = case_dir + "/mach2_profile.txt";
 
-    // Gather profile data from all MPI ranks and write to file
+    // Gather canonical owned profile data from all MPI ranks and write to file
     {
-        size_t const Nfinal = tess.GetPointNo();
+        std::vector<Vector3D> const final_points =
+            simulation.CommittedGeneratorPoints();
+        size_t const Nfinal = final_points.size();
         std::vector<double> local_x(Nfinal), local_rho(Nfinal), local_T(Nfinal), local_Trad(Nfinal);
         auto const& final_cells = simulation.getCells();
         for (size_t i = 0; i < Nfinal; ++i)
         {
-            local_x[i] = tess.GetMeshPoint(i).x;
+            local_x[i] = final_points[i].x;
             local_rho[i] = final_cells[i].density;
             local_T[i] = final_cells[i].temperature;
             local_Trad[i] = std::pow(final_cells[i].Erad * final_cells[i].density / CG::radiation_constant, 0.25);

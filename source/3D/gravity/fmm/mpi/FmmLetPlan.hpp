@@ -62,17 +62,22 @@ public:
                const MPI_Comm& comm,
                bool reuseBuildStorage,
                bool enableLeafM2P,
+               bool stalenessDiagnostics,
                bool compactParticlePayload,
                bool quantizedParticlePayload,
                bool compactMultipolePayload,
                std::size_t maxLetWaveBytes,
                std::size_t multipoleCoefficientCount,
-               FmmSolveStats& stats);
+               FmmSolveStats& stats,
+               bool allowEmptyInternalNodes = false);
 
     // Number of payload waves every rank must execute. Collectively agreed in
     // build(), so all ranks call the neighborhood collective the same number of
     // times even when only a few of them need more than one wave.
     std::size_t waveCount() const { return waveCount_; }
+    std::size_t m2lSourceCount() const { return m2lSources_.size(); }
+    std::size_t p2pSourceCount() const { return p2pSources_.size(); }
+
 
     void beginExecute(std::size_t wave,
                       const FmmTree& localTree,
@@ -88,6 +93,20 @@ public:
                       FmmSolveStats& stats);
 
     void progressExecute();
+
+    // Target mask for the next executions (one flag per local tree node, from
+    // FmmPasses::markTargetNodes; nullptr for none).  An interaction whose
+    // target subtree holds no target is neither executed nor requested from
+    // its source owner.  The pointer must stay valid until it is reset.
+    void setTargetNodeMask(const std::vector<unsigned char>* mask)
+    {
+        targetNodeMask_ = mask;
+    }
+
+    // Optional per-particle target mask (one flag per local particle; nullptr for none).
+    void setParticleTargetMask(const std::vector<unsigned char>* mask) {
+        particleTargetMask_ = mask;
+    }
 
     void finishExecute(std::size_t wave,
                        const FmmTree& localTree,
@@ -209,6 +228,10 @@ private:
         FmmPatchKeyHash> remoteDescriptors_;
     std::vector<FmmLetM2LInteraction> m2lInteractions_;
     std::vector<M2LSource> m2lSources_;
+    // Each multipole source's descriptor radius when the plan was built (zero
+    // for a source that was empty then).  Filled only with
+    // letStalenessDiagnostics, which is its only reader.
+    std::vector<double> m2lSourceBuildRadius_;
     std::vector<FmmM2LOperatorCache::PreparedGeometry>
         m2lOperatorGeometries_;
     std::vector<std::uint64_t> m2lOperatorGeometryUseCounts_;
@@ -253,6 +276,19 @@ private:
     bool compactParticlePayload_;
     bool quantizedParticlePayload_;
     bool compactMultipolePayload_;
+    // letStalenessDiagnostics: the opening criterion of the last build and
+    // whether finishExecute counts stale retained interactions.
+    double thetaCritical_;
+    bool stalenessDiagnostics_;
+    const std::vector<unsigned char>* targetNodeMask_ = nullptr;
+    const std::vector<unsigned char>* particleTargetMask_ = nullptr;
+    std::vector<std::uint64_t> sparseGeometryUseCounts_;
+    std::vector<std::uint32_t> sparseTouchedGeometries_;
+    std::vector<const std::vector<double>*> sparseResolvedOperators_;
+    // Bracket on a multipole source's current radius: its descriptor radius
+    // at build (zero when it was empty then) and its cube radius.
+    double optimisticSourceRadius(std::uint32_t sourceIndex) const;
+    double boundSourceRadius(std::uint32_t sourceIndex) const;
 };
 
 #endif // RICH_MPI

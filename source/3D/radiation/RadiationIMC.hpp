@@ -19,6 +19,7 @@
 #include "monte/utils/LinearInterpolation.hpp"
 #include "monte/radiation/RadiationIMC.hpp"
 #include "SphericalObserver.hpp"
+#include "GroupThermalSampling.hpp"
 #include "postprocess/IMCPostProcessControl.hpp"
 #include "CMMC/src/planck_integral/planck_integral.hpp"
 
@@ -46,9 +47,19 @@ public:
         return this->opacity_->CalcPlanckOpacity(cell);
     }
 
+    double CalcPlanckOpacityAtTemperature(const ComputationalCell3D &cell, double temperature) override
+    {
+        return this->opacity_->CalcPlanckOpacityAtTemperature(cell, temperature);
+    }
+
     double CalcAbsorptionOpacity(const ComputationalCell3D &cell, double frequency) override
     {
         return this->opacity_->CalcAbsorptionOpacity(cell, frequency);
+    }
+
+    double CalcAbsorptionOpacityAtTemperature(const ComputationalCell3D &cell, double frequency, double temperature) override
+    {
+        return this->opacity_->CalcAbsorptionOpacityAtTemperature(cell, frequency, temperature);
     }
 
     double CalcScatteringOpacity(const ComputationalCell3D &cell) override
@@ -59,6 +70,16 @@ public:
     double CalcScatteringOpacity(const ComputationalCell3D &cell, double frequency) override
     {
         return this->opacity_->CalcScatteringOpacity(cell, frequency);
+    }
+
+    double CalcScatteringOpacityAtTemperature(const ComputationalCell3D &cell, double temperature) override
+    {
+        return this->opacity_->CalcScatteringOpacityAtTemperature(cell, temperature);
+    }
+
+    double CalcScatteringOpacityAtTemperature(const ComputationalCell3D &cell, double frequency, double temperature) override
+    {
+        return this->opacity_->CalcScatteringOpacityAtTemperature(cell, frequency, temperature);
     }
 
     Vector3D getRandomVelocity(const ComputationalCell3D &cell,
@@ -85,6 +106,16 @@ public:
     bool ComptonIncludedInTransport() const override
     {
         return this->opacity_->ComptonIncludedInTransport();
+    }
+
+    STORM::PortableAbsorptionLaw GetPortableAbsorptionLaw() const override
+    {
+        return this->opacity_->GetPortableAbsorptionLaw();
+    }
+
+    STORM::ThermalFrequencyLaw GetPortableThermalFrequencyLaw() const override
+    {
+        return this->opacity_->GetPortableThermalFrequencyLaw();
     }
 
     void reseed(std::uint64_t seed) override
@@ -115,8 +146,8 @@ public:
             return Base::GetThermalEnergy(cell, random, boundaries);
         }
 
-        double const r = this->clampUnitOpen(random);
-        return STORM::LinearInterpolation(cumulative, boundaries, r * total);
+        return group_thermal_sampling::SampleThermalEnergy(
+            cumulative, boundaries, ENERGY_GROUPS_NUM, this->clampUnitOpen(random));
     }
 
     double SampleThermalEnergyInGroup(const ComputationalCell3D &cell,
@@ -133,8 +164,7 @@ public:
             return 0.5 * (boundaries[group] + boundaries[group + 1]);
         }
 
-        double const r = this->clampUnitOpen(random);
-        return STORM::LinearInterpolation(cumulative, boundaries, c0 + r * (c1 - c0));
+        return group_thermal_sampling::SampleLinearInGroup(boundaries, group, this->clampUnitOpen(random));
     }
 
     GroupArray GetThermalGroupPdf(const ComputationalCell3D &cell,
@@ -277,6 +307,44 @@ struct RICHRadiationIMCTraits
 
 struct RICHRadiationPositionSampler
 {
+    using Decomposition = CellVolumeDecomposition;
+    using Sampler = RandomInCellPositionSampler<Vector3D, Tessellation3D>;
+
+    void BuildDecomposition(const Tessellation3D &grid,
+                            std::size_t cellIndex,
+                            Decomposition &out) const
+    {
+        Sampler().BuildDecomposition(grid, cellIndex, out);
+    }
+
+    /// Draws from the same thread-local stream as `operator()`, in the same order.
+    Vector3D Sample(const Tessellation3D &grid,
+                    std::size_t cellIndex,
+                    const Decomposition &decomp,
+                    std::mt19937_64 &rng,
+                    std::uniform_real_distribution<double> &dist) const
+    {
+        (void) rng;
+        (void) dist;
+        Vector3D location = Sampler().Sample(grid, cellIndex, decomp,
+                                             random_in_cell_detail::GetRNG(),
+                                             random_in_cell_detail::GetDist());
+        static constexpr double nudge = 1e-10;
+        return location * (1.0 - nudge) + nudge * grid.GetMeshPoint(cellIndex);
+    }
+
+    Vector3D Sample(const Tessellation3D &grid,
+                    std::size_t cellIndex,
+                    const Decomposition &decomp,
+                    std::uint64_t rngKey,
+                    std::uint64_t &rngCounter) const
+    {
+        Vector3D location =
+            Sampler().Sample(grid, cellIndex, decomp, rngKey, rngCounter);
+        static constexpr double nudge = 1e-10;
+        return location * (1.0 - nudge) + nudge * grid.GetMeshPoint(cellIndex);
+    }
+
     Vector3D operator()(const Tessellation3D &grid,
                         std::size_t cellIndex,
                         std::mt19937_64 &rng,
@@ -303,6 +371,7 @@ public:
                                      Conserved3D,
                                      EquationOfState,
                                      ENERGY_GROUPS_NUM,
+                                     RICHRadiationOpacityAdapter,
                                      RICHRadiationIMCTraits,
                                      RICHRadiationPositionSampler>;
     using ImplSourceAllocationSummary = typename Impl::SourceAllocationSummary;
@@ -310,6 +379,8 @@ public:
     using PostProcessExternalSource = IMCPostProcessExternalSource;
     using SourceAllocationSummary = IMCSourceAllocationSummary;
     using GroupSamplingDiagnostics = IMCGroupSamplingDiagnostics;
+    using PostProcessGroupWindow = typename Impl::PostProcessGroupWindow;
+    using PostProcessGroupSplitCounters = typename Impl::PostProcessGroupSplitCounters;
     using ComptonCellData = typename Impl::ComptonCellData;
     using Parameters = typename Impl::Parameters;
 
@@ -325,7 +396,15 @@ public:
                                      double maxTime) const override
         {
             auto const crossing = observer_->nextOutwardCrossing(position, velocity, maxTime);
-            return Crossing{crossing.hit, crossing.time, crossing.point};
+            Crossing result{crossing.hit, crossing.time, crossing.point};
+            if(crossing.hit)
+            {
+                Vector3D const radius = crossing.point - observer_->getCenter();
+                double const length = abs(radius);
+                if(length > 0.0)
+                    result.normal = radius * (1.0 / length);
+            }
+            return result;
         }
 
         void recordCrossing(const STORM::ObserverCrossingRecord<Vector3D> &record) override
@@ -336,6 +415,13 @@ public:
             oldRecord.weight = record.weight;
             oldRecord.frequency = record.frequency;
             oldRecord.sourceCellID = record.sourceCellID;
+            oldRecord.initialWeight = record.initialWeight;
+            oldRecord.steps = record.steps;
+            oldRecord.splitFactor = record.splitFactor;
+            oldRecord.compressionConverted = record.compressionConverted;
+            oldRecord.birthGroup = record.birthGroup;
+            oldRecord.provenance0 = record.provenance0;
+            oldRecord.provenance1 = record.provenance1;
 #ifdef MONTECARLO_POLARIZATION
             oldRecord.stokesQ = record.stokesQ;
             oldRecord.stokesU = record.stokesU;
@@ -350,6 +436,7 @@ public:
         void addBoxEscapeEnergy(double energy) override { observer_->addBoxEscapeEnergy(energy); }
         void addTimedOutEnergy(double energy) override { observer_->addTimedOutEnergy(energy); }
         void addCutoffEnergy(double energy) override { observer_->addCutoffEnergy(energy); }
+        void addCompressionWork(double energy) override { observer_->addCompressionWork(energy); }
         void resetTallies() override { observer_->resetTallies(); }
 
     private:
@@ -397,6 +484,11 @@ public:
         return this->impl_.preStep(fullDt);
     }
 
+    void setGenerationBatchSink(GenerationBatchSink sink, std::size_t maxPerRank) override
+    {
+        this->impl_.setGenerationBatchSink(std::move(sink), maxPerRank);
+    }
+
     void updateGridData(void) override
     {
         this->impl_.updateGridData();
@@ -414,17 +506,17 @@ public:
 
     Particle generateSingleParticle(std::size_t cellIndex, const ComputationalCell3D &cell) const override
     {
-        return const_cast<RadiationIMC *>(this)->impl_.generateSingleParticle(cellIndex, cell);
+        return this->impl_.sourceProcess_->generateSingleParticle(cellIndex, cell);
     }
 
     std::vector<Particle> generateInitialParticles(std::size_t particlesPerCell) override
     {
-        return this->impl_.generateInitialParticles(particlesPerCell);
+        return this->impl_.sourceProcess_->generateInitialParticles(particlesPerCell);
     }
 
     void adjustExistingParticles(std::vector<Particle> &particles, double fullDt) override
     {
-        this->impl_.adjustExistingParticles(particles, fullDt);
+        this->impl_.sourceProcess_->adjustExistingParticles(particles, fullDt);
     }
 
     const std::vector<double> &getEradTimeAvg(void) const override { return this->impl_.getEradTimeAvg(); }
@@ -437,6 +529,46 @@ public:
     const std::vector<ComptonCellData> &getComptonData() const { return this->impl_.getComptonData(); }
     const GroupArray &getComptonGroupCenters() const { return this->impl_.getComptonGroupCenters(); }
     const GroupArray &getComptonGroupWidths() const { return this->impl_.getComptonGroupWidths(); }
+
+    // Without this, the base default (true) makes every step treat the census as
+    // modified on the host, which defeats keeping it resident in the transport executor.
+    bool requiresHostParticleAdjustment() const override
+    {
+        return this->impl_.requiresHostParticleAdjustment();
+    }
+    bool UsesWaveTransport() const
+    {
+        return this->impl_.UsesWaveTransport();
+    }
+
+    STORM::wave::GreyIMCViews<STORM::wave::WaveVec3> GetWaveTransportViews() const
+    {
+        return this->impl_.GetWaveTransportViews();
+    }
+
+    // STORM detects these by signature (wave::HasWaveCensusPostStep and
+    // wave::HasWaveSourceGeneration); without them its device emission, device comb
+    // and resident census paths are compiled out and every step round-trips the
+    // whole population through serial host code.
+    bool SupportsWaveCensusPostStep() const
+    {
+        return this->impl_.SupportsWaveCensusPostStep();
+    }
+
+    void postStepWithDeviceCensus(const std::vector<Particle> &hostParticles, double fullDt)
+    {
+        this->impl_.postStepWithDeviceCensus(hostParticles, fullDt);
+    }
+
+    bool SupportsWaveSourceGeneration() const
+    {
+        return this->impl_.SupportsWaveSourceGeneration();
+    }
+
+    std::vector<Particle> preStepWave(STORM::wave::WaveSourceContext &context)
+    {
+        return this->impl_.preStepWave(context);
+    }
 
     void setObserver(std::shared_ptr<SphericalObserver> observer)
     {
@@ -458,7 +590,7 @@ public:
         this->impl_.setObserver(observerAdapter_);
     }
 
-    void setNewPhotonsPerCell(std::size_t n) { this->impl_.setNewPhotonsPerCell(n); }
+    void setNewPhotonsPerCell(std::size_t n) { this->impl_.lifecycleProcess_->setNewPhotonsPerCell(n); }
 
     void reseedRNG(std::uint64_t seed)
     {
@@ -475,6 +607,11 @@ public:
     {
         return this->impl_.getDDMCStepCount();
     }
+
+    // Direct access to the STORM transport object, for regression tests that
+    // need its diagnostics or must force a particular transport path.
+    Impl &implementation() { return this->impl_; }
+    const Impl &implementation() const { return this->impl_; }
 
     std::size_t getDDMCLeakCount() const override
     {
@@ -504,13 +641,13 @@ public:
 
     std::string getDDMCFaceDiagnosticsTSV(double xMin, double xMax) const
     {
-        return this->impl_.getDDMCFaceDiagnosticsTSV(xMin, xMax);
+        return this->impl_.ddmcEngine_->getDDMCFaceDiagnosticsTSV(xMin, xMax);
     }
 
     std::string getDDMCInterfaceEventDiagnosticsTSV(
         double xMin, double xMax) const
     {
-        return this->impl_.getDDMCInterfaceEventDiagnosticsTSV(xMin, xMax);
+        return this->impl_.ddmcEngine_->getDDMCInterfaceEventDiagnosticsTSV(xMin, xMax);
     }
 
     void setAdaptiveSourceCellScores(std::unordered_map<std::size_t, double> scores,
@@ -521,22 +658,24 @@ public:
                                      double observerBudgetMultiplier,
                                      std::size_t learnedMinPhotons = 0,
                                      std::size_t learnedMaxPhotons = 0,
-                                     double scorePower = 1.0)
+                                     double scorePower = 1.0,
+                                     double globalScoreSum = std::numeric_limits<double>::quiet_NaN())
     {
-        this->impl_.setAdaptiveSourceCellScores(std::move(scores),
-                                                strength,
-                                                maxFactor,
-                                                learnedReserveFrac,
-                                                learnedMinFactor,
-                                                observerBudgetMultiplier,
-                                                learnedMinPhotons,
-                                                learnedMaxPhotons,
-                                                scorePower);
+        this->impl_.lifecycleProcess_->setAdaptiveSourceCellScores(std::move(scores),
+                                                                   strength,
+                                                                   maxFactor,
+                                                                   learnedReserveFrac,
+                                                                   learnedMinFactor,
+                                                                   observerBudgetMultiplier,
+                                                                   learnedMinPhotons,
+                                                                   learnedMaxPhotons,
+                                                                   scorePower,
+                                                                   globalScoreSum);
     }
 
     void clearAdaptiveSourceCellScores()
     {
-        this->impl_.clearAdaptiveSourceCellScores();
+        this->impl_.lifecycleProcess_->clearAdaptiveSourceCellScores();
     }
 
     void setAdaptiveSourceCellGroupScores(std::unordered_map<std::size_t, GroupArray> scores,
@@ -545,16 +684,16 @@ public:
                                           double maxBias,
                                           double maxWeightCorrection)
     {
-        this->impl_.setAdaptiveSourceCellGroupScores(std::move(scores),
-                                                     strength,
-                                                     pdfFloor,
-                                                     maxBias,
-                                                     maxWeightCorrection);
+        this->impl_.lifecycleProcess_->setAdaptiveSourceCellGroupScores(std::move(scores),
+                                                                        strength,
+                                                                        pdfFloor,
+                                                                        maxBias,
+                                                                        maxWeightCorrection);
     }
 
     void clearAdaptiveSourceCellGroupScores()
     {
-        this->impl_.clearAdaptiveSourceCellGroupScores();
+        this->impl_.lifecycleProcess_->clearAdaptiveSourceCellGroupScores();
     }
 
     GroupSamplingDiagnostics getLastGroupSamplingDiagnostics() const
@@ -569,16 +708,16 @@ public:
                                   std::size_t learnedBoostFactor = 20,
                                   std::size_t learnedExtraBudget = 0)
     {
-        this->impl_.setSourceEmissionControl(useLearnedScores,
-                                             includeUniformBase,
-                                             baseMultiplier,
-                                             learnedBoostFactor,
-                                             learnedExtraBudget);
+        this->impl_.lifecycleProcess_->setSourceEmissionControl(useLearnedScores,
+                                                                includeUniformBase,
+                                                                baseMultiplier,
+                                                                learnedBoostFactor,
+                                                                learnedExtraBudget);
     }
 
     void clearSourceEmissionControl()
     {
-        this->impl_.clearSourceEmissionControl();
+        this->impl_.lifecycleProcess_->clearSourceEmissionControl();
     }
 
     SourceAllocationSummary getLastSourceAllocationSummary() const
@@ -606,20 +745,100 @@ public:
             target.location = source.location;
             target.outwardNormal = source.outwardNormal;
             target.luminosity = source.luminosity;
+            if(!source.groupLuminosity.empty())
+            {
+                if(source.groupLuminosity.size() != target.groupLuminosity.size())
+                    throw UniversalError("External source group luminosities do not match ENERGY_GROUPS_NUM");
+                std::copy(source.groupLuminosity.begin(), source.groupLuminosity.end(),
+                          target.groupLuminosity.begin());
+            }
             converted.push_back(target);
         }
-        this->impl_.setPostProcessExternalSources(std::move(converted));
+        this->impl_.observerProcess_->setPostProcessExternalSources(std::move(converted));
     }
 
     void clearPostProcessExternalSources()
     {
-        this->impl_.clearPostProcessExternalSources();
+        this->impl_.observerProcess_->clearPostProcessExternalSources();
     }
 
     bool hasPostProcessExternalSources() const
     {
         return this->impl_.hasPostProcessExternalSources();
     }
+
+    void setPostProcessVolumeEmissionExactBase(bool exact)
+    {
+        this->impl_.setPostProcessVolumeEmissionExactBase(exact);
+    }
+    void setPostProcessExplorationMaxWeight(double maxWeight)
+    {
+        this->impl_.setPostProcessExplorationMaxWeight(maxWeight);
+    }
+
+    void setPostProcessLearnedMaxWeight(double maxWeight)
+    {
+        this->impl_.setPostProcessLearnedMaxWeight(maxWeight);
+    }
+    void setPostProcessWeightSplit(double maxWeight, std::vector<double> importance, std::size_t maxCopies,
+                                   std::size_t copyBudget)
+    {
+        this->impl_.setPostProcessWeightSplit(maxWeight, std::move(importance), maxCopies, copyBudget);
+    }
+    std::size_t getPostProcessSplitRefused() const { return this->impl_.getPostProcessSplitRefused(); }
+    void setPostProcessExternalSourceSpectrumTemperatures(std::unordered_map<std::size_t, double> temperatures)
+    {
+        this->impl_.setPostProcessExternalSourceSpectrumTemperatures(std::move(temperatures));
+    }
+    std::size_t getPostProcessSplitEvents() const { return this->impl_.getPostProcessSplitEvents(); }
+    // DDMC comoving-frame compression since the last step (STORM DDMCDiagnostics).
+    std::size_t getDDMCCompressionCutoffCount() const { return this->impl_.getDDMCCompressionCutoffCount(); }
+    double getDDMCCompressionCutoffEnergy() const { return this->impl_.getDDMCCompressionCutoffEnergy(); }
+    std::size_t getDDMCCompressionLimitedStepCount() const { return this->impl_.getDDMCCompressionLimitedStepCount(); }
+    std::size_t getDDMCCompressionMovingStepCount() const { return this->impl_.getDDMCCompressionMovingStepCount(); }
+    double getDDMCCompressionWorkGain() const { return this->impl_.getDDMCCompressionWorkGain(); }
+    double getDDMCCompressionWorkLoss() const { return this->impl_.getDDMCCompressionWorkLoss(); }
+    std::size_t getPostProcessSplitCopies() const { return this->impl_.getPostProcessSplitCopies(); }
+    std::size_t getPostProcessSplitCapped() const { return this->impl_.getPostProcessSplitCapped(); }
+    std::size_t getPostProcessSplitFactorLimited() const { return this->impl_.getPostProcessSplitFactorLimited(); }
+    // Steps heavier than the smallest window taken without a split
+    // opportunity (DDMC resident or pending flux; no cell importance).
+    std::size_t getPostProcessSplitSkippedResidentSteps() const { return this->impl_.getPostProcessSplitSkippedResidentSteps(); }
+    std::size_t getPostProcessSplitSkippedNoImportanceSteps() const { return this->impl_.getPostProcessSplitSkippedNoImportanceSteps(); }
+    // Per-group window and packet provenance (STORM setPostProcessGroupWindow);
+    // call after setPostProcessWeightSplit, which clears them.
+    void setPostProcessGroupWindow(PostProcessGroupWindow window)
+    {
+        this->impl_.setPostProcessGroupWindow(std::move(window));
+    }
+    PostProcessGroupSplitCounters const& getPostProcessGroupSplitCounters() const
+    {
+        return this->impl_.getPostProcessGroupSplitCounters();
+    }
+    void setPostProcessVolumeEmission(std::vector<std::uint8_t> mask, std::vector<std::uint16_t> groupOutsideBits,
+                                      double subsampleFraction, std::uint64_t seed)
+    {
+        this->impl_.setPostProcessVolumeEmission(std::move(mask), std::move(groupOutsideBits), subsampleFraction, seed);
+    }
+    void setPostProcessVolumeEmissionSubsample(double subsampleFraction, std::uint64_t seed)
+    {
+        this->impl_.setPostProcessVolumeEmissionSubsample(subsampleFraction, seed);
+    }
+    void setPostProcessVolumeEmissionScale(std::vector<double> scale)
+    {
+        this->impl_.setPostProcessVolumeEmissionScale(std::move(scale));
+    }
+    void clearPostProcessVolumeEmission()
+    {
+        this->impl_.clearPostProcessVolumeEmission();
+    }
+    bool hasPostProcessVolumeEmission() const
+    {
+        return this->impl_.hasPostProcessVolumeEmission();
+    }
+    double getLastVolumeEmissionEnergy() const { return this->impl_.getLastVolumeEmissionEnergy(); }
+    std::size_t getLastVolumeEmissionCells() const { return this->impl_.getLastVolumeEmissionCells(); }
+    std::size_t getLastVolumeEmissionSelectedCells() const { return this->impl_.getLastVolumeEmissionSelectedCells(); }
 
     void configurePostProcessControl(IMCPostProcessControl control)
     {
@@ -634,7 +853,8 @@ public:
                 control.adaptiveCells.observerBudgetMultiplier,
                 control.adaptiveCells.learnedMinPhotons,
                 control.adaptiveCells.learnedMaxPhotons,
-                control.adaptiveCells.scorePower);
+                control.adaptiveCells.scorePower,
+                control.adaptiveCells.globalScoreSum);
         }
         else
         {
@@ -675,8 +895,7 @@ public:
         }
         else
         {
-            this->setPostProcessExternalSources(
-                std::move(control.externalSources));
+            this->setPostProcessExternalSources(std::move(control.externalSources));
         }
     }
 
@@ -721,6 +940,8 @@ private:
             source.learnedPhotonsAtLeast1000;
         target.learnedPhotonsAtLeast2000 =
             source.learnedPhotonsAtLeast2000;
+        target.weightCappedCells = source.weightCappedCells;
+        target.weightCapExtraPhotons = source.weightCapExtraPhotons;
         return target;
     }
 
@@ -743,6 +964,26 @@ private:
         target.cappedEnergyFraction = source.cappedEnergyFraction;
         target.estimatorPotentiallyBiased =
             source.estimatorPotentiallyBiased;
+        static_assert(ImplGroupSamplingDiagnostics::kBirthKinds ==
+                          GroupSamplingDiagnostics::kBirthKinds,
+                      "birth diagnostics kinds differ between STORM and RICH");
+        static_assert(sizeof(source.birthCount) == sizeof(target.birthCount) &&
+                          sizeof(source.birthEnergy) == sizeof(target.birthEnergy),
+                      "birth diagnostics group counts differ between STORM and RICH");
+        static_assert(ImplGroupSamplingDiagnostics::kBirthClasses == GroupSamplingDiagnostics::kBirthClasses &&
+                          ImplGroupSamplingDiagnostics::kBirthWeightBins == GroupSamplingDiagnostics::kBirthWeightBins,
+                      "STORM and RICH birth-weight histograms must have the same layout");
+        for (std::size_t c = 0; c < GroupSamplingDiagnostics::kBirthClasses; ++c) {
+            target.birthWeightMax[c] = source.birthWeightMax[c];
+            for (std::size_t b = 0; b < GroupSamplingDiagnostics::kBirthWeightBins; ++b)
+                target.birthWeightHistogram[c][b] = source.birthWeightHistogram[c][b];
+        }
+        for (std::size_t k = 0; k < GroupSamplingDiagnostics::kBirthKinds; ++k) {
+            for (std::size_t g = 0; g < target.birthCount[k].size(); ++g) {
+                target.birthCount[k][g] = source.birthCount[k][g];
+                target.birthEnergy[k][g] = source.birthEnergy[k][g];
+            }
+        }
         return target;
     }
 

@@ -74,7 +74,8 @@ public:
                          std::size_t splitCapacity,
                          std::size_t mergeCapacity,
                          bool initializeFromScratch,
-                         FmmPersistentTreeStats& stats);
+                         FmmPersistentTreeStats& stats,
+                         bool allowEmptyInternalNodes = false);
 
     const std::vector<FmmNode>& nodes() const { return nodes_; }
     const std::vector<std::size_t>& particleOrder() const { return particleOrder_; }
@@ -108,7 +109,8 @@ private:
         std::size_t mergeCapacity,
         bool initializeFromScratch,
         const std::vector<std::uint64_t>& previousInternalKeys,
-        FmmPersistentTreeStats& stats);
+        FmmPersistentTreeStats& stats,
+        bool allowEmptyInternalNodes = false);
     void partitionNode(std::size_t nodeIndex,
                        const std::vector<Vector3D>& positions,
                        std::array<std::size_t, 8>& counts);

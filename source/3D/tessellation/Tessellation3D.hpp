@@ -6,11 +6,14 @@
 #ifndef TESSELLATION3D_HPP
 #define TESSELLATION3D_HPP 1
 
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <algorithm>
-#include <numeric>
 #include <limits>
+#include <numeric>
+#include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
@@ -193,6 +196,13 @@ public:
 
   virtual const Tessellation3D::AllPointsMap &GetIndicesInAllPoints(void) const = 0;
 
+  /*! \brief Convert an index in getAllPoints() to the corresponding index in
+    the point vector supplied to Build*.
+    \param allPointIndex Index in getAllPoints()
+    \return Index in the Build* input vector
+   */
+  virtual size_t GetInputIndexForAllPoint(size_t allPointIndex) const = 0;
+
   /*! \brief Returns all the points, even those which are not participating in the build
     \return List of all the points
   */
@@ -281,6 +291,77 @@ public:
     return {false, std::numeric_limits<size_t>::max()};
   }
 
+  /*! \brief Enables periodicity along each axis of the domain box.
+   *  The default leaves the tessellation non-periodic.
+   */
+  virtual void SetPeriodic(bool periodicX, bool periodicY, bool periodicZ)
+  {
+    (void)periodicX;
+    (void)periodicY;
+    (void)periodicZ;
+  }
+
+  /*! \brief Asks for each rank's mesh to be built from `count` thread subdomains,
+   *  built in parallel on the rank's host threads (0, the default, builds each rank as
+   *  one domain). Tessellations without them ignore it.
+   */
+  virtual void SetThreadSubdomains(size_t count)
+  {
+    (void)count;
+  }
+
+  /*! \brief Returns periodicity flags for x, y, and z. */
+  virtual std::array<bool, 3> GetPeriodic() const
+  {
+    return {false, false, false};
+  }
+
+  /*! \brief Returns true if at least one axis is periodic. */
+  virtual bool HasPeriodic() const
+  {
+    return false;
+  }
+
+  /*! \brief Wraps a point into the primary domain of a periodic tessellation.
+   *  The default leaves the point untouched, which is what every non periodic tessellation needs.
+   */
+  virtual void WrapPeriodicPoint(Vector3D &point) const
+  {
+    (void)point;
+  }
+
+  virtual bool IsPeriodicImage(size_t meshIndex) const
+  {
+    (void)meshIndex;
+    return false;
+  }
+
+  virtual Vector3D GetPeriodicImageTranslation(size_t meshIndex) const
+  {
+    (void)meshIndex;
+    return Vector3D();
+  }
+
+  virtual size_t ResolvePeriodicImageIndex(size_t meshIndex) const
+  {
+    const size_t cellNumber = GetPointNo();
+    if(meshIndex < cellNumber)
+    {
+      return meshIndex;
+    }
+    if(HasPeriodic())
+    {
+      Vector3D periodicPoint = GetMeshPoint(meshIndex);
+      WrapPeriodicPoint(periodicPoint);
+      const size_t containing = GetContainingCell(periodicPoint);
+      if(containing < cellNumber)
+      {
+        return containing;
+      }
+    }
+    return meshIndex;
+  }
+
   #ifdef RICH_MPI
     /*!
       \brief Returns the indeces of the points that were sent to other processors as ghost points 
@@ -292,6 +373,16 @@ public:
       \return The sent points, outer vector is the index of the cpu and inner vector are the points sent through the face
     */
     virtual vector<vector<size_t> >const& GetDuplicatedPoints(void)const = 0;
+
+    /*!
+      \brief Returns sent generators in getAllPoints() index space
+      \return Sent points, including non-target geometric supports
+
+      MadVoro's range finder is built over getAllPoints(), so these indices
+      are not compact Voronoi-cell or Delaunay-point indices.
+    */
+    virtual vector<vector<size_t> > const&
+      GetDuplicatedAllPointIndices(void) const = 0;
 
     /*!
       \brief Returns the indeces of the points that were sent to other processors as ghost points
@@ -485,6 +576,59 @@ public:
   */
   template<typename T>
   void SyncPartialBuildData(std::vector<T> &partialBuildData, std::vector<T> &allBuildData) const;
+
+  /**
+   * SyncPartialBuildData without the write-back into `allBuildData`.  When every owned target already holds its
+   * canonical value, partialBuildData[i] == allBuildData[GetIndicesInAllPoints().at(i)] for i < GetPointNo() (as
+   * right after gathering the targets from `allBuildData`), the write-back only rewrites equal values, so the
+   * result in `partialBuildData` is identical, with the same checks, exceptions and MPI calls, and the caller
+   * need not copy a const canonical array.  An empty `allBuildData` behaves as SyncPartialBuildData on an empty
+   * temporary.  Collective.
+   */
+  template<typename T>
+  void SyncPartialBuildDataReadOnly(std::vector<T> &partialBuildData, std::vector<T> const &allBuildData) const;
+
+  /**
+   * SyncPartialBuildData(partialBuildData, Canonical) for an empty Canonical that the caller discards, without
+   * building it: SyncPartialBuildData would size it to every canonical point, default-construct each entry and
+   * scan every all-point.  Same result in `partialBuildData`: an entry no owned target writes reads as T(), and
+   * an entry two targets share holds the later one.  Same MPI calls; for valid maps the same checks (error
+   * details omit the canonical size).  Collective.
+   */
+  template<typename T>
+  void SyncPartialBuildDataWithoutCanonical(std::vector<T> &partialBuildData) const;
+
+private:
+  // Checks shared by both syncs.  Returns the canonical size an empty allBuildData is given; that scan visits
+  // every all-point (every canonical point in a partial build) and runs only when ComputeCanonicalSize is true.
+  size_t CheckPartialBuildSync(size_t PartialSize, bool ComputeCanonicalSize) const;
+
+  // Second half of both syncs: same-rank supports from allBuildData, then remote ghosts from their owners.
+  template<typename T>
+  void FillPartialBuildData(std::vector<T> &partialBuildData, std::vector<T> const &allBuildData) const;
+};
+
+/*! \brief The tessellation, and the build of it, that arrays were made from. Changed tells whether a tessellation is
+  another one or was rebuilt since the last call, so that arrays that depend only on the mesh are made again only then.
+  Moving the points does not count: the time advances rebuild right after.
+*/
+class TessellationStamp
+{
+public:
+  //! \brief Whether tess differs from the last call's (always, the first time); remembers tess
+  bool Changed(Tessellation3D const& tess)
+  {
+    const Key key(&tess, tess.GetBuildGeneration(), tess.GetTotalPointNumber(), tess.GetTotalFacesNumber());
+    const bool changed = not (valid_ and key == key_);
+    key_ = key;
+    valid_ = true;
+    return changed;
+  }
+
+private:
+  using Key = std::tuple<const Tessellation3D*, size_t, size_t, size_t>;
+  Key key_;
+  bool valid_ = false;
 };
 
 /*! \brief Create a subset of a vector of points
@@ -494,27 +638,224 @@ public:
  */
 point_vec_v VectorValues(std::vector<Vector3D> const&v, point_vec const &index);
 
-template<typename T>
-inline void Tessellation3D::SyncPartialBuildData(std::vector<T> &partialBuildData, std::vector<T> &allBuildData) const
+inline size_t Tessellation3D::CheckPartialBuildSync(size_t PartialSize, bool ComputeCanonicalSize) const
 {
   size_t Norg = this->GetPointNo();
-  if(partialBuildData.size() < Norg)
+  if(PartialSize < Norg)
   {
     UniversalError eo("Tessellation3D::SyncPartialBuildData: Partial build data has lower size than the number of points");
-    eo.addEntry("Partial build data size", partialBuildData.size());
+    eo.addEntry("Partial build data size", PartialSize);
     eo.addEntry("Number of points", Norg);
     throw eo;
   }
   const Tessellation3D::AllPointsMap &indicesInAllMyPoints = this->GetIndicesInAllPoints();
+  if(indicesInAllMyPoints.size() < Norg)
+  {
+    UniversalError eo("Tessellation3D::SyncPartialBuildData: local-to-global map is incomplete");
+    eo.addEntry("Map size", indicesInAllMyPoints.size());
+    eo.addEntry("Number of points", Norg);
+    throw eo;
+  }
   
-  allBuildData.resize(this->GetAllPointsNo());
+  // allBuildData is keyed by the original Build* input.  A partial MPI build
+  // may contain far fewer compact MadVoro points, so never contract this
+  // canonical array to GetAllPointsNo().  Optional predictor arrays may be
+  // empty; default-initialize only enough canonical entries to cover every
+  // owned point represented by this mesh.
+  size_t requiredCanonicalSize = 0;
+  for(auto const& mapping : indicesInAllMyPoints)
+  {
+    if(mapping.second == std::numeric_limits<size_t>::max())
+      throw UniversalError(
+        "Tessellation3D::SyncPartialBuildData: canonical map index overflow");
+    requiredCanonicalSize = std::max(requiredCanonicalSize,
+                                     mapping.second + 1);
+  }
+  // The all-point scan only sizes an empty allBuildData.  A partial build
+  // keeps every canonical point of the rank as an all-point, so this loop
+  // (two virtual calls per point) cost O(owned cells) on every sync.
+  if(!ComputeCanonicalSize)
+    return requiredCanonicalSize;
+  for(size_t allPointIndex = 0; allPointIndex < this->GetAllPointsNo();
+      ++allPointIndex)
+  {
+    const size_t canonicalIndex =
+      this->GetInputIndexForAllPoint(allPointIndex);
+    if(canonicalIndex == std::numeric_limits<size_t>::max())
+      throw UniversalError(
+        "Tessellation3D::SyncPartialBuildData: all-point canonical index overflow");
+    requiredCanonicalSize = std::max(requiredCanonicalSize,
+                                     canonicalIndex + 1);
+  }
+  return requiredCanonicalSize;
+}
 
-  // update CMs of active local points in all points CM vector
+template<typename T>
+inline void Tessellation3D::SyncPartialBuildData(std::vector<T> &partialBuildData, std::vector<T> &allBuildData) const
+{
+  const size_t requiredCanonicalSize = this->CheckPartialBuildSync(partialBuildData.size(), allBuildData.empty());
+  if(allBuildData.empty())
+    allBuildData.resize(requiredCanonicalSize);
+
+  // Update active local points in the canonical all-points vector.
+  const size_t Norg = this->GetPointNo();
+  const Tessellation3D::AllPointsMap &indicesInAllMyPoints = this->GetIndicesInAllPoints();
   for(size_t i = 0; i < Norg; i++)
   {
-      size_t pointIdx = indicesInAllMyPoints.at(i);
+      auto const map_it = indicesInAllMyPoints.find(i);
+      if(map_it == indicesInAllMyPoints.end() || map_it->second >= allBuildData.size())
+      {
+        UniversalError eo("Tessellation3D::SyncPartialBuildData: invalid local-to-global map entry");
+        eo.addEntry("Local index", i);
+        eo.addEntry("Map entry present", map_it != indicesInAllMyPoints.end());
+        if(map_it != indicesInAllMyPoints.end())
+          eo.addEntry("Mapped index", map_it->second);
+        eo.addEntry("All data size", allBuildData.size());
+        throw eo;
+      }
+      size_t pointIdx = map_it->second;
       allBuildData[pointIdx] = partialBuildData[i];
   }
+  this->FillPartialBuildData(partialBuildData, allBuildData);
+}
+
+template<typename T>
+inline void Tessellation3D::SyncPartialBuildDataReadOnly(std::vector<T> &partialBuildData, std::vector<T> const &allBuildData) const
+{
+  if(allBuildData.empty())
+  {
+    std::vector<T> CanonicalData;
+    this->SyncPartialBuildData(partialBuildData, CanonicalData);
+    return;
+  }
+  this->CheckPartialBuildSync(partialBuildData.size(), false);
+
+  // The same target checks as SyncPartialBuildData; the write-back is skipped
+  // because each target already holds its canonical value (see declaration).
+  const size_t Norg = this->GetPointNo();
+  const Tessellation3D::AllPointsMap &indicesInAllMyPoints = this->GetIndicesInAllPoints();
+  for(size_t i = 0; i < Norg; i++)
+  {
+      auto const map_it = indicesInAllMyPoints.find(i);
+      if(map_it == indicesInAllMyPoints.end() || map_it->second >= allBuildData.size())
+      {
+        UniversalError eo("Tessellation3D::SyncPartialBuildData: invalid local-to-global map entry");
+        eo.addEntry("Local index", i);
+        eo.addEntry("Map entry present", map_it != indicesInAllMyPoints.end());
+        if(map_it != indicesInAllMyPoints.end())
+          eo.addEntry("Mapped index", map_it->second);
+        eo.addEntry("All data size", allBuildData.size());
+        throw eo;
+      }
+  }
+  this->FillPartialBuildData(partialBuildData, allBuildData);
+}
+
+template<typename T>
+inline void Tessellation3D::SyncPartialBuildDataWithoutCanonical(std::vector<T> &partialBuildData) const
+{
+  this->CheckPartialBuildSync(partialBuildData.size(), false);
+  const size_t Norg = this->GetPointNo();
+  const Tessellation3D::AllPointsMap &indicesInAllMyPoints = this->GetIndicesInAllPoints();
+  // Canonical entry -> the owned target whose value SyncPartialBuildData would
+  // write there (the later target wins, as in its write-back loop).
+  std::unordered_map<size_t, size_t> TargetByCanonical;
+  TargetByCanonical.reserve(Norg);
+  for(size_t i = 0; i < Norg; i++)
+  {
+      auto const map_it = indicesInAllMyPoints.find(i);
+      if(map_it == indicesInAllMyPoints.end())
+      {
+        UniversalError eo("Tessellation3D::SyncPartialBuildData: invalid local-to-global map entry");
+        eo.addEntry("Local index", i);
+        eo.addEntry("Map entry present", false);
+        throw eo;
+      }
+      TargetByCanonical[map_it->second] = i;
+  }
+
+  // Same-rank supports: the target value, or T() for an entry no target wrote.
+  size_t sizeOfMeshPoints = this->getMeshPoints().size();
+  partialBuildData.resize(sizeOfMeshPoints);
+  for(size_t i = Norg; i < sizeOfMeshPoints; i++)
+  {
+      auto const map_it = indicesInAllMyPoints.find(i);
+      if(map_it == indicesInAllMyPoints.end())
+        continue;
+      auto const target = TargetByCanonical.find(map_it->second);
+      partialBuildData[i] = target == TargetByCanonical.end() ? T() : partialBuildData[target->second];
+  }
+
+  #ifdef RICH_MPI
+      // The values SyncPartialBuildData would send from its canonical array,
+      // packed in the same per-peer order, so every message is identical.
+      const std::vector<int> &dupProcs = this->GetDuplicatedProcs();
+      const std::vector<std::vector<size_t>> &duplicatedAllPoints =
+        this->GetDuplicatedAllPointIndices();
+      std::vector<T> SendValues;
+      std::vector<std::vector<size_t>> SendPositions(duplicatedAllPoints.size());
+      bool duplicateMappingValid =
+        duplicatedAllPoints.size() == dupProcs.size();
+      size_t invalidDuplicatedAllPoint = std::numeric_limits<size_t>::max();
+      for(size_t peer = 0; peer < duplicatedAllPoints.size(); ++peer)
+      {
+        SendPositions[peer].reserve(duplicatedAllPoints[peer].size());
+        for(size_t allPointIndex : duplicatedAllPoints[peer])
+        {
+          if(allPointIndex >= this->GetAllPointsNo())
+          {
+            duplicateMappingValid = false;
+            invalidDuplicatedAllPoint = allPointIndex;
+            continue;
+          }
+          const size_t canonicalIndex =
+            this->GetInputIndexForAllPoint(allPointIndex);
+          if(canonicalIndex == std::numeric_limits<size_t>::max())
+          {
+            duplicateMappingValid = false;
+            invalidDuplicatedAllPoint = allPointIndex;
+            continue;
+          }
+          auto const target = TargetByCanonical.find(canonicalIndex);
+          SendPositions[peer].push_back(SendValues.size());
+          SendValues.push_back(target == TargetByCanonical.end() ? T() : partialBuildData[target->second]);
+        }
+      }
+      int duplicateMappingValidInt = duplicateMappingValid ? 1 : 0;
+      MPI_Allreduce(MPI_IN_PLACE, &duplicateMappingValidInt, 1, MPI_INT,
+                    MPI_MIN, MPI_COMM_WORLD);
+      if(duplicateMappingValidInt == 0)
+      {
+        UniversalError eo(
+          "Tessellation3D::SyncPartialBuildData: invalid duplicated-point canonical mapping on at least one rank");
+        if(!duplicateMappingValid)
+          eo.addEntry("Invalid duplicated all-point index",
+                      invalidDuplicatedAllPoint);
+        throw eo;
+      }
+      std::vector<std::vector<T>> incoming = MPI_exchange_data_indexed(
+        dupProcs, SendValues, SendPositions);
+      size_t incomingSize = incoming.size();
+      const std::vector<std::vector<size_t>> &Nghost = this->GetGhostIndeces();
+      assert(dupProcs.size() == Nghost.size());
+      assert(incomingSize == Nghost.size());
+      for (size_t i = 0; i < incomingSize; ++i)
+      {
+          size_t _size = incoming[i].size();
+          assert(_size == Nghost[i].size());
+          for (size_t j = 0; j < _size; ++j)
+          {
+              partialBuildData[Nghost.at(i).at(j)] = incoming[i][j];
+          }
+      }
+  #endif // RICH_MPI
+}
+
+template<typename T>
+inline void Tessellation3D::FillPartialBuildData(std::vector<T> &partialBuildData, std::vector<T> const &allBuildData) const
+{
+  const size_t Norg = this->GetPointNo();
+  const Tessellation3D::AllPointsMap &indicesInAllMyPoints = this->GetIndicesInAllPoints();
 
   // update the CM of local non active points
   size_t sizeOfMeshPoints = this->getMeshPoints().size();
@@ -526,6 +867,13 @@ inline void Tessellation3D::SyncPartialBuildData(std::vector<T> &partialBuildDat
       if(pointIsMine)
       {
           size_t pointIdx = indicesInAllMyPoints.at(i);
+          if(pointIdx >= allBuildData.size())
+          {
+            UniversalError eo("Tessellation3D::SyncPartialBuildData: mapped index exceeds all data");
+            eo.addEntry("Local index", i);
+            eo.addEntry("Mapped index", pointIdx);
+            throw eo;
+          }
           partialBuildData[i] = allBuildData[pointIdx];
       }
   }
@@ -538,7 +886,49 @@ inline void Tessellation3D::SyncPartialBuildData(std::vector<T> &partialBuildDat
       // MPI_Exchanger exchanger(this->GetDuplicatedProcs());
       // std::vector<std::vector<T>> incoming = exchanger.exchange_indices_seperated<T, size_t>(allBuildData, this->GetDuplicatedProcs(), this->GetDuplicatedPoints());
       const std::vector<int> &dupProcs = this->GetDuplicatedProcs();
-      std::vector<std::vector<T>> incoming = MPI_exchange_data_indexed(dupProcs, allBuildData, this->GetDuplicatedPoints());
+      const std::vector<std::vector<size_t>> &duplicatedAllPoints =
+        this->GetDuplicatedAllPointIndices();
+      std::vector<std::vector<size_t>> duplicatedCanonical(
+        duplicatedAllPoints.size());
+      bool duplicateMappingValid =
+        duplicatedAllPoints.size() == dupProcs.size();
+      size_t invalidDuplicatedAllPoint = std::numeric_limits<size_t>::max();
+      for(size_t peer = 0; peer < duplicatedAllPoints.size(); ++peer)
+      {
+        duplicatedCanonical[peer].reserve(duplicatedAllPoints[peer].size());
+        for(size_t allPointIndex : duplicatedAllPoints[peer])
+        {
+          if(allPointIndex >= this->GetAllPointsNo())
+          {
+            duplicateMappingValid = false;
+            invalidDuplicatedAllPoint = allPointIndex;
+            continue;
+          }
+          const size_t canonicalIndex =
+            this->GetInputIndexForAllPoint(allPointIndex);
+          if(canonicalIndex >= allBuildData.size())
+          {
+            duplicateMappingValid = false;
+            invalidDuplicatedAllPoint = allPointIndex;
+            continue;
+          }
+          duplicatedCanonical[peer].push_back(canonicalIndex);
+        }
+      }
+      int duplicateMappingValidInt = duplicateMappingValid ? 1 : 0;
+      MPI_Allreduce(MPI_IN_PLACE, &duplicateMappingValidInt, 1, MPI_INT,
+                    MPI_MIN, MPI_COMM_WORLD);
+      if(duplicateMappingValidInt == 0)
+      {
+        UniversalError eo(
+          "Tessellation3D::SyncPartialBuildData: invalid duplicated-point canonical mapping on at least one rank");
+        if(!duplicateMappingValid)
+          eo.addEntry("Invalid duplicated all-point index",
+                      invalidDuplicatedAllPoint);
+        throw eo;
+      }
+      std::vector<std::vector<T>> incoming = MPI_exchange_data_indexed(
+        dupProcs, allBuildData, duplicatedCanonical);
       size_t incomingSize = incoming.size();
       const std::vector<std::vector<size_t>> &Nghost = this->GetGhostIndeces();
       assert(dupProcs.size() == Nghost.size());

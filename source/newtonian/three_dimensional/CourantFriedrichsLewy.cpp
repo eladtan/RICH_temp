@@ -1,7 +1,10 @@
 #include "CourantFriedrichsLewy.hpp"
 #include "../../misc/utils.hpp"
 #include "../../misc/lazy_list.hpp"
+#include "VOLT/Host.hpp"
 #include <limits>
+#include <cmath>
+#include <iostream>
 #ifdef RICH_MPI
 #include <mpi.h>
 #endif
@@ -19,18 +22,23 @@ double CourantFriedrichsLewy::operator()(const Tessellation3D& tess, const vecto
 	double res = 0.001 * std::numeric_limits<double>::max();
 	size_t const N = tess.GetPointNo();
 	size_t loc = 0;
+	bool raw_found = false;
 	size_t const N_no_calc = no_calc_.size();
 	std::vector<size_t> no_calc_indeces(N_no_calc);
 	for(size_t i = 0; i <N_no_calc; ++i)
 		no_calc_indeces[i] = binary_index_find(ComputationalCell3D::stickerNames, no_calc_[i]);
 	if (N > 0)
 	{
-		for (size_t i = 0; i < N; ++i)
+		// Each cell's time step on the host's threads, then the smallest, in order, as one loop over the cells finds it
+		vector<double> cell_dt(N);
+		vector<char> skipped(N, 0);
+		VOLT::HostParallelFor("rich.hydro.timestep", N, [&](size_t i)
 		{
 			const ComputationalCell3D &cell = cells[i];
 			if(std::any_of(no_calc_indeces.cbegin(), no_calc_indeces.cend(), [&cell](const size_t &idx){return cell.stickers[idx];}))
 			{
-				continue;
+				skipped[i] = 1;
+				return;
 			}
 			double res_temp = 0;
 			double c = 0;
@@ -60,17 +68,22 @@ double CourantFriedrichsLewy::operator()(const Tessellation3D& tess, const vecto
 				max_face_area = std::max(max_face_area, tess.GetArea(faces[j]));
 			}
 			double cell_effective_radius = std::min(tess.GetWidth(i), tess.GetVolume(i) / max_face_area);
-			res_temp = cell_effective_radius / res_temp;
-			if (res_temp < res)
+			cell_dt[i] = cell_effective_radius / res_temp;
+		}, eos.ThreadSafe());
+		for (size_t i = 0; i < N; ++i)
+		{
+			if (skipped[i] == 0 && cell_dt[i] < res)
 			{
-				res = res_temp;
+				res = cell_dt[i];
 				loc = i;
+				raw_found = true;
 			}
 		}
 	}
 	res *= cfl_;
 	double old_res = res;
-	res = 1.0 / std::max(source_.SuggestInverseTimeStep() / sourcecfl_, 1.0 / res);
+	double const source_inverse = source_.SuggestInverseTimeStep();
+	res = 1.0 / std::max(source_inverse / sourcecfl_, 1.0 / res);
 #ifdef RICH_MPI
 	MPI_Allreduce(MPI_IN_PLACE, &res, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
 #endif
@@ -91,7 +104,8 @@ double CourantFriedrichsLewy::operator()(const Tessellation3D& tess, const vecto
 	limiting_rank = global_min.rank;
 #endif
 	last_time_ = time;
-	if (debug_ && rank == limiting_rank && hydro_res < 0.9999 * dt_suggest_)
+	if (debug_ && rank == limiting_rank && raw_found && loc < N &&
+		hydro_res < 0.9999 * dt_suggest_)
 	{
 		Vector3D const& v = cells[loc].velocity;
 		double c = eos.dp2c(cells[loc].density, cells[loc].pressure, cells[loc].tracers, ComputationalCell3D::tracerNames);
@@ -147,4 +161,113 @@ void CourantFriedrichsLewy::SetTimeStep(double dt)
 double CourantFriedrichsLewy::SuggestTimeStep(void) const
 {
 	return this->dt_suggest_;
+}
+
+void CourantFriedrichsLewy::CellTimeSteps(
+	const Tessellation3D& tess,
+	const vector<ComputationalCell3D>& cells,
+	const EquationOfState& eos,
+	const vector<Vector3D>& face_velocities,
+	vector<double>& limits,
+	bool const include_source_limit) const
+{
+	std::size_t const N = tess.GetPointNo();
+	limits.assign(N, std::numeric_limits<double>::infinity());
+	std::vector<std::size_t> no_calc_indices(no_calc_.size());
+	for(std::size_t i = 0; i < no_calc_.size(); ++i)
+		no_calc_indices[i] = binary_index_find(ComputationalCell3D::stickerNames, no_calc_[i]);
+	double const source_inverse =
+		include_source_limit ? source_.SuggestInverseTimeStep() : 0;
+	double const source_limit = source_inverse > 0 ?
+		sourcecfl_ / source_inverse : std::numeric_limits<double>::infinity();
+	std::size_t const count = std::min(N, cells.size());
+	VOLT::HostParallelFor("rich.hydro.timestep", count, [&](std::size_t index)
+	{
+		const ComputationalCell3D& cell = cells[index];
+		if(std::any_of(no_calc_indices.cbegin(), no_calc_indices.cend(),
+			[&cell](std::size_t sticker){return cell.stickers[sticker];}))
+			return;
+		const double sound_speed = eos.de2c(cell.density, cell.internal_energy,
+			cell.tracers, ComputationalCell3D::tracerNames);
+		double signal_speed = 0;
+		double maximum_face_area = 0;
+		bool faces_valid = true;
+		for(std::size_t face : tess.GetCellFaces(index))
+		{
+			if(face >= face_velocities.size())
+			{
+				faces_valid = false;
+				break;
+			}
+			Vector3D normal = tess.Normal(face);
+			normal *= 1.0 / fastabs(normal);
+			signal_speed = std::max(signal_speed, sound_speed +
+				std::abs(ScalarProd(normal, cell.velocity - face_velocities[face])));
+			maximum_face_area = std::max(maximum_face_area, tess.GetArea(face));
+		}
+		double limit = source_limit;
+		if(faces_valid && signal_speed > 0 && maximum_face_area > 0)
+		{
+			const double effective_radius = std::min(tess.GetWidth(index),
+				tess.GetVolume(index) / maximum_face_area);
+			limit = std::min(limit, cfl_ * effective_radius / signal_speed);
+		}
+		limits[index] = limit;
+	}, eos.ThreadSafe());
+}
+
+void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
+	const Tessellation3D& tess,
+	const vector<ComputationalCell3D>& cells,
+	const EquationOfState& eos,
+	const vector<Vector3D>& face_velocities,
+	double /*time*/,
+	const IndividualStepContext& context,
+	vector<double>& time_step_limits) const
+{
+	std::vector<double> source_limits(cells.size(), std::numeric_limits<double>::infinity());
+	source_.SuggestIndividualTimeSteps(tess, cells, context, source_limits);
+	std::size_t const active_count = context.active_indices.size();
+	VOLT::HostParallelFor("rich.hydro.timestep", active_count, [&](std::size_t k)
+	{
+		std::size_t const index = context.active_indices[k];
+		if(index < source_limits.size() && index < time_step_limits.size())
+			time_step_limits[index] = std::min(time_step_limits[index],
+				source_limits[index] * sourcecfl_);
+	});
+	std::vector<std::size_t> no_calc_indices(no_calc_.size());
+	for(std::size_t i = 0; i < no_calc_.size(); ++i)
+		no_calc_indices[i] = binary_index_find(ComputationalCell3D::stickerNames, no_calc_[i]);
+
+	VOLT::HostParallelFor("rich.hydro.timestep", active_count, [&](std::size_t k)
+	{
+		std::size_t const index = context.active_indices[k];
+		const ComputationalCell3D& cell = cells.at(index);
+		if(std::any_of(no_calc_indices.cbegin(), no_calc_indices.cend(),
+			[&cell](std::size_t sticker){return cell.stickers[sticker];}))
+			return;
+
+		const double sound_speed = eos.de2c(cell.density, cell.internal_energy,
+			cell.tracers, ComputationalCell3D::tracerNames);
+		double signal_speed = 0;
+		double maximum_face_area = 0;
+		const face_vec& faces = tess.GetCellFaces(index);
+		for(std::size_t face : faces)
+		{
+			Vector3D normal = tess.Normal(face);
+			normal *= 1.0 / fastabs(normal);
+			signal_speed = std::max(signal_speed, sound_speed +
+				std::abs(ScalarProd(normal, cell.velocity - face_velocities.at(face))));
+			maximum_face_area = std::max(maximum_face_area, tess.GetArea(face));
+		}
+		double hydro_limit = std::numeric_limits<double>::infinity();
+		if(signal_speed > 0 && maximum_face_area > 0)
+		{
+			const double effective_radius = std::min(tess.GetWidth(index),
+				tess.GetVolume(index) / maximum_face_area);
+			hydro_limit = cfl_ * effective_radius / signal_speed;
+		}
+		time_step_limits.at(index) = std::min(time_step_limits.at(index),
+			hydro_limit);
+	}, eos.ThreadSafe());
 }

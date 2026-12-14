@@ -1,0 +1,220 @@
+{
+  "project": "rich",
+  "title": "RICH hydrodynamics",
+  "features": [
+    {
+      "id": "rich.hydro",
+      "title": "Hydrodynamics",
+      "description": "The hydrodynamic step's VOLT loops; each phase below is a feature of its own that runs as rich.hydro unless it is set.",
+      "default": "serial",
+      "backends": {
+        "serial": {
+          "threads": "feature"
+        },
+        "openmp": {
+          "threads": "feature"
+        },
+        "gpu": {
+          "build": [
+            {
+              "kokkos": "device"
+            }
+          ],
+          "max_gpus": 1
+        }
+      },
+      "subfeatures": [
+        {
+          "id": "rich.hydro.motion",
+          "title": "Mesh motion",
+          "description": "Point and face velocities, cell rounding and the points' move (Lagrangian3D, RoundCells3D, hdsim_3d). Host loops.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "rich.hydro.timestep",
+          "title": "Time step",
+          "description": "The CFL time step of each cell (CourantFriedrichsLewy). Host loop.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "rich.hydro.slopes",
+          "title": "Ghosts and slopes",
+          "description": "Ghost cells (Ghost3D), the gradients and face values (LinearGauss3D) and their equation of state.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            },
+            "gpu": {
+              "build": [
+                {
+                  "kokkos": "device"
+                }
+              ],
+              "max_gpus": 1
+            }
+          }
+        },
+        {
+          "id": "rich.hydro.fluxes",
+          "title": "Fluxes",
+          "description": "Riemann fluxes (ConditionActionFlux1, HLLC) and the faces' sound speeds.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            },
+            "gpu": {
+              "build": [
+                {
+                  "kokkos": "device"
+                }
+              ],
+              "max_gpus": 1
+            }
+          }
+        },
+        {
+          "id": "rich.hydro.update",
+          "title": "Update",
+          "description": "Extensive and cell updates (ConditionExtensiveUpdater3D, cell updater, averages).",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            },
+            "gpu": {
+              "build": [
+                {
+                  "kokkos": "device"
+                }
+              ],
+              "max_gpus": 1
+            }
+          }
+        },
+        {
+          "id": "rich.hydro.sources",
+          "title": "Source terms",
+          "description": "Forces on the cells (ConservativeForce3D, ConstantAcceleration3D). Host loops.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "rich.hydro.exchange",
+          "title": "MPI exchange",
+          "description": "Packing and unpacking each neighbor rank's data (mpi_commands_3d). Host loops.",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "rich.gravity",
+      "title": "Gravity",
+      "description": "Self-gravity's VOLT loops (host only); each part below is a feature of its own that runs as rich.gravity unless it is set.",
+      "default": "serial",
+      "backends": {
+        "serial": {
+          "threads": "feature"
+        },
+        "openmp": {
+          "threads": "feature"
+        }
+      },
+      "subfeatures": [
+        {
+          "id": "rich.gravity.tree",
+          "title": "Trees",
+          "description": "Gravity trees: points and masses gathered, trees built, cleared and their masses summed (GravityTree, GravityAcc3D).",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "rich.gravity.walk",
+          "title": "Barnes-Hut walks",
+          "description": "Each point's walk of the local and remote trees (GravityAcc3D, DistributedGravityCalculator).",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        },
+        {
+          "id": "rich.gravity.fmm",
+          "title": "Fast multipole",
+          "description": "The FMM's passes, interactions and redistribution (fmm/, FastMultipoleAcceleration3D).",
+          "default": "inherit",
+          "backends": {
+            "inherit": {},
+            "serial": {
+              "threads": "feature"
+            },
+            "openmp": {
+              "threads": "feature"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

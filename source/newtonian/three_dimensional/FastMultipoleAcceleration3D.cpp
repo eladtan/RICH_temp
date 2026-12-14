@@ -1,17 +1,99 @@
 #include "newtonian/three_dimensional/FastMultipoleAcceleration3D.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <string>
 
 #include "misc/memory_profile.hpp"
 #include "misc/universal_error.hpp"
+#include "VOLT/Host.hpp"
 
 namespace
 {
+// Exact position lookup for the individual-target adapter.  Two positions
+// match when every coordinate compares equal (so -0.0 matches 0.0 and a NaN
+// matches nothing), as with the node-based hash map this replaces; the table
+// is a flat open-addressing array reused across calls.
+bool SamePosition(Vector3D const& First, Vector3D const& Second)
+{
+    return First.x == Second.x && First.y == Second.y && First.z == Second.z;
+}
+
+// Bit pattern of a coordinate with -0.0 folded onto 0.0, so that coordinates
+// comparing equal hash equal.
+std::uint64_t CoordinateBits(double Value)
+{
+    const double Canonical = Value == 0.0 ? 0.0 : Value;
+    std::uint64_t Bits = 0;
+    std::memcpy(&Bits, &Canonical, sizeof(Bits));
+    return Bits;
+}
+
+std::uint64_t MixBits(std::uint64_t Value)
+{
+    Value ^= Value >> 33;
+    Value *= UINT64_C(0xff51afd7ed558ccd);
+    Value ^= Value >> 33;
+    Value *= UINT64_C(0xc4ceb9fe1a85ec53);
+    Value ^= Value >> 33;
+    return Value;
+}
+
+std::size_t PositionSlot(Vector3D const& Position, std::size_t Mask)
+{
+    const std::uint64_t Hash =
+        MixBits(CoordinateBits(Position.x) ^ MixBits(CoordinateBits(Position.y) ^ MixBits(CoordinateBits(Position.z))));
+    return static_cast<std::size_t>(Hash) & Mask;
+}
+
+// Fills Slots (power-of-two size, at most half full; entry = source index + 1,
+// 0 = empty) with every source.  Returns false if two sources match; the first
+// of them stays indexed.
+bool IndexSourcePositions(std::vector<Vector3D> const& Sources, std::vector<std::size_t>& Slots)
+{
+    if(Sources.size() > std::numeric_limits<std::size_t>::max() / 4)
+        throw UniversalError("FastMultipoleAcceleration3D: too many individual gravity sources");
+    std::size_t Capacity = 16;
+    while(Capacity < 2 * Sources.size())
+        Capacity *= 2;
+    Slots.assign(Capacity, 0);
+    const std::size_t Mask = Capacity - 1;
+    bool Unique = true;
+    for(std::size_t Source = 0; Source < Sources.size(); ++Source) {
+        std::size_t Slot = PositionSlot(Sources[Source], Mask);
+        while(Slots[Slot] != 0 && !SamePosition(Sources[Slots[Slot] - 1], Sources[Source]))
+            Slot = (Slot + 1) & Mask;
+        if(Slots[Slot] == 0)
+            Slots[Slot] = Source + 1;
+        else
+            Unique = false;
+    }
+    return Unique;
+}
+
+// Index of the source matching Position, or Sources.size() if there is none.
+std::size_t FindSourcePosition(std::vector<Vector3D> const& Sources, std::vector<std::size_t> const& Slots,
+                               Vector3D const& Position)
+{
+    const std::size_t Mask = Slots.size() - 1;
+    std::size_t Slot = PositionSlot(Position, Mask);
+    while(Slots[Slot] != 0) {
+        if(SamePosition(Sources[Slots[Slot] - 1], Position))
+            return Slots[Slot] - 1;
+        Slot = (Slot + 1) & Mask;
+    }
+    return Sources.size();
+}
+
 FmmGravityOptions validateAccelerationOptions(FmmGravityOptions options)
 {
 #ifdef RICH_MPI
@@ -65,40 +147,254 @@ void requireOnEveryRank(bool localCondition, const char* message)
 }
 #endif
 
+#ifndef RICH_MPI
+// Serial builds read the switch directly.  MPI builds take it from the
+// distributed calculator, which reads it once, collectively on its own
+// communicator, at construction (see FastMultipoleAcceleration3D below).
 bool fmmTraceEnabled()
 {
-#ifdef RICH_MPI
-    static int enabled = -1;
-    if(enabled < 0)
-    {
-        int rank = 0;
-        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-        int rootEnabled = 0;
-        if(rank == 0)
-        {
-            const char* value = std::getenv("RICH_FMM_TRACE");
-            rootEnabled = value != nullptr && value[0] != '\0' &&
-                          !(value[0] == '0' && value[1] == '\0') ? 1 : 0;
-        }
-        MPI_Bcast(&rootEnabled, 1, MPI_INT, 0, MPI_COMM_WORLD);
-        enabled = rootEnabled;
-    }
-    return enabled != 0;
-#else
     const char* value = std::getenv("RICH_FMM_TRACE");
     return value != nullptr && value[0] != '\0' &&
            !(value[0] == '0' && value[1] == '\0');
+}
+#endif
+
+// Print-only load-balance record for one solve (RICH_FMM_TRACE).  Collective:
+// every rank contributes one fixed row to a Gather; rank 0 returns the
+// aggregate line.  Other ranks return an empty string.
+std::string traceFmmBalance(const FmmSolveStats& stats, std::uint64_t call)
+{
+#ifdef RICH_MPI
+    enum Column
+    {
+        cOwned, cInput, cLocalTraversal, cLetExecute, cLocalPairs, cLocalM2L,
+        cLocalBlocks, cLetPairs, cLetM2L, cLeaves, cMaxLeaf, cMaxDepth,
+        cOverCapacity, cOverSplit, cDepthCap, cMaxLeafDepthCap, cLeafSquared,
+        cRootHalf, cExtentX, cExtentY, cExtentZ, cCenterX, cCenterY, cCenterZ,
+        cUpward, cDownward, cLocalBypass, cLetBypass, cTotal, cLetP2PSeconds,
+        cLetM2LSeconds, cBytesOwned, cLocalPlanBytes, cLetM2P, cDiagSeconds,
+        cLetP2PBlocks, cColumns
+    };
+    double row[cColumns] = {};
+    row[cOwned] = static_cast<double>(stats.particleCount);
+    row[cInput] = static_cast<double>(stats.diagInputParticleCount);
+    row[cLocalTraversal] = stats.localTraversalSeconds;
+    row[cLetExecute] = stats.letExecuteSeconds;
+    row[cLocalPairs] = static_cast<double>(stats.diagLocalP2PPairCount);
+    row[cLocalM2L] = static_cast<double>(stats.diagLocalM2LCount);
+    row[cLocalBlocks] = static_cast<double>(stats.diagLocalP2PBlockCount);
+    row[cLetPairs] = static_cast<double>(stats.diagLetP2PPairCount);
+    row[cLetM2L] = static_cast<double>(stats.letM2LCount);
+    row[cLeaves] = static_cast<double>(stats.leafCount);
+    row[cMaxLeaf] = static_cast<double>(stats.maxLeafOccupancy);
+    row[cMaxDepth] = static_cast<double>(stats.maxDepth);
+    row[cOverCapacity] = static_cast<double>(stats.diagLeavesOverCapacity);
+    row[cOverSplit] = static_cast<double>(stats.diagLeavesOverSplitCapacity);
+    row[cDepthCap] = static_cast<double>(stats.diagLeavesAtDepthCap);
+    row[cMaxLeafDepthCap] = static_cast<double>(stats.diagMaxLeafAtDepthCap);
+    row[cLeafSquared] = stats.diagLeafSquaredOccupancy;
+    row[cRootHalf] = stats.diagRootHalfSize;
+    row[cExtentX] = stats.diagParticleExtent[0];
+    row[cExtentY] = stats.diagParticleExtent[1];
+    row[cExtentZ] = stats.diagParticleExtent[2];
+    row[cCenterX] = stats.diagRootCenter[0];
+    row[cCenterY] = stats.diagRootCenter[1];
+    row[cCenterZ] = stats.diagRootCenter[2];
+    row[cUpward] = stats.upwardSeconds;
+    row[cDownward] = stats.downwardSeconds;
+    row[cLocalBypass] = static_cast<double>(stats.localOperatorCacheBypasses);
+    row[cLetBypass] = static_cast<double>(stats.letOperatorCacheBypasses);
+    row[cTotal] = stats.totalSeconds;
+    row[cLetP2PSeconds] = stats.letP2PSeconds;
+    row[cLetM2LSeconds] = stats.letM2LSeconds;
+    row[cBytesOwned] = static_cast<double>(stats.bytesOwned);
+    row[cLocalPlanBytes] = static_cast<double>(stats.localInteractionPlanBytes);
+    row[cLetM2P] = static_cast<double>(stats.letM2PCount);
+    row[cDiagSeconds] = stats.diagSeconds;
+    row[cLetP2PBlocks] = static_cast<double>(stats.letP2PBlockCount);
+
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    std::vector<double> rows;
+    if(rank == 0)
+        rows.resize(static_cast<std::size_t>(size) * cColumns);
+    MPI_Gather(row, cColumns, MPI_DOUBLE, rank == 0 ? rows.data() : nullptr,
+               cColumns, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    if(rank != 0)
+        return std::string();
+
+    const auto value = [&](int r, int c) {
+        return rows[static_cast<std::size_t>(r) * cColumns +
+                    static_cast<std::size_t>(c)];
+    };
+    const auto argmax = [&](int c) {
+        int best = 0;
+        for(int r = 1; r < size; ++r)
+            if(value(r, c) > value(best, c))
+                best = r;
+        return best;
+    };
+    const auto mean = [&](int c) {
+        double sum = 0.0;
+        for(int r = 0; r < size; ++r)
+            sum += value(r, c);
+        return sum / static_cast<double>(size);
+    };
+    const auto maximum = [&](int c) { return value(argmax(c), c); };
+    const auto minimum = [&](int c) {
+        double best = value(0, c);
+        for(int r = 1; r < size; ++r)
+            best = std::min(best, value(r, c));
+        return best;
+    };
+    const auto sum = [&](int c) { return mean(c) * static_cast<double>(size); };
+    const auto correlation = [&](int a, int b) {
+        const double ma = mean(a);
+        const double mb = mean(b);
+        double sab = 0.0, saa = 0.0, sbb = 0.0;
+        for(int r = 0; r < size; ++r)
+        {
+            const double da = value(r, a) - ma;
+            const double db = value(r, b) - mb;
+            sab += da * db;
+            saa += da * da;
+            sbb += db * db;
+        }
+        return saa > 0.0 && sbb > 0.0 ? sab / std::sqrt(saa * sbb) : 0.0;
+    };
+    const auto describe = [&](std::ostringstream& out, const char* prefix,
+                              int r) {
+        out << ' ' << prefix << "_rank=" << r
+            << ' ' << prefix << "_owned=" << value(r, cOwned)
+            << ' ' << prefix << "_input=" << value(r, cInput)
+            << ' ' << prefix << "_local_traversal=" << value(r, cLocalTraversal)
+            << ' ' << prefix << "_let_execute=" << value(r, cLetExecute)
+            << ' ' << prefix << "_total=" << value(r, cTotal)
+            << ' ' << prefix << "_upward=" << value(r, cUpward)
+            << ' ' << prefix << "_downward=" << value(r, cDownward)
+            << ' ' << prefix << "_local_p2p_pairs=" << value(r, cLocalPairs)
+            << ' ' << prefix << "_local_p2p_blocks=" << value(r, cLocalBlocks)
+            << ' ' << prefix << "_local_m2l=" << value(r, cLocalM2L)
+            << ' ' << prefix << "_let_p2p_pairs=" << value(r, cLetPairs)
+            << ' ' << prefix << "_let_p2p_blocks=" << value(r, cLetP2PBlocks)
+            << ' ' << prefix << "_let_m2l=" << value(r, cLetM2L)
+            << ' ' << prefix << "_let_m2p=" << value(r, cLetM2P)
+            << ' ' << prefix << "_let_p2p_s=" << value(r, cLetP2PSeconds)
+            << ' ' << prefix << "_let_m2l_s=" << value(r, cLetM2LSeconds)
+            << ' ' << prefix << "_leaves=" << value(r, cLeaves)
+            << ' ' << prefix << "_max_leaf=" << value(r, cMaxLeaf)
+            << ' ' << prefix << "_max_depth=" << value(r, cMaxDepth)
+            << ' ' << prefix << "_leaves_over_cap=" << value(r, cOverCapacity)
+            << ' ' << prefix << "_leaves_over_split=" << value(r, cOverSplit)
+            << ' ' << prefix << "_leaves_depth_cap=" << value(r, cDepthCap)
+            << ' ' << prefix << "_max_leaf_depth_cap="
+            << value(r, cMaxLeafDepthCap)
+            << ' ' << prefix << "_leaf_sq=" << value(r, cLeafSquared)
+            << ' ' << prefix << "_root_half=" << value(r, cRootHalf)
+            << ' ' << prefix << "_extent=" << value(r, cExtentX) << ','
+            << value(r, cExtentY) << ',' << value(r, cExtentZ)
+            << ' ' << prefix << "_root_center=" << value(r, cCenterX) << ','
+            << value(r, cCenterY) << ',' << value(r, cCenterZ)
+            << ' ' << prefix << "_cache_bypass_local=" << value(r, cLocalBypass)
+            << ' ' << prefix << "_cache_bypass_let=" << value(r, cLetBypass)
+            << ' ' << prefix << "_bytes_owned=" << value(r, cBytesOwned)
+            << ' ' << prefix << "_local_plan_bytes=" << value(r, cLocalPlanBytes);
+    };
+
+    std::ostringstream line;
+    line.setf(std::ios::scientific);
+    line.precision(4);
+    const int slow = argmax(cLocalTraversal);
+    const int big = argmax(cOwned);
+    line << "fmm_balance_trace call=" << call
+         << " solve=" << stats.diagSolveIndex
+         << " splitter_solve=" << stats.diagSplitterSolve
+         << " domain_lower=" << stats.diagDomainLower[0] << ','
+         << stats.diagDomainLower[1] << ',' << stats.diagDomainLower[2]
+         << " domain_upper=" << stats.diagDomainUpper[0] << ','
+         << stats.diagDomainUpper[1] << ',' << stats.diagDomainUpper[2]
+         << " owned_min=" << minimum(cOwned)
+         << " owned_mean=" << mean(cOwned)
+         << " owned_max=" << maximum(cOwned)
+         << " owned_max_rank=" << big
+         << " fresh_split_owned_min=" << stats.diagFreshOwnedCountMin
+         << " fresh_split_owned_max=" << stats.diagFreshOwnedCountMax
+         << " input_mean=" << mean(cInput)
+         << " input_max=" << maximum(cInput)
+         << " local_traversal_mean=" << mean(cLocalTraversal)
+         << " local_traversal_max=" << maximum(cLocalTraversal)
+         << " corr_lt_owned=" << correlation(cLocalTraversal, cOwned)
+         << " corr_lt_local_pairs=" << correlation(cLocalTraversal, cLocalPairs)
+         << " corr_lt_local_m2l=" << correlation(cLocalTraversal, cLocalM2L)
+         << " corr_lt_leaf_sq=" << correlation(cLocalTraversal, cLeafSquared)
+         << " corr_let_execute_let_pairs="
+         << correlation(cLetExecute, cLetPairs)
+         << " local_p2p_pairs_sum=" << sum(cLocalPairs)
+         << " local_p2p_pairs_max=" << maximum(cLocalPairs)
+         << " local_m2l_sum=" << sum(cLocalM2L)
+         << " local_m2l_max=" << maximum(cLocalM2L)
+         << " let_p2p_pairs_sum=" << sum(cLetPairs)
+         << " let_p2p_pairs_max=" << maximum(cLetPairs)
+         << " let_m2l_sum=" << sum(cLetM2L)
+         << " let_m2l_max=" << maximum(cLetM2L)
+         << " leaf_sq_sum=" << sum(cLeafSquared)
+         << " leaf_sq_max=" << maximum(cLeafSquared)
+         << " max_leaf_max=" << maximum(cMaxLeaf)
+         << " max_depth_max=" << maximum(cMaxDepth)
+         << " leaves_over_cap_sum=" << sum(cOverCapacity)
+         << " leaves_over_split_sum=" << sum(cOverSplit)
+         << " leaves_depth_cap_sum=" << sum(cDepthCap)
+         << " root_half_mean=" << mean(cRootHalf)
+         << " root_half_max=" << maximum(cRootHalf)
+         << " diag_seconds_max=" << maximum(cDiagSeconds);
+    describe(line, "slow", slow);
+    if(big != slow)
+        describe(line, "big", big);
+    // Five slowest local traversals: rank:seconds:owned:local_pairs:local_m2l.
+    std::vector<int> order(static_cast<std::size_t>(size));
+    for(int r = 0; r < size; ++r)
+        order[static_cast<std::size_t>(r)] = r;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return value(a, cLocalTraversal) > value(b, cLocalTraversal); });
+    line << " top_local_traversal=";
+    for(int i = 0; i < std::min(size, 5); ++i)
+    {
+        const int r = order[static_cast<std::size_t>(i)];
+        line << (i == 0 ? "" : ";") << r << ':' << value(r, cLocalTraversal)
+             << ':' << value(r, cOwned) << ':' << value(r, cLocalPairs) << ':'
+             << value(r, cLocalM2L);
+    }
+    line << '\n';
+    return line.str();
+#else
+    (void) stats;
+    (void) call;
+    return std::string();
 #endif
 }
 
-void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled)
+// individualPrepareSeconds / individualFinishSeconds: the target-evaluation
+// caller's own work before and after the solve (negative: not such a solve).
+void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled,
+                   double individualPrepareSeconds = -1.0,
+                   double individualFinishSeconds = -1.0)
 {
+#ifdef RICH_MPI
+    if(!explicitlyEnabled)
+        return;
+#else
     if(!explicitlyEnabled && !fmmTraceEnabled())
         return;
+#endif
 
     static std::uint64_t call = 0;
     ++call;
-    const double localTimes[22] = {
+    // The two redistribution parts and let_sub_* / let_fin_* subphases come
+    // after the original 22 phases so earlier field order is preserved.
+    constexpr int kTracePhaseCount = 33;
+    const double localTimes[kTracePhaseCount] = {
         stats.totalSeconds, stats.gravityRedistributionSeconds,
         stats.buildSeconds, stats.topologyRebuildSeconds,
         stats.rootDescriptorExchangeSeconds, stats.processTopologySeconds,
@@ -109,10 +405,19 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled)
         stats.upwardSeconds, stats.processUpwardSeconds,
         stats.processInteractionSeconds, stats.processDownwardSeconds,
         stats.letExchangeSeconds, stats.letM2LSeconds,
-        stats.letP2PSeconds, stats.downwardSeconds};
-    double minimumTimes[22] = {};
-    double meanTimes[22] = {};
-    double maximumTimes[22] = {};
+        stats.letP2PSeconds, stats.downwardSeconds,
+        stats.gravityRedistributionForwardSeconds,
+        stats.gravityRedistributionReturnSeconds,
+        stats.letSubscriptionBuildSeconds,
+        stats.letSubscriptionWaveSyncSeconds,
+        stats.letSubscriptionPackSeconds,
+        stats.letSubscriptionExchangeSeconds,
+        stats.letSubscriptionReceiveSeconds,
+        stats.letFinalizeSortSeconds, stats.letFinalizeSourceSeconds,
+        stats.letFinalizeGeometrySeconds, stats.letFinalizeP2PSeconds};
+    double minimumTimes[kTracePhaseCount] = {};
+    double meanTimes[kTracePhaseCount] = {};
+    double maximumTimes[kTracePhaseCount] = {};
     unsigned long long reusedActiveRanks =
         stats.localInteractionPlanReused ? 1ull : 0ull;
     unsigned long long globalReusedActiveRanks = reusedActiveRanks;
@@ -217,15 +522,48 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled)
         static_cast<unsigned long long>(stats.letMaxIncomingBytes),
         static_cast<unsigned long long>(stats.letMaxSendCapacityBytes)};
     unsigned long long maximumExchangeBytes[3] = {};
+    const unsigned long long localPruneCounts[10] = {
+        stats.targetPruneActive ? 1ull : 0ull,
+        static_cast<unsigned long long>(stats.targetParticleCount),
+        static_cast<unsigned long long>(stats.targetNodeCount),
+        static_cast<unsigned long long>(stats.localTargetPrunedM2LCount),
+        static_cast<unsigned long long>(stats.localTargetPrunedP2PBlockCount),
+        static_cast<unsigned long long>(stats.letTargetPrunedM2LCount),
+        static_cast<unsigned long long>(stats.letTargetPrunedP2PBlockCount),
+        static_cast<unsigned long long>(stats.letTargetPrunedM2PCount),
+        static_cast<unsigned long long>(stats.downwardTargetPrunedLeafCount),
+        static_cast<unsigned long long>(stats.gravityReturnedResultCount)};
+    unsigned long long globalPruneCounts[10] = {};
+    const double localIndividualTimes[3] = {
+        stats.targetMaskSeconds, individualPrepareSeconds,
+        individualFinishSeconds};
+    double maximumIndividualTimes[3] = {};
+    const unsigned long long localReuseCounts[10] = {
+        static_cast<unsigned long long>(stats.letM2LSourceCount),
+        static_cast<unsigned long long>(stats.letP2PSourceCount),
+        stats.planningRadiusGrowthBeyond[0] ? 1ull : 0ull,
+        stats.planningRadiusGrowthBeyond[1] ? 1ull : 0ull,
+        stats.planningRadiusGrowthBeyond[2] ? 1ull : 0ull,
+        stats.planningRadiusGrowthBeyond[3] ? 1ull : 0ull,
+        static_cast<unsigned long long>(stats.letM2LOptimisticStaleCount),
+        static_cast<unsigned long long>(stats.letM2LBoundStaleCount),
+        static_cast<unsigned long long>(stats.letM2POptimisticStaleCount),
+        static_cast<unsigned long long>(stats.letM2PBoundStaleCount)};
+    unsigned long long globalReuseCounts[10] = {};
+    const double localRootGrowth = stats.rootRadiusGrowthRatio;
+    double maximumRootGrowth = localRootGrowth;
     int rank = 0;
+    // Print-only load-balance record; collective, so gathered on every rank.
+    const std::string balanceLine = stats.diagFilled ?
+        traceFmmBalance(stats, call) : std::string();
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Reduce(localTimes, minimumTimes, 22, MPI_DOUBLE, MPI_MIN, 0,
-               MPI_COMM_WORLD);
-    MPI_Reduce(localTimes, meanTimes, 22, MPI_DOUBLE, MPI_SUM, 0,
-               MPI_COMM_WORLD);
-    MPI_Reduce(localTimes, maximumTimes, 22, MPI_DOUBLE, MPI_MAX, 0,
-               MPI_COMM_WORLD);
+    MPI_Reduce(localTimes, minimumTimes, kTracePhaseCount, MPI_DOUBLE,
+               MPI_MIN, 0, MPI_COMM_WORLD);
+    MPI_Reduce(localTimes, meanTimes, kTracePhaseCount, MPI_DOUBLE,
+               MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(localTimes, maximumTimes, kTracePhaseCount, MPI_DOUBLE,
+               MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(&reusedActiveRanks, &globalReusedActiveRanks, 1,
                MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(&localLetPlanBytes, &maximumLetPlanBytes, 1,
@@ -260,10 +598,18 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled)
                MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(localExchangeBytes, maximumExchangeBytes, 3,
                MPI_UNSIGNED_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
-    for(int i = 0; i < 22; ++i)
+    MPI_Reduce(localPruneCounts, globalPruneCounts, 10,
+               MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(localIndividualTimes, maximumIndividualTimes, 3, MPI_DOUBLE,
+               MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(localReuseCounts, globalReuseCounts, 10,
+               MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&localRootGrowth, &maximumRootGrowth, 1, MPI_DOUBLE, MPI_MAX,
+               0, MPI_COMM_WORLD);
+    for(int i = 0; i < kTracePhaseCount; ++i)
         meanTimes[i] /= static_cast<double>(stats.mpiRankCount);
 #else
-    for(int i = 0; i < 22; ++i) {
+    for(int i = 0; i < kTracePhaseCount; ++i) {
         minimumTimes[i] = localTimes[i];
         meanTimes[i] = localTimes[i];
         maximumTimes[i] = localTimes[i];
@@ -280,6 +626,12 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled)
         maximumDetailedExchangeTimes[i] = localDetailedExchangeTimes[i];
     for(int i = 0; i < 3; ++i)
         maximumExchangeBytes[i] = localExchangeBytes[i];
+    for(int i = 0; i < 10; ++i)
+        globalPruneCounts[i] = localPruneCounts[i];
+    for(int i = 0; i < 3; ++i)
+        maximumIndividualTimes[i] = localIndividualTimes[i];
+    for(int i = 0; i < 10; ++i)
+        globalReuseCounts[i] = localReuseCounts[i];
 #endif
     if(rank != 0)
         return;
@@ -287,15 +639,19 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled)
     std::ostringstream line;
     line.setf(std::ios::scientific);
     line.precision(8);
-    const char* const phaseNames[22] = {
+    const char* const phaseNames[kTracePhaseCount] = {
         "total", "redistribution", "build", "topology", "descriptor", "process_topology",
         "let_plan", "let_reset", "let_descriptor_traversal",
         "let_finalize", "let_subscription", "let_prune_compact",
         "local_traversal", "let_execute", "upward", "process_upward",
         "process_interaction", "process_downward", "let_exchange",
-        "let_m2l", "let_p2p", "downward"};
+        "let_m2l", "let_p2p", "downward",
+        "redistribution_forward", "redistribution_return",
+        "let_sub_build", "let_sub_wave_sync", "let_sub_pack",
+        "let_sub_exchange", "let_sub_receive",
+        "let_fin_sort", "let_fin_sources", "let_fin_geometry", "let_fin_p2p"};
     line << "fmm_solve_trace call=" << call;
-    for(int i = 0; i < 22; ++i)
+    for(int i = 0; i < kTracePhaseCount; ++i)
         line << ' ' << phaseNames[i] << "_min=" << minimumTimes[i]
              << ' ' << phaseNames[i] << "_mean=" << meanTimes[i]
              << ' ' << phaseNames[i] << "_max=" << maximumTimes[i];
@@ -311,6 +667,15 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled)
          << " rebuilds=" << stats.topologyRebuildCount
          << " process_rebuilds=" << stats.processTopologyRebuildCount
          << " let_rebuilds=" << stats.letTopologyRebuildCount
+         << " gravity_resplit=" << (stats.gravityResampleEnabled ? 1 : 0)
+         << " gravity_resample_reason=" << stats.gravityResampleReason
+         << " gravity_resample_count=" << stats.gravityResampleCount
+         << " straggler_excess=" << stats.gravityStragglerExcessSeconds
+         << " straggler_baseline=" << stats.gravityStragglerBaselineSeconds
+         << " straggler_baseline_pending="
+         << (stats.gravityStragglerBaselinePending ? 1 : 0)
+         << " straggler_debt=" << stats.gravityStragglerDebtSeconds
+         << " resample_threshold=" << stats.gravityResampleThresholdSeconds
          << " root_change_ranks=" << stats.ranksWithRootGeometryChange
          << " leaf_change_ranks=" << stats.ranksWithLeafTopologyChange
          << " occupancy_change_ranks="
@@ -414,8 +779,46 @@ void traceFmmSolve(const FmmSolveStats& stats, bool explicitlyEnabled)
          << " let_cache_misses_sum=" << globalCacheCounts[4]
          << " let_cache_bypasses_sum=" << globalCacheCounts[5]
          << " process_cache_misses_sum=" << globalCacheCounts[6]
-         << " process_cache_bypasses_sum=" << globalCacheCounts[7];
+         << " process_cache_bypasses_sum=" << globalCacheCounts[7]
+         << " target_prune_ranks=" << globalPruneCounts[0]
+         << " target_particles_sum=" << globalPruneCounts[1]
+         << " target_nodes_sum=" << globalPruneCounts[2]
+         << " local_target_pruned_m2l_sum=" << globalPruneCounts[3]
+         << " local_target_pruned_p2p_blocks_sum=" << globalPruneCounts[4]
+         << " let_target_pruned_m2l_sum=" << globalPruneCounts[5]
+         << " let_target_pruned_p2p_blocks_sum=" << globalPruneCounts[6]
+         << " let_target_pruned_m2p_sum=" << globalPruneCounts[7]
+         << " downward_target_pruned_leaves_sum=" << globalPruneCounts[8]
+         << " redistribution_returned_results_sum=" << globalPruneCounts[9]
+         << " target_mask_max=" << maximumIndividualTimes[0]
+         << " individual_prepare_max=" << maximumIndividualTimes[1]
+         << " individual_finish_max=" << maximumIndividualTimes[2]
+         << " domain_changed=" << (stats.gravityDomainChanged ? 1 : 0)
+         << " gravity_splitters_resampled="
+         << (stats.gravitySplittersResampled ? 1 : 0)
+         << " gravity_resamples=" << stats.gravityResampleCount
+         << " gravity_splitter_epoch=" << stats.gravitySplitterEpoch
+         << " gravity_particles=" << stats.gravityParticleTotal
+         << " gravity_owner_max=" << stats.gravityOwnerMaxCount
+         << " gravity_owner_max_before="
+         << stats.gravityOwnerMaxCountBeforeResample
+         << " gravity_owner_mean=" << stats.gravityOwnerMeanCount
+         << " let_plan_age_solves=" << stats.letPlanAgeSolves
+         << " process_plan_age_solves=" << stats.processPlanAgeSolves
+         << " let_m2l_sources_sum=" << globalReuseCounts[0]
+         << " let_p2p_sources_sum=" << globalReuseCounts[1]
+         << " g_growth_beyond_0_ranks=" << globalReuseCounts[2]
+         << " g_growth_beyond_0p1_ranks=" << globalReuseCounts[3]
+         << " g_growth_beyond_0p3_ranks=" << globalReuseCounts[4]
+         << " g_growth_beyond_0p6_ranks=" << globalReuseCounts[5]
+         << " root_radius_growth_ratio_max=" << maximumRootGrowth
+         << " let_m2l_optimistic_stale_active_sum=" << globalReuseCounts[6]
+         << " let_m2l_bound_stale_active_sum=" << globalReuseCounts[7]
+         << " let_m2p_optimistic_stale_active_sum=" << globalReuseCounts[8]
+         << " let_m2p_bound_stale_active_sum=" << globalReuseCounts[9];
     std::cout << line.str() << std::endl;
+    if(!balanceLine.empty())
+        std::cout << balanceLine << std::flush;
 }
 }
 
@@ -429,7 +832,9 @@ FastMultipoleAcceleration3D::FastMultipoleAcceleration3D(FmmGravityOptions optio
     traceEnabled_(false),
     calculator_(validateAccelerationOptions(options))
 {
-#ifndef RICH_MPI
+#ifdef RICH_MPI
+    traceEnabled_ = calculator_.solveTraceRequested();
+#else
     if(!std::isfinite(G_))
         throw UniversalError("FastMultipoleAcceleration3D: G must be finite");
 #endif
@@ -443,7 +848,9 @@ FastMultipoleAcceleration3D::FastMultipoleAcceleration3D(
     G_(validateDistributedGravityConstant(G)),
     traceEnabled_(distributedOptions.emitSolveTrace),
     calculator_(validateAccelerationOptions(options), distributedOptions)
-{}
+{
+    traceEnabled_ = traceEnabled_ || calculator_.solveTraceRequested();
+}
 #endif
 
 void FastMultipoleAcceleration3D::operator()(const Tessellation3D& tess,
@@ -469,7 +876,7 @@ void FastMultipoleAcceleration3D::operator()(const Tessellation3D& tess,
 #ifdef RICH_MPI
     cellIds_.resize(N);
 #endif
-    for(std::size_t cellIdx = 0; cellIdx < N; ++cellIdx)
+    VOLT::HostParallelFor("rich.gravity.fmm", N, [&](std::size_t cellIdx)
     {
         points_[cellIdx] = tess.GetCellCM(cellIdx);
         masses_[cellIdx] = cells[cellIdx].density * tess.GetVolume(cellIdx);
@@ -483,7 +890,7 @@ void FastMultipoleAcceleration3D::operator()(const Tessellation3D& tess,
             throw error;
         }
 #endif
-    }
+    });
 
     const std::pair<Vector3D, Vector3D> boundaries = tess.GetBoxCoordinates();
 #ifdef RICH_MPI
@@ -494,34 +901,169 @@ void FastMultipoleAcceleration3D::operator()(const Tessellation3D& tess,
 #endif
     traceFmmSolve(calculator_.stats(), traceEnabled_);
 
-    bool finiteAcceleration = true;
-#ifndef RICH_MPI
-    std::size_t firstInvalid = 0;
+#ifdef RICH_MPI
+    requireOnEveryRank(acc.size() == N,
+        "FastMultipoleAcceleration3D: FMM returned the wrong cell count");
+#else
+    if(acc.size() != N)
+        throw UniversalError(
+            "FastMultipoleAcceleration3D: FMM returned the wrong cell count");
 #endif
-    for(std::size_t i = 0; i < acc.size(); ++i)
+
+    std::atomic<bool> finiteAcceleration{true};
+#ifndef RICH_MPI
+    std::atomic<std::size_t> firstInvalid{acc.size()};
+#endif
+    VOLT::HostParallelFor("rich.gravity.fmm", acc.size(), [&](std::size_t i)
     {
         acc[i] *= G_;
-        if(finiteAcceleration &&
-           (!std::isfinite(acc[i].x) || !std::isfinite(acc[i].y) ||
-            !std::isfinite(acc[i].z)))
+        if(!std::isfinite(acc[i].x) || !std::isfinite(acc[i].y) ||
+           !std::isfinite(acc[i].z))
         {
-            finiteAcceleration = false;
+            finiteAcceleration.store(false, std::memory_order_relaxed);
 #ifndef RICH_MPI
-            firstInvalid = i;
+            std::size_t expected = firstInvalid.load(std::memory_order_relaxed);
+            while(i < expected && !firstInvalid.compare_exchange_weak(
+                      expected, i, std::memory_order_relaxed))
+            {}
 #endif
         }
-    }
+    });
+    const bool allFinite = finiteAcceleration.load(std::memory_order_relaxed);
 #ifdef RICH_MPI
-    requireOnEveryRank(finiteAcceleration,
+    requireOnEveryRank(allFinite,
         "FastMultipoleAcceleration3D: non-finite acceleration after G scaling on an MPI rank");
 #else
-    if(!finiteAcceleration)
+    if(!allFinite)
     {
         UniversalError error("FastMultipoleAcceleration3D: non-finite acceleration after G scaling");
-        error.addEntry("cell", firstInvalid);
+        error.addEntry("cell", firstInvalid.load(std::memory_order_relaxed));
         throw error;
     }
 #endif
+}
+
+void FastMultipoleAcceleration3D::EvaluateIndividualTargets(
+    std::pair<Vector3D, Vector3D> const& bounds,
+    vector<Vector3D> const& source_points,
+    vector<double> const& source_masses,
+    vector<std::uint64_t> const& source_ids,
+    vector<Vector3D> const& target_points,
+    vector<ComputationalCell3D> const& /*target_cells*/,
+    double /*time*/,
+    vector<Vector3D>& acc) const
+{
+#ifdef RICH_MPI
+    requireOnEveryRank(source_points.size() == source_masses.size() &&
+        source_points.size() == source_ids.size(),
+        "FastMultipoleAcceleration3D: individual source point/mass/ID count mismatch");
+#else
+    if(source_points.size() != source_masses.size() ||
+       source_points.size() != source_ids.size())
+        throw UniversalError(
+            "FastMultipoleAcceleration3D: individual source point/mass/ID count mismatch");
+#endif
+
+    // The FMM backend evaluates its source set.  Individual gravity targets
+    // are exact canonical source centroids, so recover their source slots and
+    // extract only those accelerations after the collective solve.
+    const auto prepareStart = std::chrono::steady_clock::now();
+    bool valid_target_mapping = IndexSourcePositions(source_points, SourceSlots_);
+
+    std::vector<std::size_t> target_source_indices(target_points.size(), 0);
+    std::atomic<bool> all_targets_matched{true};
+    VOLT::HostParallelFor("rich.gravity.fmm", target_points.size(), [&](std::size_t target)
+    {
+        const std::size_t Source = FindSourcePosition(source_points, SourceSlots_, target_points[target]);
+        if(Source == source_points.size())
+            all_targets_matched.store(false, std::memory_order_relaxed);
+        else
+            target_source_indices[target] = Source;
+    });
+    valid_target_mapping = valid_target_mapping && all_targets_matched.load(std::memory_order_relaxed);
+#ifdef RICH_MPI
+    requireOnEveryRank(valid_target_mapping,
+        "FastMultipoleAcceleration3D: an individual target does not match a unique source centroid");
+#else
+    if(!valid_target_mapping)
+        throw UniversalError(
+            "FastMultipoleAcceleration3D: an individual target does not match a unique source centroid");
+#endif
+
+    // The solve reads the caller's source arrays in place (it keeps no
+    // reference past the call); the points are copied only if acc is the same
+    // vector, since the solve overwrites acc while it reads them.
+    const bool AccIsSourcePoints = &acc == &source_points;
+    if(AccIsSourcePoints)
+        points_ = source_points;
+    vector<Vector3D> const& SolvePoints = AccIsSourcePoints ? points_ : source_points;
+#ifdef RICH_MPI
+    // Only the target slots are read back, so the solve may skip work that
+    // reaches no target (DistributedFmmGravityCalculator::solve).
+    targetMask_.assign(SolvePoints.size(), 0u);
+    for(std::size_t source : target_source_indices)
+        targetMask_[source] = 1u;
+    const double prepareSeconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - prepareStart).count();
+    calculator_.solve(SolvePoints, source_masses, source_ids, bounds.first, bounds.second, acc, nullptr, &targetMask_);
+#else
+    const double prepareSeconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - prepareStart).count();
+    calculator_.solve(SolvePoints, source_masses, bounds.first, bounds.second, acc);
+#endif
+    const auto finishStart = std::chrono::steady_clock::now();
+
+#ifdef RICH_MPI
+    requireOnEveryRank(acc.size() == SolvePoints.size(),
+        "FastMultipoleAcceleration3D: individual FMM returned the wrong source count");
+#else
+    if(acc.size() != SolvePoints.size())
+        throw UniversalError(
+            "FastMultipoleAcceleration3D: individual FMM returned the wrong source count");
+#endif
+
+    std::atomic<bool> finite_acceleration{true};
+#ifndef RICH_MPI
+    std::atomic<std::size_t> first_invalid{acc.size()};
+#endif
+    VOLT::HostParallelFor("rich.gravity.fmm", acc.size(), [&](std::size_t source)
+    {
+        acc[source] *= G_;
+        if(!std::isfinite(acc[source].x) || !std::isfinite(acc[source].y) ||
+           !std::isfinite(acc[source].z))
+        {
+            finite_acceleration.store(false, std::memory_order_relaxed);
+#ifndef RICH_MPI
+            std::size_t expected = first_invalid.load(std::memory_order_relaxed);
+            while(source < expected && !first_invalid.compare_exchange_weak(
+                      expected, source, std::memory_order_relaxed))
+            {}
+#endif
+        }
+    });
+    const bool all_individual_finite = finite_acceleration.load(std::memory_order_relaxed);
+#ifdef RICH_MPI
+    requireOnEveryRank(all_individual_finite,
+        "FastMultipoleAcceleration3D: non-finite individual acceleration after G scaling on an MPI rank");
+#else
+    if(!all_individual_finite)
+    {
+        UniversalError error(
+            "FastMultipoleAcceleration3D: non-finite individual acceleration after G scaling");
+        error.addEntry("source", first_invalid.load(std::memory_order_relaxed));
+        throw error;
+    }
+#endif
+
+    vector<Vector3D> target_accelerations(target_source_indices.size());
+    VOLT::HostParallelFor("rich.gravity.fmm", target_source_indices.size(), [&](std::size_t target)
+    {
+        target_accelerations[target] = acc[target_source_indices[target]];
+    });
+    acc.swap(target_accelerations);
+    traceFmmSolve(calculator_.stats(), traceEnabled_, prepareSeconds,
+                  std::chrono::duration<double>(
+                      std::chrono::steady_clock::now() - finishStart).count());
 }
 
 const FmmSolveStats& FastMultipoleAcceleration3D::getLastStats() const noexcept

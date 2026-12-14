@@ -28,6 +28,21 @@ public:
                     const double time,
                     vector<Vector3D>& acc) const override;
 
+    bool SupportsIndividualTargetEvaluation(void) const override
+    {
+        return true;
+    }
+
+    void EvaluateIndividualTargets(
+        std::pair<Vector3D, Vector3D> const& bounds,
+        vector<Vector3D> const& source_points,
+        vector<double> const& source_masses,
+        vector<std::uint64_t> const& source_ids,
+        vector<Vector3D> const& target_points,
+        vector<ComputationalCell3D> const& target_cells,
+        double time,
+        vector<Vector3D>& acc) const override;
+
     const FmmSolveStats& getLastStats() const noexcept;
 
 private:
@@ -40,8 +55,12 @@ private:
 #endif
     mutable std::vector<Vector3D> points_;
     mutable std::vector<double> masses_;
+    // Open-addressing slots of EvaluateIndividualTargets' source-position
+    // lookup, kept to reuse the allocation.
+    mutable std::vector<std::size_t> SourceSlots_;
 #ifdef RICH_MPI
     mutable std::vector<std::uint64_t> cellIds_;
+    mutable std::vector<unsigned char> targetMask_;
 #endif
 };
 

@@ -33,6 +33,7 @@ Start with the [documentation index](docs/README.md). The most useful guides are
 | Build configurations and flags | [Build system](docs/build-system.md) |
 | Serial, MPI, and SLURM execution | [Running simulations](docs/running-simulations.md) |
 | Creating a problem setup | [Simulation setup](docs/user-guide/simulation-setup.md) |
+| Individual timesteps | [Individual timesteps](docs/user-guide/individual-timesteps.md) |
 | Radiation and Monte Carlo transport | [Radiation transport](docs/user-guide/radiation.md) |
 | Gravity and FMM | [Gravity](docs/user-guide/gravity.md) and [FMM architecture](docs/architecture/fmm-gravity.md) |
 | AMR | [Adaptive mesh refinement](docs/user-guide/amr.md) |
@@ -192,6 +193,71 @@ Do not assume the example partition or module stack matches another cluster;
 follow [Running simulations](docs/running-simulations.md) for site-specific
 setup and output handling.
 
+## Individual timesteps
+
+RICH can advance each cell on its own power-of-two timestep bin instead of the
+global minimum step. This works for Newtonian, Cartesian, three-dimensional
+hydrodynamics with gravity and with grey or multigroup radiation diffusion,
+serially and under MPI, with local AMR and restarts. Monte Carlo transport
+(IMC, DDMC) is not supported and is rejected at setup.
+
+### Enabling it in a problem
+
+Register the physics steps, set the initial global timestep, then enable the
+scheduler; `HydroStep::TIMEADVANCE_2` is required:
+
+```cpp
+simulation.addPhysics(std::make_shared<HydroStep>(hydro, HydroStep::TIMEADVANCE_2));
+simulation.addPhysics(radiation_step);           // optional: grey or multigroup diffusion
+simulation.SetTimeStep(initial_dt);
+
+IndividualTimeStepOptions options;
+options.initial_bin = 30;                        // bin of the initial timestep
+options.maximum_bin = 40;
+options.maximum_neighbor_bin_difference = 1;
+options.mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
+simulation.EnableIndividualTimeSteps(options);
+
+while(simulation.GetTime() < final_time)
+    simulation.step();
+```
+
+Production drivers can instead let the adaptive controller switch between
+global and individual stepping at run time (`RICH_INDIVIDUAL_ADAPTIVE_MODE`);
+the TDE driver in `runs/BaseTDEComptonIndividual` does this.
+
+### Recommended runtime settings
+
+These environment variables are read at the first collective use and must
+agree on every MPI rank. The values below are the configuration validated on
+the tidal-disruption run (`runs/BaseTDEComptonIndividual`, grey diffusion with
+Compton, 256 ranks): from snapshot 70 to t = 50 it ran 1.77x faster than the
+global-timestep control, with a run-minimum finest timestep of 0.97 of the
+global one and radiation-energy exchange closing to round-off.
+
+```bash
+export RICH_INDIVIDUAL_MAX_BIN_SPREAD=4                 # cap any bin at initial_bin + 4
+export RICH_INDIVIDUAL_BIN_ANCHOR_MARGIN=0.95           # anchor bins at 0.95 x the global suggestion
+export RICH_ADAPTIVE_STAY_INDIVIDUAL=1                  # stay individual once a probe is adopted
+export RICH_INDIVIDUAL_RADIATION_ANCHOR_SUBCYCLE=1      # subcycle radiation instead of refining the bin
+export RICH_INDIVIDUAL_RADIATION_ANCHOR_BAND=0.125      # up to 8 radiation pieces per anchor interval
+export RICH_INDIVIDUAL_RADIATION_RETRY_LIMITS_BINS=0    # a rejected solve sub-cycles; it does not shrink bins
+export RICH_INDIVIDUAL_RADIATION_ENTRY_PROBE=1          # let an earned retry probe start an event
+export RICH_INDIVIDUAL_CLOSURE_REEXPAND=1               # re-expand the partial-mesh closure until stable
+export RICH_RADIATION_MOMENTUM_POSITIVITY=1             # positivity-preserving, energy-conserving velocity term (grey)
+mpirun -np 256 ./rich
+```
+
+Useful diagnostics (all default off): `RICH_INDIVIDUAL_STATE_HASH=1` prints
+mass, momentum, energy and a state hash after every event;
+`RICH_INDIVIDUAL_CADENCE_TRACE=1` reports which limit set each event;
+`RICH_INDIVIDUAL_D5_TRACE=1` summarises radiation candidates that fail their
+energy checks; `RICH_RUNTIME_LOG=detailed` prints per-cell failure detail.
+
+The [Individual timesteps guide](docs/user-guide/individual-timesteps.md)
+documents every option, the scheduler, partial meshes, radiation coupling,
+restarts, MPI behaviour and the regression coverage.
+
 ## Regression tests
 
 RICH uses the embedded THUNDER framework. Test metadata lives beside each case,
@@ -284,9 +350,6 @@ reject fatal markers and missing or stale artifacts.
 | `amr_random` | Correctness; serial and MPI 64 | Random AMR stress; maximum drift at most `1e-8` serial or `1e-6` MPI. |
 | `cartesian_gauss_linear` | Correctness; serial | Cartesian/spherical Gauss reconstruction of linear fields. Limits: scalar relative error `1e-6`, Cartesian velocity `0.1`, spherical velocity `0.5`. |
 | `ddmc_mpi_zero_cell` | Correctness; MPI 8 | Zero-cell ranks and cross-rank DDMC faces; reciprocity, rate/conductance, and packet-weight errors within `1e-10` to `1e-12` limits. |
-| `desmore2012_mc` | Physics; MPI 32; 30 groups | Densmore 2012 heterogeneous-opacity MC benchmark; gas-temperature L1 at most `0.05`. |
-| `desmore2012_mc_ddmc` | Physics; MPI 32; 30 groups | Coupled MC+DDMC Densmore benchmark; gas-temperature L1 at most `0.06`. |
-| `desmore2012_mc_serial` | Physics; serial; 30 groups | Serial MC plus random-walk Densmore benchmark; gas-temperature L1 at most `0.05`. |
 | `eulerian_diffusion_freefree_1d` | Physics; MPI 16 | 512-cell grey free-free profile; requires fresh temperature/shock data and gas/radiation-temperature and velocity plots. |
 | `eulerian_diffusion_freefree_1d_32` | Physics; MPI 4 | 32-cell grey counterpart with the same data and plot checks. |
 | `eulerian_diffusion_freefree_1d_32_limited` | Physics; MPI 4 | 32-cell limited grey case with fresh profiles and plots. |
@@ -336,7 +399,9 @@ STORM at the checked-out RICH dependency submodules.
 | Test ID | Category; mode/resources | Coverage and pass criteria |
 |---|---|---|
 | `cartesian_parallel_check` | Correctness; MPI, metadata default 1 task | Parallel Cartesian transport self-check; requires the explicit `cartesian_parallel_check PASS` marker. |
-| `densmore2012` | Physics; MPI 4 | Native STORM Densmore benchmark; requires `PASS` (`DENSMORE2012_TGAS_L1`, documented threshold `0.10 keV`). |
+| `densmore2012` | Physics; MPI 4 | STORM Densmore benchmark; requires `PASS` with gas-temperature L1 below `0.10 keV`. |
+| `densmore2012_serial` | Physics; serial | STORM Densmore benchmark; gas-temperature L1 at most `0.05 keV`. |
+| `densmore2012_ddmc` | Physics; MPI 4 | STORM DDMC variant; gas-temperature L1 at most `0.06 keV`. |
 | `hohlraum_parallel` | Physics; MPI 512 | Large hohlraum run; clean completion without fatal markers. No analytic threshold. |
 | `marshak_wave_1` | Physics; serial | Native Marshak problem 1. `PASS` succeeds; reported `WARN` above nominal `0.10` L1 is also accepted as MC noise. |
 | `marshak_wave_2` | Physics; serial | Native Marshak problem 2 with the same PASS-or-WARN policy. |
