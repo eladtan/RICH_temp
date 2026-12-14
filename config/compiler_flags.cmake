@@ -201,9 +201,19 @@ if(DEFINED INTEL)
                 "-diag-disable=openmp"
                 "-Wno-unknown-pragmas")
         
-        list(APPEND CMAKE_CXX_FLAGS_RELEASE
-                "-march=core-avx2"
-                "-qopenmp")
+        if(NOT DEFINED RICH_INTEL_ARCH_FLAG)
+                if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+                        set(RICH_INTEL_ARCH_FLAG "-march=core-avx2" CACHE STRING
+                                "Optional architecture flag for Intel Release builds (empty to disable)")
+                else()
+                        set(RICH_INTEL_ARCH_FLAG "" CACHE STRING
+                                "Optional architecture flag for Intel Release builds (empty to disable)")
+                endif()
+        endif()
+        if(RICH_INTEL_ARCH_FLAG)
+                list(APPEND CMAKE_CXX_FLAGS_RELEASE "${RICH_INTEL_ARCH_FLAG}")
+        endif()
+        list(APPEND CMAKE_CXX_FLAGS_RELEASE "-qopenmp")
 endif()
 
 list(JOIN CMAKE_CXX_FLAGS_RELEASE " " CMAKE_CXX_FLAGS_RELEASE)

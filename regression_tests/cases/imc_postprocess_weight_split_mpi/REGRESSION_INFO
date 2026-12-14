@@ -7,7 +7,6 @@ RUN_DIR_REL="regression_tests/cases/imc_postprocess_weight_split_mpi"
 BUILD_ARGS="--energy_groups_num=4 --montecarlo-polarization"
 RUN_MODE="slurm"
 SLURM_NTASKS="4"
-SLURM_PARTITION="genoa"
 SLURM_TIME_LIMIT="00:50:00"
 RUN_COMMAND='mpirun -np ${SLURM_NTASKS} "${RICH_BIN}"'
 CHECK_FUNCTION="check_imc_postprocess_weight_split_case"

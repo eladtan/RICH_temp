@@ -8,5 +8,4 @@ RUN_COMMAND="mpirun -np ${SLURM_NTASKS} \"${RICH_BIN}\""
 CHECK_FUNCTION="check_linear_gauss_periodic_mpi_case"
 RUN_MODE="slurm"
 SLURM_NTASKS="4"
-SLURM_PARTITION="bigrun"
 TIMEOUT=600

@@ -429,7 +429,7 @@ if(VOLT_WITH_KOKKOS AND "HIP" IN_LIST Kokkos_DEVICES)
         set(_rocm_root "/opt/rocm")
     endif()
     find_library(ROCTX_LIBRARY rocprofiler-sdk-roctx
-        HINTS "${_rocm_root}/lib" "/opt/rocm-6.4.2/lib")
+        HINTS "${_rocm_root}/lib")
     if(ROCTX_LIBRARY)
         target_link_libraries(${EXE_NAME} PRIVATE ${ROCTX_LIBRARY})
         message(STATUS "ROCTx: ${ROCTX_LIBRARY}")

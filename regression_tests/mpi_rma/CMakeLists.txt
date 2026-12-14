@@ -36,6 +36,12 @@ if(BUILD_CROOKED_PIPE)
     message(FATAL_ERROR "The requested OFI backend was not found")
   endif()
   file(GLOB exception_sources "${STORM_MADVORO_DIR}/exception/*.cpp")
+  file(GLOB madvoro_geometry_sources "${STORM_MADVORO_DIR}/geometry/*.cpp")
+  if(madvoro_geometry_sources)
+    add_library(mpi_rma_madvoro_geometry OBJECT ${madvoro_geometry_sources})
+    target_link_libraries(mpi_rma_madvoro_geometry PRIVATE storm VOLT::volt)
+    list(APPEND exception_sources $<TARGET_OBJECTS:mpi_rma_madvoro_geometry>)
+  endif()
   add_executable(crooked_pipe_mpi_rma
     "${RICH_ROOT}/source/monte/examples/crooked_pipe/main.cpp"
     ${exception_sources})
