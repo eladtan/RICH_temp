@@ -186,8 +186,9 @@ alike), and the band top can no longer be reached by compression. The clock
 is never reset per cell, travels with the packet across ranks and is
 inherited by weight-window copies. 1 allows the compression of one local
 dynamical time `min(1/|div v|, r/|v|)`; 0 turns the shift off; `inf` keeps
-the unlimited shift. A post-process run with cell velocities and a finite
-limit uses the host DDMC engine, not the shared kernel.
+the unlimited shift. The compression clock rate and limit are uploaded to
+`GreyIMCData` and enforced in both the host DDMC engine and the shared portable
+`AdvanceDDMC` / `AdvanceIMC` / `AdvanceRandomWalk` kernels (`WaveTransport`).
 
 The work of the shift on packet weights is part of the energy budget
 (`diagnostics/compression_work`, included in `transport_sink_residual`); each

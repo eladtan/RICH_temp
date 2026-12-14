@@ -104,12 +104,15 @@ The run prints one line,
       outside_cells=... hot_limited=... cold_limited=...
       net_emission_before=... net_emission_after=... erg/s max_relative_dT=...
 
-with the cell that sets the Courant step. All the cooling-limit options are in
-the restart must-match list; a result written before
-`volume-emission.cooling-limit-per-pass` existed can be continued only with
-`--volume-emission.cooling-limit-per-pass false` (for a grey snapshot that is
-the same run). `volume-emission.cooling-limit false` reproduces the behaviour
-without any limit exactly.
+with the cell that sets the Courant step. All five cooling-limit options
+(`cooling-limit`, `cooling-limit-cfl`, `cooling-limit-dt`, `cooling-limit-mode`,
+`cooling-limit-per-pass`) are in the restart must-match list; a result written
+before `volume-emission.cooling-limit-mode` or
+`volume-emission.cooling-limit-per-pass` existed can be continued only with the
+legacy values (`--volume-emission.cooling-limit-mode temperature` and/or
+`--volume-emission.cooling-limit-per-pass false`, which for a grey snapshot
+gives the same run). `volume-emission.cooling-limit false` reproduces the
+behaviour without any limit exactly.
 
 ## Test
 

@@ -1,238 +1,240 @@
 # Radiation Transport
 
-RICH includes multiple radiation transport methods: grey diffusion, multigroup diffusion, and Monte Carlo transport. These are coupled to the hydrodynamics as physics steps.
+RICH supports three radiation transport methods — **grey flux-limited diffusion (FLD)**, **multigroup flux-limited diffusion**, and **STORM Implicit Monte Carlo (IMC) / Discrete Diffusion Monte Carlo (DDMC)** — coupled to hydrodynamics through `Simulation` physics steps (`RadiationStep` and `RadiationMCStep`), plus a standalone Monte Carlo post-processing framework (`source/3D/radiation/postprocess/`).
 
-## Grey Diffusion
+## Grey Diffusion (`Diffusion`)
 
-Single-group flux-limited diffusion for radiation transport. Solves the radiation energy equation coupled to the material energy equation.
+Single-group implicit flux-limited diffusion (`source/Radiation/Diffusion.hpp`) solves the coupled radiation and material energy equations on the 3D Voronoi mesh using an implicit BiCGSTAB/CG linear solver (`source/Radiation/conj_grad_solve.hpp`).
 
 ```cpp
 #include "source/Radiation/Diffusion.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 
-// Create the diffusion solver
-Diffusion diffusion(/* coefficient calculator, boundary calculator, flux limiter */);
-```
-
-### Key Components
-
-| Class | Purpose |
-|-------|---------|
-| `Diffusion` | Grey radiation diffusion driver |
-| `DiffusionCoefficientCalculator` | Computes opacity/diffusion coefficients per cell |
-| `DiffusionBoundaryCalculator` | Sets radiation boundary conditions |
-| `RadiationDriver` | Abstract base class for radiation modules |
-
-### Implicit Solve
-
-The diffusion equation is solved implicitly using a conjugate gradient solver:
-
-```cpp
-#include "source/Radiation/conj_grad_solve.hpp"
-```
-
-This avoids the severe timestep restriction that explicit diffusion would impose.
-
-## Multigroup Diffusion
-
-Extends grey diffusion to `ENERGY_GROUPS_NUM` frequency groups, capturing spectral effects.
-
-```cpp
-#include "source/Radiation/MultigroupDiffusion.hpp"
-
-MultigroupDiffusion mg_diffusion(
-    energy_groups_center,       // center frequency per group
-    energy_groups_boundary,     // boundary frequencies (N+1 values for N groups)
-    opacity,                    // MultigroupDiffusionCoefficientCalculator
-    boundary,                   // MultigroupDiffusionBoundaryCalculator
+Diffusion diffusion(
+    opacity,                    // OpacityCalculator
+    boundary,                   // DiffusionBoundaryCalculator
     eos,                        // EquationOfState
-    zero_cells,                 // list of tracer names for cells to skip
-    flux_limit,                 // enable flux limiter (bool)
-    hydro_on,                   // enable radiation-matter coupling (bool)
-    compton_on,                 // enable Compton scattering (bool)
-    doppler_on,                 // enable Doppler corrections (bool)
-    minimum_temperature,        // temperature floor (default: -1 = off)
-    protections_on              // enable numerical protections (bool)
+    /* zero_cells */ {},        // sticker names for cells skipped by radiation
+    /* flux_limiter */ true,    // enable flux limiter
+    /* hydro_on */ true,        // couple radiation momentum/velocity terms
+    /* compton_on */ false,     // enable grey Compton coupling
+    /* cooling_time_limiter_on */ false,
+    /* max_planck_opacity_factor */ 100.0
 );
+
+// Optional unit scales (code units -> CGS)
+diffusion.length_scale_ = 7e10;   // cm
+diffusion.time_scale_   = 1603;   // s
+diffusion.mass_scale_   = 2e33;   // g
+
+auto rad_step = std::make_shared<RadiationStep>(
+    tess, simulation.getCells(), simulation.getExtensives(),
+    simulation.getTracker(),
+#ifdef RICH_MPI
+    nullptr,
+#endif
+    diffusion, /* no_hydro */ false);
+simulation.addPhysics(rad_step);
 ```
 
-### Constructor Parameters
+### Key Grey Diffusion Classes
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `energy_groups_center` | `vector<double>` | Center frequency of each energy group |
-| `energy_groups_boundary` | `vector<double>` | Group boundary frequencies (N+1 values for N groups) |
-| `opacity` | `MultigroupDiffusionCoefficientCalculator` | Per-group opacity calculator |
-| `boundary` | `MultigroupDiffusionBoundaryCalculator` | Radiation boundary conditions |
-| `eos` | `EquationOfState` | Equation of state for temperature/energy conversion |
-| `flux_limit` | `bool` | Enable flux limiter to prevent superluminal diffusion |
-| `hydro_on` | `bool` | Enable radiation-matter energy exchange |
-| `compton_on` | `bool` | Enable Compton scattering between groups |
-| `doppler_on` | `bool` | Enable Doppler corrections for moving-frame radiation |
-| `minimum_temperature` | `double` | Temperature floor (default -1 disables) |
-| `protections_on` | `bool` | Enable numerical protections for stability |
+| Class | Header | Purpose |
+|-------|--------|---------|
+| `Diffusion` | `source/Radiation/Diffusion.hpp` | Grey FLD driver (`RadiationDriver` subclass) |
+| `RadiationDriver` | `source/Radiation/RadiationDriver.hpp` | Abstract base class for diffusion drivers |
+| `OpacityCalculator` | `source/Radiation/OpacityCalculator.hpp` | Abstract opacity interface (`CalcDiffusionCoefficient`, `CalcPlanckOpacity`, `CalcScatteringOpacity`, plus `*AtTemperature`) |
+| `PowerLawOpacity` | `source/Radiation/Diffusion.hpp` | Analytic `D = D0 * rho^alpha * T^beta`, `sigma_P = planck0 * rho^alpha_p * T^beta_p` |
+| `STAgreyOpacity` | `source/Radiation/STAgreyOpacity.hpp` | Tabulated grey STA opacities (`data/STA/`) |
+| `GraySTAopacity`, `GrayPowerLawOpacity` | `source/Radiation/MultigroupDiffusionCoefficientCalculator.hpp` | Energy-argument-compatible grey opacity wrappers |
+| `DiffusionBoundaryCalculator` | `source/Radiation/Diffusion.hpp` | Abstract radiation boundary interface; built-ins: `DiffusionSideBoundary`, `DiffusionDirichletBoundary`, `DiffusionClosedBox`, `DiffusionMovingMarshakBoundary`, `DiffusionXInflowBoundary`, `DiffusionOpenBoundary` (and `DiffusionWedgeBoundary` in `Wedge3D.hpp`) |
 
-### Unit Scaling
+### Notable `Diffusion` Tuning & Positivity Options
 
-When using physical units (e.g., CGS), set the unit scales on the solver:
+- `convergence_floor_factor_` (default `4e-5`) and `clamp_conservative_negative_` (default `false`): control solver floor handling for unresolved negative cell energies.
+- `compton_tracer_gate_` (default `1`; set `-1` to apply implicit grey Compton to every cell regardless of tracer 1).
+- `implicit_enthalpy_advection_` (default `false`; global-step opt-in only, throws if enabled with individual timesteps): moves isotropic radiation enthalpy advection into the implicit solve.
+- `RICH_RADIATION_MOMENTUM_POSITIVITY=1` (runtime env var, default `0`): enables positivity-preserving upwind lumping of the velocity/momentum coupling and kinetic/thermal exchange caps (`L = 0.5`); see [Individual Timesteps > Momentum positivity](individual-timesteps.md#momentum-positivity-grey-diffusion).
 
-```cpp
-matrix_builder.length_scale_ = 7e10;   // cm (solar radius)
-matrix_builder.time_scale_ = 1603;     // s
-matrix_builder.mass_scale_ = 2e33;     // g (solar mass)
-```
+### Grey Opacity Tables (`data/STA/`)
 
-### Radiation Time Stepping
+| File | Content |
+|------|---------|
+| `rho.txt`, `T.txt` | Density and temperature table grids |
+| `planck.txt` | Planck mean opacity |
+| `ross.txt` | Rosseland mean opacity |
+| `scatter.txt` | Scattering opacity |
 
-The radiation solver computes its own timestep, which is coordinated with the hydro step:
+## Multigroup Diffusion (`MultigroupDiffusion`)
 
-```cpp
-double new_dt = sim->RadiationTimeStep(old_dt, matrix_builder);
-```
+Extends implicit FLD to `ENERGY_GROUPS_NUM` frequency groups (`source/Radiation/MultigroupDiffusion.hpp`), solving an `N_cells * ENERGY_GROUPS_NUM` system with cell-block Jacobi preconditioning (`CG::PreconditionerKind::CellBlockJacobi`, default; or `ScalarJacobi`), optional Doppler shifts, and implicit Compton redistribution.
 
-### Configuration
+### Compile-Time Group Count
 
-The number of energy groups is set at compile time:
+Set `ENERGY_GROUPS_NUM` at build time:
 
 ```bash
 ./build_rich.sh gnuReleaseMPI --test_name=my_run --energy_groups_num=32
 ```
 
-The radiation energy per group is stored in `ComputationalCell3D::Eg[i]` for each cell.
+Per-group radiation energy per unit mass is stored in `ComputationalCell3D::Eg[g]` (`0 <= g < ENERGY_GROUPS_NUM`), and global group edges in `ComputationalCell3D::energyBoundaries`.
 
-### Opacity Data
-
-Multigroup opacities are loaded from data files under `data/STA/MG/`:
-
-| File | Content |
-|------|---------|
-| `frequency_edges.txt` | Group boundary frequencies |
-| `sigma_rossland_*.txt` | Rosseland mean opacity per group |
-| `sigma_absorption_rossland_*.txt` | Absorption Rosseland opacity per group |
-| `sigma_scattering_planck_*.txt` | Scattering Planck opacity per group |
-| `sigma_planck.txt` | Planck mean opacity |
-| `rho.txt` | Density grid |
-| `T.txt` | Temperature grid |
-
-### Grey Opacity Data
-
-For grey diffusion, opacity tables are in `data/STA/`:
-
-| File | Content |
-|------|---------|
-| `planck.txt` | Planck mean opacity |
-| `ross.txt` | Rosseland mean opacity |
-| `scatter.txt` | Scattering opacity |
-
-## Compton Scattering (CMMC)
-
-The Compton Matrix Monte Carlo (CMMC) module handles energy exchange between photons and electrons via Compton scattering in the multigroup framework.
+### Constructor and Options
 
 ```cpp
-#include "source/Radiation/CMMC/ComptonKernel.hpp"
-```
+#include "source/Radiation/MultigroupDiffusion.hpp"
 
-The Compton kernel redistributes photon energy between frequency groups, driving gas and radiation temperatures toward equilibrium.
-
-### Usage
-
-Enable Compton in the `MultigroupDiffusion` constructor:
-
-```cpp
-MultigroupDiffusion mg(
-    groups_center, groups_boundary, opacity, boundary, eos,
-    {}, /* flux_limit */ true, /* hydro_on */ true,
-    /* compton_on */ true,  // enable Compton
-    /* doppler_on */ true,
-    /* min_temp */ 2000, /* protections */ true
+MultigroupDiffusion mg_diffusion(
+    energy_groups_center,        // center energy per group (size N)
+    energy_groups_boundary,      // group boundary energies (size N + 1)
+    opacity,                     // OpacityCalculator (alias: MultigroupDiffusionCoefficientCalculator)
+    boundary,                    // MultigroupDiffusionBoundaryCalculator
+    eos,                         // EquationOfState
+    zero_cells,                  // sticker names for cells skipped by radiation
+    /* flux_limiter */ true,     // enable flux limiter
+    /* hydro_on */ true,         // enable radiation-matter coupling
+    /* compton_on */ true,       // enable Compton scattering between groups
+    /* doppler_on */ true,       // enable Doppler corrections
+    /* minimum_temperature */ -1.0,
+    /* protections_on */ true,
+    /* cooling_time_limiter_on */ false,
+    CG::PreconditionerKind::CellBlockJacobi,
+    /* compton_matrix_samples */ 100000
 );
 ```
 
-See `regression_tests/cases/till_compton/test.cpp` for a focused equilibration test.
+Register `mg_diffusion` with `Simulation` via `RadiationStep`, just like grey `Diffusion`. Both `Diffusion` and `MultigroupDiffusion` support [Individual Timesteps](individual-timesteps.md).
 
-## Multigroup Opacity Tables
+### Multigroup Opacity Interface and Tables
 
-To use multigroup diffusion with tabulated opacities, implement the `MultigroupDiffusionCoefficientCalculator` interface. A tabulated implementation can load STA opacity tables:
+`MultigroupDiffusionCoefficientCalculator` is a type alias for `OpacityCalculator` (`source/Radiation/OpacityCalculator.hpp`, `source/Radiation/MultigroupDiffusionCoefficientCalculator.hpp`). Custom multigroup opacities override the energy-dependent virtual methods:
 
 ```cpp
-class TabulatedMultigroupOpacity : public MultigroupDiffusionCoefficientCalculator
-{
+class MyMultigroupOpacity : public OpacityCalculator {
 public:
-    TabulatedMultigroupOpacity(std::string file_directory);
-
-    // Per-group diffusion coefficient: c / (3 * sigma_Rosseland)
-    double CalcDiffusionCoefficientGroup(ComputationalCell3D const& cell, size_t group) const override;
-    // Planck (absorption) opacity per group
-    double CalcAbsorptionCoefficientGroup(ComputationalCell3D const& cell, size_t group) const override;
-    // Scattering opacity per group
-    double CalcScatteringCoefficientGroup(ComputationalCell3D const& cell, size_t group) const override;
+    double CalcDiffusionCoefficient(ComputationalCell3D const& cell, double energy) const override;
+    double CalcAbsorptionOpacity(ComputationalCell3D const& cell, double energy) const override;
+    double CalcAbsorptionOpacityAtTemperature(ComputationalCell3D const& cell, double energy, double T) const override;
+    double CalcScatteringOpacity(ComputationalCell3D const& cell, double energy) const override;
 };
 ```
 
-The opacity table files (in `data/STA/MG/`) contain:
+Built-in multigroup opacity calculators include `AnalyticOpacity`, `FreeFreeAbsorptionOpacityMultigroup`, and `ZeroAbsorptionZeroDiffusionMultigroup` (`source/Radiation/MultigroupDiffusionCoefficientCalculator.hpp`), plus the thermal group-sampling wrapper `MultigroupOpacity` (`source/3D/radiation/MultigroupOpacity.hpp`).
+
+Multigroup STA opacity tables are stored under `data/STA/MG/`:
 
 | File | Content |
 |------|---------|
-| `frequency_edges.txt` | Group boundary frequencies in eV |
-| `T.txt` | Temperature grid in eV |
-| `rho.txt` | Density grid in CGS |
-| `sigma_rossland_N.txt` | Rosseland mean opacity per group |
-| `sigma_absorption_rossland_N.txt` | Absorption opacity per group |
-| `sigma_scattering_planck_N.txt` | Scattering opacity per group |
+| `frequency_edges.txt` | Group boundary energies |
+| `rho.txt`, `T.txt` | Density (CGS) and temperature grids |
+| `sigma_rossland_<g>.txt`, `sigma_rossland_total.txt` | Rosseland mean opacity per group and total |
+| `sigma_absorption_rossland_<g>.txt` | Absorption Rosseland opacity per group |
+| `sigma_scattering_planck_<g>.txt` | Scattering Planck opacity per group |
+| `sigma_planck.txt` | Grey Planck mean opacity |
 
-All look-ups use bilinear interpolation in log-density / log-temperature space with extrapolation handling at table boundaries.
+### Initializing Per-Group Radiation Energy (`planck_integral`)
 
-### Initializing Per-Group Radiation Energy
-
-For initial conditions, use `planck_integral` to compute the Planck spectrum in each group:
+Use `source/Radiation/planck_integral/planck_integral.hpp` to compute Planck group integrals in CGS:
 
 ```cpp
-#include "source/Radiation/CMMC/src/planck_integral/planck_integral.hpp"
+#include "source/Radiation/planck_integral/planck_integral.hpp"
 
-for (size_t g = 0; g < Ng; ++g)
+for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
     cell.Eg[g] = planck_integral::planck_energy_density_group_integral(
-        energy_groups_boundary[g], energy_groups_boundary[g+1], T);
+        energy_groups_boundary[g], energy_groups_boundary[g + 1], T) / cell.density;
 ```
 
-## Monte Carlo Transport
+## Compton Scattering (MACE and CMMC)
 
-RICH also includes a Monte Carlo radiation transport module for more general transport problems:
+Both `MultigroupDiffusion` and STORM `RadiationIMC` support multigroup Compton redistribution with stimulated scattering and detailed balance:
 
-| Class | Purpose |
-|-------|---------|
-| `MonteCarloRadiationPhysics3D` | 3D Monte Carlo photon transport |
-| `RadiationIMC` | Implicit Monte Carlo radiation |
-| `MonteCarloManager` | MC manager with a serial, P2P, or RDMA communication engine |
+- **MACE tables (default)**: Deterministic number-weighted effective-rate tables built via the MACE submodule (`source/monte/deps/MACE`, `MACEComptonBackend`). Tables are read from a cache file in the configured cache directory, `$STORM_COMPTON_TABLE_DIR`, or the working directory (built across MPI ranks and cached on first miss; `build_compton_table` can prebuild them offline).
+- **CMMC tables (optional)**: Monte Carlo sampled tables selected via:
+  - `mg_diffusion.SetComptonTableSource(/* mace */ false)` in `MultigroupDiffusion`, or
+  - `params.comptonTableSource = STORM::ComptonTableSource::CMMC` in `RadiationIMCParameters`.
 
-### Boundary Conditions
+Key Compton tuning controls shared conceptually between `MultigroupDiffusion` and STORM:
 
-Monte Carlo boundary conditions are set via `BoundaryCondition` implementations.
+- **Pair throttle**: `SetComptonPairThrottleOccupation(100.0)` / `comptonPairThrottleOccupation = 100.0` (`<= 0` disables) symmetrically throttles stimulated pair rates at high occupation numbers while preserving detailed balance.
+- **Occupation caps**: `SetComptonOccupationCapFactor(10.0)` / `SetComptonOccupationMax(0.0)` (`comptonOccupationCapFactor`, `comptonOccupationMax`).
+- **Scattering accounting (`MultigroupDiffusion`)**: `SetScatteringInRosseland(bool)` and `SetComptonInGroupTransport(bool)` prevent double-counting electron scattering in the diffusion coefficient.
+- **STORM event modes**: `ComptonEventMode::Thinned` (default, photon-neutral settlement with log-uniform grids), `Exact`, or `Mean`.
 
-## Planck Integral
+## Coupling Diffusion to Hydrodynamics (`DiffusionForce`)
 
-The Planck integral library (`source/Radiation/CMMC/src/planck_integral/`) provides numerical evaluation of Planck function integrals needed for opacity weighting and energy group calculations.
-
-## Coupling to Hydrodynamics
-
-Radiation is coupled to hydrodynamics through source terms. The radiation pressure gradient acts as a force on the gas, and radiation-matter energy exchange affects the gas internal energy.
-
-### DiffusionForce
+Add the radiation pressure gradient as a hydrodynamic source term via `DiffusionForce` (`source/Radiation/DiffusionForce.hpp`):
 
 ```cpp
-#include "source/newtonian/three_dimensional/DiffusionForce.hpp"
+#include "source/Radiation/DiffusionForce.hpp"
 
-DiffusionForce rad_force(/* ... */);
+DiffusionForce rad_force(diffusion, eos, /* momentum_limit */ true);
 ```
 
-This source term adds the radiation pressure gradient to the momentum equation.
+Combine `rad_force` with gravity or other source terms using `SeveralSources3D`.
 
-## Example: Marshak Wave
+## STORM Monte Carlo Radiation Transport
 
-The Marshak wave tests in the regression suite provide clean examples of grey diffusion setup. See `regression_tests/cases/marshak_wave_1_diffusion/test.cpp` for a complete configuration with:
+RICH integrates the **STORM** submodule (`source/monte/`) for 3D Implicit Monte Carlo (IMC) radiation transport coupled to moving-mesh Voronoi hydrodynamics (`source/3D/radiation/`, `source/3D/monte/`).
 
-- Temperature-dependent opacities
-- Time-dependent boundary temperature
-- No flux limiter
+### Key Classes
 
-## Example: Mach 2 Radiative Shock
+| Class | Header | Purpose |
+|-------|--------|---------|
+| `RadiationMCStep` | `source/newtonian/three_dimensional/simulation/steps/RadiationMCStep.hpp` | `PhysicsStep` wrapper coupling STORM into `Simulation` (global timesteps only; call `afterMeshChange()` after AMR) |
+| `MonteCarloRadiationPhysics3D` | `source/3D/radiation/MonteCarloPhysics3D.hpp` | 3D physics base connecting STORM to `Tessellation3D`, `ComputationalCell3D`, `Conserved3D`, and `OpacityCalculator` |
+| `STORM::RadiationIMC` | `source/monte/radiation/RadiationIMC.hpp` | Core IMC transport engine configured via `RadiationIMCParameters<NumGroups>` |
+| `MonteCarloManager3D` / `STORM::MonteCarloManager` | `source/3D/monte/MonteCarloManager3D.hpp` | Particle lifecycle, communication engine, population control (`CombPopulationControl`), and `WaveTransport` dispatch |
+| `STORM::MonteCarloConfig` | `source/monte/manager/MonteCarloConfig.hpp` | Communication buffer sizing, batching (`maxGeneratedParticlesPerRank`), and wave transport tuning (`waveMaxInnerSteps`, `wavePoolHeadroomFactor`) |
 
-The Mach 2 radiative shock tests demonstrate coupled radiation-hydrodynamics. See `regression_tests/cases/mach2_diffusion/test.cpp` for grey diffusion and `regression_tests/cases/mach2_multigroup/test.cpp` for multigroup.
+### MPI Communication Modes
+
+Under `RICH_MPI`, `RadiationMCStep::ManagerType` selects the particle-exchange engine independently of the compute backend (`SerialCommunicationEngine` is used in serial builds):
+
+| `ManagerType` | Transport Engine |
+|---------------|------------------|
+| `AUTO_RDMA` (`LEGACY_AUTO_RDMA`, default), `RDMA` (`NEW_RDMA`) | `STORM::ManagerType::Auto` over `STORM::RDMAEngine::OFI` — tries one-sided OFI/libfabric hardware RDMA (`RDMACommunicationEngine`) and falls back to two-sided MPI P2P (`P2PCommunicationEngine`) |
+| `MPI_RMA` (`LEGACY_MPI_RMA`) | One-sided MPI RMA engine (`STORM::ManagerType::RDMA` with `STORM::RDMAEngine::MPI`) |
+| `RDMA_IBV` (`NEW_IBV_RDMA`, `IBV_RDMA`, `LEGACY_IBV_RDMA`) | One-sided InfiniBand Verbs RDMA engine (`STORM::ManagerType::RDMA` with `STORM::RDMAEngine::IBV`) |
+| `P2P` | Two-sided MPI point-to-point engine (`STORM::ManagerType::P2P` / `P2PCommunicationEngine`) |
+
+In the post-processing CLI, `--transport.communication` accepts `auto`, `rdma`, or `p2p` (alias `two-sided`).
+
+### Acceleration Methods (DDMC, Random Walk, Slab)
+
+Configured on `STORM::RadiationIMCParameters<NumGroups>` (`source/monte/radiation/RadiationIMCParameters.hpp`):
+
+- **Discrete Diffusion Monte Carlo (DDMC)**: `withDDMC = true`, `withMultigroupDDMC`, `ddmcWaveEnable = true`, `ddmcMinCellOpticalDepth = 15.0`, `ddmcUseMovingInterfaceCorrection = true`, `ddmcAdvection = true`, `ddmcMaxCellAdvectionPeclet = inf`, `ddmcMaxInterfaceVelocityOverC = 0.1`. Note that `withCompton && withDDMC` is a hard configuration error. See [DDMC Leakage and Moving IMC-DDMC Interfaces](../radiation/ddmc_wollaeger_interface.md).
+- **Random Walk (PGRW)**: `withRandomWalk = true`, `rwMinCellOpticalDepth = 25.0`, `rwMinParticleOpticalDepth = 5.0`.
+- **Static 1D Slab Transport**: `withSlabTransport = true` folds reflecting transverse `y`/`z` box walls analytically on axis-aligned static slabs.
+
+### Linear Polarization
+
+Build with `--montecarlo-polarization` (`-DRICH_MONTECARLO_POLARIZATION=ON`, which defines `MONTECARLO_POLARIZATION`) to include Stokes `Q`/`U` parameters and polarization basis vectors in each packet (`source/monte/radiation/Polarization.hpp`, `source/3D/radiation/IMCPolarization.hpp`, `PolarizationStatistics.hpp`). Enable at runtime with `params.withPolarization = true` (or `--polarization.enabled true` in post-processing).
+
+### VOLT CPU Threading and GPU Offload (`WaveTransport`)
+
+STORM transports resident packet pools in waves via `STORM::wave::WaveTransport` (`source/monte/wave/WaveTransport.hpp`), which runs identically on `serial`, CPU `openmp`, or GPU `gpu` (`Device`) backends selected at runtime via `VOLT_CONFIG` (compile with `./build_rich.sh <CONFIG> --with-gpu` to enable Kokkos GPU execution):
+
+- `storm.transport`: main wave stages (sources, wave advance, census, comb, tallies) — supports `serial`, `openmp`, `gpu`.
+- `storm.transport.remap`, `storm.transport.sources`, `storm.transport.comb`, `storm.transport.staging`: host-only subfeatures supporting `serial` and `openmp`.
+
+For Compton, polarization, observer/tracing, and polymorphic-boundary paths, STORM automatically falls back to host transport (while post-process DDMC residents can still execute in the wave kernel). See [STORM GPU Offloading and WaveTransport](../radiation/gpu_offload.md) for the full eligibility matrix and architecture.
+
+## Monte Carlo Post-Processing
+
+`source/3D/radiation/postprocess/` provides a multi-generation IMC/DDMC spectral and polarization post-processor that reads a `Snapshot3D` HDF5 file, constructs a thermalization flux-source surface (CER) plus optional outer volume emission, and tallies escaping spectra and Stokes parameters onto spherical observers. Options are passed as `--<section>.<field> <value>` (run with `--help` or `--print-effective-config`).
+
+Detailed technical documentation for post-processing subsystems:
+
+- [Continuing a Monte Carlo Post-Process Result (Restart)](../radiation/postprocess-restart.md)
+- [Per-Group Weight Window and Packet Provenance](../radiation/postprocess-band-weight-window.md)
+- [Volume Emission Cooling Limit](../radiation/postprocess-cooling-limit.md)
+- [Generation Batches (`transport.generation-batch-packets`)](../radiation/postprocess-generation-batches.md)
+- [Sharded Learned-Cell Scores](../radiation/postprocess-sharded-learned-scores.md)
+
+## Examples and Regression Cases
+
+- **Marshak wave (grey diffusion)**: `regression_tests/cases/marshak_wave_1_diffusion/test.cpp` and [Marshak Wave](../examples/marshak-wave.md)
+- **Mach 2 radiative shock**: `regression_tests/cases/mach2_diffusion/test.cpp` (grey) and `regression_tests/cases/mach2_multigroup/test.cpp` (multigroup)
+- **Compton equilibration**: `regression_tests/cases/till_compton/test.cpp` and `regression_tests/cases/compton_marshak_wave/`
+- **Monte Carlo & DDMC**: `source/monte/examples/densmore2012_ddmc/` (`densmore2012_ddmc`) and `regression_tests/cases/ddmc_mpi_zero_cell/`

@@ -1,114 +1,94 @@
 # Boundary Conditions
 
-RICH supports several types of boundary conditions for the 3D Voronoi mesh. Boundary conditions are applied through ghost cell generators and the condition-action flux pattern.
+RICH handles physical domain boundaries through three composable mechanisms: **ghost cell generators** (`Ghost3D`), **condition-action flux and extensive updaters**, and **tessellation-level periodic or wedge symmetry**.
 
-## Overview
+## 1. Ghost Cell Generators (`source/newtonian/three_dimensional/Ghost3D.hpp`)
 
-In RICH, boundary conditions are implemented through two mechanisms:
+Passed to spatial reconstruction (`LinearGauss3D`, `PCM3D`, `SphericalLinearGauss3D`) to synthesize virtual states and gradients outside the computational box:
 
-1. **Ghost generators**: Create ghost cells outside the domain that mirror or extend the interior state
-2. **Condition-action flux**: Apply different flux calculations to boundary faces vs interior faces
+| Class | Behavior | Typical Use Cases |
+|-------|----------|-------------------|
+| `RigidWallGenerator3D` | Reflects normal velocity; preserves tangential velocity and scalars | Enclosed domains, blast waves (`sedov_3d`) |
+| `FreeFlowGenerator3D` | Zero-gradient extrapolation from interior cell | Outflows, expanding envelopes |
+| `ConstantPrimitiveGenerator3D(cell)` | Supplies a fixed constant `ComputationalCell3D` state | Supersonic inflows, wind tunnels, radiative shocks |
+| `SeveralGhostGenerator3D(ghosts, criteria)` | Selects among multiple `Ghost3D*` generators per boundary point via `GhostCriteria3D` (e.g., `WedgeGhostCriteria3D` in `wedge/Wedge3D.hpp`) | Mixed inflow/outflow/wall/wedge boundaries |
 
-## Available Boundary Conditions
+`Ghost3D` implements both whole-mesh ghost generation (`BuildGhostCells`, threaded on host via VOLT) and face-local `GetGhostCell(tess, cells, real_index, ghost_index, time, face_index)` required by partial tessellations in [Individual Timesteps](Individual-Timesteps).
 
-### Rigid Wall (Reflective)
+## 2. Condition-Action Fluxes (`ConditionActionFlux1`)
 
-Reflects the flow at the boundary. The normal velocity component is reversed; tangential components are preserved. No mass flows through the boundary.
+`ConditionActionFlux1` (`source/newtonian/three_dimensional/ConditionActionFlux1.hpp`) evaluates an ordered sequence of `(Condition3D*, Action3D*)` pairs on each face; the first matching condition computes the flux. Boundary conditions must therefore precede bulk conditions:
 
 ```cpp
 #include "source/newtonian/three_dimensional/ConditionActionFlux1.hpp"
 
+Hllc3D rs;
 RigidWallGenerator3D ghost;
 LinearGauss3D interp(eos, ghost);
 
-// In the flux calculator, apply rigid wall flux to boundary faces
+std::vector<std::pair<const ConditionActionFlux1::Condition3D*,
+                      const ConditionActionFlux1::Action3D*>> sequence;
 sequence.push_back({new IsBoundaryFace3D(), new RigidWallFlux3D(rs)});
-sequence.push_back({new IsBulkFace3D(), new RegularFlux3D(rs)});
-ConditionActionFlux1 flux(sequence, interp);
-```
-
-Use cases: enclosed domains, blast wave containment, Sedov tests.
-
-### Periodic
-
-Wraps the domain so that flow exiting one side enters from the opposite side. Requires the domain to be a box.
-
-Use cases: turbulence simulations, infinite-medium problems, Gresho vortex.
-
-### Inflow / Outflow
-
-Fixed inflow conditions on one boundary with outflow (zero-gradient) on another.
-
-```cpp
-// Define inflow state
-ComputationalCell3D inflow_cell;
-inflow_cell.density = rho_upstream;
-inflow_cell.pressure = P_upstream;
-inflow_cell.velocity = Vector3D(v_upstream, 0, 0);
-```
-
-Use cases: wind tunnels, radiative shock problems, Mach 2 tests.
-
-### Free Boundary
-
-Extrapolates the interior state to ghost cells without reflection. Material can flow freely out of the domain.
-
-Use cases: expanding flows, outflows.
-
-## Condition-Action Pattern
-
-RICH uses a flexible condition-action pattern for flux computation. Each face is tested against conditions in order; the first matching condition determines the flux calculation.
-
-```cpp
-std::vector<pair<const ConditionActionFlux1::Condition3D*,
-    const ConditionActionFlux1::Action3D*>> sequence;
-
-// Check boundary faces first
-sequence.push_back({new IsBoundaryFace3D(), new RigidWallFlux3D(rs)});
-
-// Then handle bulk (interior) faces
 sequence.push_back({new IsBulkFace3D(), new RegularFlux3D(rs)});
 
 ConditionActionFlux1 flux(sequence, interp);
 ```
 
-### Available Conditions
+### Common Conditions and Actions
 
 | Condition | Matches |
 |-----------|---------|
-| `IsBoundaryFace3D` | Faces on the domain boundary |
+| `IsBoundaryFace3D` | Faces on the outer domain boundary |
 | `IsBulkFace3D` | Interior faces between two real cells |
-
-### Available Actions
+| `RegularSpecialEdge3D(sticker)` | Faces where exactly one neighbor carries `sticker` |
+| `BothSpecialEdge3D(sticker)` | Faces where both neighbors carry `sticker` |
+| `TwoSpecialEdge3D(s1, s2)` | Faces separating cells with stickers `s1` and `s2` |
 
 | Action | Behavior |
 |--------|----------|
-| `RegularFlux3D` | Standard Riemann-based flux |
-| `RigidWallFlux3D` | Reflective wall flux |
+| `RegularFlux3D(rs)` | Standard Riemann solve between left and right states |
+| `RigidWallFlux3D(rs)` | Reflective wall Riemann flux |
+| `FreeFlowFlux3D(rs)` | Open / zero-gradient outflow flux |
+| `ZeroFlux3D` | Zero flux across the face |
+| `LagrangianFlux3D(...)` | Lagrangian-interface flux |
 
-## Ghost Cell Generator
+When `interp` is `LinearGauss3D` and face actions are `RegularFlux3D`/`RigidWallFlux3D` with `Hllc3D`, `ConditionActionFlux1` executes its portable VOLT/Kokkos kernel (`rich.hydro.fluxes`, supporting Serial, OpenMP, and GPU). Custom `Condition3D` and `Action3D` subclasses can override `ThreadSafe() const` to return `true` for OpenMP host execution.
 
-The ghost cell generator creates virtual cells outside the domain boundary to enable reconstruction and flux computation:
+## 3. Extensive Updater Conditions (`ConditionExtensiveUpdater3D`)
 
-```cpp
-RigidWallGenerator3D ghost;
-LinearGauss3D interp(eos, ghost);
-```
-
-The ghost generator is passed to the spatial interpolation scheme so that gradients near boundaries are computed correctly.
-
-## Extensive Updater Conditions
-
-Similar to flux conditions, the extensive updater uses a condition-action pattern for updating conserved variables:
+`ConditionExtensiveUpdater3D` applies optional per-cell overrides after flux integration (for example, freezing tagged boundary cells with `StickerChoose("frozen")` + `NoExtensiveUpdate3D`):
 
 ```cpp
 std::vector<std::pair<const ConditionExtensiveUpdater3D::Condition3D*,
-    const ConditionExtensiveUpdater3D::Action3D*>> eu_sequence;
+                      const ConditionExtensiveUpdater3D::Action3D*>> eu_sequence;
+// Leave empty for standard flux integration on all cells:
 ConditionExtensiveUpdater3D eu(eu_sequence);
 ```
 
-Custom boundary treatments for conserved variables can be added here.
+## 4. Periodic Boundaries and Wedge / Planar Symmetry
 
-## MPI Domain Boundaries
+- **Periodic boxes:** Configure per-axis periodicity on RICH's `Voronoi3D` adapter (`source/3D/tessellation/Voronoi3D.hpp`) before building:
+  ```cpp
+  tess.SetPeriodic(true, true, true);
+  // Query via tess.GetPeriodic(), tess.HasPeriodic(), tess.WrapPeriodicPoint(...)
+  // (delegates to SetPeriodicBoundaries / GetPeriodicBoundaries on tess.engine())
+  ```
+  Periodic image cells wrap seamlessly across opposing faces in both serial and MPI builds (verified by `voronoi_volume_periodic`, `voronoi_mock_mesh_periodic`, and `linear_gauss_periodic_mpi`).
+- **Wedge / planar symmetry (`Wedge3D`):** `source/newtonian/three_dimensional/wedge/Wedge3D.hpp` provides `WedgeVoronoi3D` (`WedgeMesh::{Generic, InPlaneSearch, PlaneFaces, PlaneMesh}`), `WedgeGhostCriteria3D`, `IsWedgeWallFace3D`, `WedgeWallFlux3D`, `WedgePointMotion3D`, `WedgeCellUpdater3D`, `WedgeCFL3D`, and `DiffusionWedgeBoundary`, paired with `LinearGauss3D::SetLimiterFaceSkip(...)` so mirror wall faces stay on the Barth-Jespersen bound without forcing shocked cells to first order.
+- **Lagrangian 1D x-boundaries:** Use `LagrangianHydroStep` (`source/newtonian/three_dimensional/simulation/steps/LagrangianHydroStep.hpp`) with optional left/right exterior states (`nullptr` = vacuum).
 
-In MPI simulations, inter-process boundaries are handled automatically by the Voronoi tessellation's parallel build. Ghost cells from neighboring MPI ranks are exchanged during the tessellation and flux computation steps. These are distinct from physical boundary conditions.
+## 5. Radiation Boundary Conditions
+
+- **Diffusion:** Subclass `DiffusionBoundaryCalculator` (`DiffusionSideBoundary`, `DiffusionDirichletBoundary`, `DiffusionClosedBox`, `DiffusionMovingMarshakBoundary`, `DiffusionXInflowBoundary`, `DiffusionOpenBoundary`, `DiffusionWedgeBoundary`) or `MultigroupDiffusionBoundaryCalculator`.
+- **STORM Monte Carlo:** Implementations under `source/monte/boundary/` (`RigidBoundary`, `Vacuum`, `SideTemperature`, `TwoSidesTemperature`, `MovingSideTemperature`).
+
+## 6. MPI Inter-Rank Boundaries
+
+Inter-process boundaries in MPI builds are handled automatically by `Voronoi3D::BuildParallel` (and `BuildPartiallyParallel`) via ghost-point exchange. They are transparent to physical boundary conditions.
+
+## See Also
+
+- [Simulation Setup](Simulation-Setup) -- Wiring `Ghost3D` and `ConditionActionFlux1`
+- [Mesh and Tessellation](Mesh-and-Tessellation) -- Periodic and wedge tessellation APIs
+- [Hydrodynamics](Hydrodynamics) -- Reconstruction, fluxes, and `LagrangianHydroStep`
+- [Radiation Transport](Radiation-Transport) -- Diffusion and STORM boundary conditions

@@ -1,158 +1,65 @@
 # MPI Parallelism
 
-RICH supports distributed-memory parallelism via MPI. This document describes the parallel architecture, domain decomposition, communication patterns, and load balancing.
+RICH supports distributed-memory parallelism with MPI, optionally combined with per-rank OpenMP threading and GPU offloading through VOLT/Kokkos (MPI + OpenMP + GPU).
 
-## Overview
+## Build and Compile-Time Guards
 
-When built with an MPI configuration (any config name containing `MPI`), RICH defines the `RICH_MPI` preprocessor macro. All MPI-specific code is guarded by `#ifdef RICH_MPI` blocks, allowing the same source code to compile in both serial and parallel modes.
+Building with any MPI configuration (`gnuReleaseMPI`, `intelReleaseMPI`, `gnuDebugMPI`, etc.) defines `-DRICH_MPI`, `-D__WITH_MPI`, `-DSTORM_WITH_MPI`, `-DMADVORO_WITH_MPI`, and `-DSPATIAL_DS_WITH_MPI` (`config/compiler_flags.cmake`, `config/select_mpi.cmake`). All MPI-only code paths are guarded with `#ifdef RICH_MPI`, allowing the same driver to compile for serial and parallel execution.
 
-## Domain Decomposition
+## Parallel Submodules & Communication Infrastructure
 
-RICH uses spatial domain decomposition: each MPI rank owns a subset of the mesh points and their associated cells. The decomposition is performed during the Voronoi tessellation build:
+RICH delegates core distributed primitives to dedicated submodules and `source/mpi/`:
 
-```cpp
-Voronoi3D tess(ll, ur);
-tess.BuildParallel(points);  // distributes points across ranks
-```
+| Module | Path | Role |
+|--------|------|------|
+| `mpi_utils` | `source/utils/mpi_utils/` | Serialization (`Serializer`, `Serializable`), `MPI_exchange_data`, `MPI_Exchange_all_to_all`, `MPI_Spread`, collectives, `AmountManager`, asynchronous `queryAgent/` protocols |
+| `MeshDecomposer3D` | `source/3D/tessellation/MeshDecomposer3D/` | 3D Hilbert ordering, `HilbertPointsManager`, `HilbertLoadBalancer`, `OneDimensionalLoadBalancer`, distributed octree & Hilbert routing agents |
+| `spatial_ds` | `source/utils/spatial_ds/` | Distributed and local OctTree, KDTree, RangeTree |
+| `EasyRMA` | `source/utils/rma/` | One-sided MPI-3 RMA and IBV/OFI RDMA transport used by STORM |
+| `source/mpi/` | `source/mpi/mpi_commands[_3d].hpp`, `ExchangeChain.hpp`, `SmartCollectives.hpp` | Tessellation ghost/cell exchange wrappers (threaded via `rich.hydro.exchange`), composable multi-step cell-migration tracker (`ExchangeChain`: `globalTransfer` / `MPI_exchange_data(chain, buf)`), and collective helpers |
 
-### Initial Point Distribution
+## Domain Decomposition and Parallel Voronoi Construction
 
-Points are generated on rank 0 and distributed:
+Each MPI rank owns a contiguous subset of Voronoi generators and constructs ghost cells from neighboring ranks automatically during `tess.BuildParallel(points)`:
 
-```cpp
-std::vector<Vector3D> points;
-if (rank == 0)
-    points = RandRectangular(Np, ll, ur);
+1. **Initial distribution:** Rank 0 generates initial points and distributes them via `MPI_Spread(points, 0, MPI_COMM_WORLD)`.
+2. **Decomposition & point exchange:** `MeshDecomposer3D` partitions points across ranks along a 3D Hilbert space-filling curve (`HilbertLoadBalancer`, default) or 1D slabs (`OneDimensionalLoadBalancer`). (`source/3D/tessellation/loadBalancing/ParMETISLoadBalancer.hpp` is currently an unimplemented stub.)
+3. **Local tessellation & ghost exchange:** MadVoro's `DistributedBuilder` builds local geometry (`DelaunayLocalBuilder` or `ClippingLocalBuilder`, optionally split across OpenMP `SetThreadSubdomains`), searches neighboring ranks for boundary-sphere overlaps (`madvoro.build.ghosts`), exchanges ghost generators/centroids/volumes, and finalizes Voronoi faces.
+4. **Partial parallel builds (`BuildPartiallyParallel`):** Used by [Individual Timesteps](Individual-Timesteps) to rebuild only active cells and their two-cell reconstruction closure. Because partial builds suppress point migration, `MeshDecomposer3D` switches ghost range-query routing to a distributed octree of actual point positions so drifting meshes never lose cross-rank neighbors.
 
-points = MPI_Spread(points, 0, MPI_COMM_WORLD);
-```
+## Load Balancing in `Simulation`
 
-### Ghost Cells
+`Simulation` (`source/newtonian/three_dimensional/simulation/Simulation.hpp`) manages named load-balancing presets and per-cell data migration across physics steps:
 
-At process boundaries, ghost cells from neighboring ranks are maintained. The parallel tessellation build automatically:
+- `simulation.PresetLoadBalance("hydro")` -- installs the default hydro load balancer.
+- `simulation.storeLoadBalance(name, lb)` / `simulation.setCurrentLoadBalance(name)` -- register and switch custom `LoadBalancer<Vector3D>` instances (Hilbert or 1D slab).
+- `simulation.addMigrationBuffer(vec)` -- registers auxiliary per-cell vectors so they migrate automatically with cells during load balancing.
+- `simulation.setForceRebalanceSteps(n)` -- forces periodic rebalancing.
+- **Physics-step weights:** `HydroStep`, `RadiationStep`, and `RadiationMCStep` (e.g., `IMCMeasuredLoadBalance`, `IMCParticleCountCostCalculator`, `IMCStepCounterCostCalculator`, `IMCMemoryCostCalculator`) provide per-cell work weights and `beforeLB()` / `afterLB()` hooks.
+- **Active-Hilbert caching (individual timesteps):** Caches Hilbert cut coordinates keyed by the global set of nonempty active time bins, enforcing owned-cell skew and nonempty-rank guards before migrating cells.
 
-1. Determines which cells are near rank boundaries
-2. Exchanges ghost point positions between neighboring ranks
-3. Includes ghost cells in the local Voronoi tessellation
-4. Ghost cells participate in gradient estimation and flux computation
+## Parallel Subsystems
 
-## Load Balancing
+- **Parallel Self-Gravity:**
+  - **Barnes-Hut:** `DistributedGravityCalculator` (`source/3D/gravity/DistributedGravityCalculator.hpp`) exchanges remote tree nodes and walks local + remote trees (`rich.gravity.tree`, `rich.gravity.walk`).
+  - **FMM (MPI-3):** `DistributedFmmGravityCalculator` (`source/3D/gravity/fmm/mpi/`) uses Hilbert gravity-owner redistribution, a replicated compact process tree, cached directed graph communicators (`MPI_Neighbor_alltoall[v]`), memory-bounded Local Essential Tree (LET) waves, persistent moving-mesh topology reuse, and optional patch-forest mode (`enablePatchForest`). See [FMM Gravity](FMM-Gravity).
+- **Parallel AMR (`clipCells` offloading):** `AMR3D` offloads excess polyhedron clipping tasks from busy ranks to idle ranks via `DistributeAndComputeClips` (`distribute_clips = true` default) and handles cross-rank adjacent-cell removal conservatively (`MPIRemoveWithTargets`). See [AMR](AMR).
+- **Parallel Radiation Transport:**
+  - **Diffusion (`RadiationStep`):** Distributed CG / BiCGSTAB solves with ghost vector exchanges and zero-extra-communication cell-block Jacobi preconditioning (plus active-only distributed row maps in individual mode).
+  - **Monte Carlo (`RadiationMCStep` / STORM):** `RDMACommunicationEngine` (native OFI/libfabric RDMA on Slingshot CXI / InfiniBand verbs, with auto fallback to `P2PCommunicationEngine` two-sided MPI). GPU-resident `WaveTransport` stages rank hops through host memory (GPU-aware MPI is not required). Post-processing shards learned cell scores across ranks by cell-ID hash. See [Radiation Transport](Radiation-Transport).
+- **Parallel I/O:** `WriteSnapshot3D` (token-passing single file with `/rank0/`, `/rank1/`, ...), `WriteSnapshot3DParallel` (concurrent per-rank `<stem>/<rank>.h5` files plus master file with external links and `.pvtu` VTK collection), and `WriteSimulation` / `ReadSimulation` (full simulation checkpoints including `PhysicsStepIOHandler` and individual-timestep state). Restarts support changing rank counts transparently.
 
-Good load balance is critical for parallel efficiency. RICH provides two strategies:
+## Hybrid MPI + OpenMP + GPU Execution
 
-### Hilbert Curve (Default)
+Combine MPI ranks across nodes/sockets with OpenMP threads and GPUs per rank via `VOLT_CONFIG` and `OMP_NUM_THREADS`:
 
-Points are ordered along a 3D Hilbert space-filling curve, which maps the 3D domain to a 1D sequence while preserving spatial locality. The sequence is then divided into equal-sized segments, one per rank.
+- Keep each rank's OpenMP threads inside a single NUMA socket (`--cpus-per-task` matching `OMP_NUM_THREADS`).
+- In multi-rank GPU jobs, bind each rank to its local GPU(s) using `submit/bind_gpus.sh` (or automatically via `runner/rich-runner` / `submit/rich-submit`).
+- For MadVoro parallel ghost searches with OpenMP (`madvoro.build.ghosts`), ensure MPI thread support is `MPI_THREAD_FUNNELED` or higher when threads interact with MPI.
 
-```
-source/3D/hilbert/HilbertOrder.hpp
-source/3D/tessellation/loadBalancing/HilbertLoadBalancer.hpp
-source/3D/tessellation/voronoi/HilbertPointsManager.hpp
-```
+See [GPU and Threading](GPU-and-Threading) and [Running Simulations](Running-Simulations) for SLURM submission workflows and `rich-runner` / `rich-submit` usage.
 
-Advantages:
-- Fast to compute
-- Good spatial locality (ranks own contiguous regions)
-- No external library dependency
-
-### ParMETIS (Optional)
-
-Graph-based partitioning using the ParMETIS library. Constructs a graph from the cell adjacency structure and partitions it to minimize communication while balancing load.
-
-```
-source/3D/tessellation/loadBalancing/ParMetisLoadBalancer.hpp
-```
-
-Advantages:
-- Can produce better partitions for irregular geometries
-- Minimizes surface area between ranks (reduces communication)
-
-Disadvantages:
-- Requires ParMETIS, METIS, and GKlib libraries
-- More expensive to compute than Hilbert
-
-## Communication Patterns
-
-### ExchangeChain
-
-RICH uses a ring exchange pattern (`ExchangeChain`) for point-to-point communication between neighboring ranks:
-
-```
-source/mpi/ExchangeChain.hpp
-```
-
-In a ring exchange, each rank sends data to rank+1 and receives from rank-1 (modulo the number of ranks), cycling through all neighbors. This avoids deadlocks and scales well.
-
-### MPI Commands
-
-Common MPI operations are wrapped in `mpi_commands.hpp`:
-
-```
-source/mpi/mpi_commands.hpp
-```
-
-Key operations:
-- `MPI_Spread`: Distribute data from one rank to all
-- Broadcast, gather, scatter wrappers
-- Custom datatypes for `Vector3D`, `ComputationalCell3D`, etc.
-
-### Serialization
-
-Complex data structures are serialized for MPI communication:
-
-```
-source/mpi/serialize/
-```
-
-This allows `ComputationalCell3D`, `Conserved3D`, and other composite types to be efficiently packed and unpacked for MPI send/receive.
-
-## Parallel I/O
-
-### HDF5 Snapshots
-
-In MPI mode, `WriteSnapshot3D` writes data in a structured format:
-
-- Global metadata (`Box`, `Time`, `Cycle`) at the root
-- Per-rank data in groups `/rank0/`, `/rank1/`, ...
-
-Writing is sequential (rank-by-rank) to avoid HDF5 contention:
-
-```
-rank 0 creates file, writes global data and rank 0 data
-rank 1 writes rank 1 data
-...
-rank N-1 writes rank N-1 data
-```
-
-### Reading MPI Snapshots
-
-When reading an MPI snapshot for restart, if the current MPI size differs from the snapshot's rank count, data from extra ranks is merged into available ranks.
-
-## Parallel Gravity
-
-The distributed gravity tree (`DistributedGravityTree`) extends the serial tree for MPI:
-
-```
-source/3D/gravity/DistributedGravityTree.hpp
-```
-
-Each rank builds a local tree, then trees are exchanged and merged to compute gravitational forces including contributions from remote cells.
-
-## Parallel Tessellation
-
-The parallel Voronoi build involves:
-
-1. **Local Delaunay**: Each rank builds a Delaunay triangulation of its local points
-2. **Boundary detection**: Identify cells near rank boundaries
-3. **Ghost exchange**: Send boundary cell positions to neighboring ranks
-4. **Extended Delaunay**: Rebuild including ghost points
-5. **Voronoi extraction**: Compute Voronoi cells from the extended Delaunay
-
-This is repeated during mesh motion when point positions change.
-
-## Writing MPI-Compatible Simulations
-
-The key pattern for MPI compatibility:
+## Writing MPI-Compatible Drivers
 
 ```cpp
 int rank = 0;
@@ -161,16 +68,13 @@ MPI_Init(NULL, NULL);
 MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
 
-// Generate points on rank 0 only
 std::vector<Vector3D> points;
 if (rank == 0)
     points = RandRectangular(Np, ll, ur);
-
 #ifdef RICH_MPI
 points = MPI_Spread(points, 0, MPI_COMM_WORLD);
 #endif
 
-// Build mesh
 Voronoi3D tess(ll, ur);
 #ifdef RICH_MPI
 tess.BuildParallel(points);
@@ -178,27 +82,22 @@ tess.BuildParallel(points);
 tess.Build(points);
 #endif
 
-// ... simulation setup and loop ...
+// ... Simulation setup, PresetLoadBalance("hydro"), time loop ...
 
 #ifdef RICH_MPI
 MPI_Finalize();
 #endif
 ```
 
-## Scaling Considerations
+## Scaling Guidelines
 
-- **Strong scaling**: Fixed problem size, increasing ranks. Communication overhead limits speedup.
-- **Weak scaling**: Problem size grows with ranks. RICH scales well in weak scaling for large problems.
-- **Load imbalance**: AMR and non-uniform point distributions can cause imbalance. Re-balance periodically.
-- **Communication**: Ghost exchange and gravity tree communication are the main parallel overheads.
+- Aim for roughly `10,000--100,000+` Voronoi cells per MPI rank (or fewer ranks with more OpenMP threads / GPUs per rank) so local compute outweighs ghost-exchange and collective latency.
+- Use `--exclusive` SLURM allocations to avoid node contention.
+- For multi-scale problems with severe CFL disparities, combine MPI with [Individual Timesteps](Individual-Timesteps) or adaptive integration mode.
 
-## Running MPI Simulations
+## See Also
 
-MPI jobs must be submitted through SLURM:
-
-```bash
-sbatch --wait --exclusive --partition=bigrun --ntasks=128 \
-  --wrap "mpirun -np 128 ./build/gnuReleaseMPI/rich"
-```
-
-See [Running Simulations](Running-Simulations) for details.
+- [GPU and Threading](GPU-and-Threading) -- Hybrid MPI + OpenMP + GPU with VOLT/Kokkos
+- [FMM Gravity](FMM-Gravity) -- MPI-3 distributed Fast Multipole gravity
+- [Running Simulations](Running-Simulations) -- SLURM scripts, `rich-runner`, and `rich-submit`
+- [Troubleshooting](Troubleshooting) -- Diagnosing MPI aborts, deadlocks, and serial-vs-MPI differences
