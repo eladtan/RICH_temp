@@ -12,9 +12,6 @@
 
 //! \brief Conserved variables for a 3D computational cell
 class Conserved3D
-	#ifdef RICH_MPI
-		: public Serializable
-	#endif // RICH_MPI
 {
 public:
 	//! \brief Mass
@@ -33,7 +30,7 @@ public:
 	double Erad;
 
 	//! \brief The radiation energy in a given energy group
-	boost::container::small_vector<double, ENERGY_GROUPS_NUM> Eg;
+	std::array<double, ENERGY_GROUPS_NUM> Eg;
 
 	double Erad_dt;
 
@@ -88,9 +85,11 @@ public:
 	Conserved3D& operator*=(double s);
 
 	#ifdef RICH_MPI
-		size_t dump(Serializer *serializer) const override;
+		static constexpr bool fixed_wire_size = true; // every value serializes to the same bytes (MPI_exchange_data)
 
-		size_t load(const Serializer *serializer, std::size_t byteOffset) override;
+		size_t dump(Serializer *serializer) const;
+
+		size_t load(const Serializer *serializer, std::size_t byteOffset);
 	#endif // RICH_MPI
 
 	friend std::ostream &operator<<(std::ostream &stream, const Conserved3D &cell);

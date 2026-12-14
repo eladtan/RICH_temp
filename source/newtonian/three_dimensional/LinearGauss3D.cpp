@@ -340,14 +340,7 @@ namespace
 			derivative.Erad = 0;
 			derivative.Erad_dt = 0;
 			derivative.Erad_dt_dt = 0;
-			if(derivative.Eg.size() != ENERGY_GROUPS_NUM)
-			{
-				derivative.Eg.assign(ENERGY_GROUPS_NUM, 0.0);
-			}
-			else
-			{
-				std::fill(derivative.Eg.begin(), derivative.Eg.end(), 0.0);
-			}
+			derivative.Eg.fill(0.0);
 			for(size_t j = tracers; j < MAX_TRACERS; ++j)
 			{
 				derivative.tracers[j] = 0.0;

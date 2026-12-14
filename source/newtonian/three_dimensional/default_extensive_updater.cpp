@@ -135,14 +135,14 @@ struct PendingIndividualHydroDelta
 };
 
 #ifdef RICH_MPI
-struct IndividualHydroDelta : public Serializable
+struct IndividualHydroDelta
 {
 	size_t cell_id = 0;
 	size_t counterpart_cell_id = 0;
 	int counterpart_owner = -1;
 	Conserved3D delta;
 
-	force_inline size_t dump(Serializer* serializer) const override
+	force_inline size_t dump(Serializer* serializer) const
 	{
 		size_t bytes = 0;
 		bytes += serializer->insert(cell_id);
@@ -152,7 +152,7 @@ struct IndividualHydroDelta : public Serializable
 		return bytes;
 	}
 
-	force_inline size_t load(const Serializer* serializer, size_t byte_offset) override
+	force_inline size_t load(const Serializer* serializer, size_t byte_offset)
 	{
 		size_t bytes = 0;
 		bytes += serializer->extract(cell_id, byte_offset);
@@ -163,13 +163,13 @@ struct IndividualHydroDelta : public Serializable
 	}
 };
 
-struct IndividualHydroScale : public Serializable
+struct IndividualHydroScale
 {
 	size_t cell_id = 0;
 	size_t counterpart_cell_id = 0;
 	double scale = 1;
 
-	force_inline size_t dump(Serializer* serializer) const override
+	force_inline size_t dump(Serializer* serializer) const
 	{
 		size_t bytes = 0;
 		bytes += serializer->insert(cell_id);
@@ -179,7 +179,7 @@ struct IndividualHydroScale : public Serializable
 	}
 
 	force_inline size_t load(const Serializer* serializer,
-		size_t byte_offset) override
+		size_t byte_offset)
 	{
 		size_t bytes = 0;
 		bytes += serializer->extract(cell_id, byte_offset);

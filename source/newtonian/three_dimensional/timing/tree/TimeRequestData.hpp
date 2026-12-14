@@ -6,7 +6,7 @@
 #ifdef RICH_MPI
 
 template<typename T>
-class TimeRequestData : public Serializable
+class TimeRequestData
 {
 public:
     using NodeData = TimingTree<Vector3D>::NodeData;
@@ -15,9 +15,9 @@ public:
         boundingBox(boundingBox_), cellID(cellID_), value(value_)
     {}
 
-    size_t dump(Serializer *serializer) const override;
+    size_t dump(Serializer *serializer) const;
     
-    size_t load(const Serializer *serializer, size_t byteOffset) override;
+    size_t load(const Serializer *serializer, size_t byteOffset);
 
     BoundingBox<T> boundingBox;
     size_t cellID;

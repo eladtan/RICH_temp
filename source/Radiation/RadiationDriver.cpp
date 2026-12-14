@@ -1868,12 +1868,12 @@ void requireDistributedMpiSuccess(int const error,
         error, "MG_DISTRIBUTED_ACTIVE_FATAL", operation);
 }
 
-struct IndividualActiveUnknownRequest : public Serializable
+struct IndividualActiveUnknownRequest
 {
     std::size_t cell_id = 0;
     std::size_t group = 0;
 
-    force_inline std::size_t dump(Serializer* serializer) const override
+    force_inline std::size_t dump(Serializer* serializer) const
     {
         std::size_t bytes = 0;
         bytes += serializer->insert(cell_id);
@@ -1883,7 +1883,7 @@ struct IndividualActiveUnknownRequest : public Serializable
 
     force_inline std::size_t load(
         Serializer const* serializer,
-        std::size_t byte_offset) override
+        std::size_t byte_offset)
     {
         std::size_t bytes = 0;
         bytes += serializer->extract(cell_id, byte_offset);
@@ -1892,7 +1892,7 @@ struct IndividualActiveUnknownRequest : public Serializable
     }
 };
 
-struct IndividualRadiationDelta : public Serializable
+struct IndividualRadiationDelta
 {
     std::size_t cell_id = 0;
     std::size_t counterpart_cell_id = 0;
@@ -1900,7 +1900,7 @@ struct IndividualRadiationDelta : public Serializable
     double gain = 0;
     double reference_time_step = 0;
 
-    force_inline std::size_t dump(Serializer* serializer) const override
+    force_inline std::size_t dump(Serializer* serializer) const
     {
         std::size_t bytes = 0;
         bytes += serializer->insert(cell_id);
@@ -1913,7 +1913,7 @@ struct IndividualRadiationDelta : public Serializable
 
     force_inline std::size_t load(
         Serializer const* serializer,
-        std::size_t byte_offset) override
+        std::size_t byte_offset)
     {
         std::size_t bytes = 0;
         bytes += serializer->extract(cell_id, byte_offset);
@@ -1929,7 +1929,7 @@ struct IndividualRadiationDelta : public Serializable
 // storage-only passive row on the canonical owner of the passive cell.  The
 // active endpoint may be absent from that owner's partial tessellation, hence
 // both stable IDs and the active base value travel with the coefficient.
-struct IndividualShadowFaceRecord : public Serializable
+struct IndividualShadowFaceRecord
 {
     std::size_t passive_cell_id = 0;
     std::size_t active_cell_id = 0;
@@ -1939,7 +1939,7 @@ struct IndividualShadowFaceRecord : public Serializable
     double passive_volume_cgs = 0;
     double active_base = 0;
 
-    force_inline std::size_t dump(Serializer* serializer) const override
+    force_inline std::size_t dump(Serializer* serializer) const
     {
         std::size_t bytes = 0;
         bytes += serializer->insert(passive_cell_id);
@@ -1954,7 +1954,7 @@ struct IndividualShadowFaceRecord : public Serializable
 
     force_inline std::size_t load(
         Serializer const* serializer,
-        std::size_t byte_offset) override
+        std::size_t byte_offset)
     {
         std::size_t bytes = 0;
         bytes += serializer->extract(passive_cell_id, byte_offset + bytes);
@@ -1968,13 +1968,13 @@ struct IndividualShadowFaceRecord : public Serializable
     }
 };
 
-struct IndividualShadowInitialValue : public Serializable
+struct IndividualShadowInitialValue
 {
     std::size_t passive_cell_id = 0;
     std::size_t group = 0;
     double value = 0;
 
-    force_inline std::size_t dump(Serializer* serializer) const override
+    force_inline std::size_t dump(Serializer* serializer) const
     {
         std::size_t bytes = 0;
         bytes += serializer->insert(passive_cell_id);
@@ -1985,7 +1985,7 @@ struct IndividualShadowInitialValue : public Serializable
 
     force_inline std::size_t load(
         Serializer const* serializer,
-        std::size_t byte_offset) override
+        std::size_t byte_offset)
     {
         std::size_t bytes = 0;
         bytes += serializer->extract(passive_cell_id, byte_offset + bytes);
@@ -1995,30 +1995,30 @@ struct IndividualShadowInitialValue : public Serializable
     }
 };
 
-struct IndividualShadowStateRequest : public Serializable
+struct IndividualShadowStateRequest
 {
     std::size_t passive_cell_id = 0;
 
-    force_inline std::size_t dump(Serializer* serializer) const override
+    force_inline std::size_t dump(Serializer* serializer) const
     {
         return serializer->insert(passive_cell_id);
     }
 
     force_inline std::size_t load(
         Serializer const* serializer,
-        std::size_t byte_offset) override
+        std::size_t byte_offset)
     {
         return serializer->extract(passive_cell_id, byte_offset);
     }
 };
 
-struct IndividualShadowPrimitiveValue : public Serializable
+struct IndividualShadowPrimitiveValue
 {
     std::size_t passive_cell_id = 0;
     std::size_t group = 0;
     double specific_energy = 0;
 
-    force_inline std::size_t dump(Serializer* serializer) const override
+    force_inline std::size_t dump(Serializer* serializer) const
     {
         std::size_t bytes = 0;
         bytes += serializer->insert(passive_cell_id);
@@ -2029,7 +2029,7 @@ struct IndividualShadowPrimitiveValue : public Serializable
 
     force_inline std::size_t load(
         Serializer const* serializer,
-        std::size_t byte_offset) override
+        std::size_t byte_offset)
     {
         std::size_t bytes = 0;
         bytes += serializer->extract(passive_cell_id, byte_offset + bytes);

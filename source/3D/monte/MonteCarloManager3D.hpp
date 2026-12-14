@@ -18,7 +18,7 @@ using STORM::PopulationControl;
 
 class MonteCarloManager3D
 {
-    using MCParticle = MonteCarloParticle<Vector3D>;
+    using MCParticle = STORM::Particle<Vector3D>;
 
 public:
     template<typename Physics>

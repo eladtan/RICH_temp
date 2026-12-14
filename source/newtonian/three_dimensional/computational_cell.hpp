@@ -21,9 +21,6 @@
 
  //! \brief Container for the hydrodynamic variables
 class ComputationalCell3D
-				#ifdef RICH_MPI
-						: public Serializable
-				#endif // RICH_MPI
 {
 public:
 	//! \brief Density
@@ -50,7 +47,7 @@ public:
 	double Erad;
 
 	//! \brief The radiation energy per unit mass in a given energy group
-	boost::container::small_vector<double, ENERGY_GROUPS_NUM> Eg;
+	std::array<double, ENERGY_GROUPS_NUM> Eg;
 
 	double Erad_dt;
 
@@ -143,9 +140,11 @@ public:
 	friend std::ostream &operator<<(std::ostream &stream, const ComputationalCell3D &cell);
 
 	#ifdef RICH_MPI
-		size_t dump(Serializer *serializer) const override;
+		static constexpr bool fixed_wire_size = true; // every value serializes to the same bytes (MPI_exchange_data)
 
-		size_t load(const Serializer *serializer, std::size_t byteOffset) override;
+		size_t dump(Serializer *serializer) const;
+
+		size_t load(const Serializer *serializer, std::size_t byteOffset);
 	#endif//RICH_MPI
 
 };
@@ -213,9 +212,6 @@ void ReplaceComputationalCell(ComputationalCell3D &cell, ComputationalCell3D con
 
 //! \brief Class for 3D spatial interpolations
 class Slope3D
-#ifdef RICH_MPI
-	: public Serializable
-#endif // RICH_MPI
 {
 public:
 	//! \brief Slope in the x direction
@@ -237,9 +233,11 @@ public:
 	Slope3D(void);
 
 	#ifdef RICH_MPI
-		size_t dump(Serializer *serializer) const override;
+		static constexpr bool fixed_wire_size = true; // every value serializes to the same bytes (MPI_exchange_data)
 
-		size_t load(const Serializer *serializer, std::size_t byteOffset) override;
+		size_t dump(Serializer *serializer) const;
+
+		size_t load(const Serializer *serializer, std::size_t byteOffset);
 	#endif//RICH_MPI
 
 };

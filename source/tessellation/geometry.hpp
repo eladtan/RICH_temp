@@ -16,9 +16,6 @@
 
 //! \brief 2D Mathematical vector
 class Vector2D
-          #ifdef RICH_MPI
-            : public Serializable
-          #endif // RICH_MPI
 {
 public:
 
@@ -104,7 +101,7 @@ public:
   }
 
   #ifdef RICH_MPI
-    force_inline size_t dump(Serializer *serializer) const override
+    force_inline size_t dump(Serializer *serializer) const
     {
     	size_t bytes = 0;
     	bytes += serializer->insert(this->x);
@@ -112,7 +109,7 @@ public:
     	return bytes;
     }
 
-    force_inline size_t load(const Serializer *serializer, size_t byteOffset) override
+    force_inline size_t load(const Serializer *serializer, size_t byteOffset)
     {
       size_t bytes = 0;
       bytes += serializer->extract(this->x, byteOffset);

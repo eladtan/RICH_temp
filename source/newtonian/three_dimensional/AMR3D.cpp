@@ -1967,7 +1967,7 @@ namespace
 #endif
 
 #ifdef RICH_MPI
-	class RemovalSourcePacket : public Serializable
+	class RemovalSourcePacket
 	{
 	public:
 		size_t source_index;
@@ -1981,7 +1981,7 @@ namespace
 
 		RemovalSourcePacket(void): source_index(0), source_id(0), source_volume(0) {}
 
-		size_t dump(Serializer *serializer) const override
+		size_t dump(Serializer *serializer) const
 		{
 			size_t bytes = 0;
 			bytes += serializer->insert(source_index);
@@ -1995,7 +1995,7 @@ namespace
 			return bytes;
 		}
 
-		size_t load(const Serializer *serializer, size_t offset) override
+		size_t load(const Serializer *serializer, size_t offset)
 		{
 			size_t bytes = 0;
 			bytes += serializer->extract(source_index, offset + bytes);

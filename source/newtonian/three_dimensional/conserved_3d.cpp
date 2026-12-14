@@ -1,22 +1,23 @@
 #include "conserved_3d.hpp"
+#include "misc/universal_error.hpp"
 
 using std::size_t;
 
 Conserved3D::Conserved3D(void) :
-	mass(0), momentum(), energy(0), internal_energy(0), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0), Erad_dt_dt(0), tracers() {}
+	mass(0), momentum(), energy(0), internal_energy(0), Erad(0), Eg(), Erad_dt(0), Erad_dt_dt(0), tracers() {}
 
 Conserved3D::Conserved3D(double mass_i,
 	const Vector3D& momentum_i,
 	double energy_i, double internal_energy_i) :
 	mass(mass_i), momentum(momentum_i), energy(energy_i), internal_energy(internal_energy_i), 
-	Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0), Erad_dt_dt(0),  tracers() {}
+	Erad(0), Eg(), Erad_dt(0), Erad_dt_dt(0),  tracers() {}
 
 Conserved3D::Conserved3D(double mass_i,
 	const Vector3D& momentum_i,
 	double energy_i, double internal_energy_i,
 	const std::array<double, MAX_TRACERS >& tracers_i) :
 	mass(mass_i), momentum(momentum_i),
-	energy(energy_i), internal_energy(internal_energy_i), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0), Erad_dt_dt(0),  tracers(tracers_i) {}
+	energy(energy_i), internal_energy(internal_energy_i), Erad(0), Eg(), Erad_dt(0), Erad_dt_dt(0),  tracers(tracers_i) {}
 
 namespace
 {
@@ -104,7 +105,8 @@ Conserved3D& Conserved3D::operator+=(const Conserved3D& diff)
 		bytes += serializer->extract(this->Erad_dt_dt, byteOffset + bytes);
 		size_t EgSize;
 		bytes += serializer->extract(EgSize, byteOffset + bytes);
-		this->Eg.resize(EgSize);
+		if(EgSize != ENERGY_GROUPS_NUM)
+			throw UniversalError("Conserved3D::load: the message has another number of energy groups than ENERGY_GROUPS_NUM");
 		bytes += serializer->extract_array(this->Eg.data(), EgSize, byteOffset + bytes);
 		for (size_t j = 0; j < MAX_TRACERS; ++j)
 		{

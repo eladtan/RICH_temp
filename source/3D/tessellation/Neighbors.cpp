@@ -4,7 +4,7 @@
 #include <unordered_map>
 
 #ifdef RICH_MPI
-    struct Request : public Serializable
+    struct Request
     {
         size_t askingPointIdx;
         size_t remotePointIdxInGhost;
@@ -12,7 +12,7 @@
         Request(size_t _askingPointIdx = std::numeric_limits<size_t>::max(), size_t _remotePointIdxInGhost = std::numeric_limits<size_t>::max())
             : askingPointIdx(_askingPointIdx), remotePointIdxInGhost(_remotePointIdxInGhost){};
 
-        force_inline size_t dump(Serializer *serializer) const override
+        force_inline size_t dump(Serializer *serializer) const
         {
             size_t bytes = 0;
             bytes += serializer->insert(this->askingPointIdx);
@@ -20,7 +20,7 @@
             return bytes;
         };
 
-        force_inline size_t load(const Serializer *serializer, size_t byteOffset) override
+        force_inline size_t load(const Serializer *serializer, size_t byteOffset)
         {
             size_t bytesRead = 0;
             bytesRead += serializer->extract(this->askingPointIdx, byteOffset);
@@ -29,7 +29,7 @@
         };
     };
 
-    struct Response : public Serializable
+    struct Response
     {
         size_t requestID;
         RemotePoint neighbor;
@@ -38,7 +38,7 @@
 
         Response(): Response(std::numeric_limits<size_t>::max(), RemotePoint()) {};
         
-        force_inline size_t dump(Serializer *serializer) const override
+        force_inline size_t dump(Serializer *serializer) const
         {
             size_t bytes = 0;
             bytes += serializer->insert(this->requestID);
@@ -48,7 +48,7 @@
             return bytes;
         };
 
-        force_inline size_t load(const Serializer *serializer, size_t byteOffset) override
+        force_inline size_t load(const Serializer *serializer, size_t byteOffset)
         {
             size_t bytesRead = 0;
             bytesRead += serializer->extract(this->requestID, byteOffset);

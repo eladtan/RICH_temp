@@ -88,9 +88,6 @@ struct IndividualTimeStepOptions
 };
 
 struct CellTimeState
-#ifdef RICH_MPI
-    : public Serializable
-#endif
 {
     std::size_t cell_id = 0;
     std::uint64_t begin_tick = 0;
@@ -99,8 +96,8 @@ struct CellTimeState
     std::uint8_t time_bin = 0;
     std::uint8_t pending_neighbor_bin =
         std::numeric_limits<std::uint8_t>::max();
-    Vector3D point_velocity;
-    Vector3D cached_acceleration;
+    Vector3D point_velocity = Vector3D();
+    Vector3D cached_acceleration = Vector3D();
     bool gravity_half_kick_pending = false;
     // Conserved-change wake requested at commitEvent and applied by
     // finalizeChangeWakes at the end of the same event.  Both fields are
@@ -114,9 +111,9 @@ struct CellTimeState
     double radiation_accuracy_limit = 0;
 
 #ifdef RICH_MPI
-    std::size_t dump(Serializer* serializer) const override;
+    std::size_t dump(Serializer* serializer) const;
     std::size_t load(const Serializer* serializer,
-                     std::size_t byte_offset) override;
+                     std::size_t byte_offset);
 #endif
 };
 

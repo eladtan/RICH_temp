@@ -207,7 +207,7 @@ double EffectiveSigma(double absorption, double scattering, bool thermalization)
 class PhotosphereProbePhysics : public MonteCarloPhysics<Vector3D, Tessellation3D>
 {
 public:
-    using Particle = MonteCarloParticle<Vector3D>;
+    using Particle = STORM::Particle<Vector3D>;
     using Functionality = MonteCarloFunctionality;
     using BoundaryCond = BoundaryCondition<Vector3D, Tessellation3D>;
 

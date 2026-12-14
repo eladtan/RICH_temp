@@ -8,9 +8,6 @@
 
 template<typename T>
 struct MassedValue 
-                #ifdef RICH_MPI
-                    : public Serializable
-                #endif // RICH_MPI
 {
     using coord_type = typename T::coord_type;
     using Raw_type = typename is_raw_type_defined<T>::type;
@@ -55,7 +52,7 @@ struct MassedValue
 
     #ifdef RICH_MPI
 
-    inline size_t dump(Serializer *serializer) const override
+    inline size_t dump(Serializer *serializer) const
     {
         size_t bytes = 0;
         bytes += this->value.dump(serializer);
@@ -65,7 +62,7 @@ struct MassedValue
         return bytes;
     }
 
-    inline size_t load(const Serializer *serializer, size_t byteOffset) override
+    inline size_t load(const Serializer *serializer, size_t byteOffset)
     {
         size_t bytes = 0;
         bytes += this->value.load(serializer, byteOffset);

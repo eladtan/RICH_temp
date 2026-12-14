@@ -8,6 +8,7 @@
 
 #include <vector>
 #include <limits>
+#include <type_traits>
 #include <cmath>
 #include <cmath>
 #include <math.h>
@@ -33,9 +34,6 @@ namespace
 
 //! \brief 3D Mathematical vector
 class Vector3D
-			#ifdef RICH_MPI
-				: public Serializable
-			#endif // RICH_MPI
 {
 public:
     using coord_type = double;
@@ -232,7 +230,9 @@ public:
 	}
 
 	#ifdef RICH_MPI
-		force_inline size_t dump(Serializer *serializer) const override
+		static constexpr bool fixed_wire_size = true; // every value serializes to the same bytes (MPI_exchange_data)
+
+		force_inline size_t dump(Serializer *serializer) const
 		{
 			size_t bytes = 0;
 			bytes += serializer->insert(this->x);
@@ -241,7 +241,7 @@ public:
 			return bytes;
 		}
 
-		force_inline size_t load(const Serializer *serializer, size_t byteOffset) override
+		force_inline size_t load(const Serializer *serializer, size_t byteOffset)
 		{
 			size_t bytes = 0;
 			bytes += serializer->extract(this->x, byteOffset);
@@ -286,6 +286,9 @@ public:
 		return Vector3D(std::numeric_limits<double>::lowest(), std::numeric_limits<double>::lowest(), std::numeric_limits<double>::lowest());
 	}
 };
+
+// Three doubles and nothing else (no vtable): arrays of them are copied with memcpy and mirrored on the device
+static_assert(std::is_trivially_copyable_v<Vector3D> and sizeof(Vector3D) == 3 * sizeof(double));
 
 /*! \brief Norm of a vector
 \param v Three dimensional vector
