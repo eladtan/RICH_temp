@@ -141,8 +141,17 @@ if(DEFINED GNU)
             "-Wpedantic"
             "-Wno-uninitialized")
 
-    # -mcmodel=medium exists only on x86-64; gfortran on aarch64 rejects it
-    if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    # -mcmodel=medium exists only on x86-64; gfortran on aarch64 rejects it.
+    # compiler_flags.cmake runs before project(), when CMAKE_SYSTEM_PROCESSOR and
+    # CMAKE_HOST_SYSTEM_PROCESSOR are still empty, so fall back to OS_PLATFORM.
+    set(_rich_host_arch "${CMAKE_SYSTEM_PROCESSOR}")
+    if(NOT _rich_host_arch)
+        set(_rich_host_arch "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+    endif()
+    if(NOT _rich_host_arch)
+        cmake_host_system_information(RESULT _rich_host_arch QUERY OS_PLATFORM)
+    endif()
+    if(_rich_host_arch MATCHES "x86_64|AMD64")
         list(APPEND CMAKE_Fortran_FLAGS "-mcmodel=medium")
     endif()
 
@@ -202,7 +211,14 @@ if(DEFINED INTEL)
                 "-Wno-unknown-pragmas")
         
         if(NOT DEFINED RICH_INTEL_ARCH_FLAG)
-                if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+                set(_rich_intel_arch "${CMAKE_SYSTEM_PROCESSOR}")
+                if(NOT _rich_intel_arch)
+                        set(_rich_intel_arch "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+                endif()
+                if(NOT _rich_intel_arch)
+                        cmake_host_system_information(RESULT _rich_intel_arch QUERY OS_PLATFORM)
+                endif()
+                if(_rich_intel_arch MATCHES "x86_64|AMD64")
                         set(RICH_INTEL_ARCH_FLAG "-march=core-avx2" CACHE STRING
                                 "Optional architecture flag for Intel Release builds (empty to disable)")
                 else()

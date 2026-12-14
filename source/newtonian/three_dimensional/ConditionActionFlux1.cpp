@@ -255,6 +255,11 @@ namespace
 			c.tracers[t] = in[gauss::FirstTracer + t];
 	}
 
+	bool FluxesRunSerial()
+	{
+		return VOLT::detail::Effective("rich.hydro.fluxes", false).backend == VOLT::Backend::Serial;
+	}
+
 	bool IsValidIndividualSide(ComputationalCell3D const& c)
 	{
 		return (c.density > 0) && (c.pressure > 0) && (c.internal_energy > 0) &&
@@ -451,6 +456,46 @@ void ConditionActionFlux1::CalculateIndividual(
 	const std::size_t Mf = activeFaces.size();
 	if(Mf == 0)
 		return;
+
+	if(FluxesRunSerial())
+	{
+		arrays_.reset();
+		const std::vector<Slope3D>* slopes = interp_.GetSlopesForTimePrediction();
+		const std::size_t slopesSize = slopes != nullptr ? slopes->size() : 0;
+		for(std::size_t k = 0; k < Mf; ++k)
+		{
+			const std::size_t face = activeFaces[k];
+			const auto neighbors = tess.GetFaceNeighbors(face);
+			const double face_dt = (neighbors.first < norg && neighbors.second < norg)
+				? context.hydroFaceTimeStep(neighbors.first, neighbors.second)
+				: (neighbors.first < norg ? context.cellTimeStep(neighbors.first) : context.cellTimeStep(neighbors.second));
+			const double midpoint_time = context.event_time - 0.5 * face_dt;
+			if(slopes != nullptr)
+			{
+				const bool boundary_face = tess.BoundaryFace(face);
+				auto predict_side = [&](std::size_t idx, std::size_t fallback_idx, ComputationalCell3D &fv_side)
+				{
+					if(idx >= slopesSize || (boundary_face && idx >= owned_cell_count))
+						return;
+					const std::size_t source = idx < norg ? idx : fallback_idx;
+					const Vector3D acc = source < context.cached_accelerations.size()
+						? context.cached_accelerations[source] : Vector3D();
+					const double time_offset = source < context.primitive_ticks.size()
+						? midpoint_time - (context.time_origin + context.time_quantum *
+							static_cast<double>(context.primitive_ticks[source]))
+						: 0.5 * face_dt;
+					predict_primitive(fv_side, cells[idx], (*slopes)[idx], eos, face_velocities[face], acc, time_offset);
+				};
+				predict_side(neighbors.first, neighbors.second, face_values[face].first);
+				predict_side(neighbors.second, neighbors.first, face_values[face].second);
+			}
+			if(!IsValidIndividualSide(face_values[face].first) || !IsValidIndividualSide(face_values[face].second))
+				throw UniversalError("Bad input to individual flux calculator");
+			choose_action(face, tess, cells, eos, face_velocities[face], sequence_,
+				fluxes[face], midpoint_time, face_values[face]);
+		}
+		return;
+	}
 
 	std::vector<double> activeFaceDt(Mf, 0);
 	VOLT::HostParallelFor("rich.hydro.fluxes", Mf, [&](std::size_t k)
@@ -684,96 +729,37 @@ void ConditionActionFlux1::CalculateIndividual(
 	{
 		data.actionKinds.assign(kernel.kinds, kernel.kinds + maxKernelActions);
 
-		bool meshConditions = true;
-		for(const pair<const Condition3D*, const Action3D*> &step : sequence_)
-		{
-			if(dynamic_cast<const IsBoundaryFace3D*>(step.first) == nullptr &&
-				dynamic_cast<const IsBulkFace3D*>(step.first) == nullptr)
-			{
-				meshConditions = false;
-			}
-		}
-		const bool meshChanged = data.meshStamp.Changed(tess);
-		if(meshChanged || data.normals.size() != 3 * faces)
-		{
-			data.normals.resize(3 * faces, VOLT::uninitialized);
-			VOLT::vector<double> &normals = data.normals;
-			VOLT::HostParallelFor("rich.hydro.fluxes", faces, [&](std::size_t face)
-			{
-				const Vector3D normal = normalize(tess.Normal(face));
-				normals[3 * face] = normal.x;
-				normals[3 * face + 1] = normal.y;
-				normals[3 * face + 2] = normal.z;
-			});
-		}
-		if(meshConditions && (meshChanged || data.action.size() != faces))
-		{
-			data.action.assign(faces, noAction);
-			data.aux.assign(faces, 0);
-			VOLT::vector<std::uint8_t> &action = data.action;
-			VOLT::vector<std::uint8_t> &aux = data.aux;
-			VOLT::HostParallelFor("rich.hydro.fluxes", faces, [&](std::size_t face)
-			{
-				for(std::size_t i = 0; i < sequence_.size(); ++i)
-				{
-					const pair<bool, bool> flag_aux = (*sequence_[i].first)(face, tess, cells);
-					if(flag_aux.first)
-					{
-						action[face] = i < maxKernelActions ? static_cast<std::uint8_t>(i) : noAction;
-						aux[face] = flag_aux.second ? 1 : 0;
-						break;
-					}
-				}
-			}, ConditionsThreadSafe());
-		}
-
-		// Gather compact normals and actions (evaluating non-mesh conditions only over activeFaces)
+		// Compute compact normals and actions strictly over activeFaces (O(M_f), no full-mesh O(N_f) repack on partial builds)
 		data.indNormals.resize(3 * Mf, VOLT::uninitialized);
 		data.indAction.resize(Mf, VOLT::uninitialized);
 		data.indAux.resize(Mf, VOLT::uninitialized);
-		const VOLT::vector<double> &cachedNormals = data.normals;
 		VOLT::vector<double> &indNormals = data.indNormals;
 		VOLT::HostParallelFor("rich.hydro.fluxes", Mf, [&](std::size_t k)
 		{
 			const std::size_t face = activeFaces[k];
-			indNormals[3 * k] = cachedNormals[3 * face];
-			indNormals[3 * k + 1] = cachedNormals[3 * face + 1];
-			indNormals[3 * k + 2] = cachedNormals[3 * face + 2];
+			const Vector3D normal = normalize(tess.Normal(face));
+			indNormals[3 * k] = normal.x;
+			indNormals[3 * k + 1] = normal.y;
+			indNormals[3 * k + 2] = normal.z;
 		});
-		if(meshConditions)
+		VOLT::vector<std::uint8_t> &indAction = data.indAction;
+		VOLT::vector<std::uint8_t> &indAux = data.indAux;
+		VOLT::HostParallelFor("rich.hydro.fluxes", Mf, [&](std::size_t k)
 		{
-			const VOLT::vector<std::uint8_t> &cachedAction = data.action;
-			const VOLT::vector<std::uint8_t> &cachedAux = data.aux;
-			VOLT::vector<std::uint8_t> &indAction = data.indAction;
-			VOLT::vector<std::uint8_t> &indAux = data.indAux;
-			VOLT::HostParallelFor("rich.hydro.fluxes", Mf, [&](std::size_t k)
+			const std::size_t face = activeFaces[k];
+			indAction[k] = noAction;
+			indAux[k] = 0;
+			for(std::size_t i = 0; i < sequence_.size(); ++i)
 			{
-				const std::size_t face = activeFaces[k];
-				indAction[k] = cachedAction[face];
-				indAux[k] = cachedAux[face];
-			});
-		}
-		else
-		{
-			VOLT::vector<std::uint8_t> &indAction = data.indAction;
-			VOLT::vector<std::uint8_t> &indAux = data.indAux;
-			VOLT::HostParallelFor("rich.hydro.fluxes", Mf, [&](std::size_t k)
-			{
-				const std::size_t face = activeFaces[k];
-				indAction[k] = noAction;
-				indAux[k] = 0;
-				for(std::size_t i = 0; i < sequence_.size(); ++i)
+				const pair<bool, bool> flag_aux = (*sequence_[i].first)(face, tess, cells);
+				if(flag_aux.first)
 				{
-					const pair<bool, bool> flag_aux = (*sequence_[i].first)(face, tess, cells);
-					if(flag_aux.first)
-					{
-						indAction[k] = i < maxKernelActions ? static_cast<std::uint8_t>(i) : noAction;
-						indAux[k] = flag_aux.second ? 1 : 0;
-						break;
-					}
+					indAction[k] = i < maxKernelActions ? static_cast<std::uint8_t>(i) : noAction;
+					indAux[k] = flag_aux.second ? 1 : 0;
+					break;
 				}
-			}, ConditionsThreadSafe());
-		}
+			}
+		}, ConditionsThreadSafe());
 
 		data.indSoundSpeeds.resize(2 * Mf);
 		data.indFluxes.clear();
@@ -1013,6 +999,51 @@ void ConditionActionFlux1::Calculate(vector<Conserved3D> &fluxes, const Tessella
 	interp_(tess, cells, time, face_values);
 	fluxes.resize(tess.GetTotalFacesNumber());
 	size_t Nloop = fluxes.size();
+	if (FluxesRunSerial())
+	{
+		arrays_.reset();
+		for (size_t i = 0; i < Nloop; ++i)
+		{
+			if (face_values[i].first.density < 0 || face_values[i].first.internal_energy < 0
+				|| face_values[i].second.density < 0 || face_values[i].second.internal_energy < 0)
+			{
+				UniversalError eo("Bad input to flux calculator");
+				eo.addEntry("Face", static_cast<double>(i));
+				eo.addEntry("Face neigh 0", static_cast<double>(tess.GetFaceNeighbors(i).first));
+				eo.addEntry("Face neigh 1", static_cast<double>(tess.GetFaceNeighbors(i).second));
+				eo.addEntry("First input Density", face_values[i].first.density);
+				eo.addEntry("First input pressure", face_values[i].first.pressure);
+				eo.addEntry("First input internal energy", face_values[i].first.internal_energy);
+				eo.addEntry("First input vx", face_values[i].first.velocity.x);
+				eo.addEntry("First input vy", face_values[i].first.velocity.y);
+				eo.addEntry("First input vz", face_values[i].first.velocity.z);
+				eo.addEntry("Second input Density", face_values[i].second.density);
+				eo.addEntry("Second input pressure", face_values[i].second.pressure);
+				eo.addEntry("Second input internal energy", face_values[i].second.internal_energy);
+				eo.addEntry("Second input vx", face_values[i].second.velocity.x);
+				eo.addEntry("Second input vy", face_values[i].second.velocity.y);
+				eo.addEntry("Second input vz", face_values[i].second.velocity.z);
+				eo.addEntry("First cell Density", cells[tess.GetFaceNeighbors(i).first].density);
+				eo.addEntry("First cell pressure", cells[tess.GetFaceNeighbors(i).first].pressure);
+				eo.addEntry("First cell internal energy", cells[tess.GetFaceNeighbors(i).first].internal_energy);
+				eo.addEntry("First cell vx", cells[tess.GetFaceNeighbors(i).first].velocity.x);
+				eo.addEntry("First cell vy", cells[tess.GetFaceNeighbors(i).first].velocity.y);
+				eo.addEntry("First cell vz", cells[tess.GetFaceNeighbors(i).first].velocity.z);
+				eo.addEntry("Second cell Density", cells[tess.GetFaceNeighbors(i).second].density);
+				eo.addEntry("Second cell pressure", cells[tess.GetFaceNeighbors(i).second].pressure);
+				eo.addEntry("Second cell internal energy", cells[tess.GetFaceNeighbors(i).second].internal_energy);
+				eo.addEntry("Second cell vx", cells[tess.GetFaceNeighbors(i).second].velocity.x);
+				eo.addEntry("Second cell vy", cells[tess.GetFaceNeighbors(i).second].velocity.y);
+				eo.addEntry("Second cell vz", cells[tess.GetFaceNeighbors(i).second].velocity.z);
+				eo.addEntry("Face vx", face_velocities[i].x);
+				eo.addEntry("Face vy", face_velocities[i].y);
+				eo.addEntry("Face vz", face_velocities[i].z);
+				throw eo;
+			}
+			choose_action(i, tess, cells, eos, face_velocities[i], sequence_, fluxes[i], time, face_values[i]);
+		}
+		return;
+	}
 	const ConditionActionFluxArrays *flat = this->KernelFluxes(tess, face_velocities, cells, eos);
 	/* The faces the kernel computed get their fluxes here, on the host's threads (they cannot throw). The loop
 	   below then goes through the others in order: bad inputs (thrown) and faces left to the actions. */

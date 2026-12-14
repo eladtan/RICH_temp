@@ -45,6 +45,33 @@ struct DefaultExtensiveUpdaterArrays
 
 namespace
 {
+bool ExtensiveUpdateRunsSerial()
+{
+	return VOLT::detail::Effective("rich.hydro.update", false).backend == VOLT::Backend::Serial;
+}
+
+void ApplyFaceToConserved(Conserved3D &e, const double *delta, Vector3D const& v, bool first)
+{
+	const double correction = delta[extensive::Energy] -
+		(v.x * delta[extensive::MomentumX] + v.y * delta[extensive::MomentumY] + v.z * delta[extensive::MomentumZ]) +
+		0.5 * (v.x * v.x + v.y * v.y + v.z * v.z) * delta[extensive::Mass];
+	const double sign = first ? -1.0 : 1.0;
+	e.mass += sign * delta[extensive::Mass];
+	e.momentum.x += sign * delta[extensive::MomentumX];
+	e.momentum.y += sign * delta[extensive::MomentumY];
+	e.momentum.z += sign * delta[extensive::MomentumZ];
+	e.energy += sign * delta[extensive::Energy];
+	e.internal_energy += sign * delta[extensive::InternalEnergy];
+	e.Erad += sign * delta[extensive::Erad];
+	e.Erad_dt += sign * delta[extensive::EradDt];
+	e.Erad_dt_dt += sign * delta[extensive::EradDtDt];
+	for(std::size_t j = 0; j < ENERGY_GROUPS_NUM; ++j)
+		e.Eg[j] += sign * delta[extensive::FirstGroup + j];
+	for(std::size_t j = 0; j < MAX_TRACERS; ++j)
+		e.tracers[j] += sign * delta[extensive::FirstTracer + j];
+	e.internal_energy += sign * correction;
+}
+
 void ToFields(Conserved3D const& c, double *out)
 {
 	out[extensive::Mass] = c.mass;
@@ -1500,56 +1527,101 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	});
 	}
 
-	if(!arrays_)
-		arrays_ = std::make_shared<DefaultExtensiveUpdaterArrays>();
-	DefaultExtensiveUpdaterArrays& data = *arrays_;
+	const bool serial_update = ExtensiveUpdateRunsSerial();
+	std::vector<double> serial_old_ek, serial_old_etherm, serial_old_e;
+	std::vector<std::uint64_t> serial_invalid_mask;
+	DefaultExtensiveUpdaterArrays* data_ptr = nullptr;
 	const std::size_t K = extensive::fields;
-	if(touched_count > 0)
+	if(serial_update)
 	{
-		data.indDeltaOffsets.resize(touched_count + 1, VOLT::uninitialized);
-		data.indDeltaIndices.resize(delta_count, VOLT::uninitialized);
-		data.indDeltas.resize(delta_count * K, VOLT::uninitialized);
-		data.indExtensives.resize(touched_count * K, VOLT::uninitialized);
-		data.indOldEk.clear();
-		data.indOldEk.resize(touched_count, VOLT::uninitialized);
-		data.indOldEtherm.clear();
-		data.indOldEtherm.resize(touched_count, VOLT::uninitialized);
-		data.indOldE.clear();
-		data.indOldE.resize(touched_count, VOLT::uninitialized);
-		data.indInvalidMask.clear();
-		data.indInvalidMask.resize(touched_count, VOLT::uninitialized);
+		arrays_.reset();
+		if(touched_count > 0)
+		{
+			serial_old_ek.resize(touched_count);
+			serial_old_etherm.resize(touched_count);
+			serial_old_e.resize(touched_count);
+			serial_invalid_mask.resize(touched_count);
+			for(std::size_t t = 0; t < touched_count; ++t)
+			{
+				Conserved3D& ext = extensives[TouchedIndices[t]];
+				serial_old_ek[t] = 0.5 * (ext.momentum.x * ext.momentum.x + ext.momentum.y * ext.momentum.y +
+					ext.momentum.z * ext.momentum.z) / ext.mass;
+				serial_old_etherm[t] = ext.internal_energy;
+				serial_old_e[t] = ext.energy;
+				for(std::size_t pos = delta_offsets[t]; pos < delta_offsets[t + 1]; ++pos)
+				{
+					const Conserved3D& d = local_deltas[delta_indices[pos]].delta;
+					ext.mass += d.mass;
+					ext.momentum.x += d.momentum.x;
+					ext.momentum.y += d.momentum.y;
+					ext.momentum.z += d.momentum.z;
+					ext.energy += d.energy;
+					ext.internal_energy += d.internal_energy;
+					ext.Erad += d.Erad;
+					ext.Erad_dt += d.Erad_dt;
+					ext.Erad_dt_dt += d.Erad_dt_dt;
+					for(std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+						ext.Eg[g] += d.Eg[g];
+					for(std::size_t tr = 0; tr < MAX_TRACERS; ++tr)
+						ext.tracers[tr] += d.tracers[tr];
+				}
+				serial_invalid_mask[t] = IndividualHydroInvalidComponentMask(ext);
+			}
+		}
+	}
+	else
+	{
+		if(!arrays_)
+			arrays_ = std::make_shared<DefaultExtensiveUpdaterArrays>();
+		data_ptr = arrays_.get();
+		DefaultExtensiveUpdaterArrays& data = *data_ptr;
+		if(touched_count > 0)
+		{
+			data.indDeltaOffsets.resize(touched_count + 1, VOLT::uninitialized);
+			data.indDeltaIndices.resize(delta_count, VOLT::uninitialized);
+			data.indDeltas.resize(delta_count * K, VOLT::uninitialized);
+			data.indExtensives.resize(touched_count * K, VOLT::uninitialized);
+			data.indOldEk.clear();
+			data.indOldEk.resize(touched_count, VOLT::uninitialized);
+			data.indOldEtherm.clear();
+			data.indOldEtherm.resize(touched_count, VOLT::uninitialized);
+			data.indOldE.clear();
+			data.indOldE.resize(touched_count, VOLT::uninitialized);
+			data.indInvalidMask.clear();
+			data.indInvalidMask.resize(touched_count, VOLT::uninitialized);
 
-		VOLT::vector<std::size_t>& flat_offsets = data.indDeltaOffsets;
-		VOLT::HostParallelFor("rich.hydro.update", touched_count + 1, [&](std::size_t t)
-		{
-			flat_offsets[t] = delta_offsets[t];
-		});
-		VOLT::vector<std::size_t>& flat_indices = data.indDeltaIndices;
-		VOLT::vector<double>& flat_deltas = data.indDeltas;
-		VOLT::HostParallelFor("rich.hydro.update", delta_count, [&](std::size_t p)
-		{
-			flat_indices[p] = delta_indices[p];
-			ToFields(local_deltas[p].delta, flat_deltas.data() + p * K);
-		});
-		VOLT::vector<double>& flat_extensives = data.indExtensives;
-		VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
-		{
-			ToFields(extensives[TouchedIndices[t]], flat_extensives.data() + t * K);
-		});
+			VOLT::vector<std::size_t>& flat_offsets = data.indDeltaOffsets;
+			VOLT::HostParallelFor("rich.hydro.update", touched_count + 1, [&](std::size_t t)
+			{
+				flat_offsets[t] = delta_offsets[t];
+			});
+			VOLT::vector<std::size_t>& flat_indices = data.indDeltaIndices;
+			VOLT::vector<double>& flat_deltas = data.indDeltas;
+			VOLT::HostParallelFor("rich.hydro.update", delta_count, [&](std::size_t p)
+			{
+				flat_indices[p] = delta_indices[p];
+				ToFields(local_deltas[p].delta, flat_deltas.data() + p * K);
+			});
+			VOLT::vector<double>& flat_extensives = data.indExtensives;
+			VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
+			{
+				ToFields(extensives[TouchedIndices[t]], flat_extensives.data() + t * K);
+			});
 
-		// VOLT Stage 1: apply CSR deltas in exact local-face then ascending-rank order and validate pre-sync state
-		{
-			VOLT::Stage stage("rich.hydro.update");
-			extensive::IndividualApplyAndCheck kernel;
-			kernel.deltaOffsets = stage.Read(data.indDeltaOffsets).data();
-			kernel.deltaIndices = stage.Read(data.indDeltaIndices).data();
-			kernel.deltas = stage.Read(data.indDeltas).data();
-			kernel.extensives = stage.Write(data.indExtensives).data();
-			kernel.oldEk = stage.Write(data.indOldEk).data();
-			kernel.oldEtherm = stage.Write(data.indOldEtherm).data();
-			kernel.oldE = stage.Write(data.indOldE).data();
-			kernel.invalidMask = stage.Write(data.indInvalidMask).data();
-			stage.For(touched_count, kernel);
+			// VOLT Stage 1: apply CSR deltas in exact local-face then ascending-rank order and validate pre-sync state
+			{
+				VOLT::Stage stage("rich.hydro.update");
+				extensive::IndividualApplyAndCheck kernel;
+				kernel.deltaOffsets = stage.Read(data.indDeltaOffsets).data();
+				kernel.deltaIndices = stage.Read(data.indDeltaIndices).data();
+				kernel.deltas = stage.Read(data.indDeltas).data();
+				kernel.extensives = stage.Write(data.indExtensives).data();
+				kernel.oldEk = stage.Write(data.indOldEk).data();
+				kernel.oldEtherm = stage.Write(data.indOldEtherm).data();
+				kernel.oldE = stage.Write(data.indOldE).data();
+				kernel.invalidMask = stage.Write(data.indInvalidMask).data();
+				stage.For(touched_count, kernel);
+			}
 		}
 	}
 
@@ -1557,7 +1629,7 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		[&extensives, &TouchedIndices, &work_cell_ids, &local_deltas,
 			locally_constructed_delta_count, &fluxes, &tess, &context, &cells,
 			&edge_velocities, &point_velocities, &interp_values,
-			&data, touched_count, K, radiation_group_count, rank](char const* phase, bool already_unpacked)
+			data_ptr, &serial_invalid_mask, serial_update, touched_count, rank](char const* phase, bool already_unpacked)
 	{
 		std::uint64_t invalid_cell_id =
 			std::numeric_limits<std::uint64_t>::max();
@@ -1570,11 +1642,15 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 			std::numeric_limits<std::uint64_t>::max();
 		if(touched_count > 0)
 		{
-			const VOLT::vector<std::uint64_t>& masks = data.indInvalidMask;
-			const VOLT::vector<double>& flat_ext = data.indExtensives;
+			const std::uint64_t* masks_ptr = serial_update
+				? serial_invalid_mask.data()
+				: std::as_const(data_ptr->indInvalidMask).data();
+			const double* flat_ext_ptr = serial_update
+				? nullptr
+				: std::as_const(data_ptr->indExtensives).data();
 			for(std::size_t t = 0; t < touched_count; ++t)
 			{
-				std::uint64_t const component_mask = masks[t];
+				std::uint64_t const component_mask = masks_ptr[t];
 				if(component_mask == 0)
 					continue;
 				std::size_t const i = TouchedIndices[t];
@@ -1582,15 +1658,29 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 					std::numeric_limits<std::uint64_t>::max();
 				if((component_mask & 8) != 0)
 				{
-					const double* e = flat_ext.data() + t * K;
-					for(std::size_t group = 0; group < radiation_group_count; ++group)
-						if(!std::isfinite(e[extensive::FirstGroup + group]) ||
-							e[extensive::FirstGroup + group] < 0)
-						{
-							cell_invalid_group =
-								std::min(cell_invalid_group,
-									static_cast<std::uint64_t>(group));
-						}
+					if(serial_update)
+					{
+						for(std::size_t group = 0; group < radiation_group_count; ++group)
+							if(!std::isfinite(extensives[i].Eg[group]) ||
+								extensives[i].Eg[group] < 0)
+							{
+								cell_invalid_group =
+									std::min(cell_invalid_group,
+										static_cast<std::uint64_t>(group));
+							}
+					}
+					else
+					{
+						const double* e = flat_ext_ptr + t * extensive::fields;
+						for(std::size_t group = 0; group < radiation_group_count; ++group)
+							if(!std::isfinite(e[extensive::FirstGroup + group]) ||
+								e[extensive::FirstGroup + group] < 0)
+							{
+								cell_invalid_group =
+									std::min(cell_invalid_group,
+										static_cast<std::uint64_t>(group));
+							}
+					}
 				}
 				const std::uint64_t cell_id =
 					static_cast<std::uint64_t>(work_cell_ids[i]);
@@ -1635,12 +1725,12 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 #endif
 		if(invalid_cell_id != std::numeric_limits<std::uint64_t>::max())
 		{
-			if(!already_unpacked && touched_count > 0)
+			if(!already_unpacked && touched_count > 0 && data_ptr != nullptr)
 			{
-				const VOLT::vector<double>& updated = data.indExtensives;
+				const VOLT::vector<double>& updated = data_ptr->indExtensives;
 				VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
 				{
-					FromFields(updated.data() + t * K, extensives[TouchedIndices[t]]);
+					FromFields(updated.data() + t * extensive::fields, extensives[TouchedIndices[t]]);
 				});
 			}
 #ifdef RICH_MPI
@@ -1690,26 +1780,53 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				std::to_string(invalid_component_mask));
 		}
 	};
-	require_valid_updated_state("before_dual_energy_synchronization", false);
+	require_valid_updated_state("before_dual_energy_synchronization", serial_update);
 
-	// VOLT Stage 2: exact 0.95-1.05 dual-energy synchronization and post-sync validation
+	// Stage 2: exact 0.95-1.05 dual-energy synchronization and post-sync validation
 	if(touched_count > 0)
 	{
+		if(serial_update)
 		{
-			VOLT::Stage stage("rich.hydro.update");
-			extensive::IndividualSyncDualEnergy kernel;
-			kernel.oldEk = stage.Read(data.indOldEk).data();
-			kernel.oldEtherm = stage.Read(data.indOldEtherm).data();
-			kernel.oldE = stage.Read(data.indOldE).data();
-			kernel.extensives = stage.Write(data.indExtensives).data();
-			kernel.invalidMask = stage.Write(data.indInvalidMask).data();
-			stage.For(touched_count, kernel);
+			for(std::size_t t = 0; t < touched_count; ++t)
+			{
+				Conserved3D& ext = extensives[TouchedIndices[t]];
+				const double dEtherm = ext.internal_energy - serial_old_etherm[t];
+				const double Eknew = 0.5 * (ext.momentum.x * ext.momentum.x + ext.momentum.y * ext.momentum.y +
+					ext.momentum.z * ext.momentum.z) / ext.mass;
+				const double dEk = Eknew - serial_old_ek[t];
+				const double dE = ext.energy - serial_old_e[t];
+				if(dEtherm * (dE - dEk) > 0 &&
+					std::abs(dEtherm) > 0.95 * std::abs(dE - dEk) &&
+					std::abs(dEtherm) < 1.05 * std::abs(dE - dEk))
+				{
+					const double synchronized_internal_energy = ext.energy - Eknew;
+					if(synchronized_internal_energy > 0 && std::isfinite(synchronized_internal_energy))
+					{
+						ext.internal_energy = synchronized_internal_energy;
+					}
+				}
+				serial_invalid_mask[t] = IndividualHydroInvalidComponentMask(ext);
+			}
 		}
-		const VOLT::vector<double>& updated = data.indExtensives;
-		VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
+		else
 		{
-			FromFields(updated.data() + t * K, extensives[TouchedIndices[t]]);
-		});
+			DefaultExtensiveUpdaterArrays& data = *data_ptr;
+			{
+				VOLT::Stage stage("rich.hydro.update");
+				extensive::IndividualSyncDualEnergy kernel;
+				kernel.oldEk = stage.Read(data.indOldEk).data();
+				kernel.oldEtherm = stage.Read(data.indOldEtherm).data();
+				kernel.oldE = stage.Read(data.indOldE).data();
+				kernel.extensives = stage.Write(data.indExtensives).data();
+				kernel.invalidMask = stage.Write(data.indInvalidMask).data();
+				stage.For(touched_count, kernel);
+			}
+			const VOLT::vector<double>& updated = data.indExtensives;
+			VOLT::HostParallelFor("rich.hydro.update", touched_count, [&](std::size_t t)
+			{
+				FromFields(updated.data() + t * K, extensives[TouchedIndices[t]]);
+			});
+		}
 	}
 	require_valid_updated_state("after_dual_energy_synchronization", true);
 	if(canonical_extensives != nullptr)
@@ -1817,6 +1934,55 @@ void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, cons
 	if (N == 0)
 	{
 		extensives.resize(0);
+		return;
+	}
+	if (ExtensiveUpdateRunsSerial())
+	{
+		arrays_.reset();
+		std::vector<double> oldEk(N), oldEtherm(N), oldE(N);
+		for (size_t i = 0; i < N; ++i)
+		{
+			const Conserved3D &ext = extensives[i];
+			oldEk[i] = 0.5 * (ext.momentum.x * ext.momentum.x + ext.momentum.y * ext.momentum.y +
+				ext.momentum.z * ext.momentum.z) / ext.mass;
+			oldEtherm[i] = ext.internal_energy;
+			oldE[i] = ext.energy;
+		}
+		double delta[extensive::fields];
+		for (size_t face = 0; face < Nfluxes; ++face)
+		{
+			const auto neighbors = tess.GetFaceNeighbors(face);
+			const bool has_first = neighbors.first < N;
+			const bool has_second = neighbors.second < N;
+			if (!has_first && !has_second)
+				continue;
+			ToFields(fluxes[face], delta);
+			extensive::FaceDelta(delta, dt, tess.GetArea(face));
+			if (has_first)
+				ApplyFaceToConserved(extensives[neighbors.first], delta, cells[neighbors.first].velocity, true);
+			if (has_second)
+				ApplyFaceToConserved(extensives[neighbors.second], delta, cells[neighbors.second].velocity, false);
+		}
+		for (size_t i = 0; i < N; ++i)
+		{
+			Conserved3D &ext = extensives[i];
+			const double dEtherm = ext.internal_energy - oldEtherm[i];
+			const double Eknew = 0.5 * (ext.momentum.x * ext.momentum.x + ext.momentum.y * ext.momentum.y +
+				ext.momentum.z * ext.momentum.z) / ext.mass;
+			const double dEk = Eknew - oldEk[i];
+			const double dE = ext.energy - oldE[i];
+			if (dEtherm * (dE - dEk) > 0 &&
+				std::abs(dEtherm) > 0.95 * std::abs(dE - dEk) &&
+				std::abs(dEtherm) < 1.05 * std::abs(dE - dEk))
+			{
+				ext.internal_energy = ext.energy - Eknew;
+			}
+			else
+			{
+				ext.energy = ext.internal_energy + Eknew;
+			}
+		}
+		extensives.resize(tess.GetPointNo());
 		return;
 	}
 	if (!arrays_)

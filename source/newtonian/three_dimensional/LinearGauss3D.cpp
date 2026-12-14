@@ -340,10 +340,30 @@ namespace
 			derivative.Erad = 0;
 			derivative.Erad_dt = 0;
 			derivative.Erad_dt_dt = 0;
-			derivative.Eg.assign(ENERGY_GROUPS_NUM, 0);
-			derivative.tracers.fill(0);
+			if(derivative.Eg.size() != ENERGY_GROUPS_NUM)
+			{
+				derivative.Eg.assign(ENERGY_GROUPS_NUM, 0.0);
+			}
+			else
+			{
+				std::fill(derivative.Eg.begin(), derivative.Eg.end(), 0.0);
+			}
+			for(size_t j = tracers; j < MAX_TRACERS; ++j)
+			{
+				derivative.tracers[j] = 0.0;
+			}
 			SetFields(derivative, values + dim * fields, tracers);
 		}
+	}
+
+	bool SlopesRunSerial(void)
+	{
+		return VOLT::detail::Effective("rich.hydro.slopes", false).backend == VOLT::Backend::Serial;
+	}
+
+	bool FluxesRunSerial(void)
+	{
+		return VOLT::detail::Effective("rich.hydro.fluxes", false).backend == VOLT::Backend::Serial;
 	}
 
 	// The flat fields of a slope
@@ -1435,6 +1455,664 @@ namespace
 		}
 	}
 
+	// Zero-copy L1-resident scratch for bit-exact Backend::Serial slope calculation via gauss::CellSlope
+	struct SerialCellScratch
+	{
+		size_t capK = 0;
+		size_t capFields = 0;
+		std::array<size_t, 2> cellFaceOffsets{0, 0};
+		std::vector<size_t> cellFaces;
+		std::vector<size_t> faceNeighbors;
+		std::vector<size_t> wallSlot;
+		std::vector<size_t> stateIndex;
+		std::vector<std::uint8_t> limiterSkipFace;
+		std::vector<double> faceCM;
+		std::vector<double> faceArea;
+		std::vector<double> meshPoint;
+		std::vector<double> pointCM;
+		double volume = 0.0;
+		double width = 0.0;
+		std::vector<double> values;
+		std::vector<std::uint8_t> skip;
+		std::array<double, 3 * gauss::maxFields> slopeBuf{};
+		std::array<double, 3 * gauss::maxFields> naiveBuf{};
+		ComputationalCell3D wallCell;
+
+		void Ensure(size_t K, size_t fields)
+		{
+			const size_t needK = K > 0 ? K : 1;
+			if(needK > capK)
+			{
+				cellFaces.resize(needK);
+				faceNeighbors.resize(2 * needK);
+				wallSlot.assign(needK, 0);
+				for(size_t k = 0; k < needK; ++k)
+				{
+					cellFaces[k] = k;
+					faceNeighbors[2 * k] = 0;
+					faceNeighbors[2 * k + 1] = 1 + k;
+				}
+				stateIndex.resize(1 + needK);
+				limiterSkipFace.resize(needK);
+				faceCM.resize(3 * needK);
+				faceArea.resize(needK);
+				meshPoint.resize(3 * (1 + needK));
+				pointCM.resize(3 * (1 + needK));
+				skip.resize(1 + needK);
+				capK = needK;
+			}
+			if(fields > capFields || values.size() < (1 + capK) * fields)
+			{
+				values.resize((1 + capK) * fields);
+				capFields = fields;
+			}
+		}
+	};
+
+	// Computes one cell's limited & unlimited slopes directly into rslope/naive_rslope via unmodified gauss::CellSlope
+	void ComputeCellSlopeSerial(Tessellation3D const& tess, vector<ComputationalCell3D> const& cell_source,
+		vector<ComputationalCell3D> const& raw_cells, Ghost3D const& ghost, EquationOfState const& eos,
+		gauss::Config const& config, double time, bool sr, bool hasPeriodic, vector<bool> const& mpiGhostMask,
+		size_t skip_idx, std::function<bool(Tessellation3D const&, size_t)> const& limiter_face_skip,
+		size_t i, SerialCellScratch &s, Slope3D &rslope, Slope3D &naive_rslope)
+	{
+		const size_t CellNumber = tess.GetPointNo();
+		face_vec const& faces = tess.GetCellFaces(i);
+		const size_t K = faces.size();
+		const size_t fields = config.fields;
+		const size_t tracers = config.tracers;
+		const bool hasSkip = config.skip && skip_idx < MAX_STICKERS;
+		const bool hasLimiterSkip = static_cast<bool>(limiter_face_skip);
+
+		s.Ensure(K, fields);
+		s.cellFaceOffsets[0] = 0;
+		s.cellFaceOffsets[1] = K;
+		const Vector3D &center = tess.GetMeshPoint(i);
+		const Vector3D &cell_cm = tess.GetCellCM(i);
+		s.meshPoint[0] = center.x;
+		s.meshPoint[1] = center.y;
+		s.meshPoint[2] = center.z;
+		s.pointCM[0] = cell_cm.x;
+		s.pointCM[1] = cell_cm.y;
+		s.pointCM[2] = cell_cm.z;
+		s.volume = tess.GetVolume(i);
+		s.width = tess.GetWidth(i);
+		s.stateIndex[0] = 0;
+
+		const ComputationalCell3D &cell = cell_source[i];
+		PackCellFields(cell, s.values.data(), tracers);
+		if(config.skip)
+		{
+			s.skip[0] = (hasSkip && cell.stickers[skip_idx]) ? 1 : 0;
+		}
+
+		for(size_t k = 0; k < K; ++k)
+		{
+			const size_t face = faces[k];
+			const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
+			const size_t other = neighbors.first == i ? neighbors.second : neighbors.first;
+			const Vector3D &fcm = tess.FaceCM(face);
+			s.faceCM[3 * k] = fcm.x;
+			s.faceCM[3 * k + 1] = fcm.y;
+			s.faceCM[3 * k + 2] = fcm.z;
+			s.faceArea[k] = tess.GetArea(face);
+			const Vector3D &otherPt = tess.GetMeshPoint(other);
+			const Vector3D &otherCM = tess.GetCellCM(other);
+			s.meshPoint[3 * (1 + k)] = otherPt.x;
+			s.meshPoint[3 * (1 + k) + 1] = otherPt.y;
+			s.meshPoint[3 * (1 + k) + 2] = otherPt.z;
+			s.pointCM[3 * (1 + k)] = otherCM.x;
+			s.pointCM[3 * (1 + k) + 1] = otherCM.y;
+			s.pointCM[3 * (1 + k) + 2] = otherCM.z;
+			if(hasLimiterSkip)
+			{
+				s.limiterSkipFace[k] = limiter_face_skip(tess, face) ? 1 : 0;
+			}
+			if(other >= CellNumber && tess.BoundaryFace(face))
+			{
+				s.wallCell = ghost.GetGhostCell(tess, raw_cells, i, other, time, face);
+				if(sr)
+				{
+					const double gamma = 1.0 / std::sqrt(1.0 - ScalarProd(s.wallCell.velocity, s.wallCell.velocity));
+					s.wallCell.velocity *= gamma;
+				}
+				s.stateIndex[1 + k] = 1 + k;
+				PackCellFields(s.wallCell, s.values.data() + (1 + k) * fields, tracers);
+				if(config.skip)
+				{
+					s.skip[1 + k] = (hasSkip && s.wallCell.stickers[skip_idx]) ? 1 : 0;
+				}
+			}
+			else
+			{
+				const size_t src = other < CellNumber ? other :
+					ResolveStateIndex(tess, other, CellNumber, hasPeriodic, mpiGhostMask);
+				if(src >= cell_source.size())
+				{
+					s.stateIndex[1 + k] = 1 + K;
+					if(config.skip)
+					{
+						s.skip[1 + k] = 0;
+					}
+				}
+				else
+				{
+					s.stateIndex[1 + k] = 1 + k;
+					PackCellFields(cell_source[src], s.values.data() + (1 + k) * fields, tracers);
+					if(config.skip)
+					{
+						s.skip[1 + k] = (hasSkip && cell_source[src].stickers[skip_idx]) ? 1 : 0;
+					}
+				}
+			}
+		}
+
+		gauss::Mesh localMesh;
+		localMesh.cellFaceOffsets = s.cellFaceOffsets.data();
+		localMesh.cellFaces = s.cellFaces.data();
+		localMesh.faceNeighbors = s.faceNeighbors.data();
+		localMesh.faceCM = s.faceCM.data();
+		localMesh.faceArea = s.faceArea.data();
+		localMesh.wallSlot = s.wallSlot.data();
+		localMesh.limiterSkipFace = hasLimiterSkip ? s.limiterSkipFace.data() : nullptr;
+		localMesh.meshPoint = s.meshPoint.data();
+		localMesh.pointCM = s.pointCM.data();
+		localMesh.volume = &s.volume;
+		localMesh.width = &s.width;
+		localMesh.stateIndex = s.stateIndex.data();
+		localMesh.cellsNum = 1;
+		localMesh.pointsNum = 1 + K;
+
+		gauss::State localState;
+		localState.values = s.values.data();
+		localState.skip = config.skip ? s.skip.data() : nullptr;
+
+		double soundSpeed = 0.0;
+		bool soundSpeedFailed = false;
+		if(config.limit)
+		{
+			try
+			{
+				soundSpeed = eos.de2c(cell.density, cell.internal_energy, cell.tracers, ComputationalCell3D::tracerNames);
+			}
+			catch(UniversalError &)
+			{
+				soundSpeedFailed = true;
+			}
+		}
+
+		const std::uint8_t status = gauss::CellSlope(localMesh, localState, config, 0, soundSpeed, soundSpeedFailed,
+			s.slopeBuf.data(), s.naiveBuf.data());
+		if(status != gauss::Ok)
+		{
+			if(status & gauss::ManyNeighbors)
+			{
+				std::cout << "Cell has too many neighbors in calc naive slope, Cell x cor " << center.x <<
+					" Cell y cor " << center.y << " Cell z cor " << center.z << std::endl;
+			}
+			switch(gauss::Failure(status))
+			{
+				case gauss::Ok:
+					break;
+				case gauss::UnresolvedNeighbor:
+					for(size_t face : faces)
+					{
+						const size_t neighbor = tess.GetFaceNeighbors(face).first == i ?
+							tess.GetFaceNeighbors(face).second : tess.GetFaceNeighbors(face).first;
+						if(neighbor >= CellNumber && tess.BoundaryFace(face))
+						{
+							continue;
+						}
+						const size_t other_cell = neighbor < CellNumber ? neighbor :
+							ResolveStateIndex(tess, neighbor, CellNumber, hasPeriodic, mpiGhostMask);
+						if(other_cell >= cell_source.size())
+						{
+							UniversalError error("Unable to resolve periodic neighbor in LinearGauss3D");
+							error.addEntry("Cell", static_cast<double>(i));
+							error.addEntry("Face", static_cast<double>(face));
+							error.addEntry("Resolved neighbor", static_cast<double>(other_cell));
+							error.addEntry("Cell array size", static_cast<double>(cell_source.size()));
+							throw error;
+						}
+					}
+					throw UniversalError("Unable to resolve periodic neighbor in LinearGauss3D");
+				case gauss::BadNeighborDensity:
+					throw UniversalError("Bad density getneighborcell");
+				case gauss::SingularMatrix:
+				{
+					std::array<double, 10> matrix{};
+					gauss::CellSlope(localMesh, localState, config, 0, 0.0, false,
+						s.slopeBuf.data(), s.naiveBuf.data(), matrix.data());
+					UniversalError eo("Singular matrix");
+					eo.addEntry("Cell x cor", center.x);
+					eo.addEntry("Cell y cor", center.y);
+					eo.addEntry("Cell z cor", center.z);
+					eo.addEntry("Cell CMx cor", cell_cm.x);
+					eo.addEntry("Cell CMy cor", cell_cm.y);
+					eo.addEntry("Cell CMz cor", cell_cm.z);
+					eo.addEntry("Cell volume", s.volume);
+					eo.addEntry("Det was", matrix[9]);
+					for(size_t face : faces)
+					{
+						const size_t other = tess.GetFaceNeighbors(face).first == i ?
+							tess.GetFaceNeighbors(face).second : tess.GetFaceNeighbors(face).first;
+						const Vector3D c_ij = tess.FaceCM(face) - 0.5 * (tess.GetCellCM(other) + cell_cm);
+						eo.addEntry("Neighbor x", tess.GetMeshPoint(other).x);
+						eo.addEntry("Neighbor y", tess.GetMeshPoint(other).y);
+						eo.addEntry("Neighbor z", tess.GetMeshPoint(other).z);
+						eo.addEntry("Face", static_cast<double>(face));
+						eo.addEntry("Neighbor Cx", c_ij.x);
+						eo.addEntry("Neighbor Cy", c_ij.y);
+						eo.addEntry("Neighbor Cz", c_ij.z);
+						eo.addEntry("Face Cx", tess.FaceCM(face).x);
+						eo.addEntry("Face Cy", tess.FaceCM(face).y);
+						eo.addEntry("Face Cz", tess.FaceCM(face).z);
+						eo.addEntry("Face area", tess.GetArea(face));
+					}
+					for(size_t j = 0; j < 9; ++j)
+					{
+						eo.addEntry("M", matrix[j]);
+					}
+					throw eo;
+				}
+				case gauss::BadSlope:
+				{
+					UniversalError eo("Bad slope");
+					eo.addEntry("boundary_slope", HasBoundaryFace(tess, i));
+					throw eo;
+				}
+				case gauss::BadEos:
+#ifdef RICH_DEBUG
+					try
+					{
+#endif
+						eos.de2c(cell.density, cell.internal_energy, cell.tracers, ComputationalCell3D::tracerNames);
+						throw UniversalError("LinearGauss3D: the equation of state failed at a cell");
+#ifdef RICH_DEBUG
+					}
+					catch(UniversalError &eo)
+					{
+						eo.addEntry("Error LinearGauss3D", 0);
+						eo.addEntry("Cell number", i);
+						throw eo;
+					}
+#endif
+				case gauss::BadLimitedSlope:
+				{
+					UniversalError eo("Bad slope limited");
+					eo.addEntry("boundary_slope", HasBoundaryFace(tess, i));
+#ifdef RICH_DEBUG
+					eo.addEntry("Error LinearGauss3D", 0);
+					eo.addEntry("Cell number", i);
+#endif
+					throw eo;
+				}
+				default:
+					throw UniversalError("LinearGauss3D: unknown slope status");
+			}
+		}
+
+		SetSlope(rslope, s.slopeBuf.data(), fields, tracers);
+		SetSlope(naive_rslope, s.naiveBuf.data(), fields, tracers);
+	}
+
+	struct SerialFailedFaceSide
+	{
+		size_t face = 0;
+		size_t side = 0;
+		size_t point = 0;
+		std::uint8_t status = gauss::Ok;
+	};
+
+	// Interpolates one side of a face directly on host (bit-exact with gauss::FaceSide + EOS + RepairFailedFaceSides)
+	std::uint8_t InterpolateFaceSideSerial(Tessellation3D const& tess, vector<ComputationalCell3D> const& cell_source,
+		vector<ComputationalCell3D> const& raw_cells, vector<Slope3D> const& rslopes, Ghost3D const& ghost,
+		EquationOfState const& eos, gauss::Config const& config, double time, bool sr, bool hasPeriodic,
+		vector<bool> const& mpiGhostMask, size_t face, size_t side, ComputationalCell3D &out,
+		ComputationalCell3D &wallCellBuf, Slope3D &wallSlopeBuf)
+	{
+		const size_t CellNumber = tess.GetPointNo();
+		const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
+		const size_t point = side == 0 ? neighbors.first : neighbors.second;
+		const size_t other = side == 0 ? neighbors.second : neighbors.first;
+		if(point >= CellNumber && other >= CellNumber)
+		{
+			if(CellNumber > 0)
+			{
+				out = raw_cells[0];
+			}
+			return gauss::NoSide;
+		}
+		const bool isWall = point >= CellNumber && tess.BoundaryFace(face);
+		const ComputationalCell3D *sourceCell = nullptr;
+		const Slope3D *slopePtr = nullptr;
+		if(isWall)
+		{
+			wallCellBuf = ghost.GetGhostCell(tess, raw_cells, other, point, time, face);
+			if(sr)
+			{
+				const double gamma = 1.0 / std::sqrt(1.0 - ScalarProd(wallCellBuf.velocity, wallCellBuf.velocity));
+				wallCellBuf.velocity *= gamma;
+			}
+			sourceCell = &wallCellBuf;
+			wallSlopeBuf = ghost.GetGhostGradient(tess, raw_cells, rslopes, point, time, face);
+			slopePtr = &wallSlopeBuf;
+		}
+		else
+		{
+			const size_t source = point < CellNumber ? point :
+				ResolveStateIndex(tess, point, CellNumber, hasPeriodic, mpiGhostMask);
+			sourceCell = &cell_source[source];
+			slopePtr = source < rslopes.size() ? &rslopes[source] : nullptr;
+		}
+
+		const Vector3D &cm = tess.GetCellCM(point);
+		const Vector3D &target = tess.FaceCM(face);
+		const double ox = target.x - cm.x;
+		const double oy = target.y - cm.y;
+		const double oz = target.z - cm.z;
+
+		ReplaceComputationalCell(out, *sourceCell);
+		if(slopePtr != nullptr)
+		{
+			const ComputationalCell3D &sx = slopePtr->xderivative;
+			const ComputationalCell3D &sy = slopePtr->yderivative;
+			const ComputationalCell3D &sz = slopePtr->zderivative;
+			out.density = gauss::InterpolateFused(sourceCell->density, sx.density, sy.density, sz.density, ox, oy, oz);
+			out.pressure = gauss::InterpolateFused(sourceCell->pressure, sx.pressure, sy.pressure, sz.pressure, ox, oy, oz);
+			out.internal_energy = gauss::InterpolateFused(sourceCell->internal_energy, sx.internal_energy, sy.internal_energy, sz.internal_energy, ox, oy, oz);
+			out.velocity.x = gauss::InterpolateFused(sourceCell->velocity.x, sx.velocity.x, sy.velocity.x, sz.velocity.x, ox, oy, oz);
+			out.velocity.y = gauss::InterpolateFused(sourceCell->velocity.y, sx.velocity.y, sy.velocity.y, sz.velocity.y, ox, oy, oz);
+			out.velocity.z = gauss::InterpolateFused(sourceCell->velocity.z, sx.velocity.z, sy.velocity.z, sz.velocity.z, ox, oy, oz);
+			out.cs = gauss::InterpolateFused(sourceCell->cs, sx.cs, sy.cs, sz.cs, ox, oy, oz);
+			out.dt = gauss::InterpolateFused(sourceCell->dt, sx.dt, sy.dt, sz.dt, ox, oy, oz);
+			for(size_t t = 0; t < config.tracers; ++t)
+			{
+				out.tracers[t] = gauss::InterpolateFused(sourceCell->tracers[t], sx.tracers[t], sy.tracers[t], sz.tracers[t], ox, oy, oz);
+			}
+		}
+		else
+		{
+			out.density = gauss::InterpolateFused(sourceCell->density, 0.0, 0.0, 0.0, ox, oy, oz);
+			out.pressure = gauss::InterpolateFused(sourceCell->pressure, 0.0, 0.0, 0.0, ox, oy, oz);
+			out.internal_energy = gauss::InterpolateFused(sourceCell->internal_energy, 0.0, 0.0, 0.0, ox, oy, oz);
+			out.velocity.x = gauss::InterpolateFused(sourceCell->velocity.x, 0.0, 0.0, 0.0, ox, oy, oz);
+			out.velocity.y = gauss::InterpolateFused(sourceCell->velocity.y, 0.0, 0.0, 0.0, ox, oy, oz);
+			out.velocity.z = gauss::InterpolateFused(sourceCell->velocity.z, 0.0, 0.0, 0.0, ox, oy, oz);
+			out.cs = gauss::InterpolateFused(sourceCell->cs, 0.0, 0.0, 0.0, ox, oy, oz);
+			out.dt = gauss::InterpolateFused(sourceCell->dt, 0.0, 0.0, 0.0, ox, oy, oz);
+			for(size_t t = 0; t < config.tracers; ++t)
+			{
+				out.tracers[t] = gauss::InterpolateFused(sourceCell->tracers[t], 0.0, 0.0, 0.0, ox, oy, oz);
+			}
+		}
+
+		const double pre_p = out.pressure;
+		const double pre_e = out.internal_energy;
+		std::uint8_t status = gauss::Ok;
+		const bool eosInputOk = (out.density > 0) && std::isfinite(out.density) &&
+			(config.pressureCalc ? ((out.pressure > 0) && std::isfinite(out.pressure))
+			                     : ((out.internal_energy > 0) && std::isfinite(out.internal_energy)));
+		if(eosInputOk)
+		{
+			try
+			{
+				if(config.pressureCalc)
+				{
+					out.internal_energy = eos.dp2e(out.density, out.pressure, out.tracers, ComputationalCell3D::tracerNames);
+				}
+				else
+				{
+					out.pressure = eos.de2p(out.density, out.internal_energy, out.tracers, ComputationalCell3D::tracerNames);
+				}
+			}
+			catch(UniversalError &)
+			{
+				status = gauss::BadEos;
+			}
+		}
+		else
+		{
+			status = gauss::BadFace;
+		}
+		if(status == gauss::Ok)
+		{
+			if(!config.pressureCalc && config.energyTracer < config.tracers)
+			{
+				out.tracers[config.energyTracer] = out.internal_energy;
+			}
+			if(!(out.density > 0) || !std::isfinite(out.density) ||
+			   !(out.pressure > 0) || !std::isfinite(out.pressure) ||
+			   !(out.internal_energy > 0) || !std::isfinite(out.internal_energy) ||
+			   !std::isfinite(out.velocity.x) || !std::isfinite(out.velocity.y) ||
+			   !std::isfinite(out.velocity.z))
+			{
+				status = gauss::BadFace;
+			}
+		}
+		if(status != gauss::Ok)
+		{
+			// Rare host repair matching RepairFailedFaceSides bit-for-bit
+			ComputationalCell3D repaired;
+			ReplaceComputationalCell(repaired, out);
+			repaired.pressure = pre_p;
+			repaired.internal_energy = pre_e;
+			try
+			{
+				close_interpolated_thermodynamics(repaired, eos, config.pressureCalc,
+					sourceCell->density, sourceCell->pressure, sourceCell->internal_energy, sourceCell->tracers);
+				if(!config.pressureCalc && config.energyTracer < config.tracers)
+				{
+					repaired.tracers[config.energyTracer] = repaired.internal_energy;
+				}
+				CheckCell(repaired);
+				ReplaceComputationalCell(out, repaired);
+				status = gauss::Ok;
+			}
+			catch(UniversalError &)
+			{
+				// If unrecoverable, distinguish EOS throw vs BadFace for exact error message parity
+				if(!eosInputOk)
+				{
+					try
+					{
+						if(config.pressureCalc)
+						{
+							(void)eos.dp2e(out.density, out.pressure, out.tracers, ComputationalCell3D::tracerNames);
+						}
+						else
+						{
+							(void)eos.de2p(out.density, out.internal_energy, out.tracers, ComputationalCell3D::tracerNames);
+						}
+					}
+					catch(UniversalError &)
+					{
+						status = gauss::BadEos;
+					}
+				}
+			}
+		}
+		return status;
+	}
+
+	void ThrowOwnedSideErrorSerial(EquationOfState const& eos, bool pressure_calc,
+		vector<ComputationalCell3D> const& cell_source, vector<Slope3D> const& rslopes,
+		size_t cell, size_t face, size_t side, std::uint8_t st, ComputationalCell3D const& value)
+	{
+		const ComputationalCell3D &source_cell = cell_source[cell];
+		const Slope3D &cell_slope = rslopes[cell];
+		UniversalError eo = st == gauss::BadEos ? FaceEosError(eos, pressure_calc, value) :
+			UniversalError("Bad cell after interpolation in LinearGauss3D");
+		eo.addEntry(side == 0 ? "dslope_x" : "dslope_x1", cell_slope.xderivative.density);
+		eo.addEntry(side == 0 ? "dslope_y" : "dslope_y1", cell_slope.yderivative.density);
+		eo.addEntry(side == 0 ? "dslope_z" : "dslope_z1", cell_slope.zderivative.density);
+		eo.addEntry("Old density", source_cell.density);
+		eo.addEntry("Old internal energy", source_cell.internal_energy);
+		eo.addEntry("Face", static_cast<double>(face));
+		eo.addEntry("Cell", static_cast<double>(cell));
+		eo.addEntry("Vx", source_cell.velocity.x);
+		eo.addEntry("Vy", source_cell.velocity.y);
+		eo.addEntry("Vz", source_cell.velocity.z);
+		eo.addEntry("Cell id", static_cast<double>(source_cell.ID));
+		eo.addEntry("Interpolated density", value.density);
+		eo.addEntry("Interpolated pressure", value.pressure);
+		eo.addEntry("Interpolated internal energy", value.internal_energy);
+		eo.addEntry("Interpolated Vx", value.velocity.x);
+		eo.addEntry("Interpolated Vy", value.velocity.y);
+		eo.addEntry("Interpolated Vz", value.velocity.z);
+		throw eo;
+	}
+
+	void ThrowGhostSideErrorSerial(Tessellation3D const& tess, EquationOfState const& eos, Ghost3D const& ghost,
+		bool pressure_calc, bool sr, bool hasPeriodic, vector<bool> const& mpiGhostMask,
+		vector<ComputationalCell3D> const& cell_source, vector<ComputationalCell3D> const& raw_cells,
+		vector<Slope3D> const& rslopes, double time, size_t face, size_t side, size_t N0, std::uint8_t st,
+		ComputationalCell3D const& value)
+	{
+		const size_t CellNumber = tess.GetPointNo();
+		const size_t N1 = side == 0 ? tess.GetFaceNeighbors(face).second : tess.GetFaceNeighbors(face).first;
+		const bool isWall = tess.BoundaryFace(face);
+		ComputationalCell3D wallCell;
+		const ComputationalCell3D *sourcePtr = nullptr;
+		size_t stateIdx = N0;
+		if(isWall)
+		{
+			wallCell = ghost.GetGhostCell(tess, raw_cells, N1, N0, time, face);
+			if(sr)
+			{
+				const double gamma = 1.0 / std::sqrt(1.0 - ScalarProd(wallCell.velocity, wallCell.velocity));
+				wallCell.velocity *= gamma;
+			}
+			sourcePtr = &wallCell;
+		}
+		else
+		{
+			stateIdx = ResolveStateIndex(tess, N0, CellNumber, hasPeriodic, mpiGhostMask);
+			sourcePtr = &cell_source[stateIdx];
+		}
+		const ComputationalCell3D &source_cell = *sourcePtr;
+		UniversalError eo = st == gauss::BadEos ? FaceEosError(eos, pressure_calc, value) :
+			UniversalError("Bad cell after interpolation in LinearGauss3D");
+		eo.addEntry("old density", source_cell.density);
+		eo.addEntry("old internal energy", source_cell.internal_energy);
+		eo.addEntry("Boundary Face", static_cast<double>(face));
+		eo.addEntry("Cell", static_cast<double>(N0));
+		eo.addEntry("Vx", source_cell.velocity.x);
+		eo.addEntry("Vy", source_cell.velocity.y);
+		eo.addEntry("Vz", source_cell.velocity.z);
+		eo.addEntry("Cell id", static_cast<double>(source_cell.ID));
+		eo.addEntry("Interpolated density", value.density);
+		eo.addEntry("Interpolated pressure", value.pressure);
+		eo.addEntry("Interpolated internal energy", value.internal_energy);
+		eo.addEntry("Interpolated Vx", value.velocity.x);
+		eo.addEntry("Interpolated Vy", value.velocity.y);
+		eo.addEntry("Interpolated Vz", value.velocity.z);
+		eo.addEntry("Face CMx", tess.FaceCM(face).x);
+		eo.addEntry("Face CMy", tess.FaceCM(face).y);
+		eo.addEntry("Face CMz", tess.FaceCM(face).z);
+		eo.addEntry("Cell CMx", tess.GetCellCM(N0).x);
+		eo.addEntry("Cell CMy", tess.GetCellCM(N0).y);
+		eo.addEntry("Cell CMz", tess.GetCellCM(N0).z);
+		eo.addEntry("Other cell ID", static_cast<double>(cell_source[N1].ID));
+		eo.addEntry("Other Cell CMx", tess.GetCellCM(N1).x);
+		eo.addEntry("Other Cell CMy", tess.GetCellCM(N1).y);
+		eo.addEntry("Other Cell CMz", tess.GetCellCM(N1).z);
+		eo.addEntry("Other Cell density", cell_source[N1].density);
+		eo.addEntry("Other Cell pressure", cell_source[N1].pressure);
+		if(side == 0 && stateIdx < rslopes.size())
+		{
+			eo.addEntry("Slopex", rslopes[stateIdx].xderivative.density);
+			eo.addEntry("Slopey", rslopes[stateIdx].yderivative.density);
+			eo.addEntry("Slopez", rslopes[stateIdx].zderivative.density);
+		}
+#ifdef RICH_MPI
+		int rank = 0;
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+		eo.addEntry("Rank", static_cast<double>(rank));
+		for(size_t j = 0; j < tess.GetGhostIndeces().size(); ++j)
+			for(size_t k = 0; k < tess.GetGhostIndeces()[j].size(); ++k)
+				if(tess.GetGhostIndeces()[j][k] == N0)
+				{
+					eo.addEntry("Point recv from proc", static_cast<double>(tess.GetDuplicatedProcs()[j]));
+					eo.addEntry("Point recv index", static_cast<double>(k));
+					eo.addEntry("Point proc index", static_cast<double>(j));
+				}
+#endif
+		throw eo;
+	}
+
+	void ReportSerialFaceErrors(Tessellation3D const& tess, EquationOfState const& eos, Ghost3D const& ghost,
+		bool pressure_calc, bool sr, bool hasPeriodic, vector<bool> const& mpiGhostMask,
+		vector<ComputationalCell3D> const& cell_source, vector<ComputationalCell3D> const& raw_cells,
+		vector<Slope3D> const& rslopes, double time, vector<pair<ComputationalCell3D, ComputationalCell3D> > const& res,
+		vector<SerialFailedFaceSide> const& failed, bool active_subset)
+	{
+		if(failed.empty())
+		{
+			return;
+		}
+		const size_t CellNumber = tess.GetPointNo();
+		if(active_subset)
+		{
+			for(SerialFailedFaceSide const& f : failed)
+			{
+				if(f.point < CellNumber)
+				{
+					ComputationalCell3D const& val = f.side == 0 ? res[f.face].first : res[f.face].second;
+					ThrowOwnedSideErrorSerial(eos, pressure_calc, cell_source, rslopes, f.point, f.face, f.side, f.status, val);
+				}
+			}
+			for(SerialFailedFaceSide const& f : failed)
+			{
+				if(f.point >= CellNumber)
+				{
+					ComputationalCell3D const& val = f.side == 0 ? res[f.face].first : res[f.face].second;
+					ThrowGhostSideErrorSerial(tess, eos, ghost, pressure_calc, sr, hasPeriodic, mpiGhostMask,
+						cell_source, raw_cells, rslopes, time, f.face, f.side, f.point, f.status, val);
+				}
+			}
+			return;
+		}
+		// Match ReportFaceErrors cell-major owned-then-ghost ordering on full mesh
+		std::map<std::pair<size_t, size_t>, std::uint8_t> failMap;
+		for(SerialFailedFaceSide const& f : failed)
+		{
+			failMap[{f.face, f.side}] = f.status;
+		}
+		for(size_t i = 0; i < CellNumber; ++i)
+		{
+			for(size_t face : tess.GetCellFaces(i))
+			{
+				const size_t side = tess.GetFaceNeighbors(face).first == i ? 0 : 1;
+				auto it = failMap.find({face, side});
+				if(it != failMap.end())
+				{
+					ComputationalCell3D const& val = side == 0 ? res[face].first : res[face].second;
+					ThrowOwnedSideErrorSerial(eos, pressure_calc, cell_source, rslopes, i, face, side, it->second, val);
+				}
+			}
+		}
+		for(size_t i = 0; i < CellNumber; ++i)
+		{
+			for(size_t face : tess.GetCellFaces(i))
+			{
+				const size_t side = tess.GetFaceNeighbors(face).first == i ? 1 : 0;
+				const size_t N0 = side == 0 ? tess.GetFaceNeighbors(face).first : tess.GetFaceNeighbors(face).second;
+				if(N0 < CellNumber)
+				{
+					continue;
+				}
+				auto it = failMap.find({face, side});
+				if(it != failMap.end())
+				{
+					ComputationalCell3D const& val = side == 0 ? res[face].first : res[face].second;
+					ThrowGhostSideErrorSerial(tess, eos, ghost, pressure_calc, sr, hasPeriodic, mpiGhostMask,
+						cell_source, raw_cells, rslopes, time, face, side, N0, it->second, val);
+				}
+			}
+		}
+	}
+
 #ifdef RICH_MPI
 
 	void exchange_ghost_slopes(Tessellation3D const& tess, vector<Slope3D> & slopes)
@@ -1698,6 +2376,24 @@ void LinearGauss3D::BuildSlopes(Tessellation3D const& tess, std::vector<Computat
 	naive_rslopes_.resize(CellNumber);
 	conditional_shrink(naive_rslopes_);
 
+	if(SlopesRunSerial())
+	{
+		arrays_.reset();
+		const gauss::Config config = MakeConfig(calc_tracers_, slf_, shockratio_, diffusecoeff_, pressure_ratio_,
+			skip_key_, pressure_calc_, apply_principal_limit_, false);
+		const size_t skip_idx = config.skip ? FindSkipStickerIndex(skip_key_) : MAX_STICKERS;
+		SerialCellScratch scratch;
+		for(size_t i = 0; i < CellNumber; ++i)
+		{
+			ComputeCellSlopeSerial(tess, new_cells_, cells, ghost_, eos_, config, time, SR_, hasPeriodic,
+				mpiGhostMask, skip_idx, limiter_face_skip_, i, scratch, rslopes_[i], naive_rslopes_[i]);
+		}
+#ifdef RICH_MPI
+		exchange_ghost_slopes(tess, rslopes_);
+#endif //RICH_MPI
+		return;
+	}
+
 	LinearGaussArrays &data = KeptArrays(arrays_);
 	data.activeSubset = false;
 	data.sr = SR_;
@@ -1741,6 +2437,234 @@ void LinearGauss3D::InterpolateImpl(
 	const size_t FacesNumber = tess.GetTotalFacesNumber();
 	bool const hasPeriodic = tess.HasPeriodic();
 	const vector<bool> mpiGhostMask = BuildMPIGhostMask(tess);
+
+	// Zero-copy bit-exact Backend::Serial fast path (active when both slopes and fluxes run Serial so
+	// mixed slopes=Serial / fluxes=OpenMP|Device still populates LinearGaussArrays for flux kernels)
+	if(SlopesRunSerial() && FluxesRunSerial())
+	{
+		if(active_mask == nullptr)
+		{
+			arrays_.reset();
+			bool const CellsInPlace = !SR_ && !hasPeriodic && cells.size() == TotalPoints;
+			if(!CellsInPlace)
+			{
+				CopyCells(new_cells_, cells, TotalPoints);
+				if(hasPeriodic)
+					FillLocalPeriodicImagePrimitives(tess, CellNumber, mpiGhostMask, new_cells_);
+				if(SR_)
+					ApplySRVelocityScale(new_cells_);
+			}
+			vector<ComputationalCell3D> const& CellSource = CellsInPlace ? cells : new_cells_;
+			if(CellNumber > 0)
+				rslopes_.resize(CellNumber, Slope3D(cells[0], cells[0], cells[0]));
+			else
+				rslopes_.clear();
+			conditional_shrink(rslopes_);
+			naive_rslopes_.resize(CellNumber);
+			conditional_shrink(naive_rslopes_);
+
+			const gauss::Config config = MakeConfig(calc_tracers_, slf_, shockratio_, diffusecoeff_, pressure_ratio_,
+				skip_key_, pressure_calc_, apply_principal_limit_, false);
+			const size_t skip_idx = config.skip ? FindSkipStickerIndex(skip_key_) : MAX_STICKERS;
+			SerialCellScratch scratch;
+			for(size_t i = 0; i < CellNumber; ++i)
+			{
+				ComputeCellSlopeSerial(tess, CellSource, cells, ghost_, eos_, config, time, SR_, hasPeriodic,
+					mpiGhostMask, skip_idx, limiter_face_skip_, i, scratch, rslopes_[i], naive_rslopes_[i]);
+			}
+#ifdef RICH_MPI
+			exchange_ghost_slopes(tess, rslopes_);
+#endif //RICH_MPI
+
+			if(CellNumber > 0)
+				res.resize(FacesNumber, pair<ComputationalCell3D, ComputationalCell3D>(cells[0], cells[0]));
+			else
+				res.clear();
+			ComputationalCell3D wallCellBuf;
+			Slope3D wallSlopeBuf;
+			std::vector<SerialFailedFaceSide> failed;
+			for(size_t face = 0; face < FacesNumber; ++face)
+			{
+				const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
+				const std::uint8_t s0 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
+					config, time, SR_, hasPeriodic, mpiGhostMask, face, 0, res[face].first, wallCellBuf, wallSlopeBuf);
+				if(s0 == gauss::BadEos || s0 == gauss::BadFace)
+					failed.push_back(SerialFailedFaceSide{face, 0, neighbors.first, s0});
+				const std::uint8_t s1 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
+					config, time, SR_, hasPeriodic, mpiGhostMask, face, 1, res[face].second, wallCellBuf, wallSlopeBuf);
+				if(s1 == gauss::BadEos || s1 == gauss::BadFace)
+					failed.push_back(SerialFailedFaceSide{face, 1, neighbors.second, s1});
+			}
+			if(!failed.empty())
+			{
+				ReportSerialFaceErrors(tess, eos_, ghost_, pressure_calc_, SR_, hasPeriodic, mpiGhostMask,
+					CellSource, cells, rslopes_, time, res, failed, false);
+			}
+			if(SR_)
+			{
+				for(size_t i = 0; i < res.size(); ++i)
+				{
+					double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[i].first.velocity, res[i].first.velocity));
+					res[i].first.velocity *= factor;
+					factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[i].second.velocity, res[i].second.velocity));
+					res[i].second.velocity *= factor;
+				}
+			}
+			return;
+		}
+
+		// Serial ITS O(M_c + M_f) zero-copy path: no PackMesh / no persistent LinearGaussArrays
+		if(arrays_ && arrays_->naivePending)
+		{
+			UnpackNaiveSlopes(*arrays_, naive_rslopes_);
+		}
+		arrays_.reset();
+		const gauss::Config config = MakeConfig(calc_tracers_, slf_, shockratio_, diffusecoeff_, pressure_ratio_,
+			skip_key_, pressure_calc_, apply_principal_limit_, true);
+		const size_t skip_idx = config.skip ? FindSkipStickerIndex(skip_key_) : MAX_STICKERS;
+
+		bool const KeepFaces = !SR_ && CellNumber > 0;
+		if(KeepFaces)
+			res.resize(FacesNumber, pair<ComputationalCell3D, ComputationalCell3D>(cells[0], cells[0]));
+		else
+			res.clear();
+
+		std::vector<size_t> activeFaces;
+		vector<unsigned char> reconstruct(CellNumber, 0);
+		vector<size_t> boundaryedges;
+#ifdef RICH_MPI
+		vector<size_t> ReadGhosts;
+#endif
+		const size_t maskSize = active_mask->size();
+		const unsigned char *maskData = active_mask->data();
+		for(size_t face = 0; face < FacesNumber; ++face)
+		{
+			const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
+			const size_t n0 = neighbors.first;
+			const size_t n1 = neighbors.second;
+			size_t first_state = n0;
+			size_t second_state = n1;
+			if(hasPeriodic && !tess.BoundaryFace(face))
+			{
+				first_state = ResolveStateIndex(tess, n0, CellNumber, true, mpiGhostMask);
+				second_state = ResolveStateIndex(tess, n1, CellNumber, true, mpiGhostMask);
+			}
+			const bool first_active = first_state < maskSize && maskData[first_state] != 0;
+			const bool second_active = second_state < maskSize && maskData[second_state] != 0;
+			if(!first_active && !second_active)
+			{
+				continue;
+			}
+			activeFaces.push_back(face);
+			if(first_state < CellNumber)
+				reconstruct[first_state] = 1;
+			if(second_state < CellNumber)
+				reconstruct[second_state] = 1;
+			if((n0 < CellNumber) != (n1 < CellNumber))
+			{
+				boundaryedges.push_back(face);
+#ifdef RICH_MPI
+				if(!tess.BoundaryFace(face))
+				{
+					const size_t ghost = n0 < CellNumber ? n1 : n0;
+					if(!hasPeriodic || (ghost < mpiGhostMask.size() && mpiGhostMask[ghost]))
+					{
+						ReadGhosts.push_back(ghost);
+					}
+				}
+#endif
+			}
+		}
+
+#ifdef RICH_MPI
+		vector<vector<size_t> > const ghost_slope_sources = CollectIndividualGhostSourceIndices(tess);
+#endif
+		bool const CellsInPlace = !SR_ && !hasPeriodic && cells.size() == TotalPoints;
+		if(!CellsInPlace)
+		{
+			CopyCells(new_cells_, cells, TotalPoints);
+			if(hasPeriodic)
+				FillLocalPeriodicImagePrimitives(tess, CellNumber, mpiGhostMask, new_cells_);
+			if(SR_)
+				ApplySRVelocityScale(new_cells_);
+		}
+		vector<ComputationalCell3D> const& CellSource = CellsInPlace ? cells : new_cells_;
+#ifdef RICH_MPI
+		bool RequestValid = true;
+		vector<vector<size_t> > const RequestedSources =
+			RequestGhostSlopeSources(tess, CellSource, ReadGhosts, ghost_slope_sources, RequestValid);
+		for(auto const& PeerSources : RequestedSources)
+			for(size_t Local : PeerSources)
+				if(Local < CellNumber)
+					reconstruct[Local] = 1;
+#endif
+		if(CellNumber > 0)
+			rslopes_.resize(CellNumber, Slope3D(cells[0], cells[0], cells[0]));
+		else
+			rslopes_.clear();
+		conditional_shrink(rslopes_);
+		naive_rslopes_.resize(CellNumber);
+		conditional_shrink(naive_rslopes_);
+
+		SerialCellScratch scratch;
+		for(size_t c = 0; c < CellNumber; ++c)
+		{
+			if(reconstruct[c] != 0)
+			{
+				ComputeCellSlopeSerial(tess, CellSource, cells, ghost_, eos_, config, time, SR_, hasPeriodic,
+					mpiGhostMask, skip_idx, limiter_face_skip_, c, scratch, rslopes_[c], naive_rslopes_[c]);
+			}
+		}
+#ifdef RICH_MPI
+		exchange_active_ghost_slopes(
+			tess, CellSource, rslopes_, boundaryedges,
+			RequestedSources, RequestValid, hasPeriodic, mpiGhostMask);
+#endif //RICH_MPI
+
+		if(!KeepFaces)
+		{
+			if(CellNumber > 0)
+				res.resize(FacesNumber, pair<ComputationalCell3D, ComputationalCell3D>(cells[0], cells[0]));
+			else
+				res.clear();
+		}
+		ComputationalCell3D wallCellBuf;
+		Slope3D wallSlopeBuf;
+		std::vector<SerialFailedFaceSide> failed;
+		for(size_t face : activeFaces)
+		{
+			const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
+			const std::uint8_t s0 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
+				config, time, SR_, hasPeriodic, mpiGhostMask, face, 0, res[face].first, wallCellBuf, wallSlopeBuf);
+			if(s0 == gauss::BadEos || s0 == gauss::BadFace)
+				failed.push_back(SerialFailedFaceSide{face, 0, neighbors.first, s0});
+			const std::uint8_t s1 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
+				config, time, SR_, hasPeriodic, mpiGhostMask, face, 1, res[face].second, wallCellBuf, wallSlopeBuf);
+			if(s1 == gauss::BadEos || s1 == gauss::BadFace)
+				failed.push_back(SerialFailedFaceSide{face, 1, neighbors.second, s1});
+		}
+		if(!failed.empty())
+		{
+			ReportSerialFaceErrors(tess, eos_, ghost_, pressure_calc_, SR_, hasPeriodic, mpiGhostMask,
+				CellSource, cells, rslopes_, time, res, failed, true);
+		}
+		if(SR_)
+		{
+			for(size_t face : activeFaces)
+			{
+				const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
+				if(neighbors.first < CellNumber || neighbors.second < CellNumber)
+				{
+					double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].first.velocity, res[face].first.velocity));
+					res[face].first.velocity *= factor;
+					factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].second.velocity, res[face].second.velocity));
+					res[face].second.velocity *= factor;
+				}
+			}
+		}
+		return;
+	}
+
 	LinearGaussArrays &data = KeptArrays(arrays_);
 
 	if(active_mask == nullptr)
@@ -2004,6 +2928,54 @@ std::vector<double> LinearGauss3D::CalcDissipationStreamingFromPreparedSlopes(
 	std::vector<double> result(N, 0.0);
 	bool const hasPeriodic = tess.HasPeriodic();
 	const vector<bool> mpiGhostMask = BuildMPIGhostMask(tess);
+
+	if(SlopesRunSerial())
+	{
+		arrays_.reset();
+		const gauss::Config config = MakeConfig(calc_tracers_, slf_, shockratio_, diffusecoeff_, pressure_ratio_,
+			skip_key_, pressure_calc_, apply_principal_limit_, false);
+		ComputationalCell3D left, right, wallCellBuf;
+		Slope3D wallSlopeBuf;
+		for(size_t i = 0; i < Nfaces; ++i)
+		{
+			auto neigh = tess.GetFaceNeighbors(i);
+			bool is_first = neigh.first < N;
+			bool is_second = neigh.second < N;
+			if(!is_first && !is_second)
+				continue;
+
+			const std::uint8_t s0 = InterpolateFaceSideSerial(tess, new_cells_, cells, rslopes_, ghost_, eos_,
+				config, time, SR_, hasPeriodic, mpiGhostMask, i, 0, left, wallCellBuf, wallSlopeBuf);
+			if(s0 == gauss::BadEos)
+				throw FaceEosError(eos_, pressure_calc_, left);
+			const std::uint8_t s1 = InterpolateFaceSideSerial(tess, new_cells_, cells, rslopes_, ghost_, eos_,
+				config, time, SR_, hasPeriodic, mpiGhostMask, i, 1, right, wallCellBuf, wallSlopeBuf);
+			if(s1 == gauss::BadEos)
+				throw FaceEosError(eos_, pressure_calc_, right);
+
+			if(SR_)
+			{
+				double factor = 1.0 / std::sqrt(1.0 + ScalarProd(left.velocity, left.velocity));
+				left.velocity *= factor;
+				factor = 1.0 / std::sqrt(1.0 + ScalarProd(right.velocity, right.velocity));
+				right.velocity *= factor;
+			}
+
+			const Vector3D normal = normalize(tess.Normal(i));
+			const double A = tess.GetArea(i);
+			auto UstarPstar = rs.GetUstarPstar(left, right, eos, normal);
+
+			if(is_first)
+				result[neigh.first] -= A * ((UstarPstar.first - ScalarProd(normal, cells[neigh.first].velocity)) * UstarPstar.second
+					- cells[neigh.first].pressure * UstarPstar.first);
+			if(is_second)
+				result[neigh.second] += A * ((UstarPstar.first - ScalarProd(normal, cells[neigh.second].velocity)) * UstarPstar.second
+					- cells[neigh.second].pressure * UstarPstar.first);
+		}
+		for(size_t i = 0; i < N; ++i)
+			result[i] /= tess.GetVolume(i);
+		return result;
+	}
 
 	LinearGaussArrays &data = KeptArrays(arrays_);
 	data.activeSubset = false;

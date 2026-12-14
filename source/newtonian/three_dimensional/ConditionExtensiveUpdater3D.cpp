@@ -431,6 +431,33 @@ struct ConditionExtensiveUpdaterArrays
 
 namespace
 {
+	bool ExtensiveUpdateRunsSerial()
+	{
+		return VOLT::detail::Effective("rich.hydro.update", false).backend == VOLT::Backend::Serial;
+	}
+
+	void ApplyFaceToConserved(Conserved3D &e, const double *delta, Vector3D const& v, bool first)
+	{
+		const double correction = delta[extensive::Energy] -
+			(v.x * delta[extensive::MomentumX] + v.y * delta[extensive::MomentumY] + v.z * delta[extensive::MomentumZ]) +
+			0.5 * (v.x * v.x + v.y * v.y + v.z * v.z) * delta[extensive::Mass];
+		const double sign = first ? -1.0 : 1.0;
+		e.mass += sign * delta[extensive::Mass];
+		e.momentum.x += sign * delta[extensive::MomentumX];
+		e.momentum.y += sign * delta[extensive::MomentumY];
+		e.momentum.z += sign * delta[extensive::MomentumZ];
+		e.energy += sign * delta[extensive::Energy];
+		e.internal_energy += sign * delta[extensive::InternalEnergy];
+		e.Erad += sign * delta[extensive::Erad];
+		e.Erad_dt += sign * delta[extensive::EradDt];
+		e.Erad_dt_dt += sign * delta[extensive::EradDtDt];
+		for (size_t j = 0; j < ENERGY_GROUPS_NUM; ++j)
+			e.Eg[j] += sign * delta[extensive::FirstGroup + j];
+		for (size_t j = 0; j < MAX_TRACERS; ++j)
+			e.tracers[j] += sign * delta[extensive::FirstTracer + j];
+		e.internal_energy += sign * correction;
+	}
+
 	void ToFields(Conserved3D const& c, double *out)
 	{
 		out[extensive::Mass] = c.mass;
@@ -595,6 +622,68 @@ void ConditionExtensiveUpdater3D::operator()(const vector<Conserved3D>& fluxes, 
 	size_t entropy_index = static_cast<size_t>(std::find(ComputationalCell3D::tracerNames.begin(),
 							     ComputationalCell3D::tracerNames.end(), std::string("Entropy")) - ComputationalCell3D::tracerNames.begin());
 	size_t Nfluxes = fluxes.size();
+	// with conditions and actions, the cells are checked after them, below
+	const bool check = sequence_.empty();
+	if (ExtensiveUpdateRunsSerial())
+	{
+		arrays_.reset();
+		double delta[extensive::fields];
+		for (size_t face = 0; face < Nfluxes; ++face)
+		{
+			const auto neighbors = tess.GetFaceNeighbors(face);
+			const bool has_first = neighbors.first < N;
+			const bool has_second = neighbors.second < N;
+			if (!has_first && !has_second)
+				continue;
+			ToFields(fluxes[face], delta);
+			extensive::FaceDelta(delta, dt, tess.GetArea(face));
+			if (has_first)
+				ApplyFaceToConserved(extensives[neighbors.first], delta, cells[neighbors.first].velocity, true);
+			if (has_second)
+				ApplyFaceToConserved(extensives[neighbors.second], delta, cells[neighbors.second].velocity, false);
+		}
+		double e[extensive::fields];
+		for (size_t i = 0; i < N; ++i)
+		{
+			Conserved3D &ext = extensives[i];
+			const double Eknew = 0.5 * (ext.momentum.x * ext.momentum.x + ext.momentum.y * ext.momentum.y +
+				ext.momentum.z * ext.momentum.z) / ext.mass;
+			ext.internal_energy = ext.energy - Eknew;
+			if (!sequence_.empty())
+			{
+				for (size_t j = 0; j < sequence_.size(); ++j)
+				{
+					if (sequence_[j].first->operator()(i, tess, cells, time))
+					{
+						sequence_[j].second->operator()(fluxes, tess, dt, cells, extensives, i, time);
+						break;
+					}
+				}
+			}
+			ToFields(ext, e);
+			const std::uint8_t status = extensive::CheckCell(e, entropy, entropy_index);
+			if (status == extensive::NegativeGroup)
+			{
+				for (size_t j = 0; j < ENERGY_GROUPS_NUM; ++j)
+				{
+					if (ext.Eg[j] < 0 && ext.mass > 0)
+					{
+						UniversalError eo("Negative energy group");
+						eo.addEntry("ID", cells[i].ID);
+						eo.addEntry("group", j);
+						eo.addEntry("group energy", ext.Eg[j]);
+						eo.addEntry("approximate Eg", cells[i].Eg[j] * ext.mass);
+						eo.addEntry("mass", ext.mass);
+						throw eo;
+					}
+				}
+			}
+			if (status == extensive::BadCell)
+				ThrowBadCell(i, fluxes, tess, dt, cells, extensives, edge_velocities, point_velocities, interp_values);
+		}
+		extensives.resize(tess.GetPointNo());
+		return;
+	}
 	if (not arrays_)
 		arrays_ = std::make_shared<ConditionExtensiveUpdaterArrays>();
 	ConditionExtensiveUpdaterArrays &data = *arrays_;
@@ -613,8 +702,6 @@ void ConditionExtensiveUpdater3D::operator()(const vector<Conserved3D>& fluxes, 
 		velocities[3 * i + 2] = cells[i].velocity.z;
 		ToFields(extensives[i], flat_extensives.data() + i * K);
 	});
-	// with conditions and actions, the cells are checked after them, below
-	const bool check = sequence_.empty();
 
 	// Each cell's faces in increasing face index, the order the faces' fluxes are added in (when the tessellation changed)
 	if (data.meshStamp.Changed(tess) or data.meshFluxes != Nfluxes)
