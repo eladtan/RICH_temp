@@ -105,11 +105,16 @@ public:
     void SetComptonTopGroupTerm(bool const on);
 
     // Compton table source, mirroring STORM's comptonTableSource: MACE number-weighted effective-rate tables (the
-    // default), read from the cache file in cache_dir ("" = $STORM_COMPTON_TABLE_DIR, else the working directory) or
-    // built with all MPI ranks and cached there; or CMMC (mace = false).  Call before the first step; the tables are
-    // created at the first prestep, which every rank runs.
-    void SetComptonTableSource(bool const mace, std::string const& cache_dir = "", std::size_t const angle_bins = 32,
-                               bool const exact_solver = true, int const threads = 0);
+    // default), collapsed from the shipped/configured master HDF5 table (mode = Auto/Collapse) or built/cached in
+    // cache_dir ("" = $STORM_COMPTON_TABLE_DIR, else the working directory); or CMMC (mace = false).  angle_bins = 0
+    // selects auto (master table's bins when collapsing, 32 when building fresh).  Call before the first step; the
+    // tables are created at the first prestep, which every rank runs.
+    void SetComptonTableSource(bool const mace, std::string const& cache_dir = "", std::size_t const angle_bins = 0,
+                               bool const exact_solver = true, int const threads = 0,
+                               STORM::ComptonTableMode const mode = STORM::ComptonTableMode::Auto,
+                               std::string const& master_table_path = "");
+    void SetComptonTableMode(STORM::ComptonTableMode const mode);
+    void SetComptonMasterTablePath(std::string const& path);
     void SetComptonOccupationCapFactor(double const factor) { compton_occupation_cap_factor_ = factor; }
     void SetComptonOccupationMax(double const occupation_max) { compton_occupation_max_ = occupation_max; }
     // Symmetric pair throttle, mirroring STORM's comptonPairThrottleOccupation (default 100, <= 0 = off): both

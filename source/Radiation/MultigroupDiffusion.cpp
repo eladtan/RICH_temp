@@ -567,12 +567,25 @@ double MultigroupDiffusion::compton_table_temperature(double const T) const {
 
 void MultigroupDiffusion::SetComptonTableSource(bool const mace, std::string const& cache_dir,
                                                 std::size_t const angle_bins, bool const exact_solver,
-                                                int const threads) {
+                                                int const threads, STORM::ComptonTableMode const mode,
+                                                std::string const& master_table_path) {
     compton_mace_tables_ = mace;
+    compton_table_options_.mode = mode;
+    compton_table_options_.masterTablePath = master_table_path;
     compton_table_options_.cacheDir = cache_dir;
     compton_table_options_.angleBins = angle_bins;
     compton_table_options_.exactSolver = exact_solver;
     compton_table_options_.threads = threads;
+    compton_tables_.reset();
+}
+
+void MultigroupDiffusion::SetComptonTableMode(STORM::ComptonTableMode const mode) {
+    compton_table_options_.mode = mode;
+    compton_tables_.reset();
+}
+
+void MultigroupDiffusion::SetComptonMasterTablePath(std::string const& path) {
+    compton_table_options_.masterTablePath = path;
     compton_tables_.reset();
 }
 

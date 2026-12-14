@@ -74,7 +74,7 @@ Common causes: negative density/pressure, extreme timestep, degenerate Voronoi c
 - **Feature didn't run on GPU:** Verify the binary was built with `--with-gpu`, `VOLT_CONFIG` is exported and points to a valid file, and note that STORM falls back to host transport for Compton scattering, polarization, `STORM_DEBUG`, or tracing runs (post-process runs with observers/external sources can still run DDMC resident events in the wave kernel while returning IMC and weight-split candidates to the host), while MadVoro runs `madvoro.geometry` on GPU only when `madvoro.build.subdomains` is disabled.
 - **Shutdown crash on AMD HIP + OFI:** Call `VOLT::Finalize()` before `MPI_Finalize()` so Kokkos shuts down before the MPI/OFI runtime finalizes.
 - **OpenMP threads spanning NUMA sockets or oversubscribing cores:** Run `runner/rich-runner check ...` to detect socket-spanning threads, idle GPUs, or mismatched MPI launchers before submitting to SLURM.
-- **MACE Compton table rebuilds on every run:** Export `STORM_COMPTON_TABLE_DIR=/shared/cache/dir` so cached MACE tables are reused across runs.
+- **MACE Compton table rebuilds on every run:** Ensure the shipped master HDF5 table (`data/compton/mace_compton_master_128g_64T_12a.h5`) is accessible (or set `STORM_COMPTON_MASTER_TABLE`), keep `angleBins = 0` (or a divisor of 12) so `auto` mode collapses from HDF5 in milliseconds, or export `STORM_COMPTON_TABLE_DIR=/shared/cache/dir` when running in `STORM_COMPTON_TABLE_MODE=build` so `.tbl` caches are reused across runs.
 
 ### MPI Issues
 

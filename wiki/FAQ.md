@@ -65,7 +65,7 @@ Barnes-Hut octree with optional quadrupoles (`GravityAcceleration3D`), adaptive 
 ### What radiation methods are available?
 
 - Grey (`Diffusion`) and multigroup (`MultigroupDiffusion`) implicit flux-limited diffusion with MACE/CMMC Compton scattering, Doppler terms, cell-block Jacobi preconditioning, and individual-timestep support
-- STORM Implicit Monte Carlo (IMC) and Discrete Diffusion Monte Carlo (DDMC) with `WaveTransport` GPU/OpenMP offload, MACE Compton tables (`STORM_COMPTON_TABLE_DIR`), linear polarization (`--montecarlo-polarization`), and an adaptive post-processing suite
+- STORM Implicit Monte Carlo (IMC) and Discrete Diffusion Monte Carlo (DDMC) with `WaveTransport` GPU/OpenMP offload, shipped master HDF5 MACE Compton table collapse (`STORM_COMPTON_TABLE_MODE`, `STORM_COMPTON_MASTER_TABLE`, `STORM_COMPTON_TABLE_DIR`), linear polarization (`--montecarlo-polarization`), and an adaptive post-processing suite
 
 See [Radiation Transport](Radiation-Transport).
 
