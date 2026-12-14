@@ -1,155 +1,117 @@
 # Hydrodynamics
 
-RICH solves the compressible Euler equations on a moving Voronoi mesh using a Godunov-type finite volume scheme.
+RICH solves the 3D compressible Euler equations on a moving Voronoi mesh using a second-order Godunov-type finite-volume scheme, orchestrated through `Simulation` and `HydroStep` (wrapping `HDSim3D`), with portable Serial, OpenMP, and GPU (Kokkos) execution via VOLT.
 
 ## Governing Equations
 
-The Euler equations in conservative form:
+In conservative form:
 
-```
+```text
 ∂ρ/∂t + ∇·(ρv) = 0                          (mass)
-∂(ρv)/∂t + ∇·(ρv⊗v + PI) = f               (momentum)
+∂(ρv)/∂t + ∇·(ρv⊗v + P I) = f               (momentum)
 ∂E/∂t + ∇·((E + P)v) = f·v + S              (energy)
 ```
 
-where ρ is density, v is velocity, P is pressure, E = ρe + ρv²/2 is total energy density, f is external force, and S includes radiation source terms.
+where $\rho$ is density, $\mathbf{v}$ is velocity, $P$ is pressure, $E = \rho e + \frac{1}{2}\rho v^2$ is total energy density, $\mathbf{f}$ is external force density, and $S$ represents radiation or other energy source terms.
 
-## Finite Volume Formulation
+On a moving Voronoi cell $V(t)$ with face velocities $\mathbf{w}$:
 
-On a moving Voronoi mesh, the integral form of the conservation laws is:
-
-```
-d/dt ∫_V U dV = -∮_∂V F·n dA + ∫_V S dV
+```text
+d/dt ∫_V U dV = -∮_∂V F(U, w)·n dA + ∫_V S dV
 ```
 
-where U is the vector of conserved quantities, F is the flux tensor, and the surface integral is over all faces of the cell. The mesh motion is accounted for by subtracting the face velocity from the fluid velocity in the flux computation.
+Subtracting the face velocity in the Riemann problem gives a Galilean-invariant Arbitrary Lagrangian-Eulerian (ALE) formulation.
 
-## Riemann Solver: HLLC
+## Solver Components
 
-The HLLC (Harten-Lax-van Leer-Contact) approximate Riemann solver computes the inter-cell flux at each face:
+### Spatial Reconstruction (`SpatialReconstruction3D`)
 
-```cpp
-#include "source/newtonian/three_dimensional/Hllc3D.hpp"
-Hllc3D rs;
-```
+| Class | Header | Order | Notes |
+|-------|--------|-------|-------|
+| `LinearGauss3D` | `source/newtonian/three_dimensional/LinearGauss3D.hpp` | 2nd | Centroid-corrected Green-Gauss gradients (`LinearGaussKernels.hpp`) with Barth-Jespersen / shock slope limiting, optional `apply_principal_limit`, `SetLimiterFaceSkip` for wedge walls, `InterpolateIndividual`, flat VOLT/Kokkos arrays (`LinearGaussArrays`, `rich.hydro.slopes`), and a zero-copy `Backend::Serial` fast path when both `slopes` and `fluxes` run serially |
+| `SphericalLinearGauss3D` | `source/newtonian/three_dimensional/SphericalLinearGauss3D.hpp` | 2nd | Spherical-coordinate linear reconstruction (radial/tangential) |
+| `SphericalBackgroundLinearGauss3D` | `source/newtonian/three_dimensional/SphericalBackgroundLinearGauss3D.hpp` | 2nd | Background-subtracted spherical reconstruction |
+| `PCM3D` | `source/newtonian/three_dimensional/PCM3D.hpp` | 1st | Piecewise constant (no slopes) |
 
-HLLC captures three waves: left and right acoustic waves and the contact discontinuity. This makes it suitable for both shocks and contact surfaces.
+### Riemann Solvers (`RiemannSolver3D`)
 
-## Spatial Reconstruction: LinearGauss3D
+| Class | Description |
+|-------|-------------|
+| `Hllc3D` | Three-wave HLLC approximate Riemann solver capturing shocks and contact discontinuities (standard default) |
+| `Hllc3DEnergy` | Total-energy HLLC variant |
+| `LagrangianHLLC3D` | Lagrangian-mesh HLLC variant |
+| `Hllc3D_SR` | Special-relativistic HLLC solver |
 
-Second-order accuracy is achieved via piecewise-linear reconstruction with Gauss gradient estimation:
+### Flux Calculation (`ConditionActionFlux1`)
 
-```cpp
-#include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
-LinearGauss3D interp(eos, ghost);
-```
+Dispatches face fluxes according to an ordered list of `(Condition3D*, Action3D*)` pairs (see [Boundary Conditions](Boundary-Conditions)). When paired with `LinearGauss3D` and `Hllc3D` (`RegularFlux3D` / `RigidWallFlux3D`), `ConditionActionFlux1` reads `LinearGaussArrays` directly and runs the flux kernel through VOLT (`ConditionActionFluxArrays`, feature `rich.hydro.fluxes`) on Serial, OpenMP, or GPU.
 
-The reconstruction:
-1. Estimates gradients using a least-squares fit over neighboring cells
-2. Extrapolates primitive variables from cell centers to face centers
-3. Applies slope limiting to prevent spurious oscillations near discontinuities
+### Extensive and Cell Updaters
 
-The reconstructed left and right states are then fed to the Riemann solver.
+- **Extensive integration (`ExtensiveUpdater3D`):** `DefaultExtensiveUpdater` (`default_extensive_updater.hpp`, supporting `UpdateIndividual` and `IndividualCanonicalWriteLog`), `ConditionExtensiveUpdater3D` (`ConditionExtensiveUpdater3D.hpp`), and `LagrangianExtensiveUpdater3D`. Integrates fluxes into `Conserved3D` (mass, momentum, total energy, dual internal energy, radiation energy `Erad`/`Eg`, tracers) via `ExtensiveUpdaterKernels.hpp` with a zero-copy `Backend::Serial` fast path.
+- **Primitive recovery (`CellUpdater3D`):** `DefaultCellUpdater` (`default_cell_updater.hpp`) converts `Conserved3D` back to `ComputationalCell3D` via the EOS (with dual-energy handling, optional temperature computation, minimum temperature floor, `UpdateIndividual`, and radiation coupling); `WedgeCellUpdater3D` wraps a base updater for axisymmetric wedges.
+- Both updates run under VOLT feature `rich.hydro.update` (Serial, OpenMP, or GPU).
 
-## Flux Calculator: ConditionActionFlux1
+### Axisymmetric Wedge Mode (`Wedge3D`)
 
-The condition-action pattern dispatches different flux calculations based on face type:
+For 2D axisymmetric (cylindrical) flows run with the 3D solver, `source/newtonian/three_dimensional/wedge/Wedge3D.hpp` provides `WedgeGeometry3D`, `WedgeVoronoi3D`, `IsWedgeWallFace3D`, `WedgeWallFlux3D`, `WedgeGhostCriteria3D`, `WedgePointMotion3D`, `WedgeCellUpdater3D`, `WedgeCFL3D`, and `DiffusionWedgeBoundary`.
 
-```cpp
-#include "source/newtonian/three_dimensional/ConditionActionFlux1.hpp"
-
-std::vector<pair<const ConditionActionFlux1::Condition3D*,
-    const ConditionActionFlux1::Action3D*>> sequence;
-
-sequence.push_back({new IsBoundaryFace3D(), new RigidWallFlux3D(rs)});
-sequence.push_back({new IsBulkFace3D(), new RegularFlux3D(rs)});
-
-ConditionActionFlux1 flux(sequence, interp);
-```
-
-Faces are tested against conditions in order; the first match determines the flux calculation.
-
-## Time Integration
-
-RICH supports 1st through 4th order time integration:
-
-| Method | Order | Steps | Description |
-|--------|-------|-------|-------------|
-| `timeAdvance()` | 1st | 1 | Forward Euler |
-| `timeAdvance2()` | 2nd | 2 | Predictor-corrector |
-| `timeAdvance3()` | 3rd | 3 | Multi-stage |
-| `timeAdvance4()` | 4th | 4 | Multi-stage (most accurate) |
-
-Each stage involves:
-1. Mesh motion and tessellation rebuild
-2. Gradient estimation and reconstruction
-3. Riemann solve at all faces
-4. Conserved variable update
-5. Source term application
-
-Higher-order methods are more accurate per time step but proportionally more expensive.
-
-## CFL Time Step
-
-The Courant-Friedrichs-Lewy condition limits the time step for stability:
-
-```cpp
-#include "source/newtonian/three_dimensional/CourantFriedrichsLewy.hpp"
-
-double hydro_cfl = 0.3;   // CFL number for hydrodynamics
-double force_cfl = 1.0;   // CFL number for force terms
-CourantFriedrichsLewy tsf(hydro_cfl, force_cfl, force);
-```
-
-The time step is:
-
-```
-dt = min(hydro_cfl * min_i(R_i / (c_s,i + |v_i|)),
-         force_cfl * min_i(R_i / |a_i|)^(1/2))
-```
-
-where R_i is the effective cell radius, c_s is sound speed, v is velocity, and a is acceleration.
-
-## Cell Update
-
-After fluxes are computed, conserved variables are updated and converted back to primitives:
-
-```cpp
-#include "source/newtonian/three_dimensional/default_cell_updater.hpp"
-DefaultCellUpdater cu;
-```
-
-The `DefaultCellUpdater` uses the EOS to compute pressure from the updated density and internal energy. In 1D, the `EOSConsistent` interpolation scheme (used in the Sod test) enforces strict thermodynamic consistency during reconstruction.
-
-## Extensive Updater
-
-The extensive updater integrates fluxes over faces to update conserved quantities:
-
-```cpp
-#include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
-#include "source/newtonian/three_dimensional/ConditionExtensiveUpdater3D.hpp"
-
-std::vector<std::pair<const ConditionExtensiveUpdater3D::Condition3D*,
-    const ConditionExtensiveUpdater3D::Action3D*>> eu_sequence;
-ConditionExtensiveUpdater3D eu(eu_sequence);
-```
-
-## Source Terms
-
-External forces (gravity, radiation) are applied as source terms:
+### Source Terms (`SourceTerm3D`)
 
 | Class | Description |
 |-------|-------------|
 | `ZeroForce3D` | No external force |
-| `ConservativeForce3D` | Wraps an `Acceleration3D` into a conservative force |
-| `DiffusionForce` | Radiation pressure gradient |
-| `SeveralSources3D` | Combines multiple source terms |
+| `ConservativeForce3D` | Wraps an `Acceleration3D` (`GravityAcceleration3D`, `FastMultipoleAcceleration3D`, `TDEGravity`, `ConstantAcceleration3D`, `QuadrupoleGravity3D`, `MonopoleSelfGravity3D`, `MovingProfileGravity3D`) |
+| `DiffusionForce` | Radiation pressure gradient from grey diffusion |
+| `SeveralSources3D` | Composite source applying multiple `SourceTerm3D` objects in sequence |
 
-## 1D and 2D Support
+## Time Integration (`HydroStep` & `LagrangianHydroStep`)
 
-RICH also includes 1D and 2D solvers:
+`Simulation` advances hydrodynamics via `HydroStep` (`source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp`), which wraps `HDSim3D`:
 
-- **1D**: `source/newtonian/one_dimensional/hdsim.hpp` -- used for the Sod shock tube
-- **2D**: `source/newtonian/two_dimensional/hdsim2d.hpp` -- includes 2D AMR
+| `HydroStep::StepType` | Underlying `HDSim3D` Method | Order | Notes |
+|-----------------------|-----------------------------|-------|-------|
+| `TIMEADVANCE` | `timeAdvance()` | 1st | Forward Euler |
+| `TIMEADVANCE_2` | `timeAdvance2()` | 2nd | Predictor-corrector (recommended default; **required for Individual Timesteps**) |
+| `TIMEADVANCE_1D_LAGRANGIAN` | `timeAdvanceLagrangian1D()` | 2nd | Used via `LagrangianHydroStep` with optional left/right exterior states |
+| `TIMEADVANCE_3` / `_32` / `_33` | `timeAdvance3*()` | 3rd | SSP-RK3 variants |
+| `TIMEADVANCE_4` | `timeAdvance4()` | 4th | SSP-RK4 |
 
-These share the same solver architecture (Riemann solver, reconstruction, CFL) but operate on simpler mesh types.
+For multi-scale problems, enable power-of-two per-cell stepping with `simulation.EnableIndividualTimeSteps(options)` (or adaptive switching with `SetAdaptiveIntegrationMode`). See [Individual Timesteps](Individual-Timesteps).
+
+### CFL Time Step (`CourantFriedrichsLewy`)
+
+```cpp
+#include "source/newtonian/three_dimensional/CourantFriedrichsLewy.hpp"
+
+auto tsf = std::make_shared<CourantFriedrichsLewy>(0.3, 1.0, force);
+simulation.SetTimeStepFunction(tsf);
+```
+
+Combines the hydrodynamic wave-speed CFL (`hydro_cfl`, typically `0.2--0.3`) with source-term acceleration limits (`force_cfl`) and exposes `CellTimeSteps(...)` for individual-timestep bin selection and adaptive gain bounds.
+
+## VOLT Threading and GPU Execution
+
+Hydrodynamic phases map to VOLT features configurable at runtime via `VOLT_CONFIG` (see [GPU and Threading](GPU-and-Threading)):
+
+- `rich.hydro.motion` (host: Serial / OpenMP) -- point & face velocities, `RoundCells3D`, point movement
+- `rich.hydro.timestep` (host: Serial / OpenMP) -- `CourantFriedrichsLewy`
+- `rich.hydro.slopes` (Serial / OpenMP / **GPU**) -- ghosts, `LinearGauss3D` gradients and face extrapolation
+- `rich.hydro.fluxes` (Serial / OpenMP / **GPU**) -- `ConditionActionFlux1` + HLLC Riemann fluxes
+- `rich.hydro.update` (Serial / OpenMP / **GPU**) -- extensive updates, averages, and cell updates
+- `rich.hydro.sources` (host: Serial / OpenMP) -- source terms
+- `rich.hydro.exchange` (host: Serial / OpenMP) -- MPI neighbor pack/unpack
+
+## 1D and 2D Solvers
+
+RICH also retains standalone 1D and 2D finite-volume drivers sharing the same solver concepts:
+
+- **1D:** `source/newtonian/one_dimensional/hdsim.hpp` (e.g., [Example: Sod Shock Tube](Example-Sod-Shock-Tube))
+- **2D:** `source/newtonian/two_dimensional/hdsim2d.hpp` (standalone 2D moving-Voronoi hydrodynamics and 2D AMR; note that regression cases such as `gresho_euler`, `gresho_lagrangian`, and `yee_vortex_64`/`128` run on 3D `HDSim3D` 1-cell-thick slabs)
+
+## See Also
+
+- [Code Architecture](Code-Architecture) -- Complete class hierarchy and time-step data flow
+- [Mesh and Tessellation](Mesh-and-Tessellation) -- `Voronoi3D`, `RoundCells3D`, and MadVoro builders
+- [Individual Timesteps](Individual-Timesteps) -- Event-driven per-cell hydro integration
+- [GPU and Threading](GPU-and-Threading) -- VOLT/Kokkos backend selection

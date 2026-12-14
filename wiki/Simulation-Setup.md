@@ -1,233 +1,219 @@
 # Simulation Setup
 
-This guide explains how to create a `main.cpp` file for a new RICH simulation, using the 3D Sedov blast wave (`runs/sedov_3d/main.cpp`) as a walkthrough.
+This guide explains how to write a `main.cpp` driver for a 3D RICH simulation, walking through the tracked public example `runs/sedov_3d/main.cpp` and the modern `Simulation` + `PhysicsStep` orchestration API.
 
 ## Anatomy of a RICH Simulation
 
-Every RICH simulation follows the same pattern:
+Every 3D RICH simulation follows the same sequence:
 
-1. **Initialize MPI** (if enabled)
-2. **Generate mesh points** and build the Voronoi tessellation
-3. **Set up the equation of state**
-4. **Define initial conditions** (fill cells with primitive variables)
-5. **Configure the solver** (Riemann solver, reconstruction, flux calculator)
-6. **Set boundary conditions**
-7. **Configure mesh motion** (Lagrangian, Eulerian, or RoundCells)
-8. **Create the simulation object** (`HDSim3D`)
-9. **Run the time loop** with output
-10. **Finalize MPI** (if enabled)
+1. **Initialize MPI** (guarded by `#ifdef RICH_MPI`)
+2. **Generate and relax mesh points** (`RandRectangular` / `RandSphereR` + `RoundGrid3D`) and build `Voronoi3D`
+3. **Create the equation of state** (`IdealGas`, `OndrejEOS`, `Tillotson`, `MixedEOS`)
+4. **Populate initial primitive states** (`std::vector<ComputationalCell3D>`)
+5. **Configure hydro numerics** (Riemann solver, reconstruction + ghost generator, condition-action flux calculator, extensive updater, cell updater, source terms, CFL timestep function, point motion)
+6. **Assemble `Simulation` and physics steps** (`HDSim3D` wrapped in `HydroStep`, plus optional `RadiationStep`, `RadiationMCStep`, `RemeshStep`, and optional `EnableIndividualTimeSteps`)
+7. **Run the time loop** (`simulation.step()`), optional AMR/box updates, and output
+8. **Finalize MPI**
 
-## Step-by-Step Walkthrough
+## Step-by-Step Walkthrough (`runs/sedov_3d/main.cpp`)
 
 ### 1. Includes
 
 ```cpp
+#include <algorithm>
+#include <fstream>
+#include <vector>
 #include "source/3D/tessellation/voronoi/Voronoi3D.hpp"
-#include "source/3D/output/write3D.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
-#include "source/newtonian/three_dimensional/RoundCells3D.hpp"
-#include "source/newtonian/three_dimensional/Lagrangian3D.hpp"
-#include "source/newtonian/three_dimensional/default_cell_updater.hpp"
-#include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
-#include "source/newtonian/three_dimensional/hdsim_3d.hpp"
-#include "source/newtonian/three_dimensional/Hllc3D.hpp"
-#include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
+#include "source/3D/output/write3D.hpp"
+#include "source/misc/mesh_generator3D.hpp"
+#include "source/newtonian/common/ideal_gas.hpp"
 #include "source/newtonian/three_dimensional/ConditionActionFlux1.hpp"
 #include "source/newtonian/three_dimensional/ConditionExtensiveUpdater3D.hpp"
 #include "source/newtonian/three_dimensional/CourantFriedrichsLewy.hpp"
-#include "source/newtonian/three_dimensional/ConservativeForce3D.hpp"
-#include "source/misc/mesh_generator3D.hpp"
-#include "source/newtonian/common/ideal_gas.hpp"
+#include "source/newtonian/three_dimensional/Hllc3D.hpp"
+#include "source/newtonian/three_dimensional/Lagrangian3D.hpp"
+#include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
+#include "source/newtonian/three_dimensional/RoundCells3D.hpp"
+#include "source/newtonian/three_dimensional/default_cell_updater.hpp"
+#include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
+#include "source/newtonian/three_dimensional/hdsim_3d.hpp"
+#include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
 ```
 
-### 2. Domain and MPI Initialization
+### 2. Domain, MPI Initialization, and Point Generation
 
 ```cpp
 int main(void)
 {
-    size_t const Np = 1e5;  // number of mesh points
-    Vector3D ll(-1, -1, -1), ur(1, 1, 1);  // domain bounds
+    Vector3D ll(-1, -1, -1), ur(1, 1, 1);
     int rank = 0;
-
+    int world_size = 1;
 #ifdef RICH_MPI
     MPI_Init(NULL, NULL);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &world_size);
 #endif
-```
+    size_t const Np = (world_size > 1) ? static_cast<size_t>(5e6) : static_cast<size_t>(1e5);
 
-The `RICH_MPI` macro is defined automatically when building with an MPI configuration. Wrap all MPI calls in `#ifdef RICH_MPI` blocks so the same code compiles in serial.
-
-### 3. Mesh Generation
-
-```cpp
-    // Generate random points on rank 0, then distribute
     std::vector<Vector3D> points;
-    if (rank == 0)
+    if (rank == 0) {
         points = RandRectangular(Np, ll, ur);
-
+    }
 #ifdef RICH_MPI
     points = MPI_Spread(points, 0, MPI_COMM_WORLD);
 #endif
-
-    // Smooth the mesh (Lloyd iteration)
-    points = RoundGrid3D(points, ll, ur, 10);
+    try {
+        points = RoundGrid3D(points, ll, ur, 10);
+    } catch (UniversalError const& e) {
+        reportError(e);
+        throw;
+    }
 ```
 
-Available mesh generators:
+Available mesh generators in `source/misc/mesh_generator3D.hpp` include `RandRectangular`, `RandSphereR`, `RandSphereR2`, and `CartesianMesh`. `RoundGrid3D` applies Lloyd relaxation iterations to smooth initial cell shapes.
 
-| Function | Description |
-|----------|-------------|
-| `RandRectangular(N, ll, ur)` | Random points in a box |
-| `RandSphereR(N, ll, ur, Rmin, Rmax, center)` | Random points in a spherical shell |
-| `RandSphereR2(N, ll, ur, Rmin, Rmax, center)` | Random points biased toward center |
-| `linspace(xmin, xmax, N)` | Uniform 1D points |
-
-`RoundGrid3D` smooths the point distribution using Lloyd iteration (repeated Voronoi-centroid relaxation) to produce more uniform cells. The last argument is the number of iterations.
-
-### 4. Build the Tessellation
+### 3. Build the Voronoi Tessellation
 
 ```cpp
     Voronoi3D tess(ll, ur);
+    try {
 #ifdef RICH_MPI
-    tess.BuildParallel(points);
+        tess.BuildParallel(points);
 #else
-    tess.Build(points);
+        tess.Build(points);
 #endif
+    } catch (UniversalError const& eo) {
+        reportError(eo);
+        throw;
+    }
 ```
 
-### 5. Equation of State
+### 4. Equation of State and Initial Conditions
 
 ```cpp
-    IdealGas eos(5./3.);  // gamma = 5/3
-```
-
-See [Equations of State](Equations-of-State) for other options.
-
-### 6. Initial Conditions
-
-```cpp
+    IdealGas eos(5. / 3.);
     size_t const Nlocal = tess.GetPointNo();
     std::vector<ComputationalCell3D> cells(Nlocal);
 
     ComputationalCell3D inner_cell, outer_cell;
     inner_cell.velocity = Vector3D(0, 0, 0);
     inner_cell.density = 1;
-    inner_cell.internal_energy = 1e5;
+    inner_cell.internal_energy = 8e5;
     inner_cell.pressure = eos.de2p(inner_cell.density, inner_cell.internal_energy,
-                                    inner_cell.tracers, ComputationalCell3D::tracerNames);
+                                   inner_cell.tracers, ComputationalCell3D::tracerNames);
 
     outer_cell.velocity = Vector3D(0, 0, 0);
     outer_cell.density = 1;
     outer_cell.internal_energy = 0.1;
     outer_cell.pressure = eos.de2p(outer_cell.density, outer_cell.internal_energy,
-                                    outer_cell.tracers, ComputationalCell3D::tracerNames);
+                                   outer_cell.tracers, ComputationalCell3D::tracerNames);
 
-    for (size_t i = 0; i < Nlocal; ++i)
-    {
-        if (abs(tess.GetMeshPoint(i)) < 0.2)
+    for (size_t i = 0; i < Nlocal; ++i) {
+        if (abs(tess.GetMeshPoint(i)) < 0.1)
             cells[i] = inner_cell;
         else
             cells[i] = outer_cell;
     }
 ```
 
-The `ComputationalCell3D` struct holds all primitive variables:
+Always initialize `pressure` consistently with `density` and `internal_energy` through `eos.de2p(...)`. Key `ComputationalCell3D` fields:
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `density` | `double` | Mass density |
-| `pressure` | `double` | Pressure |
+| `pressure` | `double` | Thermal pressure |
 | `internal_energy` | `double` | Specific internal energy |
-| `velocity` | `Vector3D` | Velocity vector |
-| `temperature` | `double` | Temperature |
-| `Erad` | `double` | Radiation energy per unit mass |
+| `velocity` | `Vector3D` | Fluid velocity |
+| `temperature` | `double` | Material temperature |
+| `Erad` | `double` | Grey radiation energy per unit mass |
 | `Eg` | `boost::container::small_vector<double, ENERGY_GROUPS_NUM>` | Per-group radiation energy per unit mass |
-| `tracers` | `std::array<double, MAX_TRACERS>` | Passive tracers (indexed by position; names in `tracerNames`) |
-| `stickers` | `std::array<bool, MAX_STICKERS>` | Boolean markers (indexed by position; names in `stickerNames`) |
+| `tracers` | `std::array<double, MAX_TRACERS>` | Passive scalar tracers (`tracerNames` maps indices) |
+| `stickers` | `std::array<bool, MAX_STICKERS>` | Boolean cell tags (`stickerNames` maps indices) |
+| `ID` | `size_t` | Stable cell identifier |
 
-### 7. Riemann Solver and Flux Calculator
+### 5. Hydrodynamics Numerics
 
 ```cpp
     Hllc3D rs;
     RigidWallGenerator3D ghost;
     LinearGauss3D interp(eos, ghost);
 
-    // Condition-action flux: boundary faces use rigid wall, bulk faces use regular flux
-    std::vector<pair<const ConditionActionFlux1::Condition3D*,
-        const ConditionActionFlux1::Action3D*>> sequence;
-
+    std::vector<std::pair<const ConditionActionFlux1::Condition3D*,
+                          const ConditionActionFlux1::Action3D*>> sequence;
     sequence.push_back({new IsBoundaryFace3D(), new RigidWallFlux3D(rs)});
     sequence.push_back({new IsBulkFace3D(), new RegularFlux3D(rs)});
-
     ConditionActionFlux1 flux(sequence, interp);
-```
 
-The condition-action pattern lets you apply different flux calculations to different faces (boundaries vs interior).
-
-### 8. Cell and Extensive Updaters
-
-```cpp
-    // Extensive updater (maps fluxes to conserved variable changes)
     std::vector<std::pair<const ConditionExtensiveUpdater3D::Condition3D*,
-        const ConditionExtensiveUpdater3D::Action3D*>> eu_sequence;
+                          const ConditionExtensiveUpdater3D::Action3D*>> eu_sequence;
     ConditionExtensiveUpdater3D eu(eu_sequence);
-
-    // Cell updater (converts conserved back to primitive)
     DefaultCellUpdater cu;
-```
-
-### 9. External Forces and Time Step
-
-```cpp
     ZeroForce3D force;
-
-    double const hydro_cfl = 0.3;
-    double const force_cfl = 1;
-    CourantFriedrichsLewy tsf(hydro_cfl, force_cfl, force);
+    auto tsf = std::make_shared<CourantFriedrichsLewy>(0.3, 1.0, force);
+    Lagrangian3D bpm;
+    RoundCells3D pm(bpm, eos);
 ```
 
-### 10. Mesh Motion
+See [Boundary Conditions](Boundary-Conditions), [Equations of State](Equations-of-State), [Gravity](Gravity), and [Mesh and Tessellation](Mesh-and-Tessellation) for alternatives.
+
+### 6. Assemble `Simulation` and `HydroStep`
+
+`Simulation` (`source/newtonian/three_dimensional/simulation/Simulation.hpp`) owns the canonical cells, conserved extensives, progress tracker, load-balance presets, and registered `PhysicsStep` objects. Construct `Simulation` first, then pass its state references to `HDSim3D` and wrap it in a `HydroStep`:
 
 ```cpp
-    Lagrangian3D bpm;                  // base: move with fluid
-    RoundCells3D pm(bpm, eos);         // wrapper: smoothing for rounder cells
-```
+    Simulation simulation(tess, cells, eos);
+    simulation.SetTimeStepFunction(tsf);
 
-Options:
-
-| Class | Motion |
-|-------|--------|
-| `Lagrangian3D` | Points move with the local fluid velocity |
-| `Eulerian3D` | Points stay fixed (static mesh) |
-| `RoundCells3D` | Lagrangian + smoothing toward cell centroids |
-
-### 11. Create Simulation Object
-
-```cpp
-    HDSim3D sim(tess, cells, eos, pm, tsf, flux, cu, eu, force,
+    HDSim3D sim(tess, simulation.getCells(), simulation.getExtensives(),
+                eos, simulation.getTracker(), pm, *tsf, flux, cu, eu, force,
                 std::make_pair(ComputationalCell3D::tracerNames,
                                ComputationalCell3D::stickerNames));
+
+    auto hydroStep = std::make_shared<HydroStep>(sim, HydroStep::TIMEADVANCE_2);
+    simulation.addPhysics(hydroStep);
+    simulation.SetTimeStep(1.0);
+#ifdef RICH_MPI
+    simulation.PresetLoadBalance("hydro");
+#endif
 ```
 
-### 12. Time Loop and Output
+Available `PhysicsStep` implementations under `source/newtonian/three_dimensional/simulation/steps/`:
+
+| Class | Step Name | Role |
+|-------|-----------|------|
+| `HydroStep` | `"hydro"` | Wraps `HDSim3D` (`TIMEADVANCE`, `TIMEADVANCE_2`, `TIMEADVANCE_3`, `TIMEADVANCE_32`, `TIMEADVANCE_33`, `TIMEADVANCE_4`) |
+| `LagrangianHydroStep` | `"hydro"` | Second-order hydro with Lagrangian x-boundaries (`TIMEADVANCE_1D_LAGRANGIAN`) |
+| `RadiationStep` | `"radiation"` / multigroup | Wraps `Diffusion` or `MultigroupDiffusion` (`RadiationDriver`) |
+| `RadiationMCStep` | `"radiation-mc"` | Wraps STORM IMC/DDMC Monte Carlo radiation transport |
+| `RemeshStep` | `"remesh"` | Standalone mesh rebuild with custom point generator and post-rebuild hook |
+
+To enable power-of-two individual timesteps (for `HydroStep::TIMEADVANCE_2` + gravity + diffusion), call `simulation.EnableIndividualTimeSteps(options)` or `simulation.SetAdaptiveIntegrationMode(true, options)` before the time loop. See [Individual Timesteps](Individual-Timesteps).
+
+### 7. Time Loop and Output
 
 ```cpp
-    double old_time = sim.getTime();
-    while (sim.getTime() < 0.0075)
-    {
-        if (rank == 0)
-            std::cout << "Iteration " << sim.getCycle()
-                      << " dt " << sim.getTime() - old_time
-                      << " time " << sim.getTime() << std::endl;
-        old_time = sim.getTime();
-
-        if (sim.getCycle() % 100 == 0)
-            WriteSnapshot3D(sim, "sedov_" + std::to_string(sim.getCycle()) + ".h5");
-
-        sim.timeAdvance2();  // 2nd-order time advance
+    double old_time = simulation.GetTime();
+    while (simulation.GetTime() < 0.0075) {
+        try {
+            if (rank == 0) {
+                std::cout << "Cycle " << simulation.GetCycle()
+                          << " dt " << simulation.GetTime() - old_time
+                          << " time " << simulation.GetTime() << std::endl;
+            }
+            old_time = simulation.GetTime();
+            simulation.step();
+        } catch (UniversalError const& eo) {
+            reportError(eo);
+            throw;
+        }
     }
-    WriteSnapshot3D(sim, "sedov_final.h5");
+```
 
+At the end of `runs/sedov_3d/main.cpp`, radial profiles are reduced across MPI ranks and written to `sedov_profile.txt`. For full 3D snapshots and restarts, call `WriteSnapshot3D(...)` (see [Output and Visualization](Output-and-Visualization)).
+
+```cpp
 #ifdef RICH_MPI
     MPI_Finalize();
 #endif
@@ -235,160 +221,66 @@ Options:
 }
 ```
 
-Time advance methods:
+## Creating a New Local Simulation
 
-| Method | Order | Description |
-|--------|-------|-------------|
-| `timeAdvance()` | 1st | Single-step Euler |
-| `timeAdvance2()` | 2nd | Two-step predictor-corrector |
-| `timeAdvance3()` | 3rd | Three-step |
-| `timeAdvance4()` | 4th | Four-step (most accurate, most expensive) |
+The public repository tracks only `runs/sedov_3d/main.cpp`. New local run directories under `runs/` are ignored by Git:
 
-## Creating a New Run
-
-Only `runs/sedov_3d/main.cpp` is public. New run directories are local and
-ignored by the public repository.
-
-1. Create a directory under `runs/`:
+1. Create `runs/<my_simulation>/main.cpp`.
+2. Build:
    ```bash
-   mkdir runs/my_simulation
+   ./build_rich.sh gnuReleaseMPI --test_name=<my_simulation>
    ```
+3. Run locally (serial) or submit via SLURM / `runner/rich-runner` / `submit/rich-submit` (MPI/OpenMP/GPU).
 
-2. Create `main.cpp` in the new directory, following the pattern above.
+## Checkpointing and Restart Patterns
 
-3. Build:
-   ```bash
-   ./build_rich.sh gnuReleaseMPI --test_name=my_simulation
-   ```
-
-4. Run:
-   ```bash
-   cd runs/my_simulation
-   sbatch --wait --exclusive --partition=bigrun --ntasks=4 \
-     --wrap "mpirun -np 4 ../../build/gnuReleaseMPI/rich"
-   ```
-
-## Restart Support
-
-For long-running simulations, implement restart by saving and loading state:
+For `Simulation`-based runs, the recommended restart API is `WriteSimulation` / `ReadSimulation` (`source/3D/output/write3D.hpp`, `source/3D/output/read3D.hpp`), which saves and restores cells, conserved extensives, mesh points, MPI load balancers, physics step state (including MC particles), and the `/individual_time_steps` scheduler group. For long HPC runs, trigger periodic checkpoints using `MPI_Wtime()` synchronized via `MPI_Bcast` from rank 0:
 
 ```cpp
-// Check for restart
-std::string counter_name = "counter.txt";
-bool const restart = std::filesystem::exists(counter_name);
-int counter = 0;
-if (restart)
-    counter = read_int(counter_name);
+#include "source/3D/output/write3D.hpp"
+#include "source/3D/output/read3D.hpp"
 
-// Periodic checkpoint
-if (wall_time > checkpoint_interval)
-{
-    WriteSnapshot3D(sim, "restart.h5");
-    write_int(counter_name, counter);
+double const restart_wtime = 15000.0; // seconds
+double last_checkpoint = MPI_Wtime();
+
+int do_checkpoint = 0;
+if (rank == 0 && MPI_Wtime() - last_checkpoint > restart_wtime)
+    do_checkpoint = 1;
+MPI_Bcast(&do_checkpoint, 1, MPI_INT, 0, MPI_COMM_WORLD);
+if (do_checkpoint) {
+    WriteSimulation(simulation, "restart.h5");
+    last_checkpoint = MPI_Wtime();
 }
 ```
 
-On restart, load the snapshot with `ReadSnapshot3D()` and reconstruct every component of the simulation state.
-
-### Wall-Time Checkpointing (HPC)
-
-For SLURM jobs with time limits, use MPI wall time to trigger checkpoints:
-
-```cpp
-double const restart_wtime = 15000; // seconds (~4 hours)
-double last_start = MPI_Wtime();
-
-// Inside the time loop:
-int restart_dump = 0;
-if (rank == 0 && MPI_Wtime() - last_start > restart_wtime)
-    restart_dump = 1;
-MPI_Bcast(&restart_dump, 1, MPI_INT, 0, MPI_COMM_WORLD);
-if (restart_dump) {
-    WriteSnapshot3D(sim, "restart.h5", appendices, true);
-    last_start = MPI_Wtime();
-}
-```
-
-### Smart Restart Selection
-
-Compare timestamps of the latest snapshot and restart file to always load the most recent state:
-
-```cpp
-auto last_time_restart = std::filesystem::last_write_time(restart_name);
-auto last_time_snap = std::filesystem::last_write_time(snap_name);
-if (last_time_snap < last_time_restart)
-    snap = ReadSnapshot3D(restart_name, ...);
-else
-    snap = ReadSnapshot3D(snap_name, ...);
-```
+When individual timesteps are enabled, call `WriteSimulation` only between completed `simulation.step()` calls so `/individual_time_steps` is saved cleanly; on restart, construct `Simulation` with the same `PhysicsStep` objects and call `ReadSimulation("restart.h5", simulation)`. For simpler hydro-only snapshots or post-processing output (which do not include `/individual_time_steps`), use `WriteSnapshot3D(sim, "snap.h5", appendices, true)` and `ReadSnapshot3D("snap.h5")`.
 
 ## Diagnostic Appendices
 
-Custom per-cell diagnostic fields can be written alongside each HDF5 snapshot by implementing `DiagnosticAppendix3D`:
+Write custom per-cell fields into HDF5 snapshots by subclassing `DiagnosticAppendix3D` (e.g., numerical dissipation via `source/newtonian/three_dimensional/Dissipation.hpp` or unlimited spatial gradients from `interp.GetSlopesUnlimited()`):
 
 ```cpp
-class DissipationDiag : public DiagnosticAppendix3D {
-    Dissipation const& dissipation_;
+class MyDiagnostic : public DiagnosticAppendix3D {
 public:
-    DissipationDiag(Dissipation const& d) : dissipation_(d) {}
-
-    std::vector<double> operator()(const HDSim3D& sim) const {
-        return dissipation_.CalcDissipation(sim);
+    std::vector<double> operator()(const HDSim3D& sim) const override {
+        // return one double per local cell
     }
-
-    std::string getName() const { return "Dissipation"; }
+    std::string getName() const override { return "MyField"; }
 };
 ```
 
-Register appendices and pass them to `WriteSnapshot3D`:
+Pass a `std::vector<DiagnosticAppendix3D*>` to `WriteSnapshot3D(sim, "snap.h5", appendices, true)`.
 
-```cpp
-vector<DiagnosticAppendix3D*> appendices;
-appendices.push_back(&my_diagnostic);
+## Runtime Arguments and Environment Parsing
 
-WriteSnapshot3D(sim, "snap_0.h5", appendices, true);
-```
+Drivers can parse CLI options, environment variables, or parameter files without recompiling:
 
-### Built-in Diagnostics
+- **`ArgumentParser` / `EnvironmentParser`** (`source/utils/arguments/ArgumentParser.hpp`, `source/utils/arguments/EnvironmentParser.hpp`): Declares typed CLI options and required/optional environment variables; both `runner/rich-runner` and `submit/rich-submit` inspect these declarations directly from the driver's source code.
+- **Simple text files** (`source/misc/simple_io.hpp`): `read_number("param.txt")` and `read_int("n.txt")`.
 
-The `Dissipation` class computes per-cell numerical dissipation from the Riemann solver:
+## See Also
 
-```cpp
-#include "source/newtonian/three_dimensional/Dissipation.hpp"
-
-Dissipation dissipation(rs, eos);
-
-// Before writing, populate face values:
-interp(tess, sim.getCells(), 0, dissipation.face_values);
-```
-
-### Gradient Diagnostics
-
-You can write spatial gradients of any cell variable by extracting slopes from `LinearGauss3D`:
-
-```cpp
-std::vector<Slope3D> slopes = interp.GetSlopesUnlimited();
-// Access: slopes[i].xderivative.density, .pressure, .internal_energy, .velocity
-```
-
-One diagnostic appendix can write tensor-gradient components plus velocity divergence.
-
-## Runtime Configuration via Text Files
-
-Instead of hardcoding parameters, read them from text files at runtime:
-
-```cpp
-#include "source/misc/simple_io.hpp"
-
-double R    = read_number("Rstar.txt");
-double M    = read_number("Mstar.txt");
-double Mbh  = read_number("Mbh.txt");
-double beta = read_number("beta.txt");
-int    n    = read_int("n.txt");
-```
-
-This pattern allows the same binary to run different configurations without recompilation.
-
-## Further Examples
-
-- **Sedov blast wave**: `runs/sedov_3d/main.cpp` -- simple setup with ideal gas
+- [Example: 3D Sedov Blast Wave](Example-Sedov-Blast-Wave) -- Compiling and running `runs/sedov_3d/main.cpp`
+- [Code Architecture](Code-Architecture) -- Complete interface and class reference
+- [Individual Timesteps](Individual-Timesteps) -- Power-of-two per-cell timestepping
+- [Output and Visualization](Output-and-Visualization) -- HDF5 snapshots, VTK, and Python analysis

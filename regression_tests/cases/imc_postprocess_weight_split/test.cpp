@@ -23,10 +23,10 @@
 // Per-group window and diagnostics: Bd = B with provenance, generation records
 // and band reports (science bit-identical to B); E = per-group window (paired
 // with Bd: 12 observer-summed endpoints, max |t| < 4, and per quantity and
-// group the mean over observers of the squared paired t < 2.5). V1B / V1E =
-// Bd / E without scattering (Q = U = 0 exactly, finite records, ledger
-// closes); V1Er = V1E with band reports (windows from the full snapshot equal
-// those from the energy-only reduction, bit-identical).
+// group the pooled observer-resolved ratio sum_o mean_o^2 / sum_o sem_o^2 < 2.5).
+// V1B / V1E = Bd / E without scattering (Q = U = 0 exactly, finite records,
+// ledger closes); V1Er = V1E with band reports (windows from the full snapshot
+// equal those from the energy-only reduction, bit-identical).
 
 #include <algorithm>
 #include <array>
@@ -709,10 +709,16 @@ int main(int argc, char* argv[])
             {
                 // Observer-resolved family (predeclared): sums over observers
                 // can cancel opposite changes in different viewing directions,
-                // so per quantity (energy, Q, U) and group take the mean over
-                // observers of the squared paired t of E - Bd. Pure noise gives
-                // about 1.07 (29 degrees of freedom); fixed-code runs give
-                // 0.8-1.8, the heaviest tails in the dimmest group. Limit 2.5
+                // so per quantity (energy, Q, U) and group take the pooled
+                // ratio R = (sum_o mean_o^2) / (sum_o sem_o^2) of the paired
+                // generation differences E - Bd. Under E[D_{j,o}] = 0 and
+                // independent generations, E[mean_o^2] == E[sem_o^2] holds
+                // identically for any distribution (so E[R] ~= 1.0 even in the
+                // sparse dimmest group where Bd misses scattered packets on
+                // most observers, whereas averaging per-observer mean_o^2 /
+                // sem_o^2 collapses per-observer denominators and inflates
+                // E[mean t^2] well above 1.07). Pooling retains sensitivity to
+                // opposite-sign directional biases (mean_o^2 >= 0). Limit 2.5
                 // for each of the 12.
                 GenerationCube const cb = ReadGenerationCube(fBd, "/passes/forward");
                 GenerationCube const ce = ReadGenerationCube(fE, "/passes/forward");
@@ -721,39 +727,69 @@ int main(int argc, char* argv[])
                     nG == 4 && ce.groups == nG;
                 for (size_t qty = 0; qty < 3 && valid; ++qty)
                     valid = cb.values[qty].size() == n * nObs * nG && ce.values[qty].size() == n * nObs * nG;
-                double worstMeanT2 = 0.0;
+                double worstPooledRatio = 0.0;
                 for (size_t qty = 0; qty < 3 && valid; ++qty) {
                     for (size_t g = 0; g < nG && valid; ++g) {
-                        double sumT2 = 0.0;
+                        double groupScale = 0.0;
                         for (size_t o = 0; o < nObs && valid; ++o) {
-                            double mean = 0.0, var = 0.0, scale = 0.0;
-                            for (size_t j = 0; j < n; ++j) {
+                            for (size_t j = 0; j < n && valid; ++j) {
                                 size_t const k = (j * nObs + o) * nG + g;
-                                mean += (ce.values[qty][k] - cb.values[qty][k]) / static_cast<double>(n);
-                                scale = std::max(scale, std::max(std::abs(cb.values[qty][k]), std::abs(ce.values[qty][k])));
+                                double const vb = cb.values[qty][k];
+                                double const ve = ce.values[qty][k];
+                                if (!std::isfinite(vb) || !std::isfinite(ve)) {
+                                    valid = false;
+                                    break;
+                                }
+                                groupScale = std::max(groupScale, std::max(std::abs(vb), std::abs(ve)));
                             }
-                            for (size_t j = 0; j < n; ++j) {
-                                size_t const k = (j * nObs + o) * nG + g;
-                                double const d = ce.values[qty][k] - cb.values[qty][k] - mean;
-                                var += d * d;
-                            }
-                            double const sem = std::sqrt(var / static_cast<double>(n - 1) / static_cast<double>(n));
-                            if (!std::isfinite(mean) || !std::isfinite(sem))
-                                valid = false;
-                            else if (sem > 0.0)
-                                sumT2 += (mean / sem) * (mean / sem);
-                            else if (std::abs(mean) > 1e-12 * std::max(scale, 1e-300))
-                                valid = false;   // no spread, yet different
                         }
+                        if (!valid)
+                            break;
+                        double sumMean2 = 0.0, sumSem2 = 0.0, sumT2 = 0.0;
+                        if (groupScale > 0.0) {
+                            double const invScale = 1.0 / groupScale;
+                            for (size_t o = 0; o < nObs && valid; ++o) {
+                                double mean = 0.0, var = 0.0, obsScale = 0.0;
+                                for (size_t j = 0; j < n; ++j) {
+                                    size_t const k = (j * nObs + o) * nG + g;
+                                    double const vb = cb.values[qty][k] * invScale;
+                                    double const ve = ce.values[qty][k] * invScale;
+                                    mean += (ve - vb) / static_cast<double>(n);
+                                    obsScale = std::max(obsScale, std::max(std::abs(vb), std::abs(ve)));
+                                }
+                                for (size_t j = 0; j < n; ++j) {
+                                    size_t const k = (j * nObs + o) * nG + g;
+                                    double const d = (ce.values[qty][k] - cb.values[qty][k]) * invScale - mean;
+                                    var += d * d;
+                                }
+                                double const sem2 = var / static_cast<double>(n - 1) / static_cast<double>(n);
+                                if (!std::isfinite(mean) || !std::isfinite(sem2)) {
+                                    valid = false;
+                                } else if (sem2 > 0.0) {
+                                    sumMean2 += mean * mean;
+                                    sumSem2 += sem2;
+                                    sumT2 += (mean * mean) / sem2;
+                                } else if (std::abs(mean) > 1e-12 * std::max(obsScale, 1e-300)) {
+                                    valid = false;   // no spread, yet different
+                                }
+                            }
+                        }
+                        double pooledRatio = 0.0;
+                        if (!std::isfinite(sumMean2) || !std::isfinite(sumSem2))
+                            valid = false;
+                        else if (sumSem2 > 0.0)
+                            pooledRatio = sumMean2 / sumSem2;
+                        else if (std::sqrt(sumMean2) > 1e-12)
+                            valid = false;
                         double const meanT2 = sumT2 / static_cast<double>(nObs);
-                        worstMeanT2 = std::max(worstMeanT2, meanT2);
+                        worstPooledRatio = std::max(worstPooledRatio, pooledRatio);
                         metrics << "group_window observer_family quantity " << qty << " group " << g
-                                << " mean_t2 " << meanT2 << "\n";
+                                << " pooled_ratio " << pooledRatio << " mean_t2 " << meanT2 << "\n";
                     }
                 }
-                check(valid && worstMeanT2 < 2.5,
-                      "per-observer L, Q, U with the group window agree with the scalar window (paired, worst mean t^2 "
-                      "over observers = " + std::to_string(worstMeanT2) + ")");
+                check(valid && worstPooledRatio < 2.5,
+                      "per-observer L, Q, U with the group window agree with the scalar window (paired, worst pooled "
+                      "ratio over observers = " + std::to_string(worstPooledRatio) + ")");
             }
             for (auto const& [name, run] : {std::make_tuple(std::string("V1B"), V1B),
                                             std::make_tuple(std::string("V1E"), V1E)}) {

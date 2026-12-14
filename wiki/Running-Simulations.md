@@ -1,200 +1,197 @@
 # Running Simulations
 
-This guide covers how to run RICH simulations in serial and parallel (MPI) modes.
+This guide covers running RICH simulations in serial, MPI, multi-threaded OpenMP, and GPU-offloaded modes, both directly and through SLURM or RICH's job-submission tools.
 
 ## Overview
 
-Each RICH simulation is defined by a `main.cpp` (or `test.cpp`) file in a run directory under `runs/`. The build system compiles this file together with the RICH source to produce a single executable.
+Each RICH simulation is defined by a `main.cpp` (or `test.cpp`) file under `runs/<name>/` (or any repo-relative directory passed to `--test_name`). The public repository tracks `runs/sedov_3d/main.cpp`; local run directories under `runs/` are ignored by Git.
 
 ## Serial Execution
 
-### Build
-
 ```bash
+# Build
 ./build_rich.sh gnuRelease --test_name=sedov_3d
-```
 
-### Run
-
-Navigate to the run directory and execute the binary:
-
-```bash
+# Run from the run directory
 cd runs/sedov_3d
 ../../build/gnuRelease/rich
 ```
 
-Output files (HDF5 snapshots, text profiles) are written to the current working directory.
+Output files (e.g., `sedov_profile.txt`, HDF5 snapshots, or restart files depending on the driver) are written to the current working directory.
 
-### With Debug Configuration
+For debugging, build with `gnuDebug` (and optionally `--with_asan`):
 
 ```bash
-./build_rich.sh gnuDebug --test_name=sedov_3d
+./build_rich.sh gnuDebug --test_name=sedov_3d --build-subdir=sedov-debug
 cd runs/sedov_3d
-../../build/gnuDebug/rich
+../../build/gnuDebug/sedov-debug/rich
 ```
 
 ## MPI Execution
 
-### Prerequisites
-
-Load the MPI module before building or running:
-
-```bash
-ml openmpi/4.1.6/Intel/OneApi/2024.2.1  # or your site's MPI module
-```
-
-### Build
-
-Use an MPI-enabled configuration (any config name containing `MPI`):
+Build with any configuration containing `MPI` (`gnuReleaseMPI`, `intelReleaseMPI`, `gnuDebugMPI`, etc.):
 
 ```bash
 ./build_rich.sh gnuReleaseMPI --test_name=sedov_3d
 ```
 
-### Run via SLURM
+### Launching via SLURM
 
-On HPC clusters, MPI jobs must be submitted through SLURM:
+On HPC clusters, submit MPI jobs through SLURM rather than running `mpirun` on a login node:
 
 ```bash
 cd runs/sedov_3d
-sbatch --wait --exclusive --partition=bigrun --ntasks=4 \
-  --wrap "mpirun -np 4 ../../build/gnuReleaseMPI/rich"
+sbatch --wait --exclusive --partition=<partition> --ntasks=128 \
+  --wrap "mpirun -np 128 ../../build/gnuReleaseMPI/rich"
 ```
 
-Key SLURM flags:
-
-| Flag | Purpose |
-|------|---------|
-| `--partition=bigrun` | Required partition for MPI jobs |
-| `--exclusive` | No resource contention with other jobs |
-| `--ntasks=<N>` | Number of MPI processes (must match `-np`) |
-| `--wait` | Block until job finishes |
-| `--output=<file>` | Redirect stdout to file |
-| `--error=<file>` | Redirect stderr to file |
-
-### Example SLURM Submission Script
-
-For production runs, create a submission script:
+Example batch script (`submit.sh`):
 
 ```bash
 #!/bin/bash
 #SBATCH --job-name=sedov3d
-#SBATCH --partition=bigrun
+#SBATCH --partition=<partition>
 #SBATCH --exclusive
 #SBATCH --ntasks=128
 #SBATCH --output=output_%j
 #SBATCH --error=error_%j
 
-# Load required modules
-ml restore rich
+ml restore rich   # load your site's compiler/MPI/HDF5/VTK modules
 
-# Run the simulation
 mpirun -np 128 /path/to/RICH/build/gnuReleaseMPI/rich
 ```
 
-Submit with:
+Submit and monitor with:
 
 ```bash
 sbatch submit.sh
-```
-
-### MPI Environment Variables
-
-For optimal MPI performance, consider:
-
-```bash
-# Use InfiniBand transport
-export UCX_TLS=ib
-export UCX_IB_REG_METHODS=rcache
-export UCX_IB_RCACHE_MAX_REGIONS=1000
-
-# MPI flags
-mpirun -x UCX_TLS=ib -mca btl ^openib -np 128 ./rich
-```
-
-## Run Directory Structure
-
-The public repository tracks only `runs/sedov_3d/main.cpp`; other run
-directories are local and ignored.
-
-A typical run directory contains:
-
-```
-runs/my_simulation/
-├── main.cpp          # Simulation entry point (or test.cpp)
-├── submit.sh         # Optional SLURM submission script
-└── (output files generated at runtime)
-```
-
-After running, the directory may contain:
-
-```
-runs/my_simulation/
-├── main.cpp
-├── submit.sh
-├── snap_0.h5         # HDF5 snapshots
-├── snap_100.h5
-├── snap_final.h5
-├── counter.txt       # Restart counter (if using restart)
-├── restart.h5        # Restart file (if using restart)
-└── gmon.out          # Profiling data (Prof configs only)
-```
-
-## Environment Variables
-
-The RICH binary checks for these at runtime:
-
-| Variable | Purpose |
-|----------|---------|
-| `RICH_PROFILE_POINTS` | Override default point count in some test cases |
-
-MPI-specific variables are set by the MPI runtime:
-
-| Variable | Purpose |
-|----------|---------|
-| `RICH_MPI` | Compile-time flag (set by CMake for MPI configs) |
-
-## Restart Capability
-
-Some simulations support restart from HDF5 snapshots. The pattern used in existing runs:
-
-1. The simulation writes `counter.txt` (current cycle number) and `restart.h5` periodically.
-2. On restart, the code checks for `counter.txt` and loads the state from `restart.h5`.
-3. This is configured per-simulation in the `main.cpp` file.
-
-## Monitoring a Running Simulation
-
-### Check SLURM Job Status
-
-```bash
-squeue -u $USER
-```
-
-### Watch Output in Real Time
-
-```bash
-tail -f output_12345  # where 12345 is the SLURM job ID
-```
-
-### Cancel a Job
-
-```bash
+squeue -u "$USER"
+tail -f output_<job_id>
 scancel <job_id>
 ```
 
-## Isolated Build Directories
+### MPI Transport Tuning
 
-Use `--build-subdir` to keep serial and MPI executables separate:
+On InfiniBand / UCX clusters, explicit UCX settings can improve communication stability and performance:
+
+```bash
+export UCX_TLS=ib
+export UCX_IB_REG_METHODS=rcache
+export UCX_IB_RCACHE_MAX_REGIONS=1000
+mpirun -x UCX_TLS=ib -mca btl ^openib -np 128 ./rich
+```
+
+## Hybrid OpenMP Threading and GPU Offloading (VOLT)
+
+RICH uses **VOLT** (`source/utils/VOLT`) to run loops serially, on OpenMP host threads, or on GPUs (via Kokkos when built with `--with-gpu`) with per-feature runtime control:
+
+1. **Set `OMP_NUM_THREADS`** to the maximum OpenMP threads per MPI rank (and match `--cpus-per-task` in SLURM so ranks do not oversubscribe cores or straddle NUMA sockets).
+2. **Export `VOLT_CONFIG=/path/to/volt.conf`** to assign each feature (`rich.hydro`, `rich.gravity`, `madvoro.build`, `madvoro.geometry`, `storm.transport`, etc.) to `serial`, `openmp`, or `gpu` (`device` is an alias for `gpu`):
+
+```text
+# feature                 backend  threads  gpus
+default                   openmp   8        0
+rich.hydro                openmp   8        0
+rich.gravity              openmp   8        0
+madvoro.build.subdomains  openmp   8        0
+storm.transport           gpu      0        1
+```
+
+3. **Bind GPUs per rank** in multi-rank GPU jobs using `submit/bind_gpus.sh` (or via `rich-runner` / `rich-submit`).
+
+See [GPU and Threading](GPU-and-Threading) for the full feature hierarchy, build details, and GPU fallback rules.
+
+## Automated Job Planning and Submission
+
+Instead of hand-writing SLURM scripts, `VOLT_CONFIG` files, and GPU bindings, RICH provides two Python standard-library tools:
+
+### `runner/rich-runner`
+
+Scans the source tree for VOLT features and `ArgumentParser`/`EnvironmentParser` options, checks SLURM node topology (sockets, NUMA, memory, QOS, Lmod modules, MPI launcher matching), and generates `run.sbatch`, `build.sbatch`, `volt.conf`, and `bind_gpus.sh`:
+
+```bash
+# Web GUI (forwards over SSH tunnel on loopback with a random token)
+runner/rich-runner gui
+
+# CLI workflow
+runner/rich-runner tests
+runner/rich-runner partitions
+runner/rich-runner check --test sedov_3d --nodes 1 --cpus-per-task 8 \
+    --feature default=openmp:8
+runner/rich-runner submit job.json --dry-run
+```
+
+See `runner/README.md` for all CLI subcommands and JSON spec fields.
+
+### `submit/rich-submit`
+
+Manifest-based planner (`submit/features/*.json`) with web UI, CLI, and Python API (`richsubmit`) for configuring partitions, tasks, GPUs, and per-feature VOLT backends:
+
+```bash
+# Web UI
+submit/rich-submit
+
+# CLI workflow
+submit/rich-submit partitions
+submit/rich-submit benchmarks
+submit/rich-submit features --check
+submit/rich-submit submit --dry-run spec.json
+```
+
+See `submit/README.md` for full CLI and Python API documentation.
+
+## Runtime Environment Variables
+
+Key runtime environment variables recognized by RICH and its submodules:
+
+| Variable | Values / Default | Purpose |
+|----------|------------------|---------|
+| `VOLT_CONFIG` | Path to config file | Per-feature execution backend (`serial`, `openmp`, `gpu`), threads, and GPUs |
+| `OMP_NUM_THREADS` | Integer (default `1` if unset) | Host OpenMP thread pool size per rank |
+| `VOLT_TRACE` | `1` | Print every host/GPU memory transfer in VOLT |
+| `RICH_RUNTIME_LOG` | `summary` (default) \| `detailed` | Structured `RICH_STEP`/`RICH_RETRY`/`RICH_AMR` stdout verbosity |
+| `RICH_RUNTIME_COLOR` | `auto` (default) \| `always` \| `never` | Terminal coloring for runtime logs (respects `NO_COLOR`) |
+| `RICH_SYMBOLIZE_STACK` | `0` to disable (default on) | Disable `addr2line` stack symbolization in `UniversalError` reports |
+| `MADVORO_LB_TIMING` / `MADVORO_GHOST_TIMING` / `MADVORO_CLIP_TIMING` | Set (unset) | Print MadVoro load-balance, ghost-exchange, or clipping-builder timings (`=2` for every clip update) |
+| `STORM_COMPTON_TABLE_DIR` | Directory path | Cache directory for MACE Compton scattering tables (defaults to working directory) |
+| `RICH_INDIVIDUAL_*` | See [Individual Timesteps](Individual-Timesteps) | Adaptive mode, max bin spread, conserved/drift guards, partial-build verification, perf tracing |
+| `RICH_FMM_*` | See [FMM Gravity](FMM-Gravity) | FMM tracing, gravity resplit, structural rebuild interval, direct-error sampling |
+| `RICH_GRAVITY_STREAM_REMOTE_PAYLOAD` | Boolean | Stream remote payload in `DistributedGravityCalculator` |
+
+## Run Directory Structure and Isolated Builds
+
+A typical local run directory under `runs/<my_simulation>/` contains:
+
+```text
+runs/<my_simulation>/
+├── main.cpp          # Simulation driver (or test.cpp)
+├── submit.sh         # Optional SLURM submission script
+└── (runtime outputs: snapshots, profiles, restart files)
+```
+
+Use `--build-subdir` when maintaining multiple builds (e.g., serial, MPI, GPU, or different `--energy_groups_num`) side by side:
 
 ```bash
 ./build_rich.sh gnuRelease --test_name=sedov_3d --build-subdir=sedov-serial
 ./build_rich.sh gnuReleaseMPI --test_name=sedov_3d --build-subdir=sedov-mpi
+./build_rich.sh gnuReleaseMPI --test_name=sedov_3d --with-gpu --build-subdir=sedov-gpu
 ```
+
+## Restart Capability
+
+Simulations that checkpoint periodically write HDF5 checkpoints (`WriteSimulation` / `ReadSimulation`, including `/individual_time_steps` scheduler state) or snapshots (`WriteSnapshot3D` / `ReadSnapshot3D`). See [Simulation Setup](Simulation-Setup), [Output and Visualization](Output-and-Visualization), and [Individual Timesteps](Individual-Timesteps).
 
 ## Performance Tips
 
-1. **Use Release configs** for production runs (`gnuReleaseMPI`, `intelReleaseMPI`).
-2. **Intel compiler** often produces faster code for numerical workloads; benchmark with `intelReleaseMPI` vs `gnuReleaseMPI`.
-3. **UCX/UCC** can significantly improve MPI performance; ensure they are available.
-4. **Node-exclusive** SLURM jobs (`--exclusive`) prevent interference from other jobs.
-5. **RoundCells3D** improves mesh quality but adds overhead; balance against accuracy needs.
+1. **Use Release configs** (`gnuReleaseMPI`, `intelReleaseMPI`) for production runs; benchmark GNU vs. Intel on your target workload.
+2. **Match MPI ranks and OpenMP threads to sockets:** Keep each rank's threads within a single NUMA socket (`runner/rich-runner check` warns if threads span sockets).
+3. **Use `--exclusive`** on SLURM allocations to avoid node contention and jitter.
+4. **Enable individual timesteps** (or `SetAdaptiveIntegrationMode`) for multi-scale hydro/gravity/diffusion runs with wide CFL spreads.
+5. **Tune `RoundCells3D`** and load-balancing intervals (`PresetLoadBalance`, `setForceRebalanceSteps`) to balance mesh quality against rebuild cost.
+
+## See Also
+
+- [Build System](Build-System) -- Build configurations and flags
+- [GPU and Threading](GPU-and-Threading) -- VOLT/Kokkos execution details
+- [Individual Timesteps](Individual-Timesteps) -- Individual-timestep runtime controls
+- [Troubleshooting](Troubleshooting) -- Diagnosing runtime and MPI issues

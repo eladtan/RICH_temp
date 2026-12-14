@@ -102,8 +102,10 @@ DDMC residence and pending flux are recorded where they are established (not
 only at the next step), and the DDMC channel bit at every DDMC frequency
 resampling (compression shift, band-top conversion, leakage and upscatter
 resampling, face thermalization). The candidate windows are separate shadow arrays; the provenance hooks sit on
-the host transport path and the run stops if a shared transport kernel would
-skip them. Every outward crossing is tallied by escape group and
+both the host transport path and the shared portable wave-transport kernels
+(`GreyIMCData::UploadPostProcessWindow`, `NeedsPostProcessWeightSplitFallback`,
+`AdvanceIMC`, `AdvanceDDMC`), returning IMC and overweight-split packets to the
+host when needed so provenance bits are never skipped. Every outward crossing is tallied by escape group and
 `x = w / e_g` (`e_g` the previous generation's escaping energy of the group per
 observer), with count, sum w, raw sum w^2 and sum k w^2, crossed with the
 mutually exclusive tail class per candidate (useful = opportunity followed by
@@ -201,8 +203,9 @@ stores split state.
 - `imc_postprocess_restart(_mpi)` runs `GA`..`GZ`: round trip, restart chain of
   the multigroup pass (serial), absolute generation index across a continuation
   with other ramp settings, and every refusal listed above.
-- `mpi_particle_dtype`: the provenance bytes survive the MPI datatype, the packed
-  P2P wire and `AssignCold`.
+- `rich_particle_mpi_dtype_test` / `rich_particle_mpi_dtype_extended_test`
+  (`regression_tests/mpi_particle_dtype/`): the provenance bytes survive the MPI
+  datatype, the packed P2P wire and `AssignCold`.
 
 The grey pass's restart chain is not reproduced when its scalar window is on,
 because the scalar window's statistics restart from zero at every restart (the

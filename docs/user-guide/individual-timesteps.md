@@ -53,37 +53,44 @@ Registering physics before `EnableIndividualTimeSteps` is recommended because
 unsupported steps fail together during setup. RICH also checks steps added
 after individual mode has been enabled.
 
-## Recommended runtime settings
+## Recommended settings
 
-The settings below were validated on the tidal-disruption run
-(`runs/BaseTDEComptonIndividual`, grey diffusion with Compton coupling, 256 MPI
-ranks, 2026-10-01). From snapshot 70 (t = 41.86) to t = 50 the individual run
-took 16531 s against 29173 s for the global-timestep control (1.77x). Its
-run-minimum finest timestep was 0.97 of the global run's, and it had 69
-radiation retries against 701. Every variable is agreed across MPI ranks at
-first use; a mismatch throws.
+The policy settings below were validated on a 256-rank tidal-disruption run
+(grey diffusion with Compton coupling). From snapshot 70 (t = 41.86) to t = 50
+the individual run took 16531 s against 29173 s for the global-timestep control
+(1.77x). Its run-minimum finest timestep was 0.97 of the global run's, and it
+had 69 radiation retries against 701.
+
+Most individual-timestep policy knobs live on `IndividualTimeStepOptions` (with
+partial-mesh closure re-expansion, adjacency seeding, cached first-half skips,
+and the conserved-guard floor always enabled); the remaining runtime overrides
+are environment variables checked collectively across MPI ranks at first use (a
+mismatch throws):
+
+### `IndividualTimeStepOptions` fields
+
+| Field | Default | Validated | Effect |
+|---|---|---|---|
+| `bin_anchor_margin` | `0.8` | `0.95` | Anchors bin `initial_bin` at `m` times the uncapped CFL/source suggestion of the last global step instead of the (possibly ramped) step itself (`0` disables). |
+| `adaptive_stay_individual` | `false` | `true` | Once the adaptive controller has adopted individual mode, it no longer spends wall time probing the global mode. |
+| `radiation_anchor_band` | `0.5` | `0.125` | Lower edge of `[band, 1)` x anchor interval in which a grey relative-change limit subcycles radiation inside the hydro interval instead of moving the cell to a finer bin (`0.125` allows up to eight radiation pieces per anchor interval; `<= 0` disables anchor subcycling). |
+| `radiation_retry_limits_bins` | `true` | `false` | When `false`, a rejected radiation candidate is absorbed by subcycling and does not lower the next hydro bin. |
+| `radiation_entry_probe` | `false` | `true` | Lets an earned recovery probe be an event's first radiation candidate, so a persisted retry ceiling of 1/2 can recover. |
+
+### Runtime environment variables
 
 | Variable | Default | Validated | Effect |
 |---|---|---|---|
-| `RICH_INDIVIDUAL_MAX_BIN_SPREAD` | 2 | 4 | No bin exceeds `initial_bin + K`, so no interval is longer than 2^K anchor intervals; -1 disables the cap. |
-| `RICH_INDIVIDUAL_BIN_ANCHOR_MARGIN` | 0.8 | 0.95 | Anchors bin `initial_bin` at m times the uncapped CFL/source suggestion of the last global step instead of the (possibly ramped) step itself. |
-| `RICH_ADAPTIVE_STAY_INDIVIDUAL` | off | 1 | Once the adaptive controller has adopted individual mode, it no longer spends wall time probing the global mode. |
-| `RICH_INDIVIDUAL_RADIATION_ANCHOR_SUBCYCLE` | on | 1 | A grey relative-change limit in [band, 1) x the anchor interval subcycles radiation inside the hydro interval instead of moving the cell to a finer bin. |
-| `RICH_INDIVIDUAL_RADIATION_ANCHOR_BAND` | 0.5 | 0.125 | Lower edge of that band; 0.125 allows up to eight radiation pieces per anchor interval. |
-| `RICH_INDIVIDUAL_RADIATION_RETRY_LIMITS_BINS` | on | 0 | Off: a rejected radiation candidate is absorbed by subcycling and does not lower the next hydro bin. |
-| `RICH_INDIVIDUAL_RADIATION_ENTRY_PROBE` | off | 1 | Lets an earned recovery probe be an event's first radiation candidate, so a persisted retry ceiling of 1/2 can recover. |
-| `RICH_INDIVIDUAL_CLOSURE_REEXPAND` | off | 1 | Repeats the partial-mesh closure expansion until no rank adds cells (hydro results unchanged to round-off). |
-| `RICH_RADIATION_MOMENTUM_POSITIVITY` | off | 1 | Positivity-preserving, energy-conserving treatment of the grey velocity term (below). |
-| `RICH_RADIATION_MOMENTUM_KINETIC_LOSS_FRACTION` | 0.5 | 0.5 | Fraction L used by the two caps of the momentum-positivity treatment. |
+| `RICH_INDIVIDUAL_MAX_BIN_SPREAD` | `2` | `4` | No bin exceeds `min_occupied_bin + K`, so no interval is longer than `2^K` times the finest occupied bin; `-1` disables the cap. |
+| `RICH_RADIATION_MOMENTUM_POSITIVITY` | `0` (off) | `1` | Positivity-preserving, energy-conserving treatment of the grey velocity term (below, fixed cap fraction `L = 0.5`). |
+| `RICH_INDIVIDUAL_ADAPTIVE_MODE` | unset | `1` (optional) | Overrides the boolean passed to `Simulation::SetAdaptiveIntegrationMode`. |
 
-A complete launch, run from the problem directory, with the restart and final
-time chosen by the driver's own variables:
+Configure the `IndividualTimeStepOptions` fields in C++ (or reapply them across
+restarts via `scheduler->applyRuntimePolicyOptions(options)`), then launch with
+the runtime environment overrides:
 
 ```bash
-export RICH_INDIVIDUAL_MAX_BIN_SPREAD=4 RICH_INDIVIDUAL_BIN_ANCHOR_MARGIN=0.95 \
-       RICH_ADAPTIVE_STAY_INDIVIDUAL=1 RICH_INDIVIDUAL_RADIATION_ANCHOR_SUBCYCLE=1 \
-       RICH_INDIVIDUAL_RADIATION_ANCHOR_BAND=0.125 RICH_INDIVIDUAL_RADIATION_RETRY_LIMITS_BINS=0 \
-       RICH_INDIVIDUAL_RADIATION_ENTRY_PROBE=1 RICH_INDIVIDUAL_CLOSURE_REEXPAND=1 \
+export RICH_INDIVIDUAL_MAX_BIN_SPREAD=4 \
        RICH_RADIATION_MOMENTUM_POSITIVITY=1
 mpirun -np 256 ../../build/intelReleaseMPI/rich
 ```
@@ -97,7 +104,7 @@ loses its M-matrix property. Dim cells next to bright ones can then solve to
 negative radiation energy at any timestep, which caused deep retry cascades in
 late TDE phases.
 
-With `RICH_RADIATION_MOMENTUM_POSITIVITY=1`:
+With `RICH_RADIATION_MOMENTUM_POSITIVITY=1` (fixed cap fraction `L = 0.5`):
 
 - **Lumping.** Per interior column, only the positive excess of the assembled
   coupling is moved to the diagonal: a minimal upwind shift of that face's
@@ -111,10 +118,11 @@ With `RICH_RADIATION_MOMENTUM_POSITIVITY=1`:
   and α as the matrix. The radiation-gas exchange is therefore identical to what
   the matrix removed.
 - **Kinetic cap.** If the radiation-force impulse would make the gas gain more
-  than L of the cell's available radiation energy, the impulse is scaled down to
-  exactly that amount.
-- **Thermal cap.** If the relativistic exchange would take more than L of the
-  gas internal energy after absorption and emission, radiation pays the excess.
+  than `L = 0.5` of the cell's available radiation energy, the impulse is scaled
+  down to exactly that amount.
+- **Thermal cap.** If the relativistic exchange would take more than `L = 0.5`
+  of the gas internal energy after absorption and emission, radiation pays the
+  excess.
 - **Conservation.** Both caps conserve total energy exactly; the kinetic cap
   only withholds momentum, which flux-limited diffusion does not track.
 
@@ -128,12 +136,17 @@ matrix build and one `stage=exchange` line per candidate:
 - a coefficient closure and a reservoir closure check that the exchange matches
   the assembled matrix. Both stay at round-off.
 
-With `RICH_INDIVIDUAL_D5_TRACE=1`, a failing cell also prints a rank-local
+With `RICH_RUNTIME_LOG=detailed`, a failing cell also prints a rank-local
 `RICH_RADIATION_MOMENTUM_FAILURE` line with the terms of its final energies.
 
 ## Options and timeline
 
-`IndividualTimeStepOptions` has these defaults:
+`IndividualTimeStepOptions` (`source/newtonian/three_dimensional/simulation/IndividualTimeStep.hpp`)
+groups structural timeline/mesh options and runtime policy options. On restart,
+`IndividualTimeStepScheduler::applyRuntimePolicyOptions` can update the runtime
+policy fields without altering checkpoint-restored structural fields.
+
+### Structural options
 
 | Option | Default | Meaning |
 |---|---:|---|
@@ -142,10 +155,19 @@ With `RICH_INDIVIDUAL_D5_TRACE=1`, a failing cell also prints a rank-local
 | `maximum_bin` | `40` | Largest permitted bin; it must not exceed 62. |
 | `maximum_neighbor_bin_difference` | `1` | Largest bin difference allowed across a face. |
 | `full_source_sweep_interval_minimum_steps` | `128` | Run a true all-source hydro wake sweep after this many widths of the globally smallest occupied bin have elapsed. |
-| `mesh_build_policy` | `AutoPartial` | Use partial Voronoi construction when its closure is small enough. |
-| `partial_build_fraction` | `0.5` | Fall back to a full build when the partial target exceeds this fraction of owned cells. |
+| `mesh_build_policy` | `AutoPartial` | Use partial Voronoi construction when its closure is small enough (`FullReference` forces full builds). |
+| `partial_build_fraction` | `0.5` | Fall back to a full build when the partial target exceeds this fraction of owned cells on any rank. |
 | `verify_partial_build` | `false` | Build a full reference mesh and compare active geometry before continuing. Intended for tests and debugging. |
 | `force_synchronized` | `false` | Keep all owned cells on one shared, adaptively selected bin. This is the full-mesh synchronized oracle used by comparison tests. |
+
+### Runtime policy options
+
+| Group | Fields and Defaults |
+|---|---|
+| Bin anchor & radiation | `bin_anchor_margin = 0.8`, `radiation_anchor_band = 0.5`, `radiation_entry_probe = false`, `radiation_retry_limits_bins = true` |
+| Automatic rebalancing | `auto_rebalance = false`, `rebalance_before_first_event = false`, `rebalance_threshold = 1.25`, `rebalance_amr_threshold = 1.5`, `rebalance_cooldown_events = 8`, `rebalance_amortization_factor = 2.0` |
+| Active-Hilbert ownership | `active_hilbert_cache = true`, `active_hilbert_require = false`, `active_hilbert_bound_check = false`, `active_hilbert_threshold = 1.25`, `active_hilbert_max_owned_skew = 2.0`, `active_hilbert_segments_per_rank = 4`, `active_hilbert_segment_bins = false`, `active_hilbert_segment_revert = true`, `active_hilbert_segment_work = 0.0`, `active_hilbert_reference_age = 64` |
+| Adaptive mode controller | `adaptive_dwell_min_steps = 64`, `adaptive_minimum_samples = 6`, `adaptive_ramp_individual_events = 12`, `adaptive_ramp_global_steps = 2`, `adaptive_gate_interval_steps = 16`, `adaptive_dwell_backoff_cap = 16`, `adaptive_probe_fraction = 0.1`, `adaptive_margin = 1.15`, `adaptive_gain_minimum = 1.5`, `adaptive_dwell_wall_max_seconds = 1800.0`, `adaptive_stay_individual = false`, `adaptive_stale_recheck = true` |
 
 For quantum `q` and bin `b`, the represented timestep is
 
@@ -239,12 +261,10 @@ At an event, the hydro step:
    neighbours are requested from their owner in one sparse exchange per
    shell. The closure check in step 5 then rarely has to add cells and
    rebuild; without the seed a mesh typically took two or three builds.
-   With the seed on, the previous accepted target is no longer added as a
-   warm start: that set contains its own warm start and could only grow
+   With adjacency seeding active, the previous accepted target is not added as a
+   warm start: that set contained its own warm start and could only grow
    between full builds, so after a large active set events with a few active
    cells rebuilt nearly the whole mesh as a "partial" target.
-   `RICH_INDIVIDUAL_ADJACENCY_SEED=0` disables the cache and the seed and
-   restores the warm start.
 3. Calls `BuildPartially` in serial or `BuildPartiallyParallel` in MPI. All
    predicted generators remain eligible geometric neighbors even though only
    target cells are requested.
@@ -345,9 +365,6 @@ source reports that its first half can run from cache, that build is skipped
 and the phase is applied on the canonical owned-cell arrays. A cell without a
 pending kick (the first event, a cleared cache, a centre-sink reset) makes
 every rank build the interval-start mesh as before.
-`RICH_INDIVIDUAL_FIRST_HALF_FROM_CACHE=0` restores the unconditional build;
-any event-mesh reuse experiment (`RICH_INDIVIDUAL_REUSE_EVENT_MESH*`) also
-keeps it.
 
 Gravity monopoles remain at cell centroids, matching the global integrator.
 At an event, cached passive centroids are predicted with the generator velocity
@@ -406,12 +423,11 @@ passive-boundary policy with `RICH_MG_INDIVIDUAL_PASSIVE_POLICY`:
 - `shadow` enables the owner-held conservative shadow-reservoir experiment.
   It is not the production AutoPartial policy.
 
-The deprecated `RICH_MG_INDIVIDUAL_SHADOW_RESERVOIRS` flag remains a
-compatibility selector: `1` selects `shadow` and `0` selects `legacy`.
-Conflicting selectors are rejected collectively. None of these settings
-changes the synchronized global radiation path. Flux limiters, boundary
-conditions, cooling limits, hydro feedback, all energy groups, Compton
-safeguards, and Doppler terms remain active.
+None of these settings changes the synchronized global radiation path. Flux
+limiters, boundary conditions, cooling limits, hydro feedback, all energy
+groups, Compton safeguards, and Doppler terms remain active. Note that grey
+`Diffusion::implicit_enthalpy_advection_` is not supported with individual
+timesteps and throws a `UniversalError` if enabled.
 
 Dirichlet mode deliberately omits the equal-and-opposite passive interface
 transfer. Before commit, it measures that omitted transfer from the same face
@@ -717,12 +733,10 @@ The adaptive controller tags every measured throughput with a domain epoch.
 `NotifyDomainChanged` (also called by drivers after a global growth) restarts
 the current window, and a probe that ends against a baseline from an older
 epoch returns to the baseline mode to re-measure it: box growth can change the
-gravity cost ten-fold, so the old comparison would be against another workload.
-`runs/BaseTDEComptonIndividual` shows the driver loop
-(`RICH_TDE_UPDATE_BOX=1`; records `RICH_UPDATE_BOX_REQUEST`,
-`RICH_UPDATE_BOX ... mode=individual`, `RICH_MODE_DOMAIN_CHANGE`). Growth
-times differ between modes (global checks every 7 steps, individual after
-every event), so mode A/B comparisons see different domain histories.
+gravity cost ten-fold, so the old comparison would be against another workload
+(logged as `RICH_MODE_DOMAIN_CHANGE`). Growth times can differ between modes
+(e.g., global checks every 7 steps vs individual checks after every event), so
+mode A/B comparisons see different domain histories.
 
 ## Adaptive integration mode
 
@@ -815,12 +829,15 @@ at every global step boundary and at synchronized individual events, and
 `RequestSynchronizedIndividualEvent()` is a no-op in global mode, so output
 logic written for individual mode keeps working.
 
-Environment controls: `RICH_INDIVIDUAL_ADAPTIVE_MODE`,
-`RICH_ADAPTIVE_DWELL_MIN_STEPS`, `RICH_ADAPTIVE_MIN_SAMPLES`,
-`RICH_ADAPTIVE_RAMP_EVENTS`, `RICH_ADAPTIVE_RAMP_STEPS`,
-`RICH_ADAPTIVE_GATE_INTERVAL`, `RICH_ADAPTIVE_DWELL_BACKOFF_CAP`,
-`RICH_ADAPTIVE_PROBE_FRACTION`, `RICH_ADAPTIVE_MARGIN`,
-`RICH_ADAPTIVE_GAIN_MIN`. Values must agree on every MPI rank.
+The runtime toggle `RICH_INDIVIDUAL_ADAPTIVE_MODE` overrides the boolean passed
+to `SetAdaptiveIntegrationMode` (values must agree on every MPI rank). The
+controller's tuning parameters (`adaptive_dwell_min_steps`,
+`adaptive_minimum_samples`, `adaptive_ramp_individual_events`,
+`adaptive_ramp_global_steps`, `adaptive_gate_interval_steps`,
+`adaptive_dwell_backoff_cap`, `adaptive_probe_fraction`, `adaptive_margin`,
+`adaptive_gain_minimum`, `adaptive_dwell_wall_max_seconds`,
+`adaptive_stay_individual`, `adaptive_stale_recheck`) are set on
+`IndividualTimeStepOptions`.
 
 ## Restarts
 
@@ -1020,92 +1037,82 @@ MPI individual mode adds these collective rules:
   records its finest pending source bin. Full fixed-point closure is reserved
   for initialization, restart, and AMR remapping;
 - convergence, positivity, retry, and event acceptance are collective;
-- the forced-active threshold and persistent-latch selector are validated
-  collectively, and a restored latch must agree on every rank before physics;
+- a restored `force_all_active_latched` flag must agree on every rank before
+  physics;
 - explicit load-balancing events migrate scheduler, predictor, acceleration,
   conserved, and radiation state.
 
 ## Runtime and regression controls
 
-Production setups may set the full-source sweep interval through the C++ API or
-its runtime environment override. Other environment controls include production
-logging and focused-run or regression selectors:
+### Library environment variables
 
-| Variable | Values or effect |
+The core library reads the following runtime environment variables (most policy
+and tuning parameters live on `IndividualTimeStepOptions`; adjacency seeding,
+closure re-expansion, cached first-half skips, and the conserved-guard floor
+are enabled unconditionally):
+
+| Variable | Default / Effect |
 |---|---|
-| `RICH_INDIVIDUAL_MODE` | `full` for one adaptive synchronized bin, `full-variable` for variable bins with full meshes, or `partial` for variable bins with `AutoPartial`. |
-| `RICH_INDIVIDUAL_FULL_SOURCE_SWEEP_INTERVAL` | Positive integer overriding `full_source_sweep_interval_minimum_steps`; default `128`. Values must agree on every MPI rank. |
-| `RICH_RUNTIME_LOG` | `summary` (default) for core blocks only, or `detailed` for source halves and routine diagnostic records. |
+| `RICH_INDIVIDUAL_MAX_BIN_SPREAD` | Integer in `[-1, 64]`, default `2` (`-1` disables). Caps every cell's bin at `min_occupied_bin + K`. Must agree on every MPI rank. |
+| `RICH_INDIVIDUAL_ADAPTIVE_MODE` | Boolean (`0`/`1`/`true`/`false`/`on`/`off`/`yes`/`no`). Overrides the boolean passed to `Simulation::SetAdaptiveIntegrationMode`. Must agree on every MPI rank. |
+| `RICH_INDIVIDUAL_MASS_LOSS_FRACTION` | Number in `(0, 1]`, default `0.25`. Bounds a cell's next step so that, at the mass-loss rate just measured, no more than this fraction of its mass can leave in one step. Floored at the cached smallest hydro CFL/source limit across owned cells. |
+| `RICH_INDIVIDUAL_THERMAL_LOSS_FRACTION` | Number in `(0, 1]`, default `0.5`. Same rule applied to internal energy; also floored at the global hydro CFL/source limit. |
+| `RICH_INDIVIDUAL_WAKE_CHANGE_FRACTION` | Number in `(0, 1]`, default `0.25`. Wakes a passive cell at the next scheduled event when its accumulated absolute mass or energy change since activation exceeds this fraction. |
+| `RICH_INDIVIDUAL_MESH_DRIFT_FRACTION` | Number in `[0, 1]`, default `0.25` (`0` disables). Bounds a cell's next step so approaching neighboring generators close at most this fraction of their separation (`f * d / closing_speed`, floored at 1/16 of the cell's CFL limit and the global guard floor). |
+| `RICH_MG_INDIVIDUAL_PASSIVE_POLICY` | `dirichlet` (default), `legacy`, or `shadow`. Selects the active--passive interface policy for individual grey and multigroup diffusion. Must agree on every MPI rank. |
+| `RICH_RADIATION_MOMENTUM_POSITIVITY` | `0` (default) or `1`. Enables positivity-preserving velocity-term lumping and kinetic/thermal caps (`L = 0.5`) in grey diffusion. Must agree on every MPI rank. |
+| `RICH_VERIFY_PARTIAL_BUILD` | Boolean, default off. Enables full-versus-partial Voronoi geometry parity checks at every partial build (overrides checkpointed `verify_partial_build = false`). |
+| `RICH_INDIVIDUAL_PERF_TRACE` | Boolean, default off (also enabled by `RICH_RUNTIME_LOG=detailed`). Prints detailed phase breakdowns across hydro, gravity, radiation, and mesh builds (`INDIVIDUAL_GRAVITY_PHASE_TIMING`, solver reports, etc.). |
+| `RICH_INDIVIDUAL_STATE_HASH` | Boolean, default off. Prints collective active-set and state hashes after each event for determinism debugging. Must agree on every MPI rank. |
+| `RICH_RUNTIME_LOG` | `summary` (default) for core blocks only, or `detailed` for source halves, `RICH_STEP_DETAIL`, `RICH_RADIATION_DETAIL`, and routine diagnostics. |
 | `RICH_RUNTIME_COLOR` | `auto` (default), `always`, or `never`; invalid or MPI-inconsistent values fail collectively. |
 | `NO_COLOR` | Any value disables label colors when `RICH_RUNTIME_COLOR=auto`. |
-| `RICH_TEST_SPARSE_INITIAL_BIN` | Makes one initial cell faster, producing active-passive faces immediately. |
-| `RICH_TEST_SPARSE_MAX_ER_CELL` | Test-only: makes the cell owning the global radiation reference maximum the sparse active cell. |
-| `RICH_TEST_INITIAL_BIN`, `RICH_TEST_MAXIMUM_BIN` | Override the power-of-two scheduler bounds in focused and calibration runs. |
-| `RICH_TEST_TIME_QUANTUM` | Overrides the exact integer-timeline quantum. |
-| `RICH_INDIVIDUAL_FORCE_ALL_ACTIVE_MIN_BIN` | Default off. Before physics, compare this threshold with the largest actual active-cell interval, measured in scheduler ticks. A qualifying partial event promotes every owned cell without changing `maximum_bin`. |
-| `RICH_INDIVIDUAL_FORCE_ALL_ACTIVE_LATCH` | `0` by default. With value `1` and a configured minimum bin, reaching the threshold sets a monotonic collective latch. The threshold event and every later partial event use the all-active overlay; naturally all-active events need no promotion. |
-| `RICH_INDIVIDUAL_ACTIVE_HILBERT_CACHE` | Unset selects active Hilbert balancing automatically for MPI individual-timestep runs with a Hilbert load balancer and a rebalance-capable physics step. `0` disables it. `1` requires it and rejects an incompatible setup. |
-| `RICH_INDIVIDUAL_ACTIVE_HILBERT_THRESHOLD` | Maximum active-cell max/mean ratio accepted without rebuilding; default `1.25`. The mean is floored at one active cell per rank so sparse events remain attainable. |
-| `RICH_INDIVIDUAL_ACTIVE_HILBERT_MAX_OWNED_SKEW` | Reject an active-only partition when its predicted total owned-cell max/mean exceeds this memory-safety cap; default `2.0`. Candidate cuts that leave any MPI rank empty are also rejected. |
-| `RICH_INDIVIDUAL_MASS_LOSS_FRACTION` | Default `0.25`. Mass-loss timestep limit: at activation a cell's next step is bounded so that, at the mass-loss rate measured over the interval that just closed, no more than this fraction of its mass can leave in one step. Complements the CFL, which bounds wave speeds but not the fraction of content a face flux may carry. |
-| `RICH_INDIVIDUAL_THERMAL_LOSS_FRACTION` | Default `0.5`. Same rule as the mass-loss limit applied to the internal energy: bounds the next step so that, at the thermal-loss rate measured over the closed interval, no more than this fraction of the cell's thermal energy can leave in one step. |
-| `RICH_INDIVIDUAL_WAKE_CHANGE_FRACTION` | Default `0.25`. Conserved-change wake: a passive cell whose accumulated absolute mass or energy change since activation exceeds this fraction of its activation value ends its interval at the next event. Rank 0 reports both guards per event as `INDIVIDUAL_CONSERVED_GUARD`. |
-| `RICH_INDIVIDUAL_MESH_DRIFT_FRACTION` | Default `0.25` (`0` = off; `0` until 2026-09-23, `0.2` until 2026-09-24). Rank 0 prints the effective value once as `INDIVIDUAL_GUARDS mesh_drift_fraction=... mass_loss_fraction=... thermal_loss_fraction=... wake_change_fraction=...`. Mesh-deformation limit: at activation a cell's next step is bounded so that its generator closes at most this fraction of the distance to any neighbouring generator: `f * d / closing` with the closing speed `-(w_i - w_j).(x_i - x_j)/d`, only for approaching pairs (since 2026-09-24; before, the full relative speed `|w_i - w_j|` limited, so separating and sliding pairs did too). Tangential sliding is not bounded by this guard. The CFL bounds gas motion across the faces that exist when an interval opens and says nothing about the mesh redrawing itself, so a face that grows late in a long interval is still charged the whole of it. The limit is floored at one sixteenth of the cell's own CFL limit so that a degenerate generator pair cannot drive it to zero. Rank 0 reports `mesh_drift_limited` per event. Needed even with bin enforcement: a RoundCells kick held over a long interval overshoots the centroid (gain chi c dt / R) and the next kicks can drive two generators through their separation within one legal interval; on the TDE restart that aborted without it (cell 50107), 0.2 passed the abort point (early robustness gate, t >= 0.180; the run to t = 0.46 is pending) at 0.61x the events and 0.94x the step wall over the matched window t = 0.1412-0.1747 (not whole-run ratios). |
-| `RICH_INDIVIDUAL_GUARD_FLOOR` | Default `apply` (unset, `1`, `on`, `true`, `yes`, `apply`; since 2026-09-25); `report`; `off` (`0`, `off`, `false`, `no`). Must agree on every rank. The mesh-drift, mass-loss and thermal-loss limits may shorten a cell's next step no further than the floor: the smallest hydro CFL/source limit over all owned cells, each cached from the cell's latest activation (or synchronized evaluation at a box growth), i.e. the hydro part of the step a global step would take. `report` computes and counts without changing any limit. Rank 0 prints `INDIVIDUAL_GUARD_FLOOR` for every event in which some guard limit was below the floor (floor, applied, owned cells with a cached value, guard limits below the floor per guard, the deepest example with position, density and speed) and `INDIVIDUAL_GUARD_FLOOR_SYNCHRONIZED` at box growths. Why: on the TDE (restart from t = 20.82) the thermal-loss guard held near-vacuum cells just inside the central sink radius at 0.02-0.05 of the global step and the neighbour closure spread that bin, so events came every 0.06 of the global step; with the floor the individual trial ran 4.4x faster (0.62x global against 0.14x) and its state at t = 20.9015 was closer to the global run's (mass-weighted density difference 1.2e-2 against 2.7e-2). On the crash-50107 restart (t = 0.141-0.20) the drift and mass guards never fell below the floor, so the mesh-drift protection is unchanged there. Not a bound on a fine cell next to a coarse neighbour: a global step would refresh both. |
-| `RICH_INDIVIDUAL_TRACE_CELL_IDS` | Default unset (off). Comma-separated stable cell IDs, identical on every rank. At every event whose mesh holds a listed cell as owned, rank 0 prints `INDIVIDUAL_CELL_TRACE` (interval, generator, centroid, width, gas velocity, the point velocity of the interval just closed and the one installed now), one `INDIVIDUAL_CELL_TRACE_FACE` per face (neighbour ID and owner, its generator and installed velocity, separation, relative and approach speed, face area), and `INDIVIDUAL_CELL_TRACE_LIMITS` for an activating traced cell (hydro limit, drift timescale `min |r_i - r_j| / |w_i - w_j|`, mass- and thermal-loss limits, the hydro step's final limit). Diagnostic only; set it in the submitting shell, not through `sbatch --export=VAR=...` (which splits on commas). |
-| `RICH_CFL_DECISION_TRACE` | Default unset (off). Global steps only: for every `CourantFriedrichsLewy` evaluation (two per global step, before and after the point-velocity fix; the second returns the accepted step) rank 0 prints `CFL_DECISION` with the time, the returned step, the binding criterion (`raw` CFL, `force` source limit, or `cap` from the previous `SetTimeStep`), the raw winner's stable ID, rank, width, effective radius, sound speed, speed, density and largest fluid-face normal speed, the cap's value and lifecycle (`cap_armed`, `cap_reduced`, `cap_cleared`), and whether every rank returned the same step and cap (`result_agree`, `cap_agree`). Collective; must agree on every rank. Neutral on the TDE runs checked (bitwise-identical snapshots). |
-| `RICH_INDIVIDUAL_RADIATION_INCREMENT_LIMIT` | Default `0` (off; `0.15` is the value of decision D5). Grey radiation only. Bounds a cell's next step to `applied_dt x f / r`, where `r` is the larger relative change of its internal and radiation energy density over the event's radiation update (both event-start values positive and finite, else the cell is skipped). Shortens only. Rank 0 reports `INDIVIDUAL_RADIATION_INCREMENT_LIMITED` (count, tightest ratio, one example cell) for every event in which it shortened at least one cell's limit. |
-| `RICH_RUNTIME_LOG=detailed` with the guards | Adds the tightest cell's ID and ratio to every `INDIVIDUAL_CONSERVED_GUARD` line, including `step_overruns`: the count of intervals that outlasted the timestep limit in force when they opened. A nonzero `step_overruns` means a computed limit was not honoured, which no additional limit can compensate for. |
-| `RICH_INDIVIDUAL_FIRST_HALF_FROM_CACHE` | Default on. Skip the interval-start mesh build when every rank's source term can apply its first half from cached per-cell state (a conservative force with every active cell's half kick pending). `0` builds it at every event as before. |
-| `RICH_INDIVIDUAL_ADAPTIVE_MODE` and `RICH_ADAPTIVE_*` | Adaptive integration mode: let the run switch between global and individual stepping from measured throughput and the potential-gain bound of the CFL distribution. See the section above for the parameters and their defaults. |
-| `RICH_INDIVIDUAL_PARTIAL_THRESHOLD_GLOBAL` | Default off. `1` judges the partial-build closure threshold (`partial_build_fraction`) on the whole mesh, summing the target and the owned cells over all ranks, instead of per rank. Measured worse on the TDE (job 10199567 against 10199440: 366 s against 146 s over the same 24 events): a partial build whose target covers most of one rank costs that rank about as much as a full build, and every rank waits for it. Kept for comparison only. |
-| `RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION` | Unset keeps the scheduler option `partial_build_fraction` (0.5). A number in (0, 1] overrides the per-rank closure threshold, so the cost of partial builds above the default can be measured; it must be the same on every rank. With `RICH_INDIVIDUAL_PERF_TRACE=1`, rank 0 prints one `INDIVIDUAL_MESH_BUILD` record per event-mesh build: mesh (`first_half` or `event`), result (`full` or `partial`) and reason, partial attempts, the threshold, the largest per-rank target before and after closure growth, the largest fraction of a rank's owned cells with that rank, and the maximum over ranks of the wall time (whole call, partial attempts, full build). |
-| `RICH_INDIVIDUAL_RADIATION_RETRY_LIMITS_BINS` | Default on: a rejected radiation candidate lowers the next hydro bin of the cells it touched (all active cells for a collective failure), which the neighbour closure then cascades. `0` leaves the bins to the physical radiation limiter and absorbs the rejection by sub-cycling the radiation inside the event, as the global scheme sub-steps a rejected candidate inside its step; the retry cooldown in the defect accounting still carries the accepted fraction to the next event. Values must agree on every MPI rank. |
-| `RICH_INDIVIDUAL_ADJACENCY_SEED` | Default on. Keep a per-cell face-adjacency cache from each event mesh and seed the partial target with the two-cell reconstruction shell before building, so the closure check rarely rebuilds. `0` disables both; values must agree on every MPI rank. |
-| `RICH_VERIFY_PARTIAL_BUILD` | Enables full-versus-partial geometry parity. The regression drivers read it at setup; the hydro step also honours it at every partial build, so a restart whose checkpoint carries `verify_partial_build = false` can still be verified. |
-| `RICH_TEST_POINT_COUNT` | Overrides the case size. |
-| `RICH_TEST_MAX_CYCLES` | Bounds focused runs by accepted events. |
-| `RICH_TEST_COMPTON_MATRIX_SAMPLES` | Reduces Compton precomputation only in focused tests. |
-| `THUNDER_ARTIFACT_DIR` | Sends profiles and other test artifacts to a chosen directory. |
 
-Forced activation is a transient event overlay. Each promoted cell advances
-only from its own accepted `begin_tick` to the common event tick. Cell schedule
-state changes only if the complete event succeeds and is committed. Its next
-bin grows from that completed shortened interval, not from the cell's previous
-longer schedule. The monotonic safety latch is the exception: it is set before
-physics and is not cleared by a retry or rollback. The latch does not lower
-`maximum_bin`; an uncapped bin-40 run can therefore continue to grow on
-all-active events.
+### Regression-driver environment variables
 
-The active Hilbert cache uses the global set of nonempty active time bins as
-its key because one event can contain cells from several bins. Passive cells
-have zero balance weight. Only Hilbert cut coordinates are cached; every reuse
-is remeasured against current active cells and current geometry. A failed
-active-balance, owned-cell skew, or nonempty-rank safety check leaves ownership
-unchanged. An
+Focused regression cases (such as `regression_tests/cases/lane_radiation_shock_individual`
+and `regression_tests/cases/mach2_diffusion`) additionally read test-driver variables:
+
+| Variable | Effect |
+|---|---|
+| `RICH_INDIVIDUAL_MODE` | `global`, `full` (one adaptive synchronized bin), `full-variable` (variable bins with full meshes), or `partial` (variable bins with `AutoPartial`). |
+| `RICH_TEST_SPARSE_INITIAL_BIN`, `RICH_TEST_SPARSE_MAX_ER_CELL` | Make one initial cell (or the global max-`Erad` cell) faster to create immediate active--passive faces. |
+| `RICH_TEST_INITIAL_BIN`, `RICH_TEST_MAXIMUM_BIN`, `RICH_TEST_TIME_QUANTUM`, `RICH_TEST_PARTIAL_BUILD_FRACTION` | Override scheduler bounds and partial-build threshold in focused runs. |
+| `RICH_TEST_POINT_COUNT`, `RICH_TEST_MAX_CYCLES`, `RICH_TEST_MG_PRECONDITIONER` | Override problem size, event cap, or MG preconditioner (`scalar`). |
+| `RICH_TEST_CHECKPOINT_WALL_SECONDS`, `RICH_TEST_SEGMENT_WALL_SECONDS` | Override segmented checkpoint/requeue intervals in `lane_radiation_shock_individual`. |
+| `THUNDER_ARTIFACT_DIR` | Directory for test profiles and artifacts. |
+
+### Active-Hilbert ownership and checkpoint versions
+
+The active-Hilbert cache (configured via `IndividualTimeStepOptions::active_hilbert_*`)
+uses the global set of nonempty active time bins as its key because one event
+can contain cells from several bins. Passive cells have zero balance weight.
+Only Hilbert cut coordinates are cached; every reuse is remeasured against
+current active cells and current geometry. A failed active-balance
+(`active_hilbert_threshold`), owned-cell skew (`active_hilbert_max_owned_skew`),
+or nonempty-rank safety check leaves ownership unchanged. With
+`active_hilbert_segments_per_rank > 1` (default `4`), segmented Hilbert
+ownership tracks per-class wall-time savings against positional ownership and
+can automatically revert (`active_hilbert_segment_revert = true`) when
+migration costs outweigh gains (`RICH_ACTIVE_HILBERT_SEGMENT_DECISION`). An
 accepted change migrates primitives, conserved state, scheduler state, and
 registered radiation and gravity buffers through the normal stable-ID path,
 then rebuilds the event context before hydro, radiation, or gravity runs. The
-cache is transient and is reconstructed after restart. The production runner
-recovers all three active-Hilbert controls when a continuation environment
-omits them and rejects any mid-campaign change.
+cache is transient and is reconstructed after restart.
 
-Automatic selection leaves non-Hilbert or otherwise unsupported individual
-setups on their existing load-balancing path. Explicitly setting the cache
-selector to `1` instead reports the incompatibility before the first event.
+Automatic selection (`active_hilbert_cache = true`, `active_hilbert_require = false`)
+leaves non-Hilbert or otherwise unsupported individual setups on their existing
+load-balancing path. Setting `active_hilbert_require = true` instead reports
+the incompatibility before the first event.
 
 Individual-timestep checkpoint format version 10 stores the effective
 all-source sweep interval and the last completed sweep tick. Older checkpoints
 start a new interval at restart. Version 9 stores each cell's pending
 neighbor-propagation bin and restores older checkpoints with no pending source
 before applying full neighbor closure. Version 8 stores the mixed defect policy
-and the monotonic latch in every rank piece. Version 7 stores the latch with the
-legacy defect policy; versions 1--6 reconstruct the latch as false. A restored
-true latch remains authoritative even when the runtime selector is absent. A pre-latch
-checkpoint contains false, so its minimum-bin and latch policy must still be
-re-exported when the run continues. The production runner records both values
-per segment, recovers them from the preceding segment when a restart environment
-omits them, and rejects an explicit policy change within one campaign root.
+and the `force_all_active_latched` bit in every rank piece. Version 7 stores
+the latch with the legacy defect policy; versions 1--6 reconstruct the latch as
+false. A restored true latch remains authoritative across restarts.
 
 ### Scheduler, geometry, and MC guard
 
@@ -1115,14 +1122,10 @@ ticks, the MC setup error in both configuration orders, and partial geometry.
 The geometry test uses unmoved and perturbed generators with active fractions
 of 1%, 5%, 10%, 25%, 50%, and 100%.
 
-Build and run it with GCC 12:
+Build and run it from the repository root (with your compiler, MPI, and HDF5
+toolchain loaded):
 
 ```bash
-ml gcc
-ml gcc/12.3.0
-ml openmpi/4.1.6/gcc/12.3.0
-ml hdf5/1.14.2/gcc/12.3.0_cxx
-
 ./build_rich.sh gnuDebug \
   --test_name=tests/newtonian/three_dimensional/individual_time_steps \
   --build-subdir=individual_time_steps --jobs=8
@@ -1168,16 +1171,14 @@ and synchronized-individual reference scales, and the stricter sparse
 FullReference-versus-AutoPartial check allows `1e-7` for both `max_Er` and
 `max_rhoT`.
 
-Run the three review gates with:
+Run the three review gates from the repository root:
 
 ```bash
-cd /home/elads/RICH-ablation-integration
 gate_root="$(pwd)/regression_tests/results/lane_mg_timestep_gate_$(date -u +%Y%m%dT%H%M%SZ)"
 sbatch --export=ALL,RICH_CASE_DIR="$(pwd)/regression_tests/cases/lane_radiation_shock_individual",RICH_MG_TIMESTEP_GATE_ROOT="${gate_root}" \
   regression_tests/cases/lane_radiation_shock_individual/submit_mg_timestep_normalization_gate.sbatch
 
-ml openmpi/4.1.6/Intel/OneApi/2024.2.1
-./build_rich.sh intelReleaseMPI/grey_timestep_review \
+./build_rich.sh intelReleaseMPI --build-subdir=grey_timestep_review \
   --test_name=regression_tests/cases/mach2_diffusion
 grey_root="$(pwd)/regression_tests/results/grey_timestep_gate_$(date -u +%Y%m%dT%H%M%SZ)"
 sbatch --export=ALL,RICH_CASE_DIR="$(pwd)/regression_tests/cases/mach2_diffusion",RICH_GREY_TIMESTEP_GATE_ROOT="${grey_root}",RICH_GREY_TIMESTEP_GATE_BINARY="$(pwd)/build/intelReleaseMPI/grey_timestep_review/rich_intelReleaseMPI" \
@@ -1187,15 +1188,6 @@ amr_root="$(pwd)/regression_tests/results/partial_amr_index_gate_$(date -u +%Y%m
 sbatch --export=ALL,RICH_CASE_DIR="$(pwd)/regression_tests/cases/lane_radiation_shock_individual",RICH_PARTIAL_AMR_GATE_ROOT="${amr_root}" \
   regression_tests/cases/lane_radiation_shock_individual/submit_partial_amr_index_gate.sbatch
 ```
-
-The review run retained in
-`regression_tests/results/review_gate_638e819b_20260811T191448Z` passed all
-eight 128-rank MG checks with binary SHA-256
-`638e819bec573892ad2b16b0f7dd7b7348979cde1d82935fe7092bb964a50e74`.
-The companion grey and partial-AMR gates are retained in
-`regression_tests/results/grey_timestep_gate_retry1_e136b35b_20260811T190500Z`
-and
-`regression_tests/results/partial_amr_index_gate_e00e4ec3_20260811T190300Z`.
 
 ## Partial-build benchmark
 
@@ -1266,10 +1258,9 @@ explicitly capped at that same interval. The manifest records the quantum,
 both requested bins, and both maximum intervals. The comparator rejects a
 campaign whose global and individual caps or initial intervals differ.
 
-Build the 16-group Intel/OpenMPI binary once:
+Build the 16-group MPI binary from the repository root:
 
 ```bash
-cd /home/elads/RICH-ablation-integration
 bash regression_tests/cases/lane_radiation_shock_individual/build_production.sh
 ```
 
@@ -1277,17 +1268,14 @@ Submit the synchronized `dt/dt/2` calibration, the three production lanes,
 and the dependent comparison job:
 
 ```bash
-cd /home/elads/RICH-ablation-integration
 bash regression_tests/cases/lane_radiation_shock_individual/submit_campaign.sh
 ```
 
-After calibration passes, the three production jobs run concurrently subject
-to the account CPU limit. Each uses 128 MPI ranks on 8 exclusive `bigrun`
-nodes, 16 ranks per node, and the partition's 21-day limit. The comparison job
-uses one `core` task for one hour and an
-`afterany` dependency, so failed or cancelled lanes still produce a failure
-verdict. Pass an explicit shared output directory as the first argument to
-`submit_campaign.sh` when desired.
+After calibration passes, the three production jobs run concurrently (128 MPI
+ranks each by default in the campaign scripts), followed by a single-task
+comparison job with an `afterany` dependency so failed or cancelled lanes still
+produce a failure verdict. Pass an explicit shared output directory as the
+first argument to `submit_campaign.sh` when desired.
 
 Production lanes use event-safe segmented execution. Every 6 hours, after a
 completed event, the test writes one of two alternating distributed restart
@@ -1308,13 +1296,6 @@ of per-segment MPI-maximum evolution times with checkpoint I/O excluded.
 the 21,600-second and 1,728,000-second production defaults; zero disables the
 corresponding behavior.
 
-Each production segment also logs
-`RICH_INDIVIDUAL_FORCE_ALL_ACTIVE_MIN_BIN` and
-`RICH_INDIVIDUAL_FORCE_ALL_ACTIVE_LATCH`. The latter defaults to `0`; setting it
-to `1` requires a minimum bin. This recorded policy is reused across pre-latch
-checkpoint restarts, while checkpoint version 7 itself preserves a latch that
-has already fired.
-
 The reduced tier uses 8 ranks, 32,768 initial cells, 16 groups over the same
 energy range, and `0.02 t_dyn`. It runs global, synchronized-full,
 full-variable, and partial modes. Deterministic operations request 512
@@ -1322,7 +1303,6 @@ refinements at `0.005 t_dyn` and 256 derefinements at `0.01 t_dyn` so AMR is
 tested even though the physical interval is short:
 
 ```bash
-cd /home/elads/RICH-ablation-integration
 bash regression_tests/cases/lane_radiation_shock_individual/build_reduced.sh
 sbatch regression_tests/cases/lane_radiation_shock_individual/submit_reduced.sbatch
 ```
@@ -1391,32 +1371,22 @@ and an identical 48-cycle endpoint. The old immediate-reprobe binary required
 eight-acceptance cooldown required 470 solves, 71 rejected probes, and 464.771 s:
 1.382x faster with 37.7% fewer solves and 69.3% fewer rejected probes. Both runs
 ended at `t=28.378597646428485` with the same outer timestep, no BiCGSTAB
-failure, and no fatal diagnostic. Using the production comparison formulas, the
-maximum radial-profile L1 error was `2.442e-5`, the spectrum error was
-`2.697e-6`, and the largest shock-property error was `4.558e-4`; all are well
-inside their production limits. The retained result root is
-`regression_tests/results/global_retry_cooldown_smoke_48_20260813T115000Z`.
+failure, and no fatal diagnostic. Using the production comparison formulas, the maximum radial-profile L1 error
+was `2.442e-5`, the spectrum error was `2.697e-6`, and the largest
+shock-property error was `4.558e-4`; all are well inside their production
+limits.
 
 The cooldown binary also completed one-cycle FullReference and AutoPartial MPI
 smokes. Exact HDF5 comparison found no final-state difference other than
 `WallclockTime` and the intentionally different `mesh_build_policy` metadata.
-
-The current authoritative 2,000,000-cell campaign uses immutable binary SHA-256
-`a1ed065d2dde080bf01a42450267dc934837dc9dc0a268b50bd857efe76e8e4f`:
-calibration job `10120289`, global job `10120290`, FullReference job `10120291`,
-AutoPartial job `10120292`, comparator job `10120293`, normalization/empty-rank/
-restart gate `10120294`, and distributed-partial-AMR gate `10120295`.
-Calibration passed with maximum profile L1 `2.490e-4` and significant-spectrum
-error `1.428e-7`. The superseded campaign (`10120275`--`10120280`) and its
-outputs were retained but its jobs were cancelled after the cooldown A/B. No
-production speedup is claimed until the new dependent comparator accepts the
-completed artifacts.
 
 ## Limitations
 
 - Only Newtonian Cartesian 3D hydro is supported.
 - `HydroStep::TIMEADVANCE_2` is required.
 - Monte Carlo, IMC, and DDMC transport require global timesteps.
+- Grey `Diffusion::implicit_enthalpy_advection_` is not supported in individual
+  mode (throws `UniversalError`).
 - Relativistic, 1D, and 2D solvers are not supported by this path.
 - Radiation diffusion is backward Euler and first order in time; hydro and
   gravity remain second order.

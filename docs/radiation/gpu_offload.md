@@ -1,384 +1,203 @@
-# STORM GPU offloading
+# STORM GPU Offloading and WaveTransport
 
-This note describes the current GPU path in STORM (the Monte Carlo radiation
-subsystem), what is worth offloading next, what should stay on the host, and
-a review of the implementation as of August 2026.
+This document describes the portable wave-transport and GPU offload path in
+STORM (`source/monte/wave/` and `source/monte/radiation/wave/`), how it is
+configured through VOLT, which physics modes are eligible, and what stays on
+the host.
 
-Related plans: [DDMC GPU offload plan](ddmc_gpu_offload_plan.md),
+Related historical design plans: [DDMC GPU offload plan](ddmc_gpu_offload_plan.md),
 [Monte Carlo manager refactoring](../monte_carlo_manager_refactoring_plan.md).
-GPU support is compiled with `STORM_WITH_GPU` (Kokkos, typically HIP on
-Frontier). It is **not** a CUDA-only fork: host and device share portable
-kernels.
 
-## Architecture in one picture
+GPU support is enabled at build time via VOLT/Kokkos using
+`./build_rich.sh <CONFIG> --with-gpu` (CMake `-DVOLT_WITH_KOKKOS=ON`). Kokkos
+is owned exclusively by VOLT, and host (`serial`, `openmp`) and device (`gpu`,
+e.g. CUDA or HIP) execute the **same** portable `WaveTransport` physics kernels
+selected at runtime through `VOLT_CONFIG`.
 
-```text
-preStep (CPU)
-  opacities, Fleck, spectral tables, DDMC precompute, RW eligibility
-  IMCDeviceExecutor::prepareStep()  -->  GreyIMCData upload
-  source Plan (CPU) --> EmitSourcesOnDevice (GPU slots)
-  Comb on device census (optional)
+## Runtime Configuration (`VOLT_CONFIG`)
 
-MonteCarloManager transport loop
-  host arrivals  --pack-->  KokkosLocalTransportExecutor resident pool
-  AdvanceWave:
-    LaunchGreyIMCTransport  (AdvanceOne per packet, bounded inner steps)
-    compact survivors / census / remotes / terminals / fallbacks
-    copy only packets that left the device
-  ApplyTransportEvent on host for terminals, remotes, HostOnly, REMOVE
+`VOLT_CONFIG` points to a **configuration file** (not an inline string; passing a non-existent path throws `VOLT: cannot read VOLT_CONFIG file ...`). Each non-comment line specifies four whitespace-separated columns: `feature backend threads gpus` (`#` begins a comment; `default` sets the fallback; `threads = 0` lets OpenMP use `OMP_NUM_THREADS`). When `VOLT_CONFIG` is unset, VOLT's built-in runtime default is `openmp` with `OMP_NUM_THREADS` threads (or `1` thread if `OMP_NUM_THREADS` is unset, and `serial` when built without OpenMP), whereas the `rich-submit` manifest (`submit/features/storm.json`) defaults `storm.transport` to `serial`.
 
-postStep (CPU)
-  copy tallies, DDMC flux RHS, Comb, hydro feedback
+| VOLT Feature | Backends | Scope |
+|---|---|---|
+| `storm.transport` | `serial`, `openmp`, `gpu` | Wave transport stages (source emission, wave advance, survivor compaction, census promotion, comb activation, tallies) — all run on the same backend because they share device/host pointers |
+| `storm.transport.remap` | `serial`, `openmp` | Census cell remapping after mesh motion (`VoronoiMeshMovement`) |
+| `storm.transport.sources` | `serial`, `openmp` | Host boundary source initialization (`IMCLifecycleProcess`) |
+| `storm.transport.comb` | `serial`, `openmp` | Per-cell comb shuffle (`WaveComb`) |
+| `storm.transport.staging` | `serial`, `openmp` | Parallel packing of host arrivals into the wave pool (`WaveTransport::Ingest`) |
+
+Example:
+
+```bash
+cat > volt.conf <<'EOF'
+# GPU wave transport + OpenMP host staging/remap
+storm.transport         gpu    0 1
+storm.transport.staging openmp 8 0
+storm.transport.remap   openmp 8 0
+EOF
+VOLT_CONFIG=./volt.conf mpirun -np 4 ./rich
 ```
 
-The design intent is correct: **the GPU owns local transport**, and the host
-owns MPI, polymorphic boundaries, population-control policy, and anything that
-is not a POD event kernel.
+## Architecture in One Picture
+
+```text
+preStep (Host)
+  opacities, Fleck factors, spectral tables, DDMC precompute, RW eligibility
+  IMCWaveTransport::prepareStep()  -->  GreyIMCData upload (VOLT::vector)
+  source Plan (Host)  -->  WaveSources (fills active WaveTransport slots)
+  WaveComb on resident census (optional)
+
+MonteCarloManager transport loop (Serial, P2P, or RDMA engine)
+  host arrivals  --parallel pack (storm.transport.staging)-->  WaveTransport resident pool
+  AdvanceWave (VOLT::Stage("storm.transport")):
+    LaunchTransport      (AdvanceOne per packet; bounded inner steps on GPU)
+    CompactSurvivors     (two-pass ExclusiveScan prefix sum)
+    HarvestWaveCensus    (promote DONE packets into resident census pool)
+    ExpandInterfaceSplits (materialize DDMC moving-interface split copies)
+    copy back only packets that left the wave (terminals, remotes, fallbacks)
+  ApplyTransportEvent on host for terminals, remotes, HostOnly, REMOVE
+
+postStep (Host)
+  AddTallies, AddDDMCDiagnostics, copyCensusTallies, Comb, hydro feedback
+```
+
+The design separates concerns cleanly: **`WaveTransport` owns local packet
+transport** (on GPU, OpenMP host threads, or serial), while the host owns MPI
+communication, polymorphic boundary conditions, population-control policy, and
+non-POD callbacks.
 
 ---
 
-## What is already done
+## Current Implementation
 
-### Shared physics kernels (the important part)
+### Shared Portable Physics Kernels
 
-| Kernel | Location | Device use |
-| --- | --- | --- |
-| Grey and multigroup IMC | `radiation/transport/AdvanceIMC.hpp` | Yes. Counter-based RNG, atomic tallies, comoving frame, momentum deposit. |
-| Random walk (PGRW) | `radiation/random_walk/AdvanceRandomWalk.hpp` | Yes, via `GreyIMCKernel::AdvanceOne`. |
-| DDMC event + IMC↔DDMC interface | `radiation/ddmc/AdvanceDDMC.hpp` | Yes when `withDDMC` and `ddmcGpuEnable`, including thermalizing external-source leaks and opacity-CDF in-group sampling. |
-| Thermal source sampling | `radiation/source/SourceCore.hpp` + `gpu/SourceDeviceEmit.hpp` | Plan is CPU; packet construction writes into the resident pool. |
-| Comb activation | `population/CombCore.hpp` + `gpu/CombDeviceActivate.hpp` | Operates on device census without a full D2H of the census population. |
+| Kernel | Location (`source/monte/`) | Execution |
+|---|---|---|
+| Grey and multigroup IMC | `radiation/transport/AdvanceIMC.hpp` | Portable (`VOLT_INLINE_FUNCTION`). Counter-based RNG, atomic (or private per-thread on OpenMP) tallies, comoving frame, momentum deposit, post-process compression clock and provenance tracking. |
+| Random walk (PGRW) | `radiation/random_walk/AdvanceRandomWalk.hpp` | Portable, dispatched from `GreyIMCKernel::AdvanceOne`. |
+| DDMC event + IMC↔DDMC interface | `radiation/ddmc/AdvanceDDMC.hpp` | Portable when `withDDMC && ddmcWaveEnable`, including moving-interface Wollaeger `G_U` factor, upwind advection, compression clock limit, thermalizing external-source leaks, and opacity-CDF in-group sampling. |
+| Thermal source emission | `radiation/source/SourceCore.hpp` + `wave/WaveSources.hpp` | Planning runs on host; packet creation writes directly into resident `WaveTransport` slots. |
+| Comb activation | `population/CombCore.hpp` + `wave/WaveComb.hpp` | Operates on the resident census pool without forcing a full D2H copy. |
 
-`gpu/GreyIMCKernel.hpp::AdvanceOne` dispatches RW → DDMC → IMC, then tries
-`TryIMCToDDMCInterface` on IMC `CELL_MOVE`. Local `CELL_MOVE` and reflecting
-rigid walls stay on device (`TryKeepPacketOnDevice`). Census (`DONE`) stays
-on device until Comb. Rank hops, `REMOVE`, `HostOnly` boundaries, kernel
-errors, and explicit `HostFallback` compact to the host.
+`wave/GreyIMCKernel.hpp::AdvanceOne` checks `ddmcOnlyTransport` and
+`NeedsPostProcessWeightSplitFallback`, then dispatches RW → DDMC → IMC,
+followed by `ApplyDDMCInterface` on IMC `CELL_MOVE`. Local `CELL_MOVE` and
+reflecting rigid walls stay in the wave (`TryKeepPacketOnDevice`). Census
+(`DONE`) stays in the resident census pool until Comb or host materialization.
+Rank hops, `REMOVE`, `HostOnly` boundaries, weight-split candidates, kernel
+errors, and explicit `HostFallback` return to the host.
 
-### Device data and executor
+### Data, Pool, and Bridge Classes
 
-- `gpu/GreyIMCData.hpp` uploads a flattened directed-face grid, opacity/Fleck
-  tables, hydro velocities, spectral tables, DDMC CSR graph + interface
-  tables, random-walk tables, source tets, and atomic tally buffers. Grid
-  connectivity is versioned with `GetBuildGeneration()`; physics tables
-  re-upload every radiation step.
-- `gpu/KokkosLocalTransportExecutor.hpp` owns a persistent packet pool
-  (hot `DeviceParticle` + cold `DeviceParticleCold`), bounded waves
-  (`kMaxWaveParticles = 4M`), inner-step cap (`gpuMaxInnerSteps`, default 64),
-  census promotion, remote hold/flush, and split expansion for DDMC interface
-  copies.
-- `radiation/gpu/IMCDeviceExecutor.hpp` is the eligibility and upload bridge.
-  CPU builds compile the lifecycle without Kokkos.
+- **`wave/GreyIMCData.hpp` (`STORM::wave::GreyIMCData`)**: stores transport
+  data in `VOLT::vector<T>`: flattened directed-face grid (`FlatGridView`),
+  source tetrahedra, packed opacity/Fleck tables, hydro velocities, spectral
+  tables, DDMC CSR graph + interface + Wollaeger quadrature table + compression
+  clock rates, random-walk tables, post-process weight-window/provenance shadow
+  arrays (`UploadPostProcessWindow`), and atomic tally buffers. Grid
+  connectivity is versioned with `GetBuildGeneration()`; physics tables upload
+  each radiation step.
+- **`wave/WaveTransport.hpp` (`STORM::wave::WaveTransport`)**: owns the
+  resident packet pool (hot `WaveParticle` + cold `WaveParticleCold` from
+  `wave/WaveParticle.hpp`) and census pool.
+  - On `gpu`: launches up to `maximumWaveParticles = 4M` packets per wave with
+    an inner-step cap (`MonteCarloConfig::waveMaxInnerSteps`, default `64`).
+  - On `openmp` / `serial`: launches `localTransportBatchSize * threads`
+    packets per wave (`localTransportBatchSize`, default `4096`), advancing
+    each packet until it leaves the wave so host threads return promptly to MPI
+    progress; supports thread-private energy tallies (`EnablePrivateEnergyTallies()`).
+  - Uses `DiscardElements` between waves (retaining allocated capacity without
+    shrinking to zero), `ReservePoolCapacity` / `ReleaseExcess` at step start
+    using `wavePoolHeadroomFactor` (default `1.25`), and two-pass
+    `stage.ExclusiveScan` survivor compaction (`CompactSurvivors`).
+  - Packs host arrivals in chunks via `VOLT::HostParallelFor("storm.transport.staging", ...)`.
+- **`radiation/wave/IMCWaveTransport.hpp` (`IMCWaveTransport`)**: owns all
+  eligibility predicates and the `prepareStep()` upload bridge.
 
-### Manager integration
+### Manager and Communication Integration
 
-GPU transport belongs to the shared **`MonteCarloManager`**. Serial, P2P, and
-RDMA select the communication engine independently of the device executor;
-P2P and RDMA stage remote packets through host memory.
+`WaveTransport` is owned directly by the unified `MonteCarloManager`
+(`source/monte/manager/MonteCarloManager.hpp`, `MonteCarloLifecycle.hpp`,
+`MonteCarloTransport.hpp`). It works across **all** communication engines —
+`SerialCommunicationEngine`, `P2PCommunicationEngine`, and
+`RDMACommunicationEngine` (OFI/libfabric, IBV, or MPI RMA). Remote rank-hop packets stage
+through pinned host memory (`CompletedTransport`).
 
-Resident census, device source emission, Comb-on-census, and deferred D2H of
-census identities are all implemented. Launch holding (`gpuMinLaunchSize`,
-`gpuHoldMaxSkips`) batches small arrival bursts.
+Relevant `MonteCarloConfig` (`source/monte/manager/MonteCarloConfig.hpp`) fields:
 
-### Eligibility (what actually runs on GPU)
+| Field | Default | Meaning |
+|---|---|---|
+| `waveMaxInnerSteps` | `64` | Maximum inner events per packet per GPU wave (bounds wavefront tail latency) |
+| `wavePoolHeadroomFactor` | `1.25` | Pre-reservation multiplier over estimated peak active population (`0` disables pre-reservation) |
+| `wavePoolMinCapacity` | `0` | Optional minimum reserved slot count |
+| `waveIngestCapacity` | `0` | Pinned-host ingest buffer capacity (`0` picks `max(262144, localTransportBatchSize)`) |
+| `localTransportBatchSize` | `4096` | Host batch size and packets per host thread per wave |
+| `maxGeneratedParticlesPerRank` | `0` | Host generation batching cap (works with both host transport and `WaveTransport` when source generation runs on host; disabled when `SupportsWaveSourceGeneration()` emits directly into the wave pool) |
 
-From `IMCDeviceExecutor`:
+### Eligibility Matrix (`IMCWaveTransport`)
 
-**Grey IMC** (`GreyKernelEligible`): no multigroup, no DDMC, no Compton, no
-hydro+RW together, no post-process, no observer, no polarization, not
-`STORM_DEBUG` / tracing history.
+`IMCWaveTransport` evaluates eligibility at `prepareStep()`:
 
-**Full IMC** (`SharedFullIMCKernelEligible`): multigroup, same exclusions,
-plus not `imcDiffForceLegacy_`.
+- **Grey IMC (`GreyKernelEligible`)**: no multigroup opacity, no DDMC, no
+  Compton, no `withHydro && withRandomWalk`, no `postProcess && useCellVelocities && withRandomWalk`,
+  no external-source post-process, no observer, no polarization, and neither
+  `STORM_DEBUG` nor `STORM_WITH_TRACING_HISTORY`.
+- **Multigroup IMC (`WaveIMCEligible` + `PortableSpectralEligible`)**:
+  multigroup opacity opting into portable absorption and thermal-frequency laws
+  (`OpacityCalculator::GetPortableAbsorptionLaw`,
+  `GetPortableThermalFrequencyLaw`), with the same exclusions.
+- **Full IMC + DDMC (`WaveDDMCEligible`)**: `withDDMC && ddmcWaveEnable` (default
+  `ddmcWaveEnable = true`), no Compton, no external-source post-process, no
+  observer, no polarization, portable spectral and thermal sampling.
+- **DDMC-only wave events (`WaveDDMCEventEligible`)**: `withDDMC && ddmcWaveEnable`,
+  no Compton, no polarization, portable thermal sampling. Permits post-process
+  runs with observers, external sources, cell velocities, compression clock
+  limits, weight windows, and packet provenance: resident DDMC packets advance
+  in the wave kernel (`ddmcOnlyTransport = 1`), while IMC packets and
+  overweight split candidates return to the host via `HostFallback`.
+- **Wave source emission (`SupportsWaveSourceGeneration`)**: enabled for
+  non-Compton, non-post-process, non-adaptive-group-score runs when one of
+  `GreyKernelEligible`, `WaveIMCEligible && PortableSpectralEligible`, or
+  `WaveDDMCEligible` holds.
+- **Wave census tallies (`SupportsWaveCensusTallies`)**: enabled whenever
+  `UsesWaveTransport()` holds and neither Compton nor post-process is active.
+- **Static 1D slab transport (`withSlabTransport`)**: opt-in for static axis-aligned
+  slabs with reflecting transverse walls, folding `y`/`z` reflections analytically.
 
-**DDMC** uses two predicates. `SharedDDMCKernelEligible` enables full mixed
-IMC/DDMC transport when DDMC is on and Compton, post-process, observers, and
-polarization are off. `SharedDDMCEventKernelEligible` also permits
-external-source post-process DDMC: resident DDMC events run on the device,
-while IMC packets return to the host for observer and boundary callbacks.
-Both device routes require `ddmcGpuEnable`. Hydro, multigroup, RW, and
-moving-interface snapshots are uploaded when those flags are set.
-
-**Device source / census tallies**: same family, plus no Compton, no
-post-process, no adaptive source-cell group scores.
-
-When eligibility fails, the run stays on the existing CPU `stepImpl` path.
-That is the right default.
-
-### Evidence from recent GPU Densmore runs
-
-A 32-rank grey Densmore GPU job (`densmore_none_gpu_1ns_spec_*`) shows the
-intended split: **device+compact dominates** (~8 s/step), host-events are
-small (~0.05 s), source generation is ~8 ms, census bookkeeping is ~1 ms,
-and **fallbacks = 0**. Typical wave size is ~5.5×10⁵ launched packets.
-
-The same logs also show where the path is not yet optimal (see review below):
-~21 M rank-hop packets packed per step, ~4 GiB H2D and ~6 GiB D2H per step,
-~1400 Kokkos reallocations per step, and millions of idle RDMA loop rounds.
-
----
-
-## What to offload next (recommended)
-
-Order is by expected wall-clock return, not by novelty.
-
-### 1. Stop paying for rank hops as full host particles (highest return)
-
-On the Densmore GPU run, **packed remotes ≈ launched / 3** every step, and
-D2H is several gigabytes per radiation step even though census stays on
-device. Overlapped RMA time is ~3×10⁻⁵ s — the copies are not hiding under
-useful MPI.
-
-Recommended, in increasing difficulty:
-
-1. **Do not unpack remotes to `Particle<PointT>` until the send buffer
-   needs them.** Keep a compact device-side remote SoA (or the existing
-   `CompletedTransport`) and serialize directly into RDMA payload.
-2. **Hold remotes longer** when the destination rank is not ready, and
-   overlap the next wave with the previous D2H. The hold knobs exist;
-   the overlap does not.
-3. **GPU-aware / on-device pack for neighbor hops** only after (1)–(2)
-   are measured. Full GPU MPI of IMC packets is not the first step.
-
-Until rank-hop traffic shrinks, more physics on the GPU will not change
-the H2D/D2H tax.
-
-### 2. Kill mid-step `Kokkos::resize` churn
-
-`AdvanceWave` still `ShrinkTo(nextPackets_, 0)` (and similarly for cold)
-after every wave, then grows the buffers again. Combined with
-`EnsureCapacity` on ingest, that matches the **~1400 reallocations/step**
-in Densmore logs. `ReservePoolCapacity` / `gpuDevicePoolHeadroomFactor`
-already exist to avoid this. The shrink of the *scratch* views undoes it.
-
-Keep a high-water reservation for the whole step. Shrink only at
-step end, or never below the reserved capacity.
-
-### 3. Specialize or stage the transport kernel
-
-`AdvanceOne` always compiles RW, DDMC, IMC, and interface logic into one
-lambda. For grey Densmore that is wasted divergence, extra register
-pressure, and extra cold-state traffic (`AssignCold` exists specifically
-because whole-struct copies blew occupancy).
-
-Recommended:
-
-- Compile **grey-only**, **multigroup IMC**, **IMC+DDMC** as separate
-  launch paths selected by eligibility (the specialized Densmore scripts
-  are already chasing this).
-- Keep one portable source of physics (`AdvanceIMC` / `AdvanceDDMC`);
-  specialization is a dispatcher, not a second algorithm.
-
-### 4. Finish DDMC on the current architecture (not a new executor)
-
-The [DDMC plan](ddmc_gpu_offload_plan.md) is still the right sequence.
-Remaining high-value device work, if profiles show fallbacks or host
-time:
-
-- Add regression coverage for thermalizing-boundary stay-DDMC and leave-band
-  transitions; both now execute in the shared CPU/GPU kernel.
-- Remaining unsupported post-process IMC work still returns to the host.
-- Confirm moving-interface + remote pending-flux on GPU against
-  `ddmc_mpi_zero_cell` and CrookedPipe CPU/GPU compare.
-
-Do **not** start a second DDMC launch path. Reuse `AdvanceWave`.
-
-### 5. Hydro + random walk together, if production needs it
-
-Eligibility currently forbids `withHydro && withRandomWalk`. That is a
-capability hole, not a physics reason. Port the comoving RW path only
-after a differential test against CPU `stepImpl`.
-
-### 6. Serial (and maybe TwoSided) GPU executor
-
-Same `KokkosLocalTransportExecutor`, no MPI. This is for **correctness
-and occupancy debugging**, not for Frontier throughput. It is the
-cheapest way to get host/device event-level parity tests without RDMA.
-
-### Lower priority (do later or never as “the next GPU project”)
-
-- Device source *planning* (photon counts per cell). It is O(cells) and
-  already cheap (~8 ms vs ~9 s transport).
-- Device opacity / Fleck evaluation. `preStep` snapshots tables once;
-  the kernel already reads SoA tables.
-- Device DDMC *precompute*. Geometry, ghost eligibility MPI, and
-  reciprocity should stay on the CPU until transport is no longer the
-  bottleneck (same conclusion as the DDMC plan).
-- Comb policy (targets, MPI reductions of cell scores). Activation of an
-  already-decided Comb is on device; the collective decision is not a
-  particle kernel.
+When eligibility fails, `MonteCarloManager` runs the host transport path
+transparently.
 
 ---
 
-## What not to offload (and why)
+## What Remains on the Host (by Design)
 
-| Leave on the CPU | Why |
-| --- | --- |
-| Voronoi / tessellation, AMR, point motion | Host-only mesh APIs, irregular rebuilds, MPI of generators. Not an IMC event. |
-| Hydro Godunov step, gravity | Different data motion and time scales. Radiation already couples through table snapshots and tallies. |
-| RDMA protocol, termination, send-buffer policy | Must stay the single owner of rank transfers. The GPU executor must not MPI. |
-| Virtual / polymorphic boundary conditions except rigid reflect | Device grid stores only `DeviceBoundaryFaceBehavior`. Observers, inflow, custom HostOnly faces need the host `ApplyTransportEvent` path. |
-| Compton / CMMC | Group-coupled scattering, occupation numbers, induced processes, and a separate source generator. Eligibility correctly refuses GPU. A device Compton kernel would be a new physics port, not an offload of `AdvanceIMC`. |
-| Polarization (Stokes / polarized Thomson) | Extra particle state, different scatter kernel, currently excluded. Cold SoA already has optional fields; do not turn them on in the hot kernel until IMC occupancy is healthy. |
-| Observers, post-process tallies, tracing history, `STORM_DEBUG` | Side-channel I/O and extra branches. GPU eligibility is false; that is correct. |
-| Adaptive source-cell group scores | Host planning that changes emission counts; would force extra reductions and invalidate device source emission. |
-| Opacity objects / EOS | Virtual or heavy cell queries. Snapshot to tables on the host (already done). |
-| DDMC precompute (`precomputeDDMCData`) | Nested `CellData` / `FaceLeak`, tessellation queries, ghost exchange, reciprocity. Upload the **result**. |
-| Population-control *policy* (how many packets per cell) | Collective, integer, and rank-local bookkeeping. Device Comb only applies a decided map. |
-
-For these, a GPU port would either duplicate a second algorithm, destroy
-occupancy, or move work that is not in the hot path.
+| Subsystem | Reason |
+|---|---|
+| Voronoi tessellation (Delaunay), AMR, point motion | Host mesh APIs, irregular topology updates, MPI generator exchange (note: MadVoro's `CellBuilder::Clipping` and `madvoro.geometry` are separate VOLT features). |
+| MPI / P2P / RDMA protocol and termination | `MonteCarloManager` + `CommunicationEngine` remain the single owners of cross-rank transfers; `WaveTransport` never invokes MPI. |
+| Polymorphic boundary conditions (other than rigid reflect) | `FlatGridView` stores only `DeviceBoundaryFaceBehavior`; observers, inflows, and custom `HostOnly` faces run in host `ApplyTransportEvent`. |
+| Compton scattering (MACE / CMMC) | Group-coupled scattering tables, stimulated occupation caps, pair throttling, and thinned settlement stay on the host path. |
+| Linear polarization (Stokes `Q`, `U`) | Extra cold packet state and polarized scattering kernels remain on the host path (`polarizationEnabled()` forces host fallback). |
+| Observers, full post-process IMC tallies, tracing history, `STORM_DEBUG` | Side-channel I/O, observer bin tallies, and debug tracing execute on the host. |
+| Opacity / EOS virtual objects & DDMC precompute | Host snapshots cell tables and precomputed DDMC CSR/interface arrays once per step and uploads the result into `GreyIMCData`. |
+| Population-control policy (Comb targets / global reductions) | Collective bookkeeping runs on host; `WaveComb` executes the decided activation on the resident census pool. |
 
 ---
 
-## Review of the current implementation
+## Remaining Optimization Opportunities
 
-### Correctness — generally strong
+With VOLT unification, Serial/P2P/RDMA parity, persistent scratch reservations
+(`DiscardElements` / `ReleaseExcess`), two-pass `ExclusiveScan` survivor
+compaction, parallel `storm.transport.staging` ingest packing, and post-process
+DDMC wave integration in place, the main remaining GPU performance levers are:
 
-**What works**
-
-- One physics implementation for CPU and GPU. `AdvanceIMC` / `AdvanceDDMC` /
-  `AdvanceRandomWalk` are the specification. The CPU transport process can
-  call the same kernels (`IMCTransportProcess` routes through
-  `SharedFullIMCKernelEligible` / `SharedDDMCKernelEligible`). That is the
-  right way to avoid a silent second IMC.
-- Counter-based RNG on the particle (`rngKey` / `rngCounter`) makes a
-  host/device differential test well-defined.
-- Explicit fallback instead of approximating unsupported DDMC events
-  (`HostFallback`, overflow throws). Grey Densmore shows **zero fallbacks**.
-- Census and Comb staying on device avoids a class of unpack bugs and
-  weight double-counting, as long as `deviceCensusValid` /
-  `hostParticlesValid` stay consistent (the RDMA lifecycle is careful here).
-- Tally atomics on device, then `AddTallies` / `copyCensusTallies` in
-  post-step, match the deferred-tally CPU model.
-- Debug and tracing builds force CPU. Do not “GPU debug” by compiling
-  history into the kernel.
-
-**Risks and gaps**
-
-- **GPU is RDMA-only.** Serial GPU parity is missing, so many correctness
-  bugs will only show up on multi-rank GPU jobs.
-- **Nudge-to-center** on every local `CELL_MOVE` (`NudgeTowardCellCenter`,
-  ε = 1e-8) is a robustness hack for Voronoi clipping. It is also a
-  systematic perturbation vs a strict CPU face-crossing. Keep it, but treat
-  it as a known bias when comparing trajectories, not just cell energy.
-- **Reflecting walls on device** reimplement host reflection. Any change to
-  host BC reflection must be duplicated or it will pass CPU tests and fail
-  GPU.
-- **DDMC GPU is feature-complete enough to be dangerous.** `ddmcGpuEnable`
-  defaults **on** in GPU builds. The DDMC plan said default off until
-  validation gates pass. If CrookedPipe / Densmore-DDMC / `ddmc_mpi_zero_cell`
-  GPU gates are not in normal CI, that default is too aggressive.
-- **Inner-step bound (64)** changes event grouping vs CPU `step()` which
-  runs until a terminal. Physics of a single event should match; *when*
-  a packet is compacted as a survivor vs continued can change MPI timing
-  and Comb epochs, not the event kernel itself. Still, do not raise the cap
-  blindly: the config comment notes a 1.7× CrookedPipe win of 64 vs 4096
-  from less lane imbalance.
-- Split expansion assigns `id = max()` on copies and repairs identities
-  later. That is fine if every host path that can observe an ID goes through
-  `AssignPendingCensusIdentities`. Audit any diagnostic that reads IDs
-  mid-step.
-
-### Optimality — the physics kernel is ahead of the runtime
-
-**Good**
-
-- Resident pool, census-on-device, source-on-device, Comb-on-device, and
-  “copy only terminals” are the right shape.
-- Hot/cold particle split and `AssignCold` are evidence-based occupancy
-  work, not cargo-cult SoA.
-- Bounded waves, launch holds, and pool headroom show the authors already
-  found empty launches and resize storms.
-- Shared tables (grid uploaded on mesh generation only) avoid the worst
-  H2D.
-
-**Not good enough yet**
-
-1. **Rank-hop D2H/H2D dominates data motion.** Several GiB per step on a
-   problem whose census never leaves the GPU. This is the first
-   optimization, not a new kernel.
-2. **Reallocation churn (~10³/step)** from shrinking scratch views to
-   zero. This is a bug relative to the stated `ReservePoolCapacity` policy.
-3. **Idle RDMA rounds in the millions** while the device is the real
-   worker. `loopRounds ≈ idleRounds` on Densmore. The host progress loop
-   is still a CPU spin around a GPU wave. Pumping RMA from inside
-   `progress()` during the kernel is the right idea; the idle-round
-   counts say it is not effective enough (or the accounting includes
-   empty scans). Worth measuring with rocprof + MPI traces before
-   rewriting termination.
-4. **One mega-kernel** for all physics combinations. Register pressure
-   and divergence will cap occupancy on mixed IMC/DDMC/RW. Specialization
-   is the next kernel-side win.
-5. **Survivor compaction uses `atomic_fetch_add` into `nextPackets`.**
-   That is simple and correctness-friendly; it is also a contended atomic
-   on every unfinished packet. A two-pass prefix-sum compact (already
-   used for split expansion) would scale better at 5×10⁵–2×10⁶ active
-   packets.
-6. **`Ingest` packs on the host in a serial loop** then `deep_copy`.
-   Fine for modest arrivals; on Densmore, `packed ≈ 2×10⁷` per step
-   (~0.3 s pack). If remotes keep bouncing, this stays visible.
-7. **Atomic cell tallies** on a Voronoi mesh will collide in optically
-   thick cells. Expected; only worth cell-wise privatization if profiles
-   show it after (1)–(3).
-8. **No Serial GPU** means you cannot occupancy-tune without MPI noise.
-
-### Architecture and maintainability
-
-**Strengths**
-
-- Clear ownership: physics in portable headers, data in `GreyIMCData`,
-  scheduling in the Kokkos executor, MPI in the RDMA manager.
-- Eligibility is a feature matrix, not a comment.
-- `GreyIMCData` is misnamed now (it holds spectral, DDMC, RW, source
-  tets). Rename when touching it; do not split lifetimes.
-
-**Weaknesses**
-
-- GPU policy (hold, remote flush, census promote, ingest) lives
-  inside `MonteCarloManager` + executor methods. The manager
-  refactoring plan’s `GpuTransportPolicy` would make this testable.
-- `LaunchGreyIMCTransport` is one 130-line lambda with many captured
-  views. Hard to unit-test overflow and compact cases.
-- Two particle layouts (`Particle<T>` vs `DeviceParticle` + cold) plus
-  pack/unpack are a standing correctness tax. Every new field must be
-  added in three places (`Particle`, pack, unpack). A single POD with
-  host mirrors would be safer.
-- `gpuLaunchSize` is documented as unused by the resident pool, while
-  `kMaxWaveParticles` is a hardcoded 4 M in the executor. One cap,
-  configured in `MonteCarloConfig`.
-
-### Overall verdict
-
-The GPU offload is **architecturally right and physically conservative**:
-shared kernels, explicit fallbacks, resident census, and a narrow
-eligibility matrix. For grey / multigroup IMC without Compton or
-observers, it is in production shape on RDMA, with Densmore showing the
-work on the device and zero fallbacks.
-
-It is **not yet runtime-optimal**. The next wins are almost all
-**data motion and buffer policy** (rank-hop copies, Kokkos resize, idle
-host loop), then **kernel specialization**, then remaining DDMC
-fallbacks. Do not offload hydro, mesh, Compton, or DDMC precompute in
-order to look like more GPU work.
-
----
-
-## Suggested near-term work list
-
-1. Stop shrinking executor scratch views below the step reservation;
-   re-run Densmore and confirm `reallocations` collapses.
-2. Profile rank-hop pack/unpack; add a compact remote path that does not
-   round-trip full `Particle` objects.
-3. Split the launch lambda into grey vs DDMC-capable kernels without
-   duplicating `AdvanceIMC` / `AdvanceDDMC`.
-4. Keep `ddmcGpuEnable` off by default until GPU CrookedPipe, Densmore
-   DDMC, and `ddmc_mpi_zero_cell` are in the GPU CI set; or document that
-   those gates already pass and leave the default on.
-5. Add a Serial GPU smoke test that advances a fixed packet list one
-   event and compares to the CPU shared kernel.
-6. Revisit idle RDMA rounds only after (1)–(2); the progress callback is
-   the right hook if the kernel is actually overlapping.
-
-Do not start device Compton, device tessellation, or a second DDMC
-scheduler.
+1. **Compact rank-hop serialization**: avoid unpacking remote rank hops to full
+   host `Particle<PointT>` objects before packing them into RDMA/P2P send
+   buffers, and overlap remote D2H/MPI transfers with subsequent waves.
+2. **Physics-specialized wave kernels**: split the combined `AdvanceOne` launch
+   into specialized grey-IMC, multigroup-IMC, and IMC+DDMC dispatchers (still
+   sharing the single `AdvanceIMC` / `AdvanceDDMC` / `AdvanceRandomWalk`
+   implementations) to lower register pressure on pure-grey runs.
+3. **Combined `withHydro && withRandomWalk`**: lift the remaining eligibility
+   exclusion once differential host/device comoving RW tests are in place.

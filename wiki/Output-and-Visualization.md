@@ -1,42 +1,63 @@
 # Output and Visualization
 
-## HDF5 Snapshots
+RICH writes 3D simulation state to HDF5 snapshots (`.h5`), optional VTK unstructured grids (`.vtu` / `.pvtu`) for ParaView/VisIt, and lightweight text profiles for regression validation and quick plotting.
 
-RICH writes simulation state to HDF5 files using `WriteSnapshot3D()`. Each snapshot contains the full mesh and field data needed to visualize or restart the simulation.
+## HDF5 Snapshots (`source/3D/output/write3D.hpp`)
 
 ### Writing Snapshots
 
 ```cpp
 #include "source/3D/output/write3D.hpp"
+#include "source/3D/output/read3D.hpp"
 
-// Write a snapshot
+// From HDSim3D (serial or MPI; optional appendices, mpi_write, write_vtu=true by default):
 WriteSnapshot3D(sim, "snap_100.h5");
+WriteSnapshot3D(sim, "snap_100.h5", appendices,
+#ifdef RICH_MPI
+                /*mpi_write=*/true,
+#endif
+                /*write_vtu=*/true);
+
+// Full Simulation checkpoints (includes PhysicsStepIOHandler & /individual_time_steps):
+WriteSimulation(simulation, "checkpoint_100.h5");
+ReadSimulation("checkpoint_100.h5", simulation);
 ```
+
+Additional writers in `source/3D/output/write3D.hpp`:
+
+| Function | Description |
+|----------|-------------|
+| `WriteSnapshot3D(sim, filename, appendices, [mpi_write], write_vtu)` | Write full HDF5 snapshot (and optionally VTU) from `HDSim3D` |
+| `WriteSnapshot3DParallel(sim, filename, appendices, write_vtu)` | Parallel MPI snapshot writer |
+| `WriteSnapshot3DParallel_AOS(...)` | Parallel array-of-structures HDF5 writer |
+| `WriteSimulation(simulation, filename, [parallel])` | Write `Simulation` state (including `/individual_time_steps` when active) |
+| `WriteVoronoi` / `WriteVoronoiParallel` / `WriteVoronoiSerial` / `WriteVoronoiVTKOnly` | Write Voronoi mesh + custom scalar/string arrays to HDF5 and/or VTU |
+| `WritePoints` / `WritePointsParallel` | Write raw point coordinates and optional per-point data |
 
 ### HDF5 File Structure
 
-**Serial snapshots** write all data to the root group `/`.
-
-**MPI snapshots** organize data by rank: `/rank0/`, `/rank1/`, etc., with global metadata at the root.
+- **Serial snapshots** store datasets under `/`.
+- **MPI snapshots** store global metadata at `/` and per-rank datasets under `/rank0/`, `/rank1/`, etc.
+- **Individual-timestep checkpoints** additionally store a versioned `/individual_time_steps` group (time origin, quantum, current tick, options, stable cell IDs, per-cell ticks/bins/pending sources, point velocities, cached accelerations, gravity half-kick flags, radiation defect/repair accounting, and partial-mesh target IDs). See [Individual Timesteps](Individual-Timesteps).
 
 | Dataset | Type | Description |
 |---------|------|-------------|
-| `X`, `Y`, `Z` | double[] | Voronoi generator (mesh point) coordinates |
-| `CMx`, `CMy`, `CMz` | double[] | Cell center-of-mass coordinates |
-| `Density` | double[] | Mass density |
-| `Pressure` | double[] | Pressure |
-| `InternalEnergy` | double[] | Specific internal energy |
-| `Temperature` | double[] | Temperature |
-| `Vx`, `Vy`, `Vz` | double[] | Velocity components |
-| `Erad` | double[] | Radiation energy density per mass |
-| `Eg_0`, `Eg_1`, ... | double[] | Per-group radiation energy (multigroup) |
-| `Volume` | double[] | Cell volume |
-| `ID` | size_t[] | Cell ID |
-| `Box` | double[6] | Domain bounds [ll.x, ll.y, ll.z, ur.x, ur.y, ur.z] |
-| `Time` | double | Simulation time |
-| `Cycle` | int | Simulation cycle number |
-| `/tracers/<name>` | double[] | Passive tracer fields |
-| `/stickers/<name>` | bool[] | Boolean marker fields |
+| `X`, `Y`, `Z` | `double[]` | Voronoi generator coordinates |
+| `CMx`, `CMy`, `CMz` | `double[]` | Cell center-of-mass coordinates |
+| `Density` | `double[]` | Mass density |
+| `Pressure` | `double[]` | Thermal pressure |
+| `InternalEnergy` | `double[]` | Specific internal energy |
+| `Temperature` | `double[]` | Material temperature |
+| `Vx`, `Vy`, `Vz` | `double[]` | Fluid velocity components |
+| `Erad` | `double[]` | Grey radiation energy per unit mass |
+| `Eg_0`, `Eg_1`, ... | `double[]` | Per-group radiation energy per unit mass (multigroup) |
+| `Volume` | `double[]` | Cell volume |
+| `ID` | `size_t[]` | Stable cell identifier |
+| `Box` | `double[6]` | Domain bounds `[ll.x, ll.y, ll.z, ur.x, ur.y, ur.z]` |
+| `Time` | `double` | Simulation time |
+| `Cycle` | `int` | Simulation cycle number |
+| `/tracers/<name>` | `double[]` | Passive tracer fields |
+| `/stickers/<name>` | `bool[]` | Boolean cell markers |
 
 ### Reading Snapshots in Python
 
@@ -44,188 +65,103 @@ WriteSnapshot3D(sim, "snap_100.h5");
 import h5py
 import numpy as np
 
-with h5py.File("sedov_final.h5", "r") as f:
-    x = f["X"][:]
-    y = f["Y"][:]
-    z = f["Z"][:]
-    density = f["Density"][:]
-    pressure = f["Pressure"][:]
+with h5py.File("snap_final.h5", "r") as f:
+    if "rank0" in f:
+        ranks = []
+        r = 0
+        while f"rank{r}" in f:
+            ranks.append(f[f"rank{r}"])
+            r += 1
+        x = np.concatenate([g["X"][:] for g in ranks])
+        density = np.concatenate([g["Density"][:] for g in ranks])
+    else:
+        x = f["X"][:]
+        density = f["Density"][:]
     time = f["Time"][()]
     print(f"Time: {time}, Cells: {len(x)}")
 ```
 
-For MPI snapshots:
+For multigroup radiation data, read `Erad` and `Eg_0`, `Eg_1`, ... up to `ENERGY_GROUPS_NUM - 1`.
 
-```python
-import h5py
-import numpy as np
-
-with h5py.File("sedov_final.h5", "r") as f:
-    all_density = []
-    all_x = []
-    rank = 0
-    while f"rank{rank}" in f:
-        grp = f[f"rank{rank}"]
-        all_x.append(grp["X"][:])
-        all_density.append(grp["Density"][:])
-        rank += 1
-    x = np.concatenate(all_x)
-    density = np.concatenate(all_density)
-```
-
-### Reading Snapshots in C++
+### Reading Snapshots in C++ (`source/3D/output/read3D.hpp`)
 
 ```cpp
-#include "source/3D/output/Snapshot3D.hpp"
+#include "source/3D/output/read3D.hpp"
 
-Snapshot3D snap = ReadSnapshot3D("sedov_final.h5");
-// snap.mesh_points -- vector of Vector3D
-// snap.cells       -- vector of ComputationalCell3D
-// snap.volumes     -- vector of double
-// snap.time        -- simulation time
-// snap.cycle       -- cycle number
+Snapshot3D snap = ReadSnapshot3D("snap_final.h5");
+// snap.mesh_points        -- std::vector<Vector3D>
+// snap.cells              -- std::vector<ComputationalCell3D>
+// snap.volumes            -- std::vector<double>
+// snap.time, snap.cycle
+// snap.ll, snap.ur, snap.tracerstickernames
 ```
+
+In MPI builds, `ReadSnapshot3DParallel`, `ReadSnapshot3DParallel_AOS`, `ReadVoronoiPointsParallel`, and `GetNumberOfRanksInHDF` are also declared in `source/3D/output/read3D.hpp`.
 
 ### Diagnostic Appendices
 
-Custom diagnostic fields can be added to snapshots by implementing `DiagnosticAppendix3D`:
+Attach custom per-cell diagnostic datasets to HDF5 snapshots by subclassing `DiagnosticAppendix3D` (`source/3D/output/DiagnosticAppendix3D.hpp`):
 
 ```cpp
 class MyDiagnostic : public DiagnosticAppendix3D {
 public:
     std::string getName() const override { return "MyField"; }
     std::vector<double> operator()(const HDSim3D& sim) const override {
-        // compute your diagnostic field
+        std::vector<double> out(sim.getCells().size());
+        // compute per-cell values
+        return out;
     }
 };
 ```
 
-Pass appendices to `WriteSnapshot3D`:
+Pass a vector of `DiagnosticAppendix3D*` to `WriteSnapshot3D`. See [Simulation Setup](Simulation-Setup) for `Dissipation` and gradient appendix examples.
 
-```cpp
-std::vector<DiagnosticAppendix3D*> appendices = {new MyDiagnostic()};
-WriteSnapshot3D(sim, "snap.h5", appendices, true);
-```
+### Monte Carlo Post-Processing HDF5 Output
 
-Diagnostic appendices can store tensor gradients, velocity divergence, and numerical dissipation. See [Simulation Setup](Simulation-Setup) for implementation details.
+The IMC post-processing suite (`source/3D/radiation/postprocess/`) writes HDF5 results containing `/passes/forward/` (multigroup) and `/passes/grey/`, `/metadata/build/energy_groups`, `/restart/history/segment_NNNN/`, per-pass `statistics_state/`, `learned_state/` (including schema-3 `weight_split/` state), `load_balance/`, and optional `diagnostics/packet_provenance` and `diagnostics/generation_stokes`. See [Radiation Transport](Radiation-Transport).
 
-### Tracers and Stickers in Snapshots
+## VTK / PVTU Output
 
-Tracer fields (per-cell scalar values) are written under the `/tracers/` group. Common uses:
+VTK 9.x is a required dependency. `WriteSnapshot3D` and `WriteSnapshot3DParallel` write VTK polyhedral unstructured grids by default (`write_vtu = true`, via `write_vtu3d::write_vtu_3d` in `source/3D/output/write_vtu_3d.hpp`):
 
-| Tracer | Purpose |
-|--------|---------|
-| `Entropy` | Thermodynamic entropy |
-| `Star` | Material tagging (1 = stellar material, 0 = ambient) |
-| `WasRemoved` | Mass removed by center draining |
+- **Serial builds:** writes a compressed `<stem>.vtu` file containing `VTK_POLYHEDRON` cells, all fields, tracers, stickers, appendices, and `TIME` / `CYCLE` field data.
+- **MPI builds:** uses `vtkXMLPUnstructuredGridWriter` to write a parallel `<stem>.pvtu` master file and per-rank `.vtu` pieces (with an extra `mpi_rank` cell field).
 
-Tracer names are set at simulation start:
+1. Open the `.vtu` (serial) or `.pvtu` (MPI) file in ParaView or VisIt.
+2. Apply **Slice**, **Clip**, or **Threshold** filters to inspect interior 3D structure.
+3. Color by `Density`, `Pressure`, `Temperature`, `Erad`, `Eg_0`, `mpi_rank`, tracers, or custom appendices.
 
-```cpp
-ComputationalCell3D::tracerNames.push_back("Entropy");
-ComputationalCell3D::tracerNames.push_back("Star");
-ComputationalCell3D::tracerNames.push_back("WasRemoved");
-```
+## Visualization Scripts (`visualisation/`)
 
-### Reading Multigroup Radiation Data in Python
+| Script | Language | Purpose |
+|--------|----------|---------|
+| `visualisation/plot_band_polarization.py` | Python | Plot multigroup band spectra and Stokes linear polarization from MC post-process outputs |
+| `visualisation/lose_compression.py` | Python | Lossy/compression utility for snapshot data |
+| `visualisation/two_dimensional/python/hdf5_voronoi_plot.py` | Python | 2D Voronoi cell plot from HDF5 |
+| `visualisation/two_dimensional/python/plot_unstructured.py` | Python | Delaunay-based 2D contour plots |
+| `visualisation/two_dimensional/python/multiplot.py` | Python | Multi-file snapshot plotting |
+| `visualisation/two_dimensional/python/patch_plot.py` | Python | Matplotlib `PolyCollection` Voronoi display |
+| `visualisation/one_dimensional/python/plotit.py` | Python | 1D profile plotting |
+| `visualisation/three_dimensional/matlab/readHDF5Data.m` | MATLAB | 3D HDF5 snapshot reader |
+| `visualisation/two_dimensional/matlab/read_hdf.m`, `read_hdfMPI.m` | MATLAB | 2D serial / MPI HDF5 readers |
+| `visualisation/one_dimensional/matlab/read_hdf1D.m` | MATLAB | 1D HDF5 reader |
 
-```python
-import h5py
-import numpy as np
-
-with h5py.File("snap.h5", "r") as f:
-    # Total radiation energy per mass
-    Erad = f["Erad"][:]
-
-    # Per-group radiation energy
-    n_groups = 0
-    while f"Eg_{n_groups}" in f:
-        n_groups += 1
-    Eg = np.array([f[f"Eg_{g}"][:] for g in range(n_groups)])
-    # Eg shape: (n_groups, n_cells)
-```
-
-## VTK Output
-
-If VTK is available, `WriteSnapshot3D` can also produce VTU files for visualization in ParaView or VisIt:
-
-```cpp
-WriteSnapshot3D(sim, "snap.h5", {}, true, true);  // last arg: write_vtu=true
-```
-
-This produces an unstructured grid file that can be opened directly in ParaView.
-
-## Visualization Scripts
-
-RICH includes visualization helpers under `visualisation/`:
-
-### 2D Visualization (Python)
-
-| Script | Description |
-|--------|-------------|
-| `visualisation/two_dimensional/python/hdf5_voronoi_plot.py` | Voronoi cell plot from HDF5 |
-| `visualisation/two_dimensional/python/plot_unstructured.py` | Delaunay-based contour plots |
-| `visualisation/two_dimensional/python/multiplot.py` | Multi-file snapshot plotting |
-| `visualisation/two_dimensional/python/patch_plot.py` | PolyCollection Voronoi display |
-
-### 1D Visualization (Python)
-
-| Script | Description |
-|--------|-------------|
-| `visualisation/one_dimensional/python/plotit.py` | Simple 1D profile plotting |
-
-### 3D Visualization (MATLAB)
-
-| Script | Description |
-|--------|-------------|
-| `visualisation/three_dimensional/matlab/readHDF5Data.m` | 3D HDF5 reader for MATLAB |
-
-### 2D Visualization (MATLAB)
-
-| Script | Description |
-|--------|-------------|
-| `visualisation/two_dimensional/matlab/read_hdf.m` | Read serial HDF5 |
-| `visualisation/two_dimensional/matlab/read_hdfMPI.m` | Read MPI HDF5 |
-
-## Regression Test Plots
-
-The regression framework includes a dedicated plotting tool:
+## Regression Plots and Reports
 
 ```bash
-python3 regression_tests/plot_results.py
+# Plot regression results against analytical solutions
+python3 regression_tests/plot_results.py --all --output-dir regression_tests/plots
+
+# Generate LaTeX/PDF regression report
+python3 regression_tests/generate_test_report.py
 ```
 
-This generates comparison plots of simulation profiles against analytical solutions. Plots are saved to `regression_tests/plots/`.
+## Text Profile Output
 
-Options:
+Many examples (such as `runs/sedov_3d/main.cpp` writing `sedov_profile.txt`) and regression tests write lightweight ASCII profiles for fast analytical comparison and plotting with `numpy.loadtxt`.
 
-```bash
-# Plot all tests with available data
-python3 regression_tests/plot_results.py --all
+## See Also
 
-# Custom output directory
-python3 regression_tests/plot_results.py --output-dir /tmp/plots
-```
-
-## Text Output
-
-Some simulations write lightweight text profiles instead of HDF5 snapshots (common in regression tests for speed):
-
-```cpp
-// Example: write a 1D profile
-std::ofstream f("profile.txt");
-for (size_t i = 0; i < cells.size(); ++i)
-    f << x[i] << " " << cells[i].density << " " << cells[i].pressure << "\n";
-```
-
-These text files are used by the regression checkers for validation against analytical solutions.
-
-## ParaView Workflow
-
-For 3D visualization with VTK output:
-
-1. Build with VTK support (VTK is a required dependency).
-2. Enable VTU output in `WriteSnapshot3D`.
-3. Open the `.vtu` files in ParaView.
-4. Use ParaView's "Clip", "Slice", and "Threshold" filters to explore 3D data.
-5. Color cells by any field (Density, Pressure, Temperature, etc.).
+- [Simulation Setup](Simulation-Setup) -- Checkpointing and `DiagnosticAppendix3D`
+- [Individual Timesteps](Individual-Timesteps) -- `/individual_time_steps` HDF5 checkpoint format
+- [Radiation Transport](Radiation-Transport) -- Post-process HDF5 schema and polarization outputs

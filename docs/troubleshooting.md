@@ -6,76 +6,73 @@
 
 **Cause:** The `CONFIG` variable was not passed to CMake.
 
-**Solution:** Always use `build_rich.sh` instead of calling CMake directly:
+**Solution:** Use `build_rich.sh` instead of calling CMake directly:
 
 ```bash
 ./build_rich.sh gnuReleaseMPI --test_name=sedov_3d
 ```
 
-### Error: "Could not find Boost"
+### Error: "`-DBOOST_DIR` was not given... neither `BOOST_DIR` nor `BOOST_ROOT`..."
 
-**Cause:** Boost is not in `LD_LIBRARY_PATH` or `BOOST_ROOT`.
+**Cause:** Boost location is not set in `BOOST_DIR` or `BOOST_ROOT` (`config/find_Boost.cmake` does not scan `LD_LIBRARY_PATH`).
 
-**Solution:** Load the Boost module:
-
-```bash
-ml boost/1.78.0
-```
-
-Or set the path manually:
+**Solution:** Load your Boost module or export `BOOST_ROOT` / `BOOST_DIR`:
 
 ```bash
+ml boost/1.78.0                 # site-specific module example
+# or:
 export BOOST_ROOT=/path/to/boost
 ```
 
-### Error: "Could not find HDF5"
+### Error: "No HDF5 installation found" or "Multiple distinct HDF5 installations found"
 
-**Cause:** HDF5 libraries not found.
+**Cause:** `config/find_HDF5.cmake` scans `LD_LIBRARY_PATH` for entries containing `/hdf5` or `/HDF5` (unless `HDF5_DIRECTORY` is set) and fails if zero or more than one distinct installation is present.
 
-**Solution:** Load the HDF5 module and ensure it is in `LD_LIBRARY_PATH`:
-
-```bash
-ml hdf5/1.14.2/gcc/12.3.0_cxx
-echo $LD_LIBRARY_PATH  # verify HDF5 path is present
-```
-
-### Error: "Could not find VTK"
-
-**Cause:** VTK libraries not found.
-
-**Solution:** Load the VTK module:
+**Solution:** Load exactly one HDF5 module (with C, HL, and C++ libraries) and inspect `LD_LIBRARY_PATH`:
 
 ```bash
-ml vtk/9.3.0/gcc/12.3.0/with_mesa
+ml hdf5/1.14.2/gcc/12.3.0_cxx   # site-specific module example
+echo "$LD_LIBRARY_PATH" | tr ':' '\n' | grep -i hdf5
 ```
 
-### Linker error: undefined reference to MPI symbols
+### Error: "No VTK installation found" or VTK / OpenMPI ABI mismatch
 
-**Cause:** Building with an MPI config but MPI is not loaded.
+**Cause:** `config/find_VTK.cmake` locates VTK from `VTK_DIRECTORY` or `LD_LIBRARY_PATH`, and in MPI builds validates that `VTK::ParallelMPI` matches the selected MPI implementation (e.g., rejecting `libmpi.so.12` when building with OpenMPI).
 
-**Solution:** Load MPI before building:
+**Solution:** Load a VTK module built with the same compiler and MPI implementation as your RICH build (and verify only one VTK path is in `LD_LIBRARY_PATH`).
 
-```bash
-ml openmpi/4.1.6/gcc/12.3.0
-./build_rich.sh gnuReleaseMPI --test_name=sedov_3d
-```
+### Error: "No coherent MPI wrapper suite matches ..." or "MPI headers and libraries are incoherent"
 
-### Build fails after changing source files
+**Cause:** `config/select_mpi.cmake` checks `PATH` for a coherent MPI suite (`mpicc`/`mpicxx`/`mpifort` or Intel MPI wrappers) whose C++ backend matches the selected compiler family (`g++` for `gnu*`, `icpx` for `intel*`), and verifies header/library coherence. Mixing Intel OneAPI and OpenMPI modules or stale `CPATH` entries can cause mismatches.
 
-**Cause:** CMake cache may be stale.
+**Solutions:**
+1. Load an MPI module matching your compiler family (`gnu` vs `intel`).
+2. `build_rich.sh` automatically unsets `CPATH`; if invoking CMake directly, unset `CPATH` first.
+3. Override explicitly if multiple MPI suites are on `PATH`: pass `-DRICH_MPI_WRAPPER_DIR=/path/to/mpi/bin` and/or `-DRICH_MPI_IMPLEMENTATION=OpenMPI|IntelMPI|MPICH`.
 
-**Solution:** The script normally detects this, but you can force a clean rebuild:
+### Error when building with `--with-gpu` (Kokkos / VOLT)
+
+**Common causes & solutions:**
+- **Kokkos not found (`find_package(Kokkos CONFIG REQUIRED COMPONENTS launch_compiler)` failed):** Export `Kokkos_ROOT=/path/to/kokkos` (pointing at a CUDA or HIP Kokkos installation built with `launch_compiler`) before running `./build_rich.sh ... --with-gpu`.
+- **Compile error in a file using `VOLT::Stage`:** On separate-memory GPU builds, every `.cpp` file that runs `VOLT::Stage` loops must directly `#include "VOLT/VOLT.hpp"` so `source/CMakeLists.txt` compiles it in the `rich_stages` target with `VOLT::volt`. Headers and host-only files should include `"VOLT/Host.hpp"`.
+- **HIP / ROCm `libomp.so` or `libstdc++` mismatch:** Ensure `CMAKE_CXX_COMPILER` is the GNU host compiler matching your cluster modules; `source/CMakeLists.txt` forwards `--gcc-install-dir` and `libomp.so` rpath automatically for HIP builds.
+
+### Intel Release build fails or produces illegal instructions (`RICH_INTEL_ARCH_FLAG`)
+
+**Cause:** `config/compiler_flags.cmake` sets `RICH_INTEL_ARCH_FLAG` to `-march=core-avx2` by default on `x86_64`/`AMD64` (and empty on other architectures).
+
+**Solution:** Override or clear the flag for a different target CPU, e.g. `-DRICH_INTEL_ARCH_FLAG=""` or `-DRICH_INTEL_ARCH_FLAG="-march=sapphirerapids"`.
+
+### Build fails after changing source files or "No rule to make target"
+
+**Cause:** Stale CMake cache or interrupted build artifacts.
+
+**Solution:** `build_rich.sh` normally detects added/removed `.cpp`/`.c`/`.cxx`/`.f90` files, CMake edits, and `PATH`/`LD_LIBRARY_PATH` changes (and removes zero-byte `.o` files), but you can always force a clean rebuild:
 
 ```bash
 rm -rf build/gnuReleaseMPI/
 ./build_rich.sh gnuReleaseMPI --test_name=sedov_3d
 ```
-
-### "No rule to make target" errors
-
-**Cause:** Source files were added or removed but CMake was not re-run.
-
-**Solution:** `build_rich.sh` should detect this automatically. If not, delete the build directory and rebuild.
 
 ## Runtime Issues
 
@@ -83,118 +80,112 @@ rm -rf build/gnuReleaseMPI/
 
 **Possible causes:**
 - Array out-of-bounds access (often from degenerate mesh cells)
-- Invalid mesh geometry (overlapping points, points outside domain)
+- Invalid mesh geometry (overlapping points or points outside domain)
 - Memory exhaustion
 
 **Debugging steps:**
-1. Build with Debug config: `./build_rich.sh gnuDebug --test_name=my_run`
-2. Build with AddressSanitizer: `./build_rich.sh gnuDebug --test_name=my_run --with_asan`
+1. Build with Debug config: `./build_rich.sh gnuDebug --test_name=<run>`
+2. Build with AddressSanitizer/UBSan: `./build_rich.sh gnuDebug --test_name=<run> --with_asan`
 3. Run under GDB: `gdb ./build/gnuDebug/rich`
-4. Check if `UniversalError` was thrown (look for the error report in stdout)
+4. Check stdout/stderr for a `UniversalError` report.
 
-### UniversalError exception
+### `UniversalError` exception and stack symbolization memory
 
-RICH throws `UniversalError` with diagnostic context when an error is detected. The error report includes:
+RICH throws `UniversalError` with diagnostic context (error message, variable names/values, cell indices, coordinates, and field values). Check stdout for `reportError` output to identify the failing cell and condition.
 
-- The error message
-- Variable names and values at the point of failure
-- Cell indices, coordinates, and field values
+The report ends with a stack trace symbolized by `addr2line`, which can need about 2 GB on a large debug binary. When many ranks report at once (a collective error), only one process per node symbolizes at a time; the others print each frame as `object@0xaddress`, which `addr2line -C -f -e object 0xaddress` resolves later. Set `RICH_SYMBOLIZE_STACK=0` to skip symbolization altogether.
 
-Check stdout for `reportError` output to identify the failing cell and condition.
+### VOLT / GPU runtime errors (`VOLT_CONFIG`, HIP + OFI)
 
-The report ends with a stack trace symbolized by `addr2line`, which can need
-about 2 GB on a large debug binary.  When many ranks report at once (a
-collective error), only one process per node symbolizes at a time.  The others
-print each frame as `object@0xaddress`, which `addr2line -C -f -e object
-0xaddress` resolves later.  Set `RICH_SYMBOLIZE_STACK=0` to skip symbolization
-altogether.
+- **`VOLT: cannot read VOLT_CONFIG file ...` or parse error:** VOLT intentionally throws rather than silently ignoring a malformed `VOLT_CONFIG`. Every non-comment line must have four fields: `feature backend threads gpus`.
+- **Feature configured as `gpu` still runs on CPU:** Check that the binary was built with `--with-gpu` (`VOLT_WITH_KOKKOS=ON`). Without Kokkos, `gpu` features fall back to host OpenMP threads. Export `VOLT_TRACE=1` to confirm host↔device transfers.
+- **Crash during shutdown on AMD HIP + OFI:** Call `VOLT::Finalize()` before `MPI_Finalize()` on HIP+OFI systems so Kokkos tears down before the MPI/OFI runtime finalizes.
+
+### MACE Compton table not found
+
+**Cause:** Multigroup Compton runs using precomputed MACE tables need the table directory when not configured explicitly in code.
+
+**Solution:** Export `STORM_COMPTON_TABLE_DIR=/path/to/compton_tables` before launching.
 
 ### NaN or Inf values in output
 
 **Possible causes:**
 - Negative pressure or density (unphysical state)
 - Division by zero in EOS calculations
-- Timestep too large
-- Degenerate Voronoi cells (zero volume)
+- Timestep too large or degenerate Voronoi cells (zero volume)
 
 **Solutions:**
-1. Reduce the CFL number (e.g., from 0.3 to 0.1)
-2. Check initial conditions for physical consistency
-3. Enable Debug assertions to catch the problem early
-4. Verify the EOS is appropriate for your pressure/density range
+1. Reduce the CFL number (e.g., from `0.3` to `0.1`)
+2. Check initial conditions and EOS validity range
+3. Enable Debug assertions (`gnuDebug` or `--assert`) to catch the failure early
+4. In grey diffusion individual-timestep runs with strong velocity coupling, try `RICH_RADIATION_MOMENTUM_POSITIVITY=1`
 
 ### Simulation runs very slowly
 
 **Possible causes:**
-- Debug configuration (use Release for production)
-- Too many cells per MPI rank (increase ranks)
-- Too few cells per MPI rank (communication overhead)
-- AMR producing too many cells
-- Small timestep forced by a few problematic cells
+- Debug configuration instead of Release
+- Thread oversubscription (e.g., MPI ranks × `OMP_NUM_THREADS` exceeding node cores, or threads spanning NUMA sockets)
+- Too few or too many cells per MPI rank, or AMR producing excessive cells
+- Very small global timestep driven by a small fraction of cells
 
 **Solutions:**
-1. Use Release config: `gnuReleaseMPI` or `intelReleaseMPI`
-2. Profile with a `Prof` config: `gnuReleaseMPIProf`
-3. Check the timestep: if dt is very small, look for cells with extreme conditions
+1. Use Release builds (`gnuReleaseMPI` or `intelReleaseMPI`)
+2. Validate rank/thread/NUMA layout with `runner/rich-runner check` and set `OMP_PROC_BIND=close OMP_PLACES=cores`
+3. Profile hot phases with `--timing`, `RICH_INDIVIDUAL_PERF_TRACE=1`, `RICH_FMM_TRACE=1`, `MADVORO_LB_TIMING=1`, VTune, or ROCTx
+4. For multi-scale 3D hydro + gravity + diffusion problems, consider [Individual Timesteps](user-guide/individual-timesteps.md)
 
 ### Simulation hangs (no output, no crash)
 
 **Possible causes:**
-- MPI deadlock (usually from mismatched send/receive)
-- SLURM job waiting in queue
-- I/O hang on NFS
+- MPI deadlock (mismatched collectives or sends/receives, or inconsistent rank-agreed environment variables)
+- SLURM job still queued (`PD`)
+- Filesystem/NFS hang
 
 **Solutions:**
-1. Check SLURM queue: `squeue -u $USER`
-2. Check if the process is alive: `sstat <jobid>` or `top`
-3. Kill and restart: `scancel <jobid>`
+1. Check SLURM queue: `squeue -u "$USER"`
+2. Inspect live job stats: `sstat <job_id>`
+3. Cancel and inspect logs: `scancel <job_id>`
 
 ## MPI Issues
 
-### "MPI_ABORT was invoked on rank 0"
+### "MPI_ABORT was invoked on rank ..."
 
-**Cause:** One rank encountered a fatal error and called `MPI_Abort`.
+**Cause:** One rank encountered a fatal error (I/O error, assertion failure, invalid collective env var, or `UniversalError`) and called `MPI_Abort`.
 
-**Solution:** Check stderr for the error message from the failing rank. Common causes include file I/O errors and assertion failures.
+**Solution:** Check stderr for the failing rank's message.
 
 ### Different results in serial vs MPI
 
-Small differences (< 1e-10 relative) are expected due to floating-point operation ordering. Larger differences may indicate:
-
-- Load balancing issues affecting mesh construction order
-- Race conditions in parallel I/O
-- Uninitialized variables that happen to have different values per rank
-
-The `amr_random` regression test specifically checks for conservation drift in MPI mode (threshold: 1e-6).
+Small differences (`< 1e-10` relative) can occur from floating-point reduction ordering. Larger differences may indicate load-balancing or ghost-exchange bugs, parallel I/O races, or uninitialized variables. Run the relevant code-correctness tests (e.g., `amr_random`, `root/voronoi_volume`, `fmm_gravity_mpi`) to isolate the subsystem.
 
 ### SLURM job fails immediately
 
 **Check:**
-1. Is the partition correct? `sinfo -p bigrun`
-2. Are enough nodes available? `sinfo -N`
+1. Is the partition valid and up? `sinfo -p <partition>`
+2. Are enough nodes available and within your QOS/account limits? `sinfo -N` (or run `runner/rich-runner partitions` and `runner/rich-runner check`)
 3. Is the binary executable? `ls -la build/gnuReleaseMPI/rich`
-4. Are modules loaded? Check `$LD_LIBRARY_PATH` in the SLURM script
+4. Are the right modules and `LD_LIBRARY_PATH` loaded inside the batch script?
 
 ## Regression Test Issues
 
-### "missing or stale sod_profile.txt"
+### "missing or stale ..._profile.txt"
 
-**Cause:** The simulation did not produce the expected output file, or the file timestamp is before the suite start time (NFS cache issue).
+**Cause:** The simulation did not produce the expected output file, or its timestamp predates the run start (e.g., NFS clock skew or cache lag).
 
 **Solutions:**
-1. Run with `--verbose` to see simulation output
-2. Check `run.stderr.log` for errors
-3. For NFS issues, the checker retries 3 times with 2-second pauses
+1. Run with `--verbose` to inspect simulation output
+2. Check `regression_results/<timestamp>/<test_id>/run.stderr.log` and `check.stderr.log`
+3. Re-run just the checker with `./regression_tests/run_all.sh --recheck`
 
 ### "fatal marker found in stdout/stderr"
 
-**Cause:** The simulation crashed or encountered an error. The checker scans for keywords like "Segmentation fault", "UniversalError", "Aborted", etc.
+**Cause:** The checker detected keywords such as `Segmentation fault`, `UniversalError`, or `Aborted` in stdout/stderr.
 
-**Solution:** Read the full stdout/stderr logs to find the actual error.
+**Solution:** Inspect `regression_results/<timestamp>/<test_id>/run.stdout.log` and `run.stderr.log` for the root cause.
 
 ### Python checker fails: "ModuleNotFoundError: numpy"
 
-**Cause:** Python packages not installed.
+**Cause:** Required Python analysis packages are not installed in the active `python3` environment.
 
 **Solution:**
 
@@ -202,10 +193,17 @@ The `amr_random` regression test specifically checks for conservation drift in M
 pip3 install numpy matplotlib scipy h5py
 ```
 
-### All tests pass but artifacts are deleted
+### Managing regression test artifacts and re-running failures
 
-**By design:** Artifacts are cleaned when all tests pass. Use `--keep-artifacts` to retain them:
+THUNDER **always retains** logs and metadata under `regression_results/<timestamp>/<test_id>/` (the legacy `--keep-artifacts` flag is accepted as a compatibility no-op):
 
 ```bash
-./regression_tests/run_all.sh --keep-artifacts
+# Re-run checkers on the latest artifacts without re-executing simulations
+./regression_tests/run_all.sh --recheck
+
+# Re-run only the tests that failed in the latest campaign
+./regression_tests/run_all.sh --rerun-failed
+
+# Remove old regression artifacts
+./regression_tests/run_all.sh --clean-results
 ```

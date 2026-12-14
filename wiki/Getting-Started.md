@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide walks you through installing RICH, setting up your environment, and running your first simulation.
+This guide walks through installing RICH, configuring your compiler environment, building your first simulation, and verifying the installation with the regression suite.
 
 ## Prerequisites
 
@@ -8,41 +8,47 @@ This guide walks you through installing RICH, setting up your environment, and r
 
 | Dependency | Version | Notes |
 |------------|---------|-------|
-| C++ compiler | C++17 support | GNU (gcc) or Intel (icx/icpx) |
-| Boost | >= 1.74.0 | Headers and libraries |
-| HDF5 | Any recent | For snapshot I/O |
-| VTK | 9.x recommended | For visualization output |
-| CMake | >= 3.20.2 | Build system |
-| Make | Any | Build tool |
+| C++ compiler | C++17 | GNU (`g++`) or Intel oneAPI (`icpx`) |
+| Fortran compiler | Fortran 2018 / F90 | GNU (`gfortran`) or Intel oneAPI (`ifx`), required by CMake |
+| OpenMP | Standard | Used by VOLT host-thread backend and STORM/MACE Compton tables |
+| Boost | >= 1.74.0 | Headers and libraries (`BOOST_ROOT` or `BOOST_DIR`) |
+| HDF5 | Recent (C++ & HL) | Snapshot and restart I/O (`libhdf5`, `libhdf5_hl`, `libhdf5_cpp`) |
+| VTK | 9.x (9.3+ recommended) | Visualization and unstructured grid support |
+| ZLIB | Standard | Compression for HDF5 / VTK |
+| CMake | >= 3.20.2 | Build configuration |
+| Make | Standard | Build execution |
 
-### Recommended
+### Recommended / Optional
 
 | Dependency | Notes |
 |------------|-------|
-| MPI | OpenMPI or IntelMPI for parallel runs |
-| Parallel HDF5 | Built with MPI support |
-| Parallel VTK | Built with MPI support |
-| UCX / UCC | Performance boost for MPI |
-| Python 3 | With `numpy`, `matplotlib`, `scipy` for analysis |
-| ParMETIS | Optional load balancing (alternative to Hilbert) |
-| pdflatex | For generating test reports |
+| MPI | OpenMPI or Intel MPI for distributed-memory (`*MPI`) builds |
+| Parallel HDF5 & VTK | Required when building with MPI |
+| Kokkos | Optional; enables GPU offload (CUDA or HIP) via `--with-gpu` (`Kokkos_ROOT`) |
+| libfabric (OFI) / UCX | Recommended for high-performance RDMA in STORM and MPI communication |
+| Python 3 (>= 3.8) | Required for THUNDER regression tests, `rich-runner`/`rich-submit`, and analysis (`numpy`, `matplotlib`, `scipy`, `h5py`) |
+| ParMETIS / METIS / GKlib | Optional CMake dependency (`WITH_PARMETIS`; note `ParMETISLoadBalancer.hpp` is currently an unimplemented stub and active MPI runs use `MeshDecomposer3D`'s Hilbert or 1D balancers) |
+| jsoncpp / pybind11 / VTune | Optional configuration, Python embedding, and profiling support |
+| pdflatex | Optional, for generating PDF regression test reports |
 
 ## Installation
 
-### Clone the Repository
+### Clone the Repository with Submodules
+
+RICH uses Git submodules for its core libraries (`VOLT`, `MadVoro`, `MadCart`, `MeshDecomposer3D`, `STORM`, `THUNDER`, `mpi_utils`, `spatial_ds`, `EasyRMA`, `EasyHDF5`, `vcl_rich`, and `planck_integral`). All submodules use GitHub SSH URLs (configure SSH access first). Clone recursively:
 
 ```bash
 git clone --recursive https://gitlab.com/eladtan/RICH.git
 cd RICH
 ```
 
-Verify submodules are initialized:
+Verify that all submodules are initialized:
 
 ```bash
 git submodule status
 ```
 
-If submodules are missing, initialize them:
+If you cloned without `--recursive`, initialize submodules afterward:
 
 ```bash
 git submodule update --init --recursive
@@ -50,92 +56,67 @@ git submodule update --init --recursive
 
 ## Setting Up the Compiler Environment
 
-RICH supports both GNU and Intel compiler toolchains. On HPC clusters, use environment modules to load the required dependencies.
-
-### GNU Compiler Environment (HUJI ICPL cluster)
+On HPC clusters using Lmod/Environment Modules, load a consistent compiler, MPI, Boost, HDF5, and VTK toolchain. For example, on a typical Linux cluster with GNU or Intel oneAPI modules:
 
 ```bash
+# Example GNU toolchain
 ml purge
+ml gcc/12.3.0               # or newer GNU compiler
 ml boost/1.78.0
 ml hdf5/1.14.2/gcc/12.3.0_cxx
 ml vtk/9.3.0/gcc/12.3.0/with_mesa
-ml openmpi/4.1.6/gcc/12.3.0
-ml gcc/15.1.0
+ml openmpi/4.1.6/gcc/12.3.0 # required for MPI configs
+ml save rich                # optional: save for later `ml restore rich`
 ```
 
-Save the configuration for future sessions:
-
 ```bash
-ml save rich
-```
-
-Restore it later:
-
-```bash
-ml restore rich
-```
-
-### Intel Compiler Environment (HUJI ICPL cluster)
-
-```bash
+# Example Intel oneAPI toolchain
 ml purge
 ml Intel/OneApi/2024.2.1
 ml boost/1.78.0
 ml hdf5/1.14.2/Intel/OneApi-2023.2.0_cxx
-ml gcc/15.1.0
 ml vtk/9.3.0/Intel/OneApi/2024.2.1/with_X
-ml openmpi/4.1.6/Intel/OneApi/2024.2.1  # required for MPI configs
-```
-
-Save and restore:
-
-```bash
+ml openmpi/4.1.6/Intel/OneApi/2024.2.1
 ml save rich_intel
-ml restore rich_intel
 ```
 
-### Verifying the Environment
-
-Check that key tools are available:
+Adjust module names to match your cluster. Verify the toolchain before building:
 
 ```bash
-# Compiler
-g++ --version    # or icpx --version for Intel
-
-# MPI (if using MPI configs)
-mpirun --version
-
-# CMake
+g++ --version       # or icpx --version
+gfortran --version  # or ifx --version
+mpirun --version    # for MPI builds
 cmake --version
-
-# Python (for regression tests and analysis)
 python3 --version
 ```
 
 ## Your First Build
 
-Build the Sedov blast wave example (serial):
+The public repository tracks `runs/sedov_3d/main.cpp` as a self-contained 3D Sedov blast wave example. Build it in serial mode:
 
 ```bash
 ./build_rich.sh gnuRelease --test_name=sedov_3d
 ```
 
-This will:
-1. Create a build directory at `build/gnuRelease/`
-2. Run CMake to configure the project
-3. Compile the code with `make -j$(nproc)`
-4. Produce the binary `build/gnuRelease/rich`
+This creates `build/gnuRelease/`, runs CMake, compiles in parallel with `make -j$(nproc)`, and links `build/gnuRelease/rich -> rich_gnuRelease`.
 
 ### Build with MPI
 
-For MPI builds, first ensure MPI is loaded, then use an MPI config:
-
 ```bash
-ml openmpi/4.1.6/gcc/12.3.0  # if not already loaded
 ./build_rich.sh gnuReleaseMPI --test_name=sedov_3d
 ```
 
-The binary is at `build/gnuReleaseMPI/rich`.
+The executable is created at `build/gnuReleaseMPI/rich`.
+
+### Build with GPU Support (Optional)
+
+With a CUDA or HIP Kokkos installation pointed to by `Kokkos_ROOT`:
+
+```bash
+./build_rich.sh gnuReleaseMPI --test_name=sedov_3d --with-gpu --build-subdir=gpu
+```
+
+See [GPU and Threading](GPU-and-Threading) for runtime `VOLT_CONFIG` setup and GPU binding.
 
 ## Your First Run
 
@@ -146,33 +127,36 @@ cd runs/sedov_3d
 ../../build/gnuRelease/rich
 ```
 
+In serial mode `sedov_3d` runs with 100,000 mesh points to $t = 0.0075$ and writes a 500-bin radial profile to `sedov_profile.txt` (radius, density, pressure, radial velocity).
+
 ### MPI (via SLURM)
+
+When run with multiple MPI ranks, `sedov_3d` scales up to 5,000,000 mesh points; launch it on an appropriately sized compute allocation rather than a login node:
 
 ```bash
 cd runs/sedov_3d
-sbatch --wait --exclusive --partition=bigrun --ntasks=4 \
-  --wrap "mpirun -np 4 ../../build/gnuReleaseMPI/rich"
+sbatch --wait --exclusive --partition=<partition> --ntasks=128 \
+  --wrap "mpirun -np 128 ../../build/gnuReleaseMPI/rich"
 ```
 
-The simulation produces HDF5 snapshot files (e.g., `sedov_0.h5`, `sedov_100.h5`, `sedov_final.h5`).
+For interactive SLURM planning, OpenMP thread placement, and GPU/VOLT configuration, use `runner/rich-runner` or `submit/rich-submit` (see [Running Simulations](Running-Simulations) and [GPU and Threading](GPU-and-Threading)).
 
 ## Running Regression Tests
 
-Verify your installation by running the regression suite:
+List all 104 unified regression tests (default mode runs the 48 serial-tagged tests; pass `--with-mpi` to run all 104):
 
 ```bash
-# Serial tests only (faster)
-./regression_tests/run_all.sh --mode serial
-
-# All tests
-./regression_tests/run_all.sh
+./regression_tests/run_all.sh --list-tests
+./regression_tests/run_all.sh --test sod_1d --local --verbose
 ```
 
-See [Running Tests](Running-Regression-Tests) for full options.
+See [Running Regression Tests](Running-Regression-Tests) for full THUNDER CLI options, MPI testing, and SLURM flags.
 
 ## Next Steps
 
-- [Build System](Build-System) -- detailed build options and configurations
-- [Running Simulations](Running-Simulations) -- serial, MPI, and SLURM execution
-- [Simulation Setup](Simulation-Setup) -- how to write your own `main.cpp`
-- [Examples](Example-Sod-Shock-Tube) -- step-by-step walkthroughs
+- [Build System](Build-System) -- All `build_rich.sh` flags, CMake options, and submodules
+- [Running Simulations](Running-Simulations) -- Serial, MPI, OpenMP/GPU, SLURM, `rich-runner`, and `rich-submit`
+- [GPU and Threading](GPU-and-Threading) -- VOLT/Kokkos hybrid execution and `VOLT_CONFIG`
+- [Simulation Setup](Simulation-Setup) -- Writing your own `main.cpp`
+- [Individual Timesteps](Individual-Timesteps) -- Power-of-two per-cell timestepping
+- [Examples](Example-Sedov-Blast-Wave) -- Step-by-step physics walkthroughs

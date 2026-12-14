@@ -35,9 +35,11 @@ variables.
 
 ### `source/newtonian/three_dimensional/AMR3D.hpp`
 
-- Added `bool distribute_clips_` private member to `AMR3D`.
-- Added optional `bool distribute_clips = true` parameter to the constructor.
-- Added `void SetDistributeClips(bool v)` public setter.
+- `bool distribute_clips_` private member on `AMR3D` (default `true`).
+- Optional `bool distribute_clips = true` and `bool absolute_refine_positions = false` parameters on the `AMR3D` constructor.
+- `void SetDistributeClips(bool v)` public setter.
+- `void SetRemovalPartitionLimit(double limit)` public setter (default `1e-5`, controls the relative mismatch tolerance in `LocalRemoveWithTargets` / `MPIRemoveWithTargets`).
+- `IndividualAMRChangeSet ApplyIndividual(Simulation &sim, IndividualStepContext const& context)` and `GetLastChangeSet()` for Individual Time Steps integration.
 
 ### `source/newtonian/three_dimensional/AMR3D.cpp`
 
@@ -332,33 +334,29 @@ For each refined cell with remote neighbors, it packs:
 - The remote neighbor indices (already in the remote rank's local index space).
 - The refined cell's index in the new tessellation (stored in `changed_byouter` for result mapping).
 
-### 9. `AMR3D::operator()` -- Integration
+### 9. `AMR3D::operator()` and `AMR3D::Apply` -- Integration
 
-The main AMR driver conditionally calls the distributed or original functions based on
-`distribute_clips_`:
+Both `AMR3D::operator()(Simulation &sim)` and `AMR3D::ApplyIndividual(Simulation &sim, IndividualStepContext const& context)` delegate to `AMR3D::Apply(...)`, which conditionally dispatches the distributed or sequential refine functions based on `distribute_clips_`:
 
 ```cpp
 #ifdef RICH_MPI
 if (distribute_clips_) {
-    DistributedLocalRefine(...);
-    DistributedMPIRefine(...);
+    DistributedLocalRefine(*oldtess, tess, ToRefine.first, cells, eos, *eu_, extensives, interp_);
+    DistributedMPIRefine(*oldtess, tess, ToRefine.first, *eu_, eos, cells, extensives, interp_);
 } else {
-    LocalRefine(...);
-    MPIRefine(...);
+    LocalRefine(*oldtess, tess, ToRefine.first, cells, eos, *eu_, extensives, interp_);
+    MPIRefine(*oldtess, tess, ToRefine.first, *eu_, eos, cells, extensives, interp_);
 }
 #else
-LocalRefine(...);
+LocalRefine(*oldtess, tess, ToRefine.first, cells, eos, *eu_, extensives, interp_);
 #endif
 ```
 
-Removal always uses `MPIRemoveWithTargets` in MPI builds and `LocalRemoveWithTargets` in serial
-builds. The `distribute_clips_` switch controls task offloading inside `MPIRemoveWithTargets`; it
-does not disable adjacent-cell removal or change the conservative source/target geometry.
+Removal always uses `MPIRemoveWithTargets` in MPI builds and `LocalRemoveWithTargets` in serial builds (passing `removal_partition_limit_`). The `distribute_clips_` switch controls task offloading inside `MPIRemoveWithTargets`; it does not disable adjacent-cell removal or change the conservative source/target geometry.
 
 ### 10. Constructor
 
-The `AMR3D` constructor accepts the new `bool distribute_clips` parameter (default `true`) and
-initializes the member in its initializer list.
+The `AMR3D` constructor accepts `bool distribute_clips = true` and `bool absolute_refine_positions = false` (when `true`, `CellsToRefine3D::ToRefine` returns absolute coordinates for new points instead of split directions, useful for strongly anisotropic cells).
 
 ---
 
@@ -376,13 +374,8 @@ amr.SetDistributeClips(false);
 
 ## Regression Coverage
 
-`amr_neighbor_remove_high_coordinate` builds a jittered 3D mesh translated to coordinates near
-`3000`, selects a cross-rank pair that shares a face, and explicitly asserts that both adjacent
-cells were accepted and removed. It checks mass, momentum, and energy conservation as well as the
-3x target-volume growth limit. It also gives `ConvexHullFace` an adversarial coplanar point set with
-four boundary vertices and one interior vertex, then requires a four-vertex hull and a relative
-area error no larger than `1e-10`. The former angle-sort implementation retained all five points and
-fails this assertion.
+- `amr_distributed_clip` (`regression_tests/cases/amr_distributed_clip/`): MPI test (64 tasks) validating distributed `clipCells` refinement/removal offloading and conservation.
+- `amr_neighbor_remove_high_coordinate` (`regression_tests/cases/amr_neighbor_remove_high_coordinate/`): builds a jittered 3D mesh translated to coordinates near `3000`, selects a cross-rank pair that shares a face, and explicitly asserts that both adjacent cells were accepted and removed. It checks mass, momentum, and energy conservation as well as the 3x target-volume growth limit. It also gives `ConvexHullFace` an adversarial coplanar point set with four boundary vertices and one interior vertex, then requires a four-vertex hull and a relative area error no larger than `1e-10`. The former angle-sort implementation retained all five points and fails this assertion.
 
 An earlier `amr_neighbor_remove` test was introduced in commit `7364ceb5` and removed in commit
 `8031e78e`. It used an axis-aligned Cartesian mesh in `[0,1]^3`; consequently it did not exercise

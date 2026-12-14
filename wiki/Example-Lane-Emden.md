@@ -1,63 +1,71 @@
-# Example: Lane-Emden Star with Self-Gravity
+# Example: Lane–Emden Star with Self-Gravity
 
-This walkthrough demonstrates a 3D self-gravitating polytropic star in hydrostatic equilibrium, testing the coupling between hydrodynamics and the gravity tree solver.
+This walkthrough demonstrates a 3D self-gravitating polytropic star in hydrostatic equilibrium, testing the coupling between moving-mesh hydrodynamics and RICH's parallel self-gravity solver.
 
 ## Physics
 
-The Lane-Emden equation describes the hydrostatic equilibrium of a self-gravitating polytropic gas sphere. For polytropic index n = 3/2 (appropriate for a fully convective star), the density profile is:
+The Lane–Emden equation describes the hydrostatic equilibrium of a self-gravitating polytropic gas sphere. For polytropic index `n = 3/2` (a fully convective star with adiabatic index `γ = 5/3`), the density profile is:
 
-```
-rho(r) = rho_c * theta(xi)^n
-```
-
-where theta(xi) is the solution to the Lane-Emden equation:
-
-```
-(1/xi^2) d/dxi (xi^2 d(theta)/dxi) = -theta^n
+```text
+ρ(r) = ρ_c * θ(ξ)^n,    ξ = r / α,    α = R / ξ_1
 ```
 
-with boundary conditions theta(0) = 1, theta'(0) = 0.
+where `θ(ξ)` solves:
 
-The star should remain in equilibrium: if the gravity solver and pressure gradients are balanced correctly, the density profile stays constant over time.
+```text
+(1/ξ²) d/dξ (ξ² dθ/dξ) = -θ^n,    θ(0) = 1,  θ'(0) = 0
+```
+
+In exact equilibrium, gravity balances pressure gradients and the density profile remains stationary over time.
 
 ## Configuration
 
-From `regression_tests/cases/lane_self_gravity/test.cpp` (conceptual overview):
+From `regression_tests/cases/lane_self_gravity/test.cpp` and its `REGRESSION_INFO`:
 
 | Parameter | Value |
 |-----------|-------|
-| Polytrope index | n = 3/2 |
-| EOS | Ideal gas, gamma = 5/3 |
-| Stellar radius | R = 7e10 cm |
-| Stellar mass | M = 2e33 g |
-| Lane-Emden tables | `data/xsi32.txt`, `data/theta32.txt` |
-| Gravity | DistributedGravityTree |
-| Mesh motion | Lagrangian + RoundCells |
-| MPI | 64 tasks |
+| Polytrope index | `n = 3/2` |
+| Equation of state | `IdealGas(5.0 / 3.0)` |
+| Stellar radius / mass / `G` | `R = 7e10 cm`, `M = 2e33 g`, `G = 6.674e-8` (CGS) |
+| Domain box | `[-2R, 2R]^3` |
+| Mesh points | `2,000,000` default (`RICH_TEST_POINT_COUNT`), layered with `RandSphereR` + `RandSphereR2` and smoothed with 10 `RoundGrid3D` iterations |
+| Lane–Emden tables | `data/xsi32.txt`, `data/theta32.txt` |
+| Gravity | `GravityAcceleration3D(0.7, true, G)` (quadrupole Barnes–Hut via `DistributedGravityCalculator` / `GravityTree`) wrapped in `ConservativeForce3D` |
+| Mesh motion | `Lagrangian3D` + `RoundCells3D` |
+| Hydro integrator | `Simulation` + `HDSim3D` + `HydroStep(sim, HydroStep::TIMEADVANCE_2)`, `CourantFriedrichsLewy(0.25, 1, force)` |
+| Final time | `5000 s` default (`RICH_TEST_FINAL_TIME`) |
+| Regression MPI size | `128` tasks (`8` nodes in `REGRESSION_INFO`) |
+
+An FMM self-gravity counterpart (`lane_self_gravity_fmm`) using `FastMultipoleAcceleration3D` (`P = 3`, `theta = 0.9`) lives in `regression_tests/cases/lane_self_gravity_fmm/`. See [FMM Gravity](FMM-Gravity).
 
 ### Initial Conditions
 
-The initial density and pressure are set from the Lane-Emden tables:
+Initial density and pressure are interpolated from `../../../data/xsi32.txt` and `../../../data/theta32.txt` relative to `regression_tests/cases/lane_self_gravity/`:
 
 ```cpp
-// Read Lane-Emden solution
-auto xsi = read_vector("data/xsi32.txt");
-auto theta = read_vector("data/theta32.txt");
+auto xsi = read_vector("../../../data/xsi32.txt");
+auto theta = read_vector("../../../data/theta32.txt");
+double const alpha = R / xsi.back();
+double const rho_c = M / (4 * M_PI * alpha * alpha * alpha * 2.714);
+double const K = G * alpha * alpha * 4 * M_PI / ((1.5 + 1.0) * std::pow(rho_c, 1.0 / 1.5 - 1.0));
 
-// Map to physical coordinates
 for (size_t i = 0; i < Nlocal; ++i) {
     double r = abs(tess.GetMeshPoint(i));
-    double xi = r / R * xsi.back();
-    double th = interpolate(xsi, theta, xi);
-    cells[i].density = rho_c * pow(th, 1.5);
-    cells[i].pressure = K * pow(cells[i].density, 5./3.);
+    double rho = (r < R)
+        ? std::max(rho_c * std::pow(LinearInterpolation(xsi, theta, r / alpha), 1.5), 1e-5)
+        : rho_c * std::pow(theta.back(), 1.5);
+    cells[i].density = rho;
+    cells[i].pressure = K * std::pow(rho, 5.0 / 3.0);
+    cells[i].internal_energy = eos.dp2e(rho, cells[i].pressure,
+                                        cells[i].tracers, ComputationalCell3D::tracerNames);
 }
 ```
 
 ## Build
 
+Load your cluster's compiler and MPI modules, then build from the repository root:
+
 ```bash
-ml openmpi/4.1.6/gcc/12.3.0
 ./build_rich.sh gnuReleaseMPI --test_name=regression_tests/cases/lane_self_gravity
 ```
 
@@ -66,21 +74,27 @@ ml openmpi/4.1.6/gcc/12.3.0
 ### Via Regression Framework (recommended)
 
 ```bash
-./regression_tests/run_all.sh --test lane_self_gravity --verbose --keep-artifacts
+./regression_tests/run_all.sh --test lane_self_gravity --with-mpi --verbose
 ```
 
 ### Manual SLURM Submission
 
+Launch from `regression_tests/cases/lane_self_gravity/` so relative paths to `data/xsi32.txt` and `data/theta32.txt` resolve:
+
 ```bash
 cd regression_tests/cases/lane_self_gravity
-sbatch --wait --exclusive --partition=bigrun --ntasks=64 \
-  --wrap "mpirun -np 64 ../../../build/gnuReleaseMPI/rich"
+sbatch --wait --exclusive --partition=<partition> --ntasks=128 \
+  --wrap "mpirun -np 128 ../../../build/gnuReleaseMPI/rich"
 ```
+
+For quick lower-resolution tests, override `RICH_TEST_POINT_COUNT` and `RICH_TEST_FINAL_TIME` in the environment.
 
 ## Output
 
-- `lane_gravity_metrics.txt` -- fields: `final_metric` (mean density deviation), `pass` (0 or 1)
-- `lane_profile.txt` -- radial density profile for plotting
+Written into `THUNDER_ARTIFACT_DIR` if set, otherwise the current working directory:
+
+- `lane_gravity_metrics.txt` — key–value summary including `final_metric` (volume-weighted mean absolute density deviation over cells with `density > 1e-2`), `pass` (`0` or `1`), `final_time`, `cycles`, `mode`, and global mass/energy totals
+- `lane_profile.txt` — 300 volume-weighted radial bins with three columns: `r`, `density`, `density_analytic`
 
 ## Analyze Results
 
@@ -91,18 +105,14 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 data = np.loadtxt("regression_tests/cases/lane_self_gravity/lane_profile.txt")
-r, density = data[:, 0], data[:, 1]
-
-# Load initial Lane-Emden profile for comparison
-xsi = np.loadtxt("data/xsi32.txt")
-theta = np.loadtxt("data/theta32.txt")
+r, density, density_analytic = data[:, 0], data[:, 1], data[:, 2]
 
 plt.figure(figsize=(8, 5))
-plt.plot(r, density, 'b.', markersize=1, label="Simulation")
-plt.plot(xsi * R / xsi[-1], rho_c * theta**1.5, 'r-', label="Lane-Emden")
+plt.plot(r, density, 'b.', markersize=2, label="Simulation")
+plt.plot(r, density_analytic, 'r-', label="Analytic Lane-Emden")
 plt.xlabel("Radius (cm)")
 plt.ylabel("Density (g/cm³)")
-plt.title("Lane-Emden Star - Density Profile")
+plt.title("Lane-Emden Star (n = 3/2) - Density Profile")
 plt.legend()
 plt.savefig("lane_profile.png")
 plt.show()
@@ -111,32 +121,24 @@ plt.show()
 ### Use the Regression Plotter
 
 ```bash
-python3 regression_tests/plot_results.py --all
+python3 regression_tests/plot_results.py --test lane_self_gravity
 ```
 
-## Expected Results
-
-- The density profile should remain very close to the initial Lane-Emden solution
-- The `final_metric` (mean relative density deviation) should be less than 4%
-- Any significant deviation indicates an imbalance between gravity and pressure
-
-## Pass Criteria
+## Expected Results and Pass Criteria
 
 | Metric | Threshold |
 |--------|-----------|
-| \|final_metric\| | < 0.04 |
-
-## Key Concepts Demonstrated
-
-- Self-gravity via `DistributedGravityTree`
-- `ConservativeForce3D` for energy-consistent gravitational force
-- Hydrostatic equilibrium verification
-- Spherical mesh generation (`RandSphereR`)
-- MPI parallelism for gravity + hydro
-- Tabular initial conditions from data files
+| `\|final_metric\|` | `< 0.04` (`4e-2`) |
+| `pass` | `1` |
 
 ## References
 
-- Lane, J. H. (1870). "On the theoretical temperature of the Sun." *Am. J. Sci.* 50, 57-74.
+- Lane, J. H. (1870). "On the theoretical temperature of the Sun." *Am. J. Sci.* 50, 57–74.
 - Emden, R. (1907). *Gaskugeln*. Teubner.
 - Chandrasekhar, S. (1939). *An Introduction to the Study of Stellar Structure*. University of Chicago Press.
+
+## See Also
+
+- [Gravity](Gravity) -- Barnes-Hut, FMM, multipole, and TDE gravity solvers
+- [FMM Gravity](FMM-Gravity) -- Distributed Fast Multipole Method (`lane_self_gravity_fmm`)
+- [Regression Test Catalog](Regression-Test-Catalog) -- Pass criteria for `lane_self_gravity` and `lane_self_gravity_fmm`

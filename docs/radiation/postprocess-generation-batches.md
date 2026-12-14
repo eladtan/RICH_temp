@@ -36,9 +36,12 @@ not bitwise identical.
 
 Implemented as `MonteCarloConfig::maxGeneratedParticlesPerRank` and
 `MonteCarloPhysics::setGenerationBatchSink` (STORM), used by the per-packet
-source loop in `IMCSourceProcess::generateParticles`. There is no batching
-with Compton sources, the shared thermal emitter, or device generation and
-transport: those return all of a generation's packets at once.
+source loop in `IMCSourceProcess::generateParticles`. It works on both host
+transport and `WaveTransport` whenever source generation runs on the host
+(including all post-process runs). There is no batching with Compton sources,
+the shared thermal emitter, or direct wave source emission
+(`SupportsWaveSourceGeneration()`): those return all of a generation's packets
+at once.
 
 ## Tests
 

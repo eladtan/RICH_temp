@@ -1,7 +1,7 @@
 # Continuing a Monte Carlo post-process result
 
-The IMC post-process (`source/3D/radiation/postprocess/`, driven by e.g.
-`runs/paola/test.cpp`) averages each pass over independent final generations.
+The IMC post-process (`source/3D/radiation/postprocess/`, `PostProcessApplication.cpp`)
+averages each pass over independent final generations.
 A finished result can be continued: a restart loads it, adds more final
 generations to each pass, and writes one combined result, as if the first run
 had asked for more generations.
@@ -10,8 +10,6 @@ had asked for more generations.
 rich ... --restart.from output/run_g75.h5 --transport.generations 50 \
          --output.stem output/run_g125
 ```
-
-`runs/paola/submit.sh` has a `RESTART_FROM` setting for this.
 
 ## What a restart does
 
@@ -40,13 +38,18 @@ generation standard error is computed from the combined sums.
 
 ## Settings
 
-Must match the file: snapshot and table paths, snapshot time and cycle,
-observer geometry, `transport.source-dt`, `transport.duration`, the DDMC,
-random-walk, cell-velocity and Compton settings, the polarization physics
-settings, all `flux-source.*`, `volume-emission.enabled`, `.cutoff-fraction`,
-`.gate-groups`, `.cooling-limit`, `.cooling-limit-cfl` and `.cooling-limit-dt`, `opacity-scaling.*`, `adaptive.source.enabled`,
-`adaptive.group.quality`, `.source-cells` and `.frequency-sampling`, and the
-build's `MONTECARLO_POLARIZATION`, DDMC and `ENERGY_GROUPS_NUM`. The DDMC
+Must match the file: snapshot and table paths, `input.missing-radiation`,
+snapshot time and cycle, observer geometry, `transport.source-dt`,
+`transport.duration`, `transport.weight-cutoff-fraction`, the DDMC,
+random-walk, cell-velocity and Compton settings, the per-group weight-window
+and replicate seed settings (`transport.split-per-group`, `.split-group-scale`,
+`.split-group-floor`, `.split-importance-floor`, `transport.seed-offset`), the
+polarization physics settings, all `flux-source.*`, `volume-emission.enabled`,
+`.cutoff-fraction`, `.gate-groups`, `.cooling-limit`, `.cooling-limit-cfl`,
+`.cooling-limit-dt`, `.cooling-limit-mode` and `.cooling-limit-per-pass`,
+`opacity-scaling.*`, `adaptive.source.enabled`, `adaptive.group.quality`,
+`.source-cells` and `.frequency-sampling`, and the build's
+`MONTECARLO_POLARIZATION`, DDMC and `ENERGY_GROUPS_NUM`. The DDMC
 settings include `transport.ddmc-moving-interface-correction`,
 `transport.ddmc-advection`, `transport.ddmc-max-cell-advection-peclet` and
 `transport.ddmc-compression-max-dynamical-times`; files written before they
@@ -97,7 +100,7 @@ cannot be continued.
 
 `regression_tests/cases/imc_postprocess_restart` (serial; the same program
 runs on 4 ranks as `imc_postprocess_restart_mpi`) runs a synthetic
-core-envelope snapshot with the paola configuration and checks the round
+core-envelope snapshot with the post-process configuration and checks the round
 trip, the chain equality, the generation counts and history, agreement of a
 continued run with a fresh run of the same total length, and that a changed
 setting or an unflagged overwrite is refused.

@@ -2,133 +2,92 @@
 
 ## Code Style
 
-### C++
+### C++17
 
-- **Standard:** C++17
-- **Naming:** CamelCase for classes (`HDSim3D`, `Voronoi3D`), snake_case or camelCase for functions and variables
-- **Headers:** Include what you use; avoid heavy includes in headers
-- **Const correctness:** Use `const` for references that should not be modified
-- **Error handling:** Use `UniversalError` with diagnostic context for failures
-- **Performance:** Avoid unnecessary allocations and copies in hot loops; pass large objects by const reference
-
-### General Principles
-
-- Validate inputs at function boundaries with actionable error messages
-- Prefer deterministic behavior in numerical code
-- Avoid silent fallbacks that mask data issues
-- Keep changes minimal and localized
-
-```cpp
-// DO: explicit precondition with clear error
-if (cells.empty()) {
-    throw std::runtime_error("Cells list is empty in remap step");
-}
-
-// DON'T: silent fallback hiding bugs
-if (cells.empty()) {
-    return;
-}
-```
-
-```cpp
-// DO: pass large objects by const reference
-double computeMass(const std::vector<Cell>& cells);
-
-// DON'T: pass large containers by value
-double computeMass(std::vector<Cell> cells);
-```
+- **Standard:** C++17 (`-std=c++17`, strict warnings in `config/compiler_flags.cmake`, `-Werror=return-type`)
+- **Naming:** CamelCase for classes (`Simulation`, `HDSim3D`, `Voronoi3D`), camelCase or snake_case for functions and variables
+- **Headers:** Include what you use; keep `VOLT/VOLT.hpp` strictly in `.cpp` files that run `VOLT::Stage` kernels (headers and host-only files include `VOLT/Host.hpp` so GPU builds split cleanly between `VOLT::volt` and `VOLT::volt_host`)
+- **Const correctness:** Pass large objects by `const&` and take `const` references to `VOLT::vector` when only reading on the host so GPU residency is not invalidated
+- **Error handling:** Throw `UniversalError` (with named diagnostic fields) or standard exceptions with clear messages; validate collective MPI options on all ranks before proceeding
+- **Determinism:** Preserve deterministic behavior across thread counts and avoid silent fallbacks that hide invalid states
 
 ### Bash Scripts
 
-- Quote variable expansions: `"${VAR}"` not `$VAR`
-- Validate arguments and fail with clear stderr messages
-- Check required files/directories before use
-- Use `set -u` (or `set -eu`) for strict mode
+- Quote variable expansions (`"${VAR}"`)
+- Validate arguments and fail loudly on stderr
+- Use strict mode (`set -euo pipefail` or `set -u`) where appropriate
 
 ## Repository Structure
 
-- **`source/`** -- Main C++ source code
-- **`runs/`** -- Per-simulation entry points (`main.cpp` or `test.cpp`)
-- **`regression_tests/`** -- Regression testing framework
-- **`config/`** -- CMake configuration modules
-- **`analytic/`** -- Analytical solutions (Python)
-- **`data/`** -- Reference data (EOS tables, Lane-Emden, opacity)
-- **`visualisation/`** -- Visualization scripts (Python, MATLAB)
+| Path | Contents |
+|------|----------|
+| `source/` | Core 3D/2D/1D C++17 hydrodynamics, gravity (Barnes-Hut & FMM), diffusion radiation, post-processing, and submodules (`VOLT`, `MadVoro`, `MadCart`, `MeshDecomposer3D`, `STORM`, `mpi_utils`, `spatial_ds`, `EasyRMA`, `EasyHDF5`, `vcl`, `planck_integral`) |
+| `runs/` | Public runnable example (`runs/sedov_3d/main.cpp`); local user runs are ignored by Git |
+| `regression_tests/` | THUNDER-orchestrated regression suite (`run_all.sh`, `config.json`, `cases/`, `lib/`, `THUNDER/`) |
+| `tests/` | Standalone unit tests (including `tests/newtonian/three_dimensional/individual_time_steps/`) |
+| `config/` | CMake compiler, MPI, and dependency-discovery modules |
+| `submit/` | `rich-submit` manifest-based SLURM/VOLT planner (`submit/README.md`, `submit/features/*.json`) |
+| `runner/` | `rich-runner` source-scanning SLURM/VOLT planner (`runner/README.md`) |
+| `analytic/` | Analytical reference solvers (Python: Riemann, Sedov-Taylor, oblique shock) |
+| `data/` | Reference EOS tables (`data/EOS/`), STA opacities (`data/STA/`), and Lane-Emden profiles |
+| `visualisation/` | Python and MATLAB visualization helpers |
+| `docs/` & `wiki/` | Documentation and synchronized GitHub/GitLab wiki pages |
 
 ## Adding a New Local Simulation
 
-The public repository tracks only `runs/sedov_3d/main.cpp`. Other directories
-under `runs/` are local and ignored; reusable public validation belongs under
-`regression_tests/cases/`.
+The public repository tracks only `runs/sedov_3d/main.cpp`. Local run directories under `runs/` are ignored by Git; reusable public validation belongs under `regression_tests/cases/`:
 
-1. Create a directory under `runs/your_simulation/`
-2. Write `main.cpp` following the pattern in [Simulation Setup](Simulation-Setup)
-3. Build and test:
+1. Create `runs/<my_simulation>/main.cpp` following [Simulation Setup](Simulation-Setup).
+2. Build and test:
    ```bash
-   ./build_rich.sh gnuReleaseMPI --test_name=your_simulation
+   ./build_rich.sh gnuReleaseMPI --test_name=<my_simulation>
    ```
 
 ## Adding a New Regression Test
 
-1. Create `regression_tests/cases/your_test/test.cpp`
-2. Create `regression_tests/tests/your_test.sh` with test metadata
-3. Add a `check_your_test_case` function in `regression_tests/lib/regression_checks.sh`
-4. Run and verify:
+RICH uses **THUNDER** (`regression_tests/THUNDER/`) for test discovery, building, execution, and checking:
+
+1. Create `regression_tests/cases/<your_test>/test.cpp` producing lightweight text metrics or profiles.
+2. Add a case-local `regression_tests/cases/<your_test>/REGRESSION_INFO` file specifying `TEST_ID`, `CATEGORY` (`physics` or `code_correctness`), `TAGS` (`serial`, `mpi`, or `serial mpi`), `BUILD_TEST_NAME`, `RUN_DIR_REL`, `RUN_COMMAND`, `CHECK_FUNCTION`, and optional `BUILD_ARGS` / `SLURM_*` settings.
+3. Add the validation function in `regression_tests/lib/regression_checks.sh` (or a case-local Python check script).
+4. Verify discovery and execution:
    ```bash
-   ./regression_tests/run_all.sh --test your_test --config gnuRelease --verbose
+   ./regression_tests/run_all.sh --list-tests | grep <your_test>
+   ./regression_tests/run_all.sh --test <your_test> --local --verbose
    ```
 
-See [Regression Tests Overview](Regression-Tests-Overview) for detailed instructions.
+See [Regression Tests Overview](Regression-Tests-Overview) for complete `REGRESSION_INFO` schema details.
 
-## Adding a New Physics Module
+## Adding a New Physics Module or VOLT Feature
 
-1. Identify the appropriate abstract interface:
-   - `EquationOfState` for a new EOS
-   - `SourceTerm3D` / `Acceleration3D` for external forces
-   - `PointMotion3D` for mesh motion strategies
-   - `CellUpdater3D` for primitive variable updates
-   - `RadiationDriver` for radiation transport methods
+1. Implement the relevant abstract interface (`PhysicsStep`, `EquationOfState`, `SourceTerm3D` / `Acceleration3D`, `PointMotion3D`, `CellUpdater3D`, `RadiationDriver`, `Ghost3D`, etc.) under `source/`.
+2. If you add a new `VOLT::Stage` or `VOLT::HostParallelFor` feature string, declare it in `submit/features/<project>.json` and verify with `submit/rich-submit features --check` (and `runner/rich-runner features --locations`).
+3. Add a focused unit or regression test validating the new capability.
+4. Keep `README.md`, `docs/`, and `wiki/` synchronized.
 
-2. Implement the interface in a new `.hpp`/`.cpp` file under the appropriate `source/` subdirectory
+## Build and Test Checklist
 
-3. Add a regression test that validates the new physics
+Before opening a merge request:
 
-4. Update documentation in `docs/user-guide/`
-
-## Build and Test Workflow
-
-Before submitting changes:
-
-1. **Build successfully** with at least one config:
+1. **Compile cleanly** with `build_rich.sh`:
    ```bash
    ./build_rich.sh gnuReleaseMPI --test_name=sedov_3d
    ```
-
-2. **Run relevant regression tests:**
+2. **Run relevant regression tests** (and unit tests for the touched subsystem):
    ```bash
    ./regression_tests/run_all.sh --mode serial --verbose
    ```
-
-3. **For physics changes**, run the full regression suite:
+3. **For core physics, MPI, or mesh changes**, run the MPI suite as well:
    ```bash
-   ./regression_tests/run_all.sh --mode serial_then_mpi --verbose
+   ./regression_tests/run_all.sh --with-mpi --verbose
    ```
-
-4. **Report** which tests were run and their results
-
-## Documentation
-
-When changing user-facing behavior (build flags, test options, run workflows):
-
-- Update `README.md`
-- Update relevant docs under `docs/`
-- Keep commands copy-pasteable and aligned with `build_rich.sh` and `run_all.sh`
-- Prefer concrete examples over abstract descriptions
-- If behavior differs by environment (GNU vs Intel, serial vs MPI), state the distinction
+4. **If touching `submit/` or `runner/`**, run their unit tests:
+   ```bash
+   python3 -m unittest discover -s submit/tests
+   python3 -m unittest discover -s runner/tests
+   ```
+5. **Report** the exact commands run and their outcomes in the merge request.
 
 ## Git Workflow
 
-- Work on a feature branch: `git checkout -b feature/my-feature`
-- Keep commits focused and well-described
-- Test before pushing
-- Create a merge request on GitLab for review
+- Create a topic branch from `master`, keep commits focused, avoid committing build artifacts or local `runs/*` directories, and submit a merge request on GitLab for review.
