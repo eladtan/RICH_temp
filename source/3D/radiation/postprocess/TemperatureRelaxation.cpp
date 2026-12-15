@@ -322,12 +322,30 @@ double ApplyConfidenceDampedTemperatureStep(
     return std::clamp(candidate, lowBound, highBound);
 }
 
+size_t ComputeAutoTemperatureRelaxationPackets(
+    uint64_t outsideCells,
+    size_t cerFaceCells)
+{
+    size_t const safeFaceCells = std::max<size_t>(1, cerFaceCells);
+    double const cerFloor = 25.0 * static_cast<double>(safeFaceCells);
+    double const shellScaled = (outsideCells > 0)
+        ? std::ceil(300.0 * std::pow(static_cast<double>(outsideCells), 2.0 / 3.0))
+        : 0.0;
+    double const target = std::max({1.0, cerFloor, shellScaled});
+    if (!std::isfinite(target) ||
+        target >= static_cast<double>(std::numeric_limits<size_t>::max()))
+        return std::numeric_limits<size_t>::max();
+    return static_cast<size_t>(target);
+}
+
 void ApplyTemperatureRelaxation(
     Config const& cfg,
     PostprocessRuntime& runtime)
 {
     if (cfg.temperatureRelaxationIterations == 0)
         return;
+    if (cfg.temperatureRelaxationIterations == PostProcessIMC::kAutoTemperatureRelaxationIterations)
+        throw UniversalError("temperature-relaxation.iterations must be resolved before ApplyTemperatureRelaxation");
     if (!cfg.fluxSourceCompare)
         throw UniversalError("temperature-relaxation requires flux-source.enabled true");
     if (!(cfg.temperatureRelaxationDamping > 0.0) || !(cfg.temperatureRelaxationDamping <= 1.0) ||
@@ -342,8 +360,6 @@ void ApplyTemperatureRelaxation(
     if (!(cfg.temperatureRelaxationMaxLteRatio >= 1.0) ||
         std::isnan(cfg.temperatureRelaxationMaxLteRatio))
         throw UniversalError("temperature-relaxation.max-lte-ratio must be >= 1 or inf");
-    if (cfg.temperatureRelaxationPacketsPerIteration == 0)
-        throw UniversalError("temperature-relaxation.packets-per-iteration must be > 0");
     if (!(cfg.temperatureRelaxationTransportTime >= 0.0) ||
         !std::isfinite(cfg.temperatureRelaxationTransportTime))
         throw UniversalError("temperature-relaxation.transport-time must be >= 0");
@@ -430,6 +446,14 @@ void ApplyTemperatureRelaxation(
             relaxCfg, runtime, *runtime.physics, *runtime.opacity, true, &fleckZeroMask);
     }
 
+    size_t const faceCells = std::max<size_t>(1, runtime.fluxSourceCellIDs.size());
+    size_t const targetPackets = (cfg.temperatureRelaxationPacketsPerIteration > 0)
+        ? cfg.temperatureRelaxationPacketsPerIteration
+        : ComputeAutoTemperatureRelaxationPackets(globalOutside, faceCells);
+    size_t const packetDenom = 10 * faceCells;
+    size_t const relaxPhotonsPerCell = std::max<size_t>(
+        1, (targetPackets / packetDenom) + ((targetPackets % packetDenom) != 0 ? 1 : 0));
+
     if (rank == 0) {
         std::cout << "TEMP_RELAX_START iterations=" << cfg.temperatureRelaxationIterations
                   << " cer_flux=" << PostProcessIMC::OptionValueName(effectiveCerFlux)
@@ -440,6 +464,10 @@ void ApplyTemperatureRelaxation(
                   << " max_step_factor=" << cfg.temperatureRelaxationMaxStepFactor
                   << " min_cum_conf=" << cfg.temperatureRelaxationMinCumulativeConfidence
                   << " shock_frac=" << cfg.temperatureRelaxationShockPacketFraction
+                  << " target_packets=" << targetPackets
+                  << (cfg.temperatureRelaxationPacketsPerIteration == 0 ? "(auto)" : "")
+                  << " cer_cells=" << faceCells
+                  << " photons_per_cer_cell=" << relaxPhotonsPerCell
                   << " outside_cells=" << globalOutside
                   << " eligible_cells=" << globalEligible
                   << " decoupled_cells=" << (globalOutside - globalEligible)
@@ -485,9 +513,6 @@ void ApplyTemperatureRelaxation(
         : std::max(20.0 * cfg.transportTime, 2.0e7);
     double const relaxDdmcMinTau = std::max(cfg.ddmcMinCellOpticalDepth, 15.0);
     double const relaxDdmcFaceTau = cfg.fluxSourceDDMCFaceOpticalDepth;
-    size_t const faceCells = std::max<size_t>(1, runtime.fluxSourceCellIDs.size());
-    size_t const relaxPhotonsPerCell = std::max<size_t>(
-        1, (cfg.temperatureRelaxationPacketsPerIteration + 10 * faceCells - 1) / (10 * faceCells));
 
     auto relaxObserver = std::make_shared<SphericalObserver>(
         cfg.center, cfg.radius, cfg.nObservers, runtime.observer->getGroupBoundaries());
@@ -513,7 +538,7 @@ void ApplyTemperatureRelaxation(
         double const shockFrac = hasShockVolume
             ? std::clamp(cfg.temperatureRelaxationShockPacketFraction, 0.0, 0.95) : 0.0;
         phys.setPostProcessStratifiedBudget(
-            1.0 - shockFrac, cfg.temperatureRelaxationPacketsPerIteration);
+            1.0 - shockFrac, targetPackets);
     };
     applyRelaxPhysicsSettings();
 
@@ -531,6 +556,7 @@ void ApplyTemperatureRelaxation(
     PostprocessRuntime::TemperatureRelaxationSummary summary;
     summary.applied = true;
     summary.iterations = cfg.temperatureRelaxationIterations;
+    summary.targetPacketsPerIteration = static_cast<uint64_t>(targetPackets);
     summary.eligibleCells = globalEligible;
 
     for (size_t iter = 0; iter < cfg.temperatureRelaxationIterations; ++iter) {
@@ -685,6 +711,12 @@ void ApplyTemperatureRelaxation(
 #ifdef RICH_MPI
         MPI_Allreduce(MPI_IN_PLACE, &iterSeconds, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 #endif
+        // Capture per-iteration subset-RW step count before any repartition resets runtime.physics.
+        uint64_t globalRwSteps = static_cast<uint64_t>(runtime.physics->getRandomWalkStepCount());
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &globalRwSteps, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+#endif
+        summary.totalSubsetRandomWalkSteps += globalRwSteps;
 
         // Rebalance on the exact measured Phase-B step counters whenever rank
         // imbalance is significant.
@@ -767,6 +799,7 @@ void ApplyTemperatureRelaxation(
                 ? (lumOut / runtime.totalFldLuminosity) : 0.0;
             std::cout << "TEMP_RELAX iter=" << (iter + 1) << "/" << cfg.temperatureRelaxationIterations
                       << " iter_s=" << std::setprecision(4) << iterSeconds
+                      << " rw_steps=" << globalRwSteps
                       << " L_in=" << lumIn
                       << " L_out=" << lumOut
                       << " L_shock_out=" << lumShockOut

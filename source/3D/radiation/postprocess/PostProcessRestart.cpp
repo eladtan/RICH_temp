@@ -776,7 +776,7 @@ std::unordered_map<std::string, std::string> const& LegacyOptionValues()
         {"transport.split-importance-floor", FormatLegacyDouble(0.0)},
         {"transport.seed-offset", "0"},
         {"temperature-relaxation.iterations", "0"},
-        {"temperature-relaxation.packets-per-iteration", "2000000"},
+        {"temperature-relaxation.packets-per-iteration", "0"},
         {"temperature-relaxation.damping", FormatLegacyDouble(0.5)},
         {"temperature-relaxation.min-crossings", FormatLegacyDouble(10.0)},
         {"temperature-relaxation.max-step-factor", FormatLegacyDouble(2.0)},

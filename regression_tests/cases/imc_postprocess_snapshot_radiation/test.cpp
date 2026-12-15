@@ -22,14 +22,19 @@
 #include <string>
 #include <vector>
 
+#include "source/3D/radiation/postprocess/PostProcessCommandLine.hpp"
 #include "source/3D/radiation/postprocess/SnapshotRadiation.hpp"
 #include "source/Radiation/conj_grad_solve.hpp"
 #include "source/misc/universal_error.hpp"
 #include "source/newtonian/common/ideal_gas.hpp"
 #include "source/utils/hdf5/HDF5Writer.hpp"
 
-static_assert(ENERGY_GROUPS_NUM == 4,
-              "imc_postprocess_snapshot_radiation is built with --energy_groups_num=4");
+#ifdef RICH_MPI
+#include <mpi.h>
+#endif
+
+static_assert(ENERGY_GROUPS_NUM >= 4,
+              "imc_postprocess_snapshot_radiation requires ENERGY_GROUPS_NUM >= 4");
 
 namespace
 {
@@ -49,14 +54,18 @@ SnapshotRadiationInfo Info(SnapshotRadiationType type, size_t snapshotGroups)
     return info;
 }
 
-SnapshotRadiationRequest Request(OpacityScaleMode scaling, FluxSourceFaceFlux faces,
-                                 MissingRadiation missing = MissingRadiation::Auto)
+SnapshotRadiationRequest Request(
+    OpacityScaleMode scaling,
+    FluxSourceFaceFlux faces,
+    MissingRadiation missing = MissingRadiation::Auto,
+    size_t relaxIterations = PostProcessIMC::kAutoTemperatureRelaxationIterations)
 {
     SnapshotRadiationRequest request;
     request.scaling = scaling;
     request.faceFlux = faces;
     request.missingRadiation = missing;
     request.fluxSource = true;
+    request.temperatureRelaxationIterations = relaxIterations;
     return request;
 }
 
@@ -74,13 +83,25 @@ ComputationalCell3D Cell(double density, double temperature, double erad, double
 
 } // namespace
 
-int main()
+int main(int argc, char* argv[])
 {
-    std::ofstream metrics("imc_postprocess_snapshot_radiation_metrics.txt");
-    metrics << std::setprecision(17);
+    int rank = 0;
+#ifdef RICH_MPI
+    MPI_Init(&argc, &argv);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+#else
+    (void)argc;
+    (void)argv;
+#endif
+    std::ofstream metrics;
+    if (rank == 0) {
+        metrics.open("imc_postprocess_snapshot_radiation_metrics.txt");
+        metrics << std::setprecision(17);
+    }
     bool pass = true;
     auto check = [&](bool ok, std::string const& what) {
-        std::cout << (ok ? "PASS " : "FAIL ") << what << std::endl;
+        if (rank == 0)
+            std::cout << (ok ? "PASS " : "FAIL ") << what << std::endl;
         pass = pass && ok;
     };
     // True when `call` throws UniversalError whose message contains `text`.
@@ -105,29 +126,46 @@ int main()
             auto const mismatch = Info(SnapshotRadiationType::GroupMismatch, 3);
             auto const none = Info(SnapshotRadiationType::None, 0);
 
+            size_t const kAutoRelax = PostProcessIMC::kAutoTemperatureRelaxationIterations;
+            size_t const kDefaultRelax = PostProcessIMC::kDefaultAutoTemperatureRelaxationIterations;
+
             auto r = ResolveSnapshotRadiation(mg, Request(S::Auto, F::Auto));
             check(r.scaling == S::None && r.faceFlux == F::HydroMultigroup && r.groupEnergyUsable &&
-                  r.lteRadiation == M::Auto,
-                  "multigroup auto: scaling none, hydro-multigroup faces, group energies usable");
+                  r.lteRadiation == M::Auto && r.temperatureRelaxationIterations == 0,
+                  "multigroup auto: scaling none, hydro-multigroup faces, group energies usable, temp-relax 0");
+            check(ResolveSnapshotRadiation(mg, Request(S::Auto, F::Auto, M::Auto, 6))
+                      .temperatureRelaxationIterations == 6,
+                  "multigroup allows explicit temperature-relaxation iterations");
             check(refuses([&] { ResolveSnapshotRadiation(mg, Request(S::Planck, F::Auto)); }, "opacity-scaling.mode planck"),
                   "multigroup refuses planck scaling");
             check(refuses([&] { ResolveSnapshotRadiation(mg, Request(S::Rosseland, F::Auto)); }, "opacity-scaling.mode rosseland"),
                   "multigroup refuses rosseland scaling");
             r = ResolveSnapshotRadiation(mg, Request(S::None, F::Hydro));
-            check(r.scaling == S::None && r.faceFlux == F::Hydro,
+            check(r.scaling == S::None && r.faceFlux == F::Hydro && r.temperatureRelaxationIterations == 0,
                   "multigroup allows explicit none scaling and the grey hydro face flux");
             check(refuses([&] { ResolveSnapshotRadiation(mg, Request(S::Auto, F::Auto, M::ConserveEnergy)); },
                           "input.missing-radiation conserve-energy"),
                   "multigroup refuses missing-radiation");
 
             r = ResolveSnapshotRadiation(grey, Request(S::Auto, F::Auto));
-            check(r.scaling == S::Planck && r.faceFlux == F::Hydro && !r.groupEnergyUsable,
-                  "grey auto: planck scaling, hydro faces, group energies not usable");
-            check(ResolveSnapshotRadiation(grey, Request(S::Rosseland, F::CellAverage)).scaling == S::Rosseland,
-                  "grey allows rosseland scaling and cell-average faces");
-            r = ResolveSnapshotRadiation(grey, Request(S::None, F::Auto));
-            check(r.scaling == S::None && r.faceFlux == F::Hydro && !r.groupEnergyUsable,
-                  "grey allows explicit none scaling override");
+            check(r.scaling == S::None && r.faceFlux == F::Hydro && !r.groupEnergyUsable &&
+                  r.temperatureRelaxationIterations == kDefaultRelax,
+                  "grey auto: none scaling, hydro faces, auto temp-relax enabled (" +
+                  std::to_string(kDefaultRelax) + " iterations)");
+            r = ResolveSnapshotRadiation(grey, Request(S::Planck, F::Auto));
+            check(r.scaling == S::Planck && r.temperatureRelaxationIterations == 0,
+                  "grey explicit planck scaling disables auto temp-relax");
+            r = ResolveSnapshotRadiation(grey, Request(S::Rosseland, F::CellAverage));
+            check(r.scaling == S::Rosseland && r.faceFlux == F::CellAverage &&
+                  r.temperatureRelaxationIterations == 0,
+                  "grey allows rosseland scaling and cell-average faces (auto temp-relax 0)");
+            r = ResolveSnapshotRadiation(grey, Request(S::Auto, F::Auto, M::Auto, 0));
+            check(r.scaling == S::None && r.faceFlux == F::Hydro &&
+                  r.temperatureRelaxationIterations == 0,
+                  "grey allows explicit temperature-relaxation.iterations=0 override");
+            r = ResolveSnapshotRadiation(grey, Request(S::Planck, F::Auto, M::Auto, 4));
+            check(r.scaling == S::Planck && r.temperatureRelaxationIterations == 4,
+                  "grey explicit planck with explicit temp-relax iterations respects override");
             check(refuses([&] { ResolveSnapshotRadiation(grey, Request(S::Auto, F::HydroMultigroup)); },
                           "flux-source.face-flux hydro-multigroup"),
                   "grey refuses hydro-multigroup faces");
@@ -136,72 +174,115 @@ int main()
                   "grey refuses missing-radiation");
 
             r = ResolveSnapshotRadiation(mismatch, Request(S::Auto, F::Auto));
-            check(r.scaling == S::Planck && r.faceFlux == F::Hydro && !r.groupEnergyUsable,
-                  "group mismatch auto: planck scaling, hydro faces, group energies not usable");
-            check(ResolveSnapshotRadiation(mismatch, Request(S::None, F::Auto)).scaling == S::None,
-                  "group mismatch allows overriding the scaling");
+            check(r.scaling == S::None && r.faceFlux == F::Hydro && !r.groupEnergyUsable &&
+                  r.temperatureRelaxationIterations == kDefaultRelax,
+                  "group mismatch auto: none scaling, hydro faces, auto temp-relax enabled");
+            r = ResolveSnapshotRadiation(mismatch, Request(S::Planck, F::Auto));
+            check(r.scaling == S::Planck && r.temperatureRelaxationIterations == 0,
+                  "group mismatch explicit planck disables auto temp-relax");
             check(refuses([&] { ResolveSnapshotRadiation(mismatch, Request(S::Auto, F::HydroMultigroup)); },
                           "flux-source.face-flux hydro-multigroup"),
                   "group mismatch refuses hydro-multigroup faces");
 
             r = ResolveSnapshotRadiation(none, Request(S::Auto, F::Auto));
-            check(r.scaling == S::Planck && r.faceFlux == F::Hydro && r.lteRadiation == M::ConserveEnergy &&
-                  r.groupEnergyUsable,
-                  "no radiation auto: LTE conserve-energy, planck scaling, hydro faces");
-            r = ResolveSnapshotRadiation(none, Request(S::None, F::HydroMultigroup, M::GasTemperature));
-            check(r.scaling == S::None && r.faceFlux == F::HydroMultigroup && r.lteRadiation == M::GasTemperature,
+            check(r.scaling == S::None && r.faceFlux == F::Hydro && r.lteRadiation == M::ConserveEnergy &&
+                  r.groupEnergyUsable && r.temperatureRelaxationIterations == kDefaultRelax,
+                  "no radiation auto: LTE conserve-energy, none scaling, hydro faces, auto temp-relax enabled");
+            r = ResolveSnapshotRadiation(none, Request(S::Planck, F::HydroMultigroup, M::GasTemperature));
+            check(r.scaling == S::Planck && r.faceFlux == F::HydroMultigroup &&
+                  r.lteRadiation == M::GasTemperature && r.temperatureRelaxationIterations == 0,
                   "no radiation: scaling, faces and LTE mode are the user's choice");
 
             SnapshotRadiationRequest noSource = Request(S::Auto, F::Auto);
             noSource.fluxSource = false;
-            check(ResolveSnapshotRadiation(mg, noSource).faceFlux == F::Hydro,
-                  "without the flux source the face flux resolves to hydro");
+            check(ResolveSnapshotRadiation(mg, noSource).faceFlux == F::Hydro &&
+                  ResolveSnapshotRadiation(mg, noSource).temperatureRelaxationIterations == 0,
+                  "without the flux source multigroup resolves face flux to hydro and temp-relax to 0");
+            check(ResolveSnapshotRadiation(grey, noSource).temperatureRelaxationIterations == 0,
+                  "without the flux source grey auto temp-relax resolves to 0");
+
+            SnapshotRadiationInfo greySingleGroup = grey;
+            greySingleGroup.tableGroups = 1;
+            check(ResolveSnapshotRadiation(greySingleGroup, Request(S::Auto, F::Auto))
+                      .temperatureRelaxationIterations == 0,
+                  "single-group table resolves auto temp-relax to 0");
+
+            // CLI default & parsing checks for auto temperature-relaxation options
+            PostProcessIMC::PostProcessConfig cliCfg;
+            check(cliCfg.opacityScaling.mode == S::Auto &&
+                  cliCfg.temperatureRelaxation.iterations == kAutoRelax &&
+                  cliCfg.temperatureRelaxation.packetsPerIteration == 0 &&
+                  cliCfg.temperatureRelaxation.cerFlux == PostProcessIMC::TemperatureRelaxationCerFlux::Auto,
+                  "PostProcessConfig defaults: opacity=auto, temp-relax iters=auto, packets=0(auto), cer-flux=auto");
+            std::string arg0 = "test", arg1 = "--temperature-relaxation.iterations", arg2 = "0",
+                        arg3 = "--temperature-relaxation.packets-per-iteration", arg4 = "123456";
+            char* argvZero[] = {arg0.data(), arg1.data(), arg2.data(), arg3.data(), arg4.data()};
+            check(PostProcessIMC::ParseCommandLine(5, argvZero, cliCfg, rank) == PostProcessIMC::CommandLineAction::Run &&
+                  cliCfg.temperatureRelaxation.iterations == 0 &&
+                  cliCfg.temperatureRelaxation.packetsPerIteration == 123456,
+                  "CLI parses explicit --temperature-relaxation.iterations 0 and packets-per-iteration");
+            std::string argAuto = "auto";
+            char* argvAuto[] = {arg0.data(), arg1.data(), argAuto.data()};
+            check(PostProcessIMC::ParseCommandLine(3, argvAuto, cliCfg, rank) == PostProcessIMC::CommandLineAction::Run &&
+                  cliCfg.temperatureRelaxation.iterations == kAutoRelax,
+                  "CLI parses --temperature-relaxation.iterations auto");
+            std::string argBad = "-1";
+            char* argvBad[] = {arg0.data(), arg1.data(), argBad.data()};
+            check(PostProcessIMC::ParseCommandLine(3, argvBad, cliCfg, rank) == PostProcessIMC::CommandLineAction::Error,
+                  "CLI rejects negative --temperature-relaxation.iterations");
         }
 
         // ---- 2. classification -------------------------------------------
         {
-            std::vector<ComputationalCell3D> cells = {Cell(1e-10, 1e5, 1.0, 0.25), Cell(1e-10, 1e5, 1.0, 0.25)};
-            auto info = ClassifySnapshotRadiation(cells, kNotASnapshotFile, 4);
-            check(info.type == SnapshotRadiationType::Multigroup && info.snapshotGroups == 4 && !info.fromFile,
+            double const eqShare = 1.0 / static_cast<double>(ENERGY_GROUPS_NUM);
+            std::vector<ComputationalCell3D> cells = {Cell(1e-10, 1e5, 1.0, eqShare), Cell(1e-10, 1e5, 1.0, eqShare)};
+            auto info = ClassifySnapshotRadiation(cells, kNotASnapshotFile, ENERGY_GROUPS_NUM);
+            check(info.type == SnapshotRadiationType::Multigroup && info.snapshotGroups == ENERGY_GROUPS_NUM && !info.fromFile,
                   "built snapshot with E_g is multigroup with the table's groups");
-            info = ClassifySnapshotRadiation(cells, 3, 4);
+            info = ClassifySnapshotRadiation(cells, 3, ENERGY_GROUPS_NUM);
             check(info.type == SnapshotRadiationType::GroupMismatch && info.snapshotGroups == 3,
-                  "a file with 3 groups against a 4-group table is a group mismatch");
+                  "a file with 3 groups against a multigroup table is a group mismatch");
             cells = {Cell(1e-10, 1e5, 1.0, 0.0), Cell(1e-10, 1e5, 0.0, 0.0)};
-            check(ClassifySnapshotRadiation(cells, kNotASnapshotFile, 4).type == SnapshotRadiationType::Grey,
+            check(ClassifySnapshotRadiation(cells, kNotASnapshotFile, ENERGY_GROUPS_NUM).type == SnapshotRadiationType::Grey,
                   "E_rad without E_g is grey");
             cells = {Cell(1e-10, 1e5, 0.0, 0.0)};
-            check(ClassifySnapshotRadiation(cells, 0, 4).type == SnapshotRadiationType::None,
+            check(ClassifySnapshotRadiation(cells, 0, ENERGY_GROUPS_NUM).type == SnapshotRadiationType::None,
                   "no radiation anywhere is none");
-            cells = {Cell(1e-10, 1e5, 0.0, 0.25)};
-            check(refuses([&] { ClassifySnapshotRadiation(cells, kNotASnapshotFile, 4); }, "no E_rad"),
+            cells = {Cell(1e-10, 1e5, 0.0, eqShare)};
+            check(refuses([&] { ClassifySnapshotRadiation(cells, kNotASnapshotFile, ENERGY_GROUPS_NUM); }, "no E_rad"),
                   "E_g without E_rad is refused");
-            cells = {Cell(1e-10, 1e5, 1.0, 0.3)};
-            check(refuses([&] { ClassifySnapshotRadiation(cells, kNotASnapshotFile, 4); },
+            cells = {Cell(1e-10, 1e5, 1.0, eqShare * 1.2)};
+            check(refuses([&] { ClassifySnapshotRadiation(cells, kNotASnapshotFile, ENERGY_GROUPS_NUM); },
                           "E_rad is not the sum of the group energies"),
                   "a multigroup snapshot whose E_rad is not the sum of E_g is refused");
-            cells = {Cell(1e-10, 1e5, 1.0, 0.3)};
-            check(ClassifySnapshotRadiation(cells, 3, 4).type == SnapshotRadiationType::GroupMismatch,
+            cells = {Cell(1e-10, 1e5, 1.0, eqShare * 1.2)};
+            check(ClassifySnapshotRadiation(cells, 3, ENERGY_GROUPS_NUM).type == SnapshotRadiationType::GroupMismatch,
                   "the sum check applies only when the groups match the table");
 
-            std::filesystem::create_directories("imc_postprocess_snapshot_radiation_output");
             std::string const perRank = "imc_postprocess_snapshot_radiation_output/per_rank.h5";
             std::string const root = "imc_postprocess_snapshot_radiation_output/root.h5";
-            {
-                HDF5Writer writer(perRank);
-                for (int g = 0; g < 3; ++g)
-                    writer.WriteElement("/rank0/Eg_" + std::to_string(g), std::vector<double>{1.0, 2.0});
-                writer.WriteElement("/rank0/Erad", std::vector<double>{1.0, 2.0});
+            if (rank == 0) {
+                std::filesystem::create_directories("imc_postprocess_snapshot_radiation_output");
+                {
+                    HDF5Writer writer(perRank);
+                    for (int g = 0; g < 3; ++g)
+                        writer.WriteElement("/rank0/Eg_" + std::to_string(g), std::vector<double>{1.0, 2.0});
+                    writer.WriteElement("/rank0/Erad", std::vector<double>{1.0, 2.0});
+                }
+                {
+                    HDF5Writer writer(root);
+                    for (int g = 0; g < 2; ++g)
+                        writer.WriteElement("/Eg_" + std::to_string(g), std::vector<double>{1.0});
+                }
             }
-            {
-                HDF5Writer writer(root);
-                for (int g = 0; g < 2; ++g)
-                    writer.WriteElement("/Eg_" + std::to_string(g), std::vector<double>{1.0});
-            }
-            size_t const perRankGroups = CountSnapshotGroupDatasets(perRank, 0);
-            size_t const rootGroups = CountSnapshotGroupDatasets(root, 0);
-            size_t const missing = CountSnapshotGroupDatasets("synthetic-not-a-file", 0);
-            metrics << "file_groups " << perRankGroups << " " << rootGroups << "\n";
+#ifdef RICH_MPI
+            MPI_Barrier(MPI_COMM_WORLD);
+#endif
+            size_t const perRankGroups = CountSnapshotGroupDatasets(perRank, rank);
+            size_t const rootGroups = CountSnapshotGroupDatasets(root, rank);
+            size_t const missing = CountSnapshotGroupDatasets("synthetic-not-a-file", rank);
+            if (rank == 0)
+                metrics << "file_groups " << perRankGroups << " " << rootGroups << "\n";
             check(perRankGroups == 3, "per-rank file: 3 Eg datasets counted in /rank0");
             check(rootGroups == 2, "root-layout file: 2 Eg datasets counted");
             check(missing == kNotASnapshotFile, "a snapshot name that is not a file is reported as built");
@@ -214,7 +295,15 @@ int main()
             double const a = CG::radiation_constant;
             // Group edges in erg (about 6 meV - 6 keV), wide enough to hold
             // the spectrum at these temperatures.
+#if ENERGY_GROUPS_NUM == 4
             std::vector<double> const edges = {1e-14, 1e-12, 1e-11, 1e-10, 1e-8};
+#else
+            std::vector<double> edges(ENERGY_GROUPS_NUM + 1);
+            for (size_t g = 0; g <= ENERGY_GROUPS_NUM; ++g) {
+                double const t = static_cast<double>(g) / static_cast<double>(ENERGY_GROUPS_NUM);
+                edges[g] = 1e-14 * std::pow(1e6, t);
+            }
+#endif
             // Radiation dominated (rho e ~ 20 erg/cm^3 vs aT^4 ~ 8e5) and gas
             // dominated (rho e ~ 2e12 vs aT^4 ~ 76).
             std::vector<ComputationalCell3D> cells = {Cell(1e-12, 1e5, 0.0, 0.0), Cell(1.0, 1e4, 0.0, 0.0)};
@@ -238,8 +327,10 @@ int main()
                     split += c.Eg[g];
                 worstSplit = std::max(worstSplit, std::abs(split - c.Erad) / c.Erad);
             }
-            metrics << "lte_conserve_T " << cells[0].temperature << " " << cells[1].temperature << "\n";
-            metrics << "lte_energy_rel_error " << worstEnergy << " " << summary.maxEnergyError << "\n";
+            if (rank == 0) {
+                metrics << "lte_conserve_T " << cells[0].temperature << " " << cells[1].temperature << "\n";
+                metrics << "lte_energy_rel_error " << worstEnergy << " " << summary.maxEnergyError << "\n";
+            }
             check(worstEnergy < 1e-10 && summary.maxEnergyError < 1e-10,
                   "conserve-energy: rho e_gas(T) + a T^4 equals the snapshot rho e");
             check(cooled, "conserve-energy: T lowered, E_rad = aT^4/rho, internal energy from the EOS at T");
@@ -247,7 +338,7 @@ int main()
             check(cells[0].temperature < 0.2 * snapshot[0].temperature &&
                       cells[1].temperature > (1.0 - 1e-6) * snapshot[1].temperature,
                   "radiation-dominated cell cools a lot, gas-dominated cell hardly at all");
-            check(cells[1].Eg[0] < cells[1].Eg[1] && cells[1].Eg[3] < 1e-20 * cells[1].Erad,
+            check(cells[1].Eg[0] < cells[1].Eg[1] && cells[1].Eg[ENERGY_GROUPS_NUM - 1] < 1e-20 * cells[1].Erad,
                   "LTE E_g follows the Planck spectrum at 1e4 K (peak near 2.4 eV, nothing at keV)");
 
             std::vector<ComputationalCell3D> kept = snapshot;
@@ -263,15 +354,26 @@ int main()
                   "conserve-energy refuses a cell without internal energy");
         }
     } catch (UniversalError const& eo) {
-        std::cout << "FAIL unexpected UniversalError: " << eo.getErrorMessage() << std::endl;
+        if (rank == 0)
+            std::cout << "FAIL unexpected UniversalError: " << eo.getErrorMessage() << std::endl;
         pass = false;
     } catch (std::exception const& e) {
-        std::cout << "FAIL unexpected exception: " << e.what() << std::endl;
+        if (rank == 0)
+            std::cout << "FAIL unexpected exception: " << e.what() << std::endl;
         pass = false;
     }
 
-    metrics << "pass " << (pass ? 1 : 0) << "\n";
-    std::cout << (pass ? "imc_postprocess_snapshot_radiation PASSED" : "imc_postprocess_snapshot_radiation FAILED")
-              << std::endl;
-    return pass ? 0 : 1;
+    int passFlag = pass ? 1 : 0;
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &passFlag, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    if (rank == 0) {
+        metrics << "pass " << passFlag << "\n";
+        std::cout << (passFlag ? "imc_postprocess_snapshot_radiation PASSED" : "imc_postprocess_snapshot_radiation FAILED")
+                  << std::endl;
+    }
+#ifdef RICH_MPI
+    MPI_Finalize();
+#endif
+    return passFlag ? 0 : 1;
 }

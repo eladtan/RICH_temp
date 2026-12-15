@@ -22,10 +22,11 @@ struct ComputationalCell3D;
 
 namespace PostProcessIMC {
 
-// Multigroup absorption normalization. Auto (default) follows the snapshot:
-// none for a multigroup snapshot (the hydro's own group opacities), planck
-// for a grey one or one whose group count differs from the table; see
-// ResolveSnapshotRadiation.
+// Multigroup absorption normalization. Auto (default) resolves to none for
+// all snapshot types (raw multigroup opacities, paired with automatic
+// temperature relaxation on grey / group-mismatch / no-radiation snapshots);
+// explicit planck or rosseland remains available on non-multigroup snapshots.
+// See ResolveSnapshotRadiation.
 enum class OpacityScaleMode { None, Rosseland, Planck, Auto };
 
 //! \brief Monte Carlo particle-exchange engine.  TwoSided has the smaller memory
@@ -98,6 +99,15 @@ enum class CoolingLimitMode { Temperature, Emission };
 // escaping non-LTE shock power).
 // Hydro: keep the raw hydro FLD face flux on the CER without rescaling.
 enum class TemperatureRelaxationCerFlux { Auto, Fld, Hydro };
+
+// Sentinel for temperatureRelaxation.iterations meaning "auto":
+// ResolveSnapshotRadiation resolves it to
+// kDefaultAutoTemperatureRelaxationIterations on grey, group-mismatch, and
+// no-radiation snapshots when flux-source is enabled, tableGroups > 1, and
+// opacity-scaling resolves to none; otherwise 0.
+constexpr size_t kAutoTemperatureRelaxationIterations =
+    std::numeric_limits<size_t>::max();
+constexpr size_t kDefaultAutoTemperatureRelaxationIterations = 8;
 
 // Command-line spelling of option values, shared by the parser, the logs and
 // the error messages.
@@ -368,10 +378,17 @@ struct PostProcessConfig
     // corona cells and the grey control pass untouched.
     struct TemperatureRelaxation
     {
-        // Number of Fleck=0 Lucy iterations (0 = disabled, default).
-        size_t iterations = 0;
+        // Number of Fleck=0 Lucy iterations. kAutoTemperatureRelaxationIterations
+        // ("auto", default) resolves via ResolveSnapshotRadiation to
+        // kDefaultAutoTemperatureRelaxationIterations (8) on grey,
+        // group-mismatch, and no-radiation snapshots when flux-source is enabled
+        // and opacity-scaling resolves to none, and to 0 on multigroup snapshots
+        // or when opacity-scaling is planck/rosseland. Explicit 0 disables it.
+        size_t iterations = kAutoTemperatureRelaxationIterations;
         // Approximate total CER packets launched per iteration.
-        size_t packetsPerIteration = 2000000;
+        // 0 (default) scales automatically with mesh and CER size:
+        //   max(25 * N_cer_cells, ceil(300 * N_outside^(2/3))).
+        size_t packetsPerIteration = 0;
         // Base log-space damping factor in (0, 1].
         double damping = 0.5;
         // Confidence-damping step-count scale n0 >= 0:
@@ -612,8 +629,10 @@ struct PostProcessTemperatureRelaxationResult
 {
     bool applied = false;
     size_t iterations = 0;
+    uint64_t targetPacketsPerIteration = 0;
     uint64_t eligibleCells = 0;
     uint64_t updatedCells = 0;
+    uint64_t totalSubsetRandomWalkSteps = 0;
     double cerLuminosityScale = 1.0;
     double finalLuminosityIn = 0.0;
     double finalLuminosityOut = 0.0;

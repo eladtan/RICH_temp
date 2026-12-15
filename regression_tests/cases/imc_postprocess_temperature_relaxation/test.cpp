@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +32,8 @@
 #include <H5Lpublic.h>
 
 #include "CMMC/src/planck_integral/planck_integral.hpp"
+#include "source/3D/monte/MonteCarloManager3D.hpp"
+#include "source/3D/radiation/RadiationIMC.hpp"
 #include "source/3D/radiation/postprocess/CoolingLimit.hpp"
 #include "source/3D/radiation/postprocess/IMCPostProcess.hpp"
 #include "source/3D/radiation/postprocess/PostProcessRestart.hpp"
@@ -40,7 +43,11 @@
 #include "source/Radiation/OpacityCalculator.hpp"
 #include "source/Radiation/conj_grad_solve.hpp"
 #include "source/misc/universal_error.hpp"
+#include "source/monte/boundary/RigidBoundary.hpp"
+#include "source/monte/boundary/Vacuum.hpp"
+#include "source/monte/population/NoPopulationControl.hpp"
 #include "source/newtonian/common/ideal_gas.hpp"
+#include "source/newtonian/three_dimensional/conserved_3d.hpp"
 
 #ifdef RICH_MPI
 #include <mpi.h>
@@ -84,6 +91,70 @@ std::array<double, ENERGY_GROUPS_NUM> StrongNonGreyFactors()
     return MakeGroupFactors(0.05, 12.0, {0.05, 0.3, 2.0, 12.0});
 }
 
+std::vector<double> MakeSyntheticGroupBoundaries()
+{
+    double const eV = 1.602176634e-12;
+#if ENERGY_GROUPS_NUM == 4
+    return {1e-3 * eV, 3.0 * eV, 10.0 * eV, 30.0 * eV, 1e4 * eV};
+#else
+    std::vector<double> bounds(ENERGY_GROUPS_NUM + 1);
+    bounds[0] = 1e-3 * eV;
+    bounds[ENERGY_GROUPS_NUM] = 1e4 * eV;
+    for (size_t g = 1; g < ENERGY_GROUPS_NUM; ++g) {
+        double const t = static_cast<double>(g - 1) /
+            static_cast<double>(ENERGY_GROUPS_NUM - 2);
+        bounds[g] = 1.0 * std::pow(100.0, t) * eV;
+    }
+    return bounds;
+#endif
+}
+
+std::array<double, ENERGY_GROUPS_NUM> NonMonotonicSigmaAbs()
+{
+    std::array<double, ENERGY_GROUPS_NUM> out{};
+#if ENERGY_GROUPS_NUM == 4
+    out = {5.0e-14, 1.5e-13, 1.5e-9, 1.2e-9};
+#else
+    double const eV = 1.602176634e-12;
+    auto const bounds = MakeSyntheticGroupBoundaries();
+    for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+        double const eCenter = std::sqrt(bounds[g] * bounds[g + 1]);
+        if (eCenter < 3.0 * eV)
+            out[g] = 5.0e-14;
+        else if (eCenter < 10.0 * eV)
+            out[g] = 1.5e-13;
+        else if (eCenter < 30.0 * eV)
+            out[g] = 1.5e-9;
+        else
+            out[g] = 1.2e-9;
+    }
+#endif
+    return out;
+}
+
+std::array<double, ENERGY_GROUPS_NUM> NonMonotonicGroupFactors()
+{
+    std::array<double, ENERGY_GROUPS_NUM> out{};
+#if ENERGY_GROUPS_NUM == 4
+    out = {0.02, 0.05, 600.0, 400.0};
+#else
+    double const eV = 1.602176634e-12;
+    auto const bounds = MakeSyntheticGroupBoundaries();
+    for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+        double const eCenter = std::sqrt(bounds[g] * bounds[g + 1]);
+        if (eCenter < 3.0 * eV)
+            out[g] = 0.02;
+        else if (eCenter < 10.0 * eV)
+            out[g] = 0.05;
+        else if (eCenter < 30.0 * eV)
+            out[g] = 600.0;
+        else
+            out[g] = 400.0;
+    }
+#endif
+    return out;
+}
+
 std::array<double, ENERGY_GROUPS_NUM> GreyGroupFactors()
 {
     std::array<double, ENERGY_GROUPS_NUM> out{};
@@ -112,23 +183,16 @@ class SyntheticOpacity final : public OpacityCalculator
 public:
     explicit SyntheticOpacity(
         bool multigroup,
-        std::array<double, ENERGY_GROUPS_NUM> groupFactors = DefaultGroupAbsorptionFactors())
-        : multigroup_(multigroup), groupFactors_(groupFactors)
+        std::array<double, ENERGY_GROUPS_NUM> groupFactors = DefaultGroupAbsorptionFactors(),
+        double absorptionKappa = kAbsorptionKappa,
+        double scatteringKappa = kScatteringKappa)
+        : multigroup_(multigroup),
+          groupFactors_(groupFactors),
+          absorptionKappa_(absorptionKappa),
+          scatteringKappa_(scatteringKappa)
     {
-        double const eV = 1.602176634e-12;
         if (multigroup_) {
-#if ENERGY_GROUPS_NUM == 4
-            energy_groups_boundary = {1e-3 * eV, 3.0 * eV, 10.0 * eV, 30.0 * eV, 1e4 * eV};
-#else
-            energy_groups_boundary.resize(ENERGY_GROUPS_NUM + 1);
-            energy_groups_boundary[0] = 1e-3 * eV;
-            energy_groups_boundary[ENERGY_GROUPS_NUM] = 1e4 * eV;
-            for (size_t g = 1; g < ENERGY_GROUPS_NUM; ++g) {
-                double const t = static_cast<double>(g - 1) /
-                    static_cast<double>(ENERGY_GROUPS_NUM - 2);
-                energy_groups_boundary[g] = 1.0 * std::pow(100.0, t) * eV;
-            }
-#endif
+            energy_groups_boundary = MakeSyntheticGroupBoundaries();
             for (size_t g = 0; g + 1 < energy_groups_boundary.size(); ++g)
                 energy_groups_center.push_back(
                     std::sqrt(energy_groups_boundary[g] * energy_groups_boundary[g + 1]));
@@ -137,15 +201,15 @@ public:
     double CalcPlanckOpacity(ComputationalCell3D const& cell) const override
     { return CalcPlanckOpacityAtTemperature(cell, cell.temperature); }
     double CalcPlanckOpacityAtTemperature(ComputationalCell3D const& cell, double) const override
-    { return kAbsorptionKappa * cell.density; }
+    { return absorptionKappa_ * cell.density; }
     double CalcScatteringOpacity(ComputationalCell3D const& cell) const override
-    { return kScatteringKappa * cell.density; }
+    { return scatteringKappa_ * cell.density; }
     double CalcScatteringOpacityAtTemperature(ComputationalCell3D const& cell, double) const override
-    { return kScatteringKappa * cell.density; }
+    { return scatteringKappa_ * cell.density; }
     double CalcScatteringOpacity(ComputationalCell3D const& cell, double) const override
-    { return kScatteringKappa * cell.density; }
+    { return scatteringKappa_ * cell.density; }
     double CalcScatteringOpacityAtTemperature(ComputationalCell3D const& cell, double, double) const override
-    { return kScatteringKappa * cell.density; }
+    { return scatteringKappa_ * cell.density; }
     void setScaleFactors(std::unordered_map<size_t, double> factors)
     {
         if (factors.empty()) {
@@ -169,7 +233,7 @@ public:
     double CalcAbsorptionOpacityAtTemperature(ComputationalCell3D const& cell, double energy, double) const override
     {
         double const factor = multigroup_ ? groupFactors_[findGroup(energy)] : 1.0;
-        double result = factor * kAbsorptionKappa * cell.density;
+        double result = factor * absorptionKappa_ * cell.density;
         if (multigroup_ && !scaleFactors_.empty()) {
             auto const it = scaleFactors_.find(cell.ID);
             if (it == scaleFactors_.end())
@@ -179,21 +243,313 @@ public:
         return result;
     }
     double CalcDiffusionCoefficient(ComputationalCell3D const& cell) const override
-    { return CG::speed_of_light / (3.0 * (kAbsorptionKappa + kScatteringKappa) * cell.density); }
+    { return CG::speed_of_light / (3.0 * (absorptionKappa_ + scatteringKappa_) * cell.density); }
     double CalcDiffusionCoefficient(ComputationalCell3D const& cell, double energy) const override
     {
         return CG::speed_of_light /
-            (3.0 * (CalcAbsorptionOpacity(cell, energy) + kScatteringKappa * cell.density));
+            (3.0 * (CalcAbsorptionOpacity(cell, energy) + scatteringKappa_ * cell.density));
     }
 
 private:
     bool multigroup_;
     std::array<double, ENERGY_GROUPS_NUM> groupFactors_;
+    double absorptionKappa_;
+    double scatteringKappa_;
     std::unordered_map<size_t, double> scaleFactors_;
     std::unordered_map<size_t, double> lastNonEmptyScaleFactors_;
     bool clearedBeforeApply_ = true;
     size_t applyWithoutClearCount_ = 0;
 };
+
+// Constant per-group absorption + scattering opacity in cm^-1 for direct
+// non-monotonic subset-RW verification (tau(g0) < 0.2, tau(gHigh) > 500).
+class ConstantNonMonotonicOpacity final : public OpacityCalculator
+{
+public:
+    ConstantNonMonotonicOpacity(std::array<double, ENERGY_GROUPS_NUM> sigmaAbs, double sigmaScat)
+        : sigmaAbs_(sigmaAbs), sigmaScat_(sigmaScat)
+    {
+        energy_groups_boundary = MakeSyntheticGroupBoundaries();
+        for (size_t g = 0; g + 1 < energy_groups_boundary.size(); ++g)
+            energy_groups_center.push_back(
+                std::sqrt(energy_groups_boundary[g] * energy_groups_boundary[g + 1]));
+    }
+    double CalcPlanckOpacity(ComputationalCell3D const& cell) const override
+    { return CalcPlanckOpacityAtTemperature(cell, cell.temperature); }
+    double CalcPlanckOpacityAtTemperature(ComputationalCell3D const&, double T) const override
+    {
+        double const kT = CG::boltzmann_constant * T;
+        double sum = 0.0;
+        for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+            double const a = energy_groups_boundary[g] / kT;
+            double const b = std::min(energy_groups_boundary[g + 1] / kT, 500.0);
+            double const bg = (b > a && a < 500.0) ? planck_integral::planck_integral(a, b) : 0.0;
+            sum += sigmaAbs_[g] * bg;
+        }
+        return sum;
+    }
+    double CalcScatteringOpacity(ComputationalCell3D const&) const override { return sigmaScat_; }
+    double CalcScatteringOpacityAtTemperature(ComputationalCell3D const&, double) const override { return sigmaScat_; }
+    double CalcScatteringOpacity(ComputationalCell3D const&, double) const override { return sigmaScat_; }
+    double CalcScatteringOpacityAtTemperature(ComputationalCell3D const&, double, double) const override { return sigmaScat_; }
+    double CalcAbsorptionOpacity(ComputationalCell3D const&, double energy) const override
+    { return sigmaAbs_[findGroup(energy)]; }
+    double CalcAbsorptionOpacityAtTemperature(ComputationalCell3D const&, double energy, double) const override
+    { return sigmaAbs_[findGroup(energy)]; }
+    double CalcDiffusionCoefficient(ComputationalCell3D const& cell) const override
+    { return CG::speed_of_light / (3.0 * (CalcPlanckOpacity(cell) + sigmaScat_)); }
+    double CalcDiffusionCoefficient(ComputationalCell3D const&, double energy) const override
+    { return CG::speed_of_light / (3.0 * (sigmaAbs_[findGroup(energy)] + sigmaScat_)); }
+
+private:
+    std::array<double, ENERGY_GROUPS_NUM> sigmaAbs_;
+    double sigmaScat_;
+};
+
+struct DirectNonMonotonicResult
+{
+    std::size_t ddmcSteps = 0;
+    std::size_t rwSteps = 0;
+    double tauG0 = 0.0;
+    double tauGHigh = 0.0;
+    double energyRelErr = 0.0;
+    double lucyTempRelErr = 0.0;
+    double elapsedSeconds = 0.0;
+};
+
+// Direct RadiationIMC test with non-monotonic opacity (tau(g0) < 0.2 disabling
+// prefix-only DDMC, tau(gHigh) > 500 requiring subset-RW). When moving=false, runs
+// a closed reflecting 4x4x4 cavity; when moving=true, runs a 7x7x7 uniform
+// v = 0.02 c x_hat medium for a causally interior dt << 2*dx/c and evaluates
+// comoving energy conservation and Lucy T_eq on the causally isolated 3x3x3 core.
+DirectNonMonotonicResult RunDirectNonMonotonicSubsetRW(bool moving)
+{
+    double const c = CG::speed_of_light;
+    double const aRad = CG::radiation_constant;
+    double const tStar = 5.0e4;
+    size_t const nSide = moving ? 7 : 4;
+    double const dx = moving ? 2.0e12 : 1.0e12;
+    double const halfL = 0.5 * static_cast<double>(nSide) * dx;
+    double const dt = moving ? 5.0 : 200.0;
+    Vector3D const vel = moving ? Vector3D(0.02 * c, 0.0, 0.0) : Vector3D(0.0, 0.0, 0.0);
+    double const beta = abs(vel) / c;
+    double const gamma = 1.0 / std::sqrt(1.0 - beta * beta);
+
+    // Choose opacities so mean-chord tau = sigma * (2*dx/3) satisfies
+    // tau(g0) ~ 0.04-0.08 < 0.2 and tau(gHigh) ~ 1000-2000 > 500.
+    std::array<double, ENERGY_GROUPS_NUM> const sigmaAbs = NonMonotonicSigmaAbs();
+    double const sigmaScat = 1.0e-14;
+    auto opacity = std::make_shared<ConstantNonMonotonicOpacity>(sigmaAbs, sigmaScat);
+    auto eos = std::static_pointer_cast<EquationOfState>(
+        std::make_shared<IdealGas>(kGamma, SpecificHeatF(), 1.0, 0.0));
+
+    Voronoi3D tess(Vector3D(-halfL, -halfL, -halfL), Vector3D(halfL, halfL, halfL));
+    std::vector<Vector3D> points;
+    points.reserve(nSide * nSide * nSide);
+    std::vector<unsigned char> isCoreCell;
+    isCoreCell.reserve(nSide * nSide * nSide);
+    for (size_t ix = 0; ix < nSide; ++ix)
+        for (size_t iy = 0; iy < nSide; ++iy)
+            for (size_t iz = 0; iz < nSide; ++iz) {
+                points.emplace_back(
+                    -halfL + (static_cast<double>(ix) + 0.5) * dx,
+                    -halfL + (static_cast<double>(iy) + 0.5) * dx,
+                    -halfL + (static_cast<double>(iz) + 0.5) * dx);
+                bool const core = !moving ||
+                    (ix >= 2 && ix < nSide - 2 &&
+                     iy >= 2 && iy < nSide - 2 &&
+                     iz >= 2 && iz < nSide - 2);
+                isCoreCell.push_back(core ? 1 : 0);
+            }
+    tess.Build(points);
+
+    size_t const nCells = tess.GetPointNo();
+    std::vector<ComputationalCell3D> cells(nCells);
+    std::vector<Conserved3D> extensives(nCells);
+    double const rho = 1.0e-12;
+    for (size_t i = 0; i < nCells; ++i) {
+        cells[i].ID = i;
+        cells[i].density = rho;
+        cells[i].temperature = tStar;
+        cells[i].internal_energy = SpecificHeatF() * tStar;
+        cells[i].pressure = (kGamma - 1.0) * rho * cells[i].internal_energy;
+        cells[i].velocity = vel;
+        cells[i].Erad = aRad * std::pow(tStar, 4) / rho;
+        PrimitiveToConserved(cells[i], tess.GetVolume(i), extensives[i]);
+    }
+
+    RadiationIMCParameters params;
+    params.newPhotonsPerCell = 1;
+    params.withMultigroupOpacity = true;
+    params.withDDMC = true;
+    params.withMultigroupDDMC = true;
+    params.withRandomWalk = false; // subset-RW must lazily initialize randomWalk_
+    params.withCompton = false;
+    params.withHydro = false;
+    params.noHydroFeedback = true;
+    params.withEgTimeAvg = true;
+    params.ddmcMinCellOpticalDepth = 2.0;
+    params.postProcess.enabled = true;
+    params.postProcess.sourceDt = dt;
+    params.postProcess.transportTime = dt;
+    params.postProcess.useCellVelocities = moving;
+    params.postProcess.polarization.enabled = false;
+    for (size_t g = 0; g <= ENERGY_GROUPS_NUM; ++g)
+        params.energyBoundaries[g] = opacity->energy_groups_boundary[g];
+    params.energyBoundariesProvided = true;
+
+    std::shared_ptr<STORM::BoundaryCondition<Vector3D, Tessellation3D>> boundary;
+    if (moving)
+        boundary = std::make_shared<VacuumBoundaryCondition<Vector3D, Tessellation3D>>(tess);
+    else
+        boundary = std::make_shared<RigidBoundaryCondition<Vector3D, Tessellation3D>>(tess);
+
+    auto physics = std::make_shared<RadiationIMC>(
+        tess, boundary, cells, extensives, eos, opacity, params);
+    physics->setPostProcessForceFleckZero(true);
+    auto popControl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
+    MonteCarloConfig mcCfg;
+    MonteCarloManager3D manager(tess, physics, popControl, boundary, mcCfg);
+
+    // Precompute Planck fractions b_g(T_star) for stratified equilibrium seeding.
+    double const kT = CG::boltzmann_constant * tStar;
+    std::vector<double> bg(ENERGY_GROUPS_NUM, 0.0);
+    double bgSum = 0.0;
+    for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+        double const a = opacity->energy_groups_boundary[g] / kT;
+        double const b = std::min(opacity->energy_groups_boundary[g + 1] / kT, 500.0);
+        bg[g] = planck_integral::planck_integral(a, b);
+        bgSum += bg[g];
+    }
+    for (double& v : bg)
+        v /= bgSum;
+
+    // Seed equilibrium comoving blackbody packets in every cell.
+    // For moving=true, tag packets born in the core cells via sourceCellID so we can
+    // check exact comoving energy conservation on the causally isolated core set.
+    size_t const packetsPerCell = moving ? 60 : 80;
+    std::mt19937_64 rng(moving ? 20261215ULL : 20261214ULL);
+    std::uniform_real_distribution<double> u01(1e-9, 1.0 - 1e-9);
+    std::uniform_real_distribution<double> uPos(-0.45 * dx, 0.45 * dx);
+    double const pi = 3.14159265358979323846;
+
+    auto& particles = manager.getParticles();
+    particles.clear();
+    particles.reserve(nCells * packetsPerCell);
+
+    double trackedInitComovingEnergy = 0.0;
+    size_t nextId = 1;
+    for (size_t i = 0; i < nCells; ++i) {
+        double const vol = tess.GetVolume(i);
+        double const eCellCo = aRad * std::pow(tStar, 4) * vol;
+        double const wCo = eCellCo / static_cast<double>(packetsPerCell);
+        Vector3D const center = tess.GetMeshPoint(i);
+
+        for (size_t p = 0; p < packetsPerCell; ++p) {
+            // Stratified group draw matching exact b_g(T_star).
+            double const q = (static_cast<double>(p) + 0.5) / static_cast<double>(packetsPerCell);
+            size_t g = ENERGY_GROUPS_NUM - 1;
+            double acc = 0.0;
+            for (size_t k = 0; k < ENERGY_GROUPS_NUM; ++k) {
+                acc += bg[k];
+                if (q <= acc) { g = k; break; }
+            }
+            double const eLo = opacity->energy_groups_boundary[g];
+            double const eHi = std::nextafter(opacity->energy_groups_boundary[g + 1], eLo);
+            double const freqCo = eLo + u01(rng) * (eHi - eLo);
+
+            double const mu = 2.0 * u01(rng) - 1.0;
+            double const sinT = std::sqrt(std::max(0.0, 1.0 - mu * mu));
+            double const phi = 2.0 * pi * u01(rng);
+            Vector3D const nCo(sinT * std::cos(phi), sinT * std::sin(phi), mu);
+
+            Vector3D velLab = nCo * c;
+            double freqLab = freqCo;
+            double wLab = wCo;
+            if (moving && beta > 0.0) {
+                Vector3D const betaVec = vel * (1.0 / c);
+                double const bn = ScalarProd(betaVec, nCo);
+                double const boost = gamma * (1.0 + bn);
+                Vector3D const nLab = (nCo + betaVec * (((gamma - 1.0) / (beta * beta)) * bn + gamma)) * (1.0 / boost);
+                velLab = nLab * c;
+                freqLab = freqCo * boost;
+                wLab = wCo * boost;
+            }
+
+            STORM::Particle<Vector3D> part;
+            part.id = nextId++;
+            part.sourceCellID = isCoreCell[i] ? 1 : 0; // mark causally isolated core packets
+            part.cellIndex = i;
+            part.cellID = cells[i].ID;
+            part.location = center + Vector3D(uPos(rng), uPos(rng), uPos(rng));
+            part.velocity = velLab;
+            part.frequency = freqLab;
+            part.weight = wLab;
+            part.initialWeight = wLab;
+            part.timeLeft = dt;
+            part.rngKey = 0x9E3779B97F4A7C15ULL ^ (part.id * 0xBF58476D1CE4E5B9ULL);
+            part.rngCounter = 0;
+            particles.push_back(part);
+
+            if (isCoreCell[i])
+                trackedInitComovingEnergy += wCo;
+        }
+    }
+
+    auto const t0 = std::chrono::steady_clock::now();
+    manager.step(cells, dt);
+    double const elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    double trackedFinalComovingEnergy = 0.0;
+    for (auto const& part : manager.getParticles()) {
+        if (part.sourceCellID != 1)
+            continue;
+        double doppler = 1.0;
+        if (moving && beta > 0.0) {
+            Vector3D const nLab = normalize(part.velocity);
+            doppler = gamma * (1.0 - ScalarProd(vel, nLab) / c);
+        }
+        trackedFinalComovingEnergy += part.weight * doppler;
+    }
+
+    // Average Eg_time_avg and Erad_time_avg over the core cells and evaluate Lucy T_eq.
+    auto const& egAvg = physics->getEgTimeAvg();
+    auto const& eradAvg = physics->getEradTimeAvg();
+    std::vector<double> meanEg(ENERGY_GROUPS_NUM, 0.0);
+    double meanErad = 0.0;
+    size_t coreCount = 0;
+    for (size_t i = 0; i < nCells; ++i) {
+        if (!isCoreCell[i])
+            continue;
+        meanErad += eradAvg[i];
+        for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+            meanEg[g] += egAvg[i][g];
+        ++coreCount;
+    }
+    meanErad /= static_cast<double>(coreCount);
+    for (double& v : meanEg)
+        v /= static_cast<double>(coreCount);
+
+    std::vector<double> const sigmaVec(sigmaAbs.begin(), sigmaAbs.end());
+    double const tLucy = imc_postprocess_tde::ComputeLucyEquilibriumTemperature(
+        tStar, sigmaVec, bg, meanEg, meanErad);
+
+    size_t gHigh = 0;
+    for (size_t g = 1; g < ENERGY_GROUPS_NUM; ++g)
+        if (sigmaAbs[g] > sigmaAbs[gHigh])
+            gHigh = g;
+    double const meanChord = (2.0 / 3.0) * dx;
+    DirectNonMonotonicResult res;
+    res.ddmcSteps = physics->getDDMCStepCount();
+    res.rwSteps = physics->getRandomWalkStepCount();
+    res.tauG0 = (sigmaAbs[0] + sigmaScat) * meanChord;
+    res.tauGHigh = (sigmaAbs[gHigh] + sigmaScat) * meanChord;
+    res.energyRelErr = RelDiff(trackedFinalComovingEnergy, trackedInitComovingEnergy);
+    res.lucyTempRelErr = RelDiff(tLucy, tStar);
+    res.elapsedSeconds = elapsed;
+    return res;
+}
 
 Snapshot3D MakeSnapshot(bool plantDecoupledHot, double radialVelocityC = 0.0)
 {
@@ -254,7 +610,8 @@ Snapshot3D MakeSnapshot(bool plantDecoupledHot, double radialVelocityC = 0.0)
 PostProcessIMC::PostProcessScenario MakeScenario(
     bool plantDecoupledHot,
     double radialVelocityC = 0.0,
-    std::array<double, ENERGY_GROUPS_NUM> groupFactors = DefaultGroupAbsorptionFactors())
+    std::array<double, ENERGY_GROUPS_NUM> groupFactors = DefaultGroupAbsorptionFactors(),
+    bool nonMonotonicEnvelope = false)
 {
     using namespace PostProcessIMC;
     PostProcessScenario scenario = MakeStaSnapshotScenario("imc-postprocess-temperature-relaxation");
@@ -272,11 +629,23 @@ PostProcessIMC::PostProcessScenario MakeScenario(
         return std::static_pointer_cast<EquationOfState>(
             std::make_shared<IdealGas>(kGamma, SpecificHeatF(), 1.0, 0.0));
     };
-    scenario.factories.createMultigroupOpacity = [groupFactors](PostProcessConfig::Input const&) {
+    scenario.factories.createMultigroupOpacity = [groupFactors, nonMonotonicEnvelope](PostProcessConfig::Input const&) {
+        if (nonMonotonicEnvelope) {
+            // Envelope density ~1e-13 g/cm^3, dx ~1.67e13 cm -> rho*dx ~1.67 g/cm^2:
+            // g0 has tau_cell ~ 0.06 < 0.2 (disabling prefix-only DDMC),
+            // high-energy groups have tau_cell ~ 1000 > 500 (activating subset-RW).
+            return std::static_pointer_cast<OpacityCalculator>(
+                std::make_shared<SyntheticOpacity>(
+                    true, NonMonotonicGroupFactors(), 1.0, 0.02));
+        }
         return std::static_pointer_cast<OpacityCalculator>(
             std::make_shared<SyntheticOpacity>(true, groupFactors));
     };
-    scenario.factories.createGreyOpacity = [](PostProcessConfig::Input const&) {
+    scenario.factories.createGreyOpacity = [nonMonotonicEnvelope](PostProcessConfig::Input const&) {
+        if (nonMonotonicEnvelope) {
+            return std::static_pointer_cast<OpacityCalculator>(
+                std::make_shared<SyntheticOpacity>(false, DefaultGroupAbsorptionFactors(), 0.2, 0.02));
+        }
         return std::static_pointer_cast<OpacityCalculator>(std::make_shared<SyntheticOpacity>(false));
     };
     scenario.factories.applyOpacityScaleFactors =
@@ -347,19 +716,33 @@ PostProcessIMC::PostProcessResult RunCase(
     std::string const& name,
     bool plantDecoupledHot,
     size_t relaxIterations,
-    PostProcessIMC::TemperatureRelaxationCerFlux cerFlux)
+    PostProcessIMC::TemperatureRelaxationCerFlux cerFlux,
+    bool nonMonotonicEnvelope = false,
+    double radialVelocityOverC = 0.0)
 {
-    PostProcessIMC::PostProcessScenario scenario = MakeScenario(plantDecoupledHot);
+    PostProcessIMC::PostProcessScenario scenario = MakeScenario(
+        plantDecoupledHot, radialVelocityOverC, DefaultGroupAbsorptionFactors(), nonMonotonicEnvelope);
     PostProcessIMC::PostProcessConfig config = scenario.defaults;
     config.output.stem = kOutputDir + "/" + name;
     config.temperatureRelaxation.iterations = relaxIterations;
-    config.temperatureRelaxation.packetsPerIteration = 150000;
+    config.temperatureRelaxation.packetsPerIteration = nonMonotonicEnvelope ? 60000 : 150000;
     config.temperatureRelaxation.damping = 0.5;
     config.temperatureRelaxation.minCrossings = 5.0;
     config.temperatureRelaxation.maxStepFactor = 2.0;
     config.temperatureRelaxation.maxLteRatio = 3.0;
     config.temperatureRelaxation.transportTime = 0.0;
     config.temperatureRelaxation.cerFlux = cerFlux;
+    if (nonMonotonicEnvelope) {
+        // In v3, FluxSourceSpectrumTemperature::Radiation freezes the reflective
+        // CER re-emission temperature at the unrelaxed snapshot T_rad (~52.6k K),
+        // which exceeds the relaxed LTE gas temperature (~36k K) and up-converts
+        // reflected thin-band photons into the tau ~ 1e5 EUV band (absorbed in
+        // Fleck=1 Phase C). Use Gas spectrum temperature on the non-monotonic
+        // LTE test so reflective CER re-emission stays in detailed balance with
+        // the relaxed LTE gas (matching RICH_trelax_master's relaxed-Erad CER).
+        config.fluxSource.spectrumTemperature =
+            PostProcessIMC::FluxSourceSpectrumTemperature::Gas;
+    }
     return PostProcessIMC::RunPostProcess(
         config, scenario, PostProcessIMC::ParallelContext{gRank, gSize});
 }
@@ -477,6 +860,37 @@ int main(int argc, char* argv[])
         double const tClamped = ApplyConfidenceDampedTemperatureStep(1.0e5, 1.0e3, 1e6, 1.0, 0.0, 2.0);
         check(RelDiff(tClamped, 5.0e4) < 1e-12,
               "Damped step: respects maxStepFactor=2 lower bound");
+
+        // Auto packet-count scaling checks: max(25 * N_cer, ceil(300 * N_outside^(2/3)))
+        size_t const pktSmall = ComputeAutoTemperatureRelaxationPackets(1400, 120);
+        size_t const pktSnap151 = ComputeAutoTemperatureRelaxationPackets(588243, 74400);
+        size_t const pktSnap249 = ComputeAutoTemperatureRelaxationPackets(764458, 81500);
+        size_t const pktHuge = ComputeAutoTemperatureRelaxationPackets(10000000, 500000);
+        size_t const pktCerFloor = ComputeAutoTemperatureRelaxationPackets(1000, 10000);
+        size_t const pktZero = ComputeAutoTemperatureRelaxationPackets(0, 0);
+        check(pktSmall >= 37000 && pktSmall <= 38000,
+              "Auto packet scaling on 1.4k-cell test mesh (" + std::to_string(pktSmall) + ")");
+        check(pktSnap151 >= 2000000 && pktSnap151 <= 2200000,
+              "Auto packet scaling on snap_151 size (" + std::to_string(pktSnap151) + ")");
+        check(pktSnap249 >= 2400000 && pktSnap249 <= 2600000,
+              "Auto packet scaling on snap_full_249 size (" + std::to_string(pktSnap249) + ")");
+        check(pktHuge >= 13500000 && pktHuge <= 14500000,
+              "Auto packet scaling scales smoothly to 10M-cell run (" + std::to_string(pktHuge) + ")");
+        check(pktCerFloor == 250000,
+              "Auto packet scaling enforces 25 * CER_cells floor (" + std::to_string(pktCerFloor) + ")");
+        check(pktZero == 25,
+              "Auto packet scaling handles degenerate zero counts safely (" + std::to_string(pktZero) + ")");
+
+        // ObserverAdapter::minDistanceToSurface forwarding check (subset-RW observer guard)
+        {
+            auto obs = std::make_shared<SphericalObserver>(
+                Vector3D(1.0, 2.0, -3.0), 10.0, 8, MakeSyntheticGroupBoundaries());
+            RadiationIMC::ObserverAdapter adapter(obs);
+            double const dIn = adapter.minDistanceToSurface(Vector3D(4.0, 2.0, -3.0));
+            double const dOut = adapter.minDistanceToSurface(Vector3D(1.0, 15.0, -3.0));
+            check(RelDiff(dIn, 7.0) < 1e-12 && RelDiff(dOut, 3.0) < 1e-12,
+                  "ObserverAdapter::minDistanceToSurface forwards |r - R_obs| for subset-RW observer guard");
+        }
 
         // Verify InitializeCellComptonEgFromSnapshot uses T_rad (NEVER T_gas) on grey snapshots
         {
@@ -658,6 +1072,20 @@ int main(int argc, char* argv[])
         auto const R1Hot = RunCase("R1_relaxed_hot", true, 6, TemperatureRelaxationCerFlux::Hydro);
         auto const R2 = RunCase("R2_relaxed_fld", false, 6, TemperatureRelaxationCerFlux::Fld);
 
+        // R_auto: pure library auto defaults on a grey snapshot (opacity=auto -> none,
+        // iterations=auto -> 8, packetsPerIteration=0 -> auto-scaled,
+        // cerFlux=auto -> hydro on NetReflective).
+        PostProcessIMC::PostProcessResult RAuto;
+        {
+            PostProcessIMC::PostProcessScenario autoScenario = MakeScenario(false);
+            PostProcessIMC::PostProcessConfig autoConfig = autoScenario.defaults;
+            autoConfig.output.stem = kOutputDir + "/R_auto_defaults";
+            autoConfig.opacityScaling.mode = PostProcessIMC::OpacityScaleMode::Auto;
+            autoConfig.temperatureRelaxation = PostProcessIMC::PostProcessConfig::TemperatureRelaxation{};
+            RAuto = PostProcessIMC::RunPostProcess(
+                autoConfig, autoScenario, PostProcessIMC::ParallelContext{gRank, gSize});
+        }
+
         if (rank == 0) {
             double const l0Mg = R0.forward.crossingLuminosity;
             double const l1Mg = R1.forward.crossingLuminosity;
@@ -732,6 +1160,153 @@ int main(int argc, char* argv[])
             check(r2MgToPhaseB > 0.65 && r2MgToPhaseB < 1.45,
                   "R2 cer-flux=fld Fleck=1 L_MG agrees with Phase B L_out (ratio = " +
                   std::to_string(r2MgToPhaseB) + ")");
+
+            // Pure library auto defaults on grey snapshot
+            double const lAutoOut = RAuto.temperatureRelaxation.finalLuminosityOut;
+            double const lAutoMg = RAuto.forward.crossingLuminosity;
+            double const lAutoGrey = RAuto.grey.crossingLuminosity;
+            check(RAuto.temperatureRelaxation.applied &&
+                  RAuto.temperatureRelaxation.iterations ==
+                      PostProcessIMC::kDefaultAutoTemperatureRelaxationIterations,
+                  "R_auto grey snapshot enables default auto iterations (" +
+                  std::to_string(RAuto.temperatureRelaxation.iterations) + ")");
+            check(RAuto.temperatureRelaxation.targetPacketsPerIteration >= 20000 &&
+                  RAuto.temperatureRelaxation.targetPacketsPerIteration <= 100000,
+                  "R_auto scales packets/iter automatically to mesh size (" +
+                  std::to_string(RAuto.temperatureRelaxation.targetPacketsPerIteration) + ")");
+            double const rAutoMgToPhaseB = (lAutoOut > 0.0) ? (lAutoMg / lAutoOut) : 0.0;
+            check(rAutoMgToPhaseB > 0.65 && rAutoMgToPhaseB < 1.45,
+                  "R_auto default Fleck=1 L_MG agrees with Phase B L_out (ratio = " +
+                  std::to_string(rAutoMgToPhaseB) + ")");
+            double const greyRelAuto = RelDiff(lAutoGrey, l0Grey);
+            check(greyRelAuto < 0.12,
+                  "R_auto grey pass matches R0 grey pass after restore (rel = " +
+                  std::to_string(greyRelAuto) + ")");
+        }
+
+        // ------------------------------------------------------------------
+        // 2A. Direct non-monotonic opacity subset-RW checks (static & moving)
+        // ------------------------------------------------------------------
+        if (gSize == 1) {
+            auto const nmStatic = RunDirectNonMonotonicSubsetRW(false);
+            auto const nmMoving = RunDirectNonMonotonicSubsetRW(true);
+
+#if defined(__SANITIZE_ADDRESS__)
+            double const kMaxDirectSeconds = 30.0;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+            double const kMaxDirectSeconds = 30.0;
+#else
+            double const kMaxDirectSeconds = 5.0;
+#endif
+#else
+            double const kMaxDirectSeconds = 5.0;
+#endif
+
+            metrics << "nonmono_static tau0 " << nmStatic.tauG0
+                    << " tauHigh " << nmStatic.tauGHigh
+                    << " ddmc_steps " << nmStatic.ddmcSteps
+                    << " rw_steps " << nmStatic.rwSteps
+                    << " energy_rel " << nmStatic.energyRelErr
+                    << " lucy_rel " << nmStatic.lucyTempRelErr
+                    << " sec " << nmStatic.elapsedSeconds << "\n";
+            metrics << "nonmono_moving tau0 " << nmMoving.tauG0
+                    << " tauHigh " << nmMoving.tauGHigh
+                    << " ddmc_steps " << nmMoving.ddmcSteps
+                    << " rw_steps " << nmMoving.rwSteps
+                    << " energy_rel " << nmMoving.energyRelErr
+                    << " lucy_rel " << nmMoving.lucyTempRelErr
+                    << " sec " << nmMoving.elapsedSeconds << "\n";
+
+            check(nmStatic.tauG0 < 0.2 && nmStatic.tauGHigh > 500.0,
+                  "Non-monotonic static regime: tau(g0)=" + std::to_string(nmStatic.tauG0) +
+                  " < 0.2, tau(gHigh)=" + std::to_string(nmStatic.tauGHigh) + " > 500");
+            check(nmStatic.ddmcSteps == 0 && nmStatic.rwSteps > 0,
+                  "Non-monotonic static: prefix DDMC declined (ddmc=" + std::to_string(nmStatic.ddmcSteps) +
+                  ") and subset-RW fired (rw=" + std::to_string(nmStatic.rwSteps) + ")");
+            check(nmStatic.energyRelErr < 1e-12,
+                  "Non-monotonic static: exact energy conservation (rel=" +
+                  std::to_string(nmStatic.energyRelErr) + ")");
+            check(nmStatic.lucyTempRelErr < 0.01,
+                  "Non-monotonic static: Lucy T_eq matches analytic T_star < 1% (rel=" +
+                  std::to_string(nmStatic.lucyTempRelErr) + ")");
+            check(nmStatic.elapsedSeconds < kMaxDirectSeconds,
+                  "Non-monotonic static: fast completion (" +
+                  std::to_string(nmStatic.elapsedSeconds) + " s)");
+
+            check(nmMoving.tauG0 < 0.2 && nmMoving.tauGHigh > 500.0,
+                  "Non-monotonic moving regime: tau(g0)=" + std::to_string(nmMoving.tauG0) +
+                  " < 0.2, tau(gHigh)=" + std::to_string(nmMoving.tauGHigh) + " > 500");
+            check(nmMoving.ddmcSteps == 0 && nmMoving.rwSteps > 0,
+                  "Non-monotonic moving: prefix DDMC declined (ddmc=" + std::to_string(nmMoving.ddmcSteps) +
+                  ") and subset-RW fired (rw=" + std::to_string(nmMoving.rwSteps) + ")");
+            check(nmMoving.energyRelErr < 1e-12,
+                  "Non-monotonic moving: exact comoving energy conservation (rel=" +
+                  std::to_string(nmMoving.energyRelErr) + ")");
+            check(nmMoving.lucyTempRelErr < 0.01,
+                  "Non-monotonic moving: Lucy T_eq matches analytic T_star < 1% (rel=" +
+                  std::to_string(nmMoving.lucyTempRelErr) + ")");
+            check(nmMoving.elapsedSeconds < kMaxDirectSeconds,
+                  "Non-monotonic moving: fast completion (" +
+                  std::to_string(nmMoving.elapsedSeconds) + " s)");
+        }
+
+        // ------------------------------------------------------------------
+        // 2B. End-to-end 3D spherical RunPostProcess with non-monotonic opacity
+        // ------------------------------------------------------------------
+        {
+            auto const tNm0 = std::chrono::steady_clock::now();
+            auto const R3 = RunCase("R3_nonmono_static", false, 7, TemperatureRelaxationCerFlux::Hydro, true, 0.0);
+            auto const R4 = RunCase("R4_nonmono_moving", false, 7, TemperatureRelaxationCerFlux::Hydro, true, 0.02);
+            double const nmE2eSeconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - tNm0).count();
+
+            if (rank == 0) {
+                double const l3In = R3.temperatureRelaxation.finalLuminosityIn;
+                double const l3Out = R3.temperatureRelaxation.finalLuminosityOut;
+                double const l3Mg = R3.forward.crossingLuminosity;
+                double const l4In = R4.temperatureRelaxation.finalLuminosityIn;
+                double const l4Out = R4.temperatureRelaxation.finalLuminosityOut;
+                double const l4Mg = R4.forward.crossingLuminosity;
+
+                metrics << "R3_nonmono rw_steps " << R3.temperatureRelaxation.totalSubsetRandomWalkSteps
+                        << " L_in " << l3In << " L_out " << l3Out << " L_MG " << l3Mg
+                        << " timed_out " << R3.temperatureRelaxation.finalTimedOutFraction << "\n"
+                        << "R4_nonmono rw_steps " << R4.temperatureRelaxation.totalSubsetRandomWalkSteps
+                        << " L_in " << l4In << " L_out " << l4Out << " L_MG " << l4Mg
+                        << " timed_out " << R4.temperatureRelaxation.finalTimedOutFraction
+                        << " e2e_sec " << nmE2eSeconds << "\n";
+
+                check(R3.temperatureRelaxation.totalSubsetRandomWalkSteps > 0,
+                      "R3 non-monotonic static end-to-end triggered subset-RW (rw_steps=" +
+                      std::to_string(R3.temperatureRelaxation.totalSubsetRandomWalkSteps) + ")");
+                check(R3.temperatureRelaxation.finalTimedOutFraction < 0.05,
+                      "R3 non-monotonic static timed_out < 5% (got " +
+                      std::to_string(R3.temperatureRelaxation.finalTimedOutFraction) + ")");
+                double const r3Cons = (l3In > 0.0) ? (l3Out / l3In) : 0.0;
+                check(r3Cons > 0.85 && r3Cons < 1.15,
+                      "R3 non-monotonic static Phase B conserves CER flux (L_out/L_in=" +
+                      std::to_string(r3Cons) + ")");
+                double const r3MgRatio = (l3Out > 0.0) ? (l3Mg / l3Out) : 0.0;
+                check(r3MgRatio > 0.65 && r3MgRatio < 1.45,
+                      "R3 non-monotonic static Phase C L_MG agrees with Phase B (ratio=" +
+                      std::to_string(r3MgRatio) + ")");
+
+                check(R4.temperatureRelaxation.totalSubsetRandomWalkSteps > 0,
+                      "R4 non-monotonic moving end-to-end triggered subset-RW (rw_steps=" +
+                      std::to_string(R4.temperatureRelaxation.totalSubsetRandomWalkSteps) + ")");
+                check(R4.temperatureRelaxation.finalTimedOutFraction < 0.05,
+                      "R4 non-monotonic moving timed_out < 5% (got " +
+                      std::to_string(R4.temperatureRelaxation.finalTimedOutFraction) + ")");
+                double const r4Cons = (l4In > 0.0) ? (l4Out / l4In) : 0.0;
+                check(r4Cons > 0.60 && r4Cons < 1.15,
+                      "R4 non-monotonic moving Phase B has bounded comoving flux ratio (L_out/L_in=" +
+                      std::to_string(r4Cons) + ")");
+                double const r4MgRatio = (l4Out > 0.0) ? (l4Mg / l4Out) : 0.0;
+                check(r4MgRatio > 0.65 && r4MgRatio < 1.45,
+                      "R4 non-monotonic moving Phase C L_MG agrees with Phase B (ratio=" +
+                      std::to_string(r4MgRatio) + ")");
+            }
         }
 
         // ------------------------------------------------------------------
@@ -1012,6 +1587,7 @@ int main(int argc, char* argv[])
             cfgLeg.volumeEmission.coolingLimitMode = PostProcessIMC::CoolingLimitMode::Temperature;
             cfgLeg.volumeEmission.coolingLimitTimeMode = PostProcessIMC::CoolingLimitTimeMode::GlobalCourant;
             cfgLeg.temperatureRelaxation.iterations = 0;
+            cfgLeg.temperatureRelaxation.packetsPerIteration = 0;
             cfgLeg.temperatureRelaxation.cerFlux = PostProcessIMC::TemperatureRelaxationCerFlux::Fld;
             PostProcessIMC::RunPostProcess(
                 cfgLeg, scenLeg, PostProcessIMC::ParallelContext{gRank, gSize});
@@ -1028,6 +1604,8 @@ int main(int argc, char* argv[])
                 DeleteH5LinkIfPresent(f, "/config/volume-emission/cooling-limit-time-mode");
                 DeleteH5LinkIfPresent(f, "/config/volume-emission/cooling-limit-bh-mass");
                 DeleteH5LinkIfPresent(f, "/config/volume-emission/cooling-limit-source-cfl");
+                DeleteH5LinkIfPresent(f, "/config/temperature-relaxation/iterations");
+                DeleteH5LinkIfPresent(f, "/config/temperature-relaxation/packets-per-iteration");
                 DeleteH5LinkIfPresent(f, "/config/temperature-relaxation/cer-flux");
                 DeleteH5LinkIfPresent(f, "/config/temperature-relaxation/min-cumulative-confidence");
                 DeleteH5LinkIfPresent(f, "/config/temperature-relaxation/shock-packet-fraction");
@@ -1040,14 +1618,17 @@ int main(int argc, char* argv[])
             cfgCont.output.stem = kOutputDir + "/R_legacy_cont";
             cfgCont.restart.from = legacyPath;
             cfgCont.transport.generations = 1;
-            // Verify Auto resolves to GlobalCourant and Fld on legacy Schema-3 file!
+            // Verify Auto resolves to GlobalCourant, Fld, and 0 iterations on legacy Schema-3 file!
             cfgCont.volumeEmission.coolingLimitTimeMode = PostProcessIMC::CoolingLimitTimeMode::Auto;
+            cfgCont.temperatureRelaxation.iterations = PostProcessIMC::kAutoTemperatureRelaxationIterations;
+            cfgCont.temperatureRelaxation.packetsPerIteration = 0;
             cfgCont.temperatureRelaxation.cerFlux = PostProcessIMC::TemperatureRelaxationCerFlux::Auto;
             auto const rLeg = PostProcessIMC::RunPostProcess(
                 cfgCont, scenLeg, PostProcessIMC::ParallelContext{gRank, gSize});
             if (rank == 0) {
-                check(rLeg.forward.ran && rLeg.forward.crossingLuminosity > 0.0,
-                      "Legacy Schema-3 restart succeeds with Auto->GlobalCourant and Auto->Fld resolution");
+                check(rLeg.forward.ran && rLeg.forward.crossingLuminosity > 0.0 &&
+                      !rLeg.temperatureRelaxation.applied,
+                      "Legacy Schema-3 restart succeeds with Auto->GlobalCourant, Auto->Fld, and Auto->0 iterations resolution");
             }
         }
     } catch (UniversalError const& eo) {

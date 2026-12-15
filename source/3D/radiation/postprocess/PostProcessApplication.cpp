@@ -750,7 +750,21 @@ int PostProcessIMC::RunPostProcessMain(
                       << " alpha bounds [" << cfg.opacityScaleAlphaMin << ", "
                       << (cfg.opacityScaleAlphaMax > 0.0 ? std::to_string(cfg.opacityScaleAlphaMax) : std::string("inf")) << "]\n"
                       << "Temp relaxation: "
-                      << (cfg.temperatureRelaxationIterations > 0
+                      << (cfg.temperatureRelaxationIterations == PostProcessIMC::kAutoTemperatureRelaxationIterations
+                          ? std::string("auto (from the snapshot, SNAPSHOT_RADIATION below; cer_flux=") +
+                            PostProcessIMC::OptionValueName(cfg.temperatureRelaxationCerFlux) +
+                            ", damping=" + std::to_string(cfg.temperatureRelaxationDamping) +
+                            ", min_crossings=" + std::to_string(cfg.temperatureRelaxationMinCrossings) +
+                            ", max_step=" + std::to_string(cfg.temperatureRelaxationMaxStepFactor) +
+                            ", max_lte_ratio=" +
+                            (std::isinf(cfg.temperatureRelaxationMaxLteRatio)
+                                ? std::string("inf")
+                                : std::to_string(cfg.temperatureRelaxationMaxLteRatio)) +
+                            ", packets/iter=" +
+                            (cfg.temperatureRelaxationPacketsPerIteration == 0
+                                ? std::string("auto")
+                                : std::to_string(cfg.temperatureRelaxationPacketsPerIteration)) + ")"
+                          : cfg.temperatureRelaxationIterations > 0
                           ? std::to_string(cfg.temperatureRelaxationIterations) + " Fleck=0 Lucy iterations (cer_flux=" +
                             PostProcessIMC::OptionValueName(cfg.temperatureRelaxationCerFlux) +
                             ", damping=" + std::to_string(cfg.temperatureRelaxationDamping) +
@@ -760,7 +774,10 @@ int PostProcessIMC::RunPostProcessMain(
                             (std::isinf(cfg.temperatureRelaxationMaxLteRatio)
                                 ? std::string("inf")
                                 : std::to_string(cfg.temperatureRelaxationMaxLteRatio)) +
-                            ", packets/iter=" + std::to_string(cfg.temperatureRelaxationPacketsPerIteration) + ")"
+                            ", packets/iter=" +
+                            (cfg.temperatureRelaxationPacketsPerIteration == 0
+                                ? std::string("auto")
+                                : std::to_string(cfg.temperatureRelaxationPacketsPerIteration)) + ")"
                           : std::string("disabled")) << "\n"
                       << "Adaptive source: " << (cfg.adaptiveSourceCells ? "enabled" : "disabled") << "\n"
                       << "  MG schedule:   1 exact-1 burn-in, 19 exact-3 burn-in, learned-only exact-"
@@ -902,6 +919,12 @@ int PostProcessIMC::RunPostProcessMain(
         // the effective configuration, so restarts and the result file see
         // them rather than "auto".
         {
+            if (!cfg.restartFrom.empty() &&
+                cfg.temperatureRelaxationIterations == PostProcessIMC::kAutoTemperatureRelaxationIterations &&
+                !RestartFileHasConfigOption(cfg.restartFrom, "temperature-relaxation.iterations", rank)) {
+                cfg.temperatureRelaxationIterations = 0;
+                scenario.defaults.temperatureRelaxation.iterations = 0;
+            }
             size_t const tableGroups = opacity->energy_groups_boundary.size() - 1;
             SnapshotRadiationInfo const radiationInfo = ClassifySnapshotRadiation(
                 snapshot.cells, CountSnapshotGroupDatasets(cfg.inputPath, rank), tableGroups);
@@ -910,6 +933,7 @@ int PostProcessIMC::RunPostProcessMain(
             request.faceFlux = cfg.fluxSourceFaceFlux;
             request.missingRadiation = cfg.inputMissingRadiation;
             request.fluxSource = cfg.fluxSourceCompare;
+            request.temperatureRelaxationIterations = cfg.temperatureRelaxationIterations;
             SnapshotRadiationResolution const resolved = ResolveSnapshotRadiation(radiationInfo, request);
             std::ostringstream line;
             line << "SNAPSHOT_RADIATION type=" << SnapshotRadiationTypeName(radiationInfo.type)
@@ -939,21 +963,28 @@ int PostProcessIMC::RunPostProcessMain(
                  << (cfg.opacityScaleMode == OpacityScaleMode::Auto ? "(auto)" : "")
                  << " face_flux=" << PostProcessIMC::OptionValueName(resolved.faceFlux)
                  << (cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::Auto ? "(auto)" : "")
+                 << " temp_relaxation=" << resolved.temperatureRelaxationIterations
+                 << (cfg.temperatureRelaxationIterations == PostProcessIMC::kAutoTemperatureRelaxationIterations
+                         ? "(auto)" : "")
                  << " group_energy_usable=" << (resolved.groupEnergyUsable ? 1 : 0);
             cfg.opacityScaleMode = resolved.scaling;
             cfg.fluxSourceFaceFlux = resolved.faceFlux;
             cfg.snapshotGroupEnergyUsable = resolved.groupEnergyUsable;
+            cfg.temperatureRelaxationIterations = resolved.temperatureRelaxationIterations;
             scenario.defaults.opacityScaling.mode = resolved.scaling;
             scenario.defaults.fluxSource.faceFlux = resolved.faceFlux;
+            scenario.defaults.temperatureRelaxation.iterations = resolved.temperatureRelaxationIterations;
             if (resolved.lteRadiation != MissingRadiation::Auto)
                 scenario.defaults.input.missingRadiation = resolved.lteRadiation;
             if (rank == 0) {
                 std::cout << line.str() << std::endl;
                 if (radiationInfo.type == SnapshotRadiationType::Grey &&
-                    resolved.scaling == OpacityScaleMode::None) {
-                    std::cout << "SNAPSHOT_RADIATION WARNING: grey snapshot with explicit "
-                                 "opacity-scaling.mode=none; multigroup opacities are not "
-                                 "normalized to the snapshot's grey opacity."
+                    resolved.scaling == OpacityScaleMode::None &&
+                    resolved.temperatureRelaxationIterations == 0) {
+                    std::cout << "SNAPSHOT_RADIATION WARNING: grey snapshot with "
+                                 "opacity-scaling.mode=none and temperature-relaxation.iterations=0; "
+                                 "multigroup opacities are not normalized to the snapshot's grey opacity "
+                                 "and envelope temperatures are not relaxed."
                               << std::endl;
                 }
             }
@@ -1572,8 +1603,10 @@ int PostProcessIMC::RunPostProcessMain(
                 PostProcessIMC::PostProcessTemperatureRelaxationResult out;
                 out.applied = tr.applied;
                 out.iterations = tr.iterations;
+                out.targetPacketsPerIteration = tr.targetPacketsPerIteration;
                 out.eligibleCells = tr.eligibleCells;
                 out.updatedCells = tr.updatedCells;
+                out.totalSubsetRandomWalkSteps = tr.totalSubsetRandomWalkSteps;
                 out.cerLuminosityScale = tr.cerLuminosityScale;
                 out.finalLuminosityIn = tr.finalLuminosityIn;
                 out.finalLuminosityOut = tr.finalLuminosityOut;

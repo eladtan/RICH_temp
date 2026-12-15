@@ -436,6 +436,11 @@ public:
             return result;
         }
 
+        double minDistanceToSurface(const Vector3D &position) const override
+        {
+            return std::abs(abs(position - observer_->getCenter()) - observer_->getRadius());
+        }
+
         void recordCrossing(const STORM::ObserverCrossingRecord<Vector3D> &record) override
         {
             ::ObserverCrossingRecord oldRecord;

@@ -63,25 +63,30 @@ struct SnapshotRadiationRequest
     FluxSourceFaceFlux faceFlux = FluxSourceFaceFlux::Auto;
     MissingRadiation missingRadiation = MissingRadiation::Auto;
     bool fluxSource = false;
+    size_t temperatureRelaxationIterations =
+        PostProcessIMC::kAutoTemperatureRelaxationIterations;
 };
 
 struct SnapshotRadiationResolution
 {
-    OpacityScaleMode scaling = OpacityScaleMode::Planck;
+    OpacityScaleMode scaling = OpacityScaleMode::None;
     FluxSourceFaceFlux faceFlux = FluxSourceFaceFlux::Hydro;
     // ConserveEnergy or GasTemperature when LTE radiation is to be built
     // (type None), Auto otherwise.
     MissingRadiation lteRadiation = MissingRadiation::Auto;
     bool groupEnergyUsable = false;
+    size_t temperatureRelaxationIterations = 0;
 };
 
 // The settings the snapshot implies, with the user's explicit choices where
 // they are allowed:
-//   type           scaling (auto)          face flux (auto)   explicit choices
-//   Multigroup     none                    hydro-multigroup   scaling must be none; any face flux
-//   Grey           planck (or rosseland)   hydro              none / hydro-multigroup refused
-//   GroupMismatch  planck                  hydro              scaling free; hydro-multigroup refused
-//   None (LTE)     planck                  hydro              free
+//   type           scaling (auto)  face flux (auto)   temp-relax (auto)  explicit choices
+//   Multigroup     none            hydro-multigroup   0                  scaling must be none; any face flux
+//   Grey           none            hydro              8 (if fluxSource   scaling free (planck/rosseland -> auto
+//                                                     & scaling==none    relax=0); hydro-multigroup refused
+//                                                     & tableGroups>1)
+//   GroupMismatch  none            hydro              8 (same rule)      scaling free; hydro-multigroup refused
+//   None (LTE)     none            hydro              8 (same rule)      free
 // missing-radiation may be set only for type None. Throws UniversalError
 // naming the snapshot type and the setting to use. Pure.
 SnapshotRadiationResolution ResolveSnapshotRadiation(

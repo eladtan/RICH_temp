@@ -124,8 +124,8 @@ struct Config
     OpacityScaleMode opacityScaleMode = OpacityScaleMode::Auto;  // resolved from the snapshot
     double opacityScaleAlphaMin = 0.0;  // 0 = unbounded
     double opacityScaleAlphaMax = 0.0;  // 0 = unbounded
-    size_t temperatureRelaxationIterations = 0;
-    size_t temperatureRelaxationPacketsPerIteration = 2000000;
+    size_t temperatureRelaxationIterations = PostProcessIMC::kAutoTemperatureRelaxationIterations;
+    size_t temperatureRelaxationPacketsPerIteration = 0;  // 0 = auto-scaled
     double temperatureRelaxationDamping = 0.5;
     double temperatureRelaxationMinCrossings = 10.0;
     double temperatureRelaxationMaxStepFactor = 2.0;

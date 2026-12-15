@@ -599,8 +599,10 @@ public:
     {
         bool applied = false;
         size_t iterations = 0;
+        uint64_t targetPacketsPerIteration = 0;
         uint64_t eligibleCells = 0;
         uint64_t updatedCells = 0;
+        uint64_t totalSubsetRandomWalkSteps = 0;
         double cerLuminosityScale = 1.0;
         double finalLuminosityIn = 0.0;
         double finalLuminosityOut = 0.0;

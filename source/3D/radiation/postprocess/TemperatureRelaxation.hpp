@@ -2,6 +2,7 @@
 #define IMC_POSTPROCESS_TEMPERATURE_RELAXATION_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "PostProcessConfig.hpp"
@@ -40,6 +41,16 @@ double ApplyConfidenceDampedTemperatureStep(
     double maxStepFactor,
     double minTemperature = 100.0,
     double maxTemperature = 1.0e11);
+
+// Automatic target packet count per relaxation iteration when
+// temperature-relaxation.packets-per-iteration == 0:
+//   max(25 * cerFaceCells, ceil(300 * outsideCells^(2/3))).
+// Scales with the envelope shell area (outsideCells^(2/3)) so crossings per
+// envelope cell remain constant across mesh sizes, with a per-CER-cell floor
+// so every boundary cell emits multiple packets.
+size_t ComputeAutoTemperatureRelaxationPackets(
+    uint64_t outsideCells,
+    size_t cerFaceCells);
 
 // Phase B: runs cfg.temperatureRelaxationIterations stratified per-cell
 // Fleck=0 Lucy iterations on kLteEligible outside cells (keeping !kLteEligible

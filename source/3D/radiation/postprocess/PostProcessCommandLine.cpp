@@ -401,8 +401,8 @@ void AddOpacityMode(std::vector<Option>& options, OpacityScaleMode& target)
 {
     options.push_back(Option{
         "opacity-scaling.mode", "auto|none|rosseland|planck",
-        "Multigroup absorption normalization. auto: none for a multigroup snapshot (the hydro's group opacities), "
-        "planck for a grey one or one with a different group count; explicit none, rosseland, or planck is allowed on grey snapshots.",
+        "Multigroup absorption normalization. auto: none for all snapshots (raw multigroup opacities, paired with "
+        "automatic temperature relaxation on non-multigroup snapshots); explicit planck or rosseland is allowed on non-multigroup snapshots.",
         [&target](std::string const& text, std::string& error) {
             if (text == "auto")
                 target = OpacityScaleMode::Auto;
@@ -419,6 +419,38 @@ void AddOpacityMode(std::vector<Option>& options, OpacityScaleMode& target)
             return true;
         },
         [&target]() { return OptionValueName(target); }});
+}
+
+void AddTemperatureRelaxationIterations(std::vector<Option>& options, size_t& target)
+{
+    options.push_back(Option{
+        "temperature-relaxation.iterations", "auto|integer",
+        "Fleck=0 Lucy radiative-equilibrium iterations before the multigroup Fleck=1 pass. "
+        "auto: " + std::to_string(kDefaultAutoTemperatureRelaxationIterations) +
+        " on grey, group-mismatch, and no-radiation snapshots when flux-source is enabled and opacity-scaling resolves to none; "
+        "0 on multigroup snapshots or with planck/rosseland scaling. Explicit 0 disables it.",
+        [&target](std::string const& text, std::string& error) {
+            if (text == "auto") {
+                target = kAutoTemperatureRelaxationIterations;
+                return true;
+            }
+            size_t parsed = 0;
+            if (!ParseSize(text, parsed)) {
+                error = "expected auto or a non-negative integer";
+                return false;
+            }
+            if (parsed == kAutoTemperatureRelaxationIterations) {
+                error = "integer value out of range";
+                return false;
+            }
+            target = parsed;
+            return true;
+        },
+        [&target]() {
+            if (target == kAutoTemperatureRelaxationIterations)
+                return std::string("auto");
+            return std::to_string(target);
+        }});
 }
 
 void AddTemperatureRelaxationCerFlux(
@@ -588,8 +620,8 @@ std::vector<Option> MakeRegistry(PostProcessConfig& c)
     AddOpacityMode(options, c.opacityScaling.mode);
     AddDouble(options, "opacity-scaling.alpha-min", "Lower bound on the per-cell multigroup scale factor (0 = none).", c.opacityScaling.alphaMin);
     AddDouble(options, "opacity-scaling.alpha-max", "Upper bound on the per-cell multigroup scale factor (0 = none).", c.opacityScaling.alphaMax);
-    AddSize(options, "temperature-relaxation.iterations", "Fleck=0 Lucy radiative-equilibrium iterations before the multigroup Fleck=1 pass (0 = off).", c.temperatureRelaxation.iterations);
-    AddSize(options, "temperature-relaxation.packets-per-iteration", "Approximate total CER packets launched per temperature-relaxation iteration.", c.temperatureRelaxation.packetsPerIteration);
+    AddTemperatureRelaxationIterations(options, c.temperatureRelaxation.iterations);
+    AddSize(options, "temperature-relaxation.packets-per-iteration", "Approximate total CER packets launched per temperature-relaxation iteration (0 = auto: max(25 * CER_cells, ceil(300 * outside_cells^(2/3)))).", c.temperatureRelaxation.packetsPerIteration);
     AddDouble(options, "temperature-relaxation.damping", "Base log-space temperature damping factor in (0, 1].", c.temperatureRelaxation.damping);
     AddDouble(options, "temperature-relaxation.min-crossings", "Confidence-damping step-count scale n0 >= 0 (lambda_i = damping * n_i / (n_i + n0)).", c.temperatureRelaxation.minCrossings);
     AddDouble(options, "temperature-relaxation.max-step-factor", "Maximum multiplicative temperature change per relaxation iteration (>= 1).", c.temperatureRelaxation.maxStepFactor);

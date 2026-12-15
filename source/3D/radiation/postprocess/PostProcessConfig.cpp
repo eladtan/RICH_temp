@@ -200,6 +200,13 @@ bool ValidateConfig(Config &cfg, int rank)
                          "neighbouring rays; many more lowers every ray to the minimum over a wide cone)\n";
         return false;
     }
+    if (!cfg.fluxSourceCompare &&
+        cfg.temperatureRelaxationIterations != PostProcessIMC::kAutoTemperatureRelaxationIterations &&
+        cfg.temperatureRelaxationIterations > 0) {
+        if (rank == 0)
+            std::cerr << "--temperature-relaxation.iterations > 0 requires --flux-source.enabled true\n";
+        return false;
+    }
 #if ENERGY_GROUPS_NUM <= 1
     if (cfg.fluxSourceCompare) {
         if (rank == 0) std::cerr << "--flux-source-compare requires ENERGY_GROUPS_NUM > 1\n";
