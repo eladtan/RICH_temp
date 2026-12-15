@@ -341,6 +341,7 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
 
                 if (meshRepartitioned) {
                     MPI_exchange_data(tess, cells, false, 1, &runtime.dummyCell);
+                    MigrateLocalPostProcessState(runtime);
                     MigrateWeightSplitState(runtime, mgSplit);
 
                     double dummyWeight =
@@ -401,6 +402,7 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                     if(cfg.fluxSourceCompare)
                         ConfigureFluxSourceForCurrentDecomposition(
                             cfg, runtime, *physics, *opacity, true);
+                    InstallLocalPhysicsOverrides(cfg, runtime, *physics, true);
 
                     popControl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
 
@@ -1007,6 +1009,9 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                 diag.timedOutEnergy = observer->getTimedOutEnergy();
                 diag.cutoffEnergy = observer->getCutoffEnergy();
                 diag.compressionWork = observer->getCompressionWork();
+                diag.coreSinkEnergy = observer->getCoreSinkEnergy();
+                diag.comptonWork = observer->getComptonWork();
+                diag.dopplerWork = observer->getDopplerWork();
                 diag.snapshotTime = runtime.snapshotTime;
                 diag.snapshotCycle = runtime.snapshotCycle;
                 // Final generations in the result, like included_final_generations.
@@ -1172,8 +1177,9 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                 }
 
                 double totalLum = observer->getTotalCrossingEnergy() / cfg.sourceDt;
-                double residual = diag.emittedEnergy + diag.compressionWork - diag.absorbedEnergy
-                                - diag.boxEscapeEnergy - diag.timedOutEnergy - diag.cutoffEnergy;
+                double residual = diag.emittedEnergy + diag.compressionWork + diag.comptonWork
+                                + diag.dopplerWork - diag.absorbedEnergy - diag.boxEscapeEnergy
+                                - diag.timedOutEnergy - diag.cutoffEnergy - diag.coreSinkEnergy;
                 double timedOutFrac = (diag.emittedEnergy > 0.0)
                     ? diag.timedOutEnergy / diag.emittedEnergy : 0.0;
                 result.sourceLuminosity = runtime.fluxSourceInjectedLuminosity;
@@ -1182,6 +1188,9 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                 result.crossingLuminosityStderr =
                     observer->getTotalLuminosityStderrGen(cfg.sourceDt);
                 result.emittedEnergy = diag.emittedEnergy;
+                result.coreSinkEnergy = diag.coreSinkEnergy;
+                result.comptonWork = diag.comptonWork;
+                result.dopplerWork = diag.dopplerWork;
                 result.timedOutFraction = timedOutFrac;
                 FluxSourcePolarizationSummary const polSummary =
                     ComputeFluxSourcePolarizationSummary(
@@ -1230,11 +1239,24 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                           << "Box escape energy:        " << diag.boxEscapeEnergy << " erg\n"
                           << "Timed-out energy:         " << diag.timedOutEnergy << " erg\n"
                           << "Cutoff energy:            " << diag.cutoffEnergy << " erg\n"
+                          << "Core sink energy:         " << diag.coreSinkEnergy << " erg\n"
                           << "Compression work:         " << diag.compressionWork << " erg\n"
+                          << "Compton work:             " << diag.comptonWork << " erg\n"
+                          << "Doppler work:             " << diag.dopplerWork << " erg\n"
                           << "Sink residual:            " << residual << " erg\n"
                           << "Timed-out fraction:       " << timedOutFrac << "\n"
                           << "Output written to:        " << cfg.outputPath << "\n"
                           << std::endl;
+            }
+            // Collective Schema-4 chunked gather & write of Stage-1 / Phase-B /
+            // Stage-2 rank-local cell state (runs on every continuation including
+            // --transport.generations 0 and --restart.in-place).
+            if (cfg.fluxSourceCompare && runtime.localCellStateInitialized) {
+                bool const writeComptonEg = cfg.compton &&
+                    cfg.temperatureRelaxationIterations > 0 &&
+                    runtime.localComptonEgActive;
+                WriteTemperatureRelaxationRestartState(
+                    cfg.outputPath, runtime, writeComptonEg, rank);
             }
             observer->printEscapeWeightSummary("MG");
     result.ran = true;

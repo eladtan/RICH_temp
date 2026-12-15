@@ -1,5 +1,6 @@
 #include "misc/universal_error.hpp"
 #include "read3D.hpp"
+#include <cmath>
 #include <iostream>
 #ifdef RICH_MPI
 #include <mpi.h>
@@ -91,6 +92,41 @@ Snapshot3D ReadSnapshot3DHelper(const HDF5Reader &reader,
                 temperature.resize(density.size(), 0);
             }
 
+            std::vector<double> cell_dt;
+            if(reader.Exists(rank_path("/CellDt")))
+            {
+                reader.ReadElement(rank_path("/CellDt"), cell_dt);
+                if(cell_dt.size() != density.size())
+                {
+                    UniversalError eo("ReadSnapshot3DHelper: CellDt length differs from Density length");
+                    eo.addEntry("CellDt size", cell_dt.size());
+                    eo.addEntry("Density size", density.size());
+                    throw eo;
+                }
+            }
+            else if(globalfile.Exists("/TimeStep"))
+            {
+                double global_dt = 0.0;
+                try
+                {
+                    globalfile.ReadElement("/TimeStep", global_dt);
+                }
+                catch(...)
+                {
+                    std::vector<double> dt_vec;
+                    globalfile.ReadElement("/TimeStep", dt_vec);
+                    if(!dt_vec.empty())
+                        global_dt = dt_vec[0];
+                }
+                if(!std::isfinite(global_dt) || !(global_dt > 0.0))
+                    global_dt = 0.0;
+                cell_dt.assign(density.size(), global_dt);
+            }
+            else
+            {
+                cell_dt.assign(density.size(), 0.0);
+            }
+
             std::vector<double> pressure;
             reader.ReadElement(rank_path("/Pressure"), pressure);
             std::vector<double> energy;
@@ -130,6 +166,7 @@ Snapshot3D ReadSnapshot3DHelper(const HDF5Reader &reader,
                 res.cells.at(i).density = density.at(i);
                 res.cells.at(i).Erad = Erad.at(i);
                 res.cells.at(i).temperature = temperature.at(i);
+                res.cells.at(i).dt = cell_dt.at(i);
                 res.cells.at(i).pressure = pressure.at(i);
                 res.cells.at(i).internal_energy = energy.at(i);
                 res.cells.at(i).ID = IDs[i];

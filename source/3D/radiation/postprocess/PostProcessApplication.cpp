@@ -67,6 +67,7 @@
 #include "GreyCalculation.hpp"
 #include "FluxSourceCalculation.hpp"
 #include "CoolingLimit.hpp"
+#include "CoolingLimitTimeStep.hpp"
 #include "SnapshotRadiation.hpp"
 #include "TemperatureRelaxation.hpp"
 
@@ -90,6 +91,9 @@ PostProcessIMC::PostProcessPassResult ToPublicResult(
     result.crossingLuminosity = value.crossingLuminosity;
     result.crossingLuminosityStderr = value.crossingLuminosityStderr;
     result.emittedEnergy = value.emittedEnergy;
+    result.coreSinkEnergy = value.coreSinkEnergy;
+    result.comptonWork = value.comptonWork;
+    result.dopplerWork = value.dopplerWork;
     result.timedOutFraction = value.timedOutFraction;
     result.luminosityWeightedPolarizationDegree =
         value.luminosityWeightedPolarizationDegree;
@@ -114,18 +118,21 @@ void BroadcastPassResult(ForwardPostprocessResult& result)
         result.usesDDMC ? 1 : 0,
         result.usesPolarization ? 1 : 0,
         result.usesCompton ? 1 : 0};
-    double values[7] = {
+    double values[10] = {
         result.sourceLuminosity,
         result.emittedLuminosity,
         result.crossingLuminosity,
         result.crossingLuminosityStderr,
         result.emittedEnergy,
+        result.coreSinkEnergy,
+        result.comptonWork,
+        result.dopplerWork,
         result.timedOutFraction,
         result.luminosityWeightedPolarizationDegree};
     unsigned long long polarizedObservers =
         static_cast<unsigned long long>(result.polarizedObserverCount);
     MPI_Bcast(flags, 5, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(values, 7, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(values, 10, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(
         &polarizedObservers, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
     result.ran = flags[0] != 0;
@@ -138,8 +145,11 @@ void BroadcastPassResult(ForwardPostprocessResult& result)
     result.crossingLuminosity = values[2];
     result.crossingLuminosityStderr = values[3];
     result.emittedEnergy = values[4];
-    result.timedOutFraction = values[5];
-    result.luminosityWeightedPolarizationDegree = values[6];
+    result.coreSinkEnergy = values[5];
+    result.comptonWork = values[6];
+    result.dopplerWork = values[7];
+    result.timedOutFraction = values[8];
+    result.luminosityWeightedPolarizationDegree = values[9];
     result.polarizedObserverCount =
         static_cast<uint64_t>(polarizedObservers);
 #else
@@ -499,6 +509,7 @@ PostProcessIMC::PostProcessScenario PostProcessIMC::MakeStaSnapshotScenario(
                 (timeScale * timeScale * lengthScale);
             cell.internal_energy *= specificEnergyScale;
             cell.velocity = cell.velocity * velocityScale;
+            cell.dt *= timeScale;
             cell.Erad *= specificEnergyScale;
             for (size_t group = 0; group < ENERGY_GROUPS_NUM; ++group)
                 cell.Eg[group] *= specificEnergyScale;
@@ -948,6 +959,38 @@ int PostProcessIMC::RunPostProcessMain(
             }
         }
 
+        // Resolve Auto cooling-limit-time-mode and Auto temperature-relaxation.cer-flux
+        // before CheckRestartCompatibility so both legacy Schema-2/3 restarts and
+        // Schema-4 self-restarts with Auto match the recorded effective config.
+        bool legacyRestartGlobalCourant = false;
+        if (!cfg.restartFrom.empty()) {
+            if (cfg.volumeEmissionCoolingLimitTimeMode == CoolingLimitTimeMode::Auto &&
+                !RestartFileHasConfigOption(cfg.restartFrom, "volume-emission.cooling-limit-time-mode", rank)) {
+                legacyRestartGlobalCourant = true;
+            }
+            if (cfg.temperatureRelaxationCerFlux == TemperatureRelaxationCerFlux::Auto &&
+                !RestartFileHasConfigOption(cfg.restartFrom, "temperature-relaxation.cer-flux", rank)) {
+                cfg.temperatureRelaxationCerFlux = TemperatureRelaxationCerFlux::Fld;
+                scenario.defaults.temperatureRelaxation.cerFlux = TemperatureRelaxationCerFlux::Fld;
+            }
+        }
+        if (cfg.volumeEmissionCoolingLimitTimeMode == CoolingLimitTimeMode::Auto) {
+            CoolingLimitTimeMode const resolvedTimeMode = ResolveCoolingLimitTimeMode(
+                cfg.volumeEmissionCoolingLimitTimeMode,
+                snapshot.cells, snapshot.cells.size(),
+                legacyRestartGlobalCourant);
+            cfg.volumeEmissionCoolingLimitTimeMode = resolvedTimeMode;
+            scenario.defaults.volumeEmission.coolingLimitTimeMode = resolvedTimeMode;
+        }
+        if (cfg.temperatureRelaxationCerFlux == TemperatureRelaxationCerFlux::Auto) {
+            TemperatureRelaxationCerFlux const resolvedCerFlux =
+                (cfg.fluxSourceBoundaryMode != FluxSourceBoundaryMode::LegacyClipped)
+                    ? TemperatureRelaxationCerFlux::Hydro
+                    : TemperatureRelaxationCerFlux::Fld;
+            cfg.temperatureRelaxationCerFlux = resolvedCerFlux;
+            scenario.defaults.temperatureRelaxation.cerFlux = resolvedCerFlux;
+        }
+
         if (!cfg.restartFrom.empty()) {
             CheckRestartCompatibility(
                 cfg.restartFrom, scenario.defaults, snapshot.time, snapshot.cycle, rank);
@@ -979,7 +1022,6 @@ int PostProcessIMC::RunPostProcessMain(
             }
 
             MPI_exchange_data(tempTess, tauScatVec, true);
-            size_t Ntot = tauScatVec.size();
 
             // Floor every weight at 1: the branch below only assigns cells above
             // the scattering threshold, and a default of 0 tells the rebalancer a
@@ -1177,6 +1219,14 @@ int PostProcessIMC::RunPostProcessMain(
         std::vector<double> fldLuminosity =
             IntegrateFldFluxOverObserverPatches(tess, fldFlux, *observer, rank);
 
+        // Compute one-shot per-cell hydro time steps stored directly into
+        // cells[i].dt before releasing temporary startup FLD arrays.
+        StartupDtResult const startupDt = ComputeStartupPerCellDt(
+            cfg, tess, cells, *eos, rank, Er_vol, D_cell, gradEr,
+            legacyRestartGlobalCourant);
+        cfg.volumeEmissionCoolingLimitTimeMode = startupDt.resolvedMode;
+        scenario.defaults.volumeEmission.coolingLimitTimeMode = startupDt.resolvedMode;
+
         // Free FLD intermediates no longer needed
         Er_vol.clear(); Er_vol.shrink_to_fit();
         D_cell.clear(); D_cell.shrink_to_fit();
@@ -1224,9 +1274,9 @@ int PostProcessIMC::RunPostProcessMain(
         params.withMultigroupOpacity = false;
 #endif
         params.withCompton = cfg.compton;
-        // Post-processing runs no end-of-step correction or settlement, so the Thinned machinery does not apply
-        // and its grids need not be log-uniform: keep the Mean events.
-        params.comptonEventMode = STORM::ComptonEventMode::Mean;
+        params.comptonEventMode = cfg.compton
+            ? STORM::ComptonEventMode::Exact
+            : STORM::ComptonEventMode::Mean;
         params.comptonMatrixSamples = cfg.comptonSamples;
         params.comptonAngleDependent = cfg.comptonAngleDependent;
 
@@ -1299,80 +1349,170 @@ int PostProcessIMC::RunPostProcessMain(
             std::cerr << std::flush;
         }
 
-        // The session owns the manager. Passing a copy would leave this
-        // local shared_ptr keeping the original manager alive after the
-        // measured-LB repartition replaces runtime.manager; the stale
-        // manager's P2P engine then still has particle receives posted on
-        // the old neighbour list and silently swallows the first message
-        // from every old neighbour in the next generation.
+        // Move transport handles into the session so no local shared_ptr keeps
+        // old MonteCarloManager3D / RadiationIMC / boundary / MG observer /
+        // MG opacity instances alive across measured-LB repartitions or grey
+        // pass resource release (#4 Trap #9). Capture a weak_ptr to MG opacity
+        // so refcount stays 1 and stale post-reset calls fail safely.
+        std::weak_ptr<OpacityCalculator> mgOpacityWeak = opacity;
         PostProcessSession runtime{
-            rank, mpiSize, tess, cells, extensives, eos, opacity, greyOpacity,
-            observer, boundary, popControl, physics, std::move(manager), params, Ncells,
-            snapshot.time, snapshot.cycle, dummyCell, fldLuminosity,
-            totalFldLum,
-            [&](std::unordered_map<size_t, double> factors) {
+            rank, mpiSize, tess, cells, extensives, eos, std::move(opacity),
+            greyOpacity, std::move(observer), std::move(boundary),
+            std::move(popControl), std::move(physics), std::move(manager),
+            params, Ncells, snapshot.time, snapshot.cycle, dummyCell,
+            fldLuminosity, totalFldLum,
+            [&, mgOpacityWeak](std::unordered_map<size_t, double> factors) {
+                auto locked = mgOpacityWeak.lock();
+                if (!locked)
+                    throw UniversalError("applyOpacityScaleFactors called after multigroup opacity was released");
                 scenario.factories.applyOpacityScaleFactors(
-                    *opacity, std::move(factors));
+                    *locked, std::move(factors));
             }};
+        runtime.startupPerCellDtComputed = true;
+        runtime.resolvedCoolingLimitTimeMode = startupDt.resolvedMode;
+        runtime.startupMinDt = startupDt.globalMinDt;
+        runtime.startupMaxDt = startupDt.globalMaxDt;
+        runtime.startupGlobalCourantDt = startupDt.globalCourantDt;
+        runtime.startupMinDtCellID = startupDt.minDtCellID;
+        runtime.startupMinDtCellRadius = startupDt.minDtCellRadius;
+        runtime.startupMinDtCellDensity = startupDt.minDtCellDensity;
+        runtime.startupMinDtCellTemperature = startupDt.minDtCellTemperature;
 
         if (scenario.factories.configureSource) {
             SourceContext sourceContext{
-                tess, cells, *opacity, *greyOpacity, *observer, *physics,
-                parallel};
+                tess, cells, *runtime.opacity, *greyOpacity, *runtime.observer,
+                *runtime.physics, parallel};
             scenario.factories.configureSource(sourceContext, scenario.defaults);
         }
 
         if (cfg.photosphere) {
-            observer->setPhotosphereData(ComputeObserverPhotospheres(cfg, runtime));
+            runtime.observer->setPhotosphereData(ComputeObserverPhotospheres(cfg, runtime));
         }
 
         if (cfg.fluxSourceCompare) {
             InitializeFluxSourceSurface(cfg, runtime);
             AttachEmissionSurfaceToObserver(cfg, runtime);
-            ReportVolumeSourceGroups(cfg, runtime, *opacity, "snapshot");
-            // The face fluxes of the first source setup use the snapshot
-            // temperatures, not the limited ones.
-            runtime.fluxSourceSnapshotTemperature.resize(Ncells);
-            for (size_t i = 0; i < Ncells; ++i)
+            ReportVolumeSourceGroups(cfg, runtime, *runtime.opacity, "snapshot");
+
+            // First setup on the exact original snapshot temperatures builds
+            // the frozen CER face table, removes enclosed pockets, and sets
+            // unscaled runtime.fluxSourceRawLuminosity.
+            size_t const setupN = runtime.tess.GetPointNo();
+            runtime.fluxSourceSnapshotTemperature.resize(setupN);
+            for (size_t i = 0; i < setupN; ++i)
                 runtime.fluxSourceSnapshotTemperature[i] = cells[i].temperature;
-            // Optional Fleck=0 Lucy radiative-equilibrium relaxation on
-            // thermally coupled (near-LTE) outside cells before the Fleck=1
-            // forward pass; the grey pass restores the original snapshot.
-            ApplyTemperatureRelaxation(cfg, runtime);
-            // After the surface, the FLD luminosity and the photospheres
-            // (all from the snapshot temperatures), before any source setup.
-            ApplyVolumeEmissionCoolingLimit(cfg, runtime);
+            {
+                Config firstCfg = cfg;
+                firstCfg.volumeEmissionEnabled = false;
+                runtime.fluxSourceLuminosityScale = 1.0;
+                ConfigureFluxSourceForCurrentDecomposition(
+                    firstCfg, runtime, *runtime.physics, *runtime.opacity, true);
+            }
+
+            if (!cfg.restartFrom.empty())
+                CheckRestartSourceSurface(cfg.restartFrom, runtime, rank);
+
+            // Initialize rank-local per-cell state (and localComptonEg when
+            // Compton is enabled) on the true outside mask.
+            InitializeLocalCellPostProcessState(cfg, runtime);
+
+            bool restoredRelaxState = false;
+            if (!cfg.restartFrom.empty()) {
+                bool const loadComptonEg = cfg.compton &&
+                    cfg.temperatureRelaxationIterations > 0 &&
+                    runtime.localComptonEgActive;
+                restoredRelaxState = LoadRestartTemperatureRelaxationState(
+                    cfg.restartFrom, runtime, loadComptonEg, rank);
+            }
+
+            if (!restoredRelaxState) {
+                // Stage-1 CoolingLimit on non-LTE shock cells (!kLteEligible
+                // when Phase B is enabled; all outside cells otherwise).
+                ApplyStage1CoolingLimit(cfg, runtime);
+                // Phase B: stratified per-cell Fleck=0 Lucy relaxation on LTE
+                // cells with frozen alpha_i(T_snap) and shock cells at Fleck=1.
+                ApplyTemperatureRelaxation(cfg, runtime);
+                // Stage-2 CoolingLimit fallback on under-sampled LTE cells
+                // (cumulativeLambda < minCumulativeConfidence), restoring
+                // (origT, origErad) first and merging into localCellState.
+                ApplyStage2CoolingLimitFallback(cfg, runtime);
+            }
+            // Rebuild conserved extensives unconditionally after both fresh
+            // Stage-1 / Phase-B / Stage-2 and Schema-4 restart restoration.
+            {
+                size_t const curN = runtime.tess.GetPointNo();
+                runtime.extensives.resize(curN);
+                for (size_t i = 0; i < curN; ++i)
+                    PrimitiveToConserved(cells[i], runtime.tess.GetVolume(i), runtime.extensives[i]);
+            }
+
 #if ENERGY_GROUPS_NUM > 1
-            // alpha is a function of each cell's temperature: rebuild it for
-            // the limited temperatures before any source setup or transport
-            // (the surface and FLD above keep the snapshot-temperature alpha).
-            // The counts are global, so every rank takes the same branch.
-            // Rosseland scaling clears the factors for the limit (it
-            // evaluates them at the limited temperatures itself).
-            if (cfg.opacityScaleMode != imc_postprocess_tde::OpacityScaleMode::None &&
-                (runtime.coolingLimit.hotLimitedCells + runtime.coolingLimit.coldLimitedCells > 0 ||
-                 (cfg.opacityScaleMode == imc_postprocess_tde::OpacityScaleMode::Rosseland &&
-                  runtime.coolingLimit.applied))) {
-                RecomputeOpacityScaleFactors(
-                    *opacity, *greyOpacity, cells, Ncells, rank,
-                    cfg.opacityScaleMode,
-                    cfg.opacityScaleAlphaMin, cfg.opacityScaleAlphaMax,
-                    runtime.applyOpacityScaleFactors,
-                    "after cooling limit");
+            // Recompute opacity scale factors alpha(T) ONCE on final Phase-C
+            // temperatures before Phase-C source installation and transport.
+            {
+                size_t const curN = runtime.tess.GetPointNo();
+                bool const needAlphaRefresh =
+                    cfg.opacityScaleMode != imc_postprocess_tde::OpacityScaleMode::None &&
+                    (restoredRelaxState ||
+                     runtime.temperatureRelaxation.applied ||
+                     runtime.coolingLimit.hotLimitedCells + runtime.coolingLimit.coldLimitedCells > 0 ||
+                     (cfg.opacityScaleMode == imc_postprocess_tde::OpacityScaleMode::Rosseland &&
+                      runtime.coolingLimit.applied));
+                if (needAlphaRefresh) {
+                    RecomputeOpacityScaleFactors(
+                        *runtime.opacity, *greyOpacity, cells, curN, rank,
+                        cfg.opacityScaleMode,
+                        cfg.opacityScaleAlphaMin, cfg.opacityScaleAlphaMax,
+                        runtime.applyOpacityScaleFactors,
+                        "before phase-C");
+                }
             }
 #endif
-            if (runtime.coolingLimit.applied)
-                ReportVolumeSourceGroups(cfg, runtime, *opacity, "cooling_limited");
-            ConfigureFluxSourceForCurrentDecomposition(cfg, runtime, *physics, *opacity, true);
+
+            // Refresh MG observer photospheres on final Phase-C temperatures
+            // while preserving original-snapshot grey photospheres.
+            if (cfg.photosphere && runtime.temperatureRelaxation.applied) {
+                SphericalObserver::PhotosphereData preservedGrey;
+                bool const hadGrey = runtime.observer->hasPhotosphereData() &&
+                                     runtime.observer->getPhotosphereData().hasGrey();
+                if (hadGrey)
+                    preservedGrey = runtime.observer->getPhotosphereData();
+                SphericalObserver::PhotosphereData updated = ComputeObserverPhotospheres(cfg, runtime);
+                if (hadGrey) {
+                    updated.greyRadiusTauTotal = std::move(preservedGrey.greyRadiusTauTotal);
+                    updated.greyRadiusThermalization = std::move(preservedGrey.greyRadiusThermalization);
+                    updated.greyValidTauTotal = std::move(preservedGrey.greyValidTauTotal);
+                    updated.greyValidThermalization = std::move(preservedGrey.greyValidThermalization);
+                }
+                runtime.observer->setPhotosphereData(std::move(updated));
+                AttachEmissionSurfaceToObserver(cfg, runtime);
+            }
+
+            // Reset measured-LB step counters after Phase B / Stage-2 before
+            // installing Phase-C sources.
+            if (runtime.manager) {
+                auto& stepCounters = runtime.manager->GetCellsStepsCounters();
+                std::fill(stepCounters.begin(), stepCounters.end(), size_t(0));
+            }
+
+            if (runtime.coolingLimit.applied && !restoredRelaxState)
+                ReportVolumeSourceGroups(cfg, runtime, *runtime.opacity, "cooling_limited");
+
+            ConfigureFluxSourceForCurrentDecomposition(cfg, runtime, *runtime.physics, *runtime.opacity, true);
+            InstallLocalPhysicsOverrides(cfg, runtime, *runtime.physics, true);
             if (cfg.volumeEmissionEnabled) {
-                // After the first source setup (it fills fluxSourceCellIDs).
+                // After source setup (fills fluxSourceCellIDs).
                 BuildEscapeOriginHotCells(cfg, runtime);
-                observer->setEscapeOriginClassification(
+                runtime.observer->setEscapeOriginClassification(
                     &runtime.fluxSourceCellIDs, &runtime.escapeOriginHotCells);
             }
+        } else {
+            if (!cfg.restartFrom.empty())
+                CheckRestartSourceSurface(cfg.restartFrom, runtime, rank);
+            if (cfg.compton)
+                InitializeLocalCellPostProcessState(cfg, runtime);
+            InstallLocalPhysicsOverrides(cfg, runtime, *runtime.physics, true);
         }
-        if (!cfg.restartFrom.empty())
-            CheckRestartSourceSurface(cfg.restartFrom, runtime, rank);
 
         Config const passConfig = MakePassOutputConfig(cfg);
 #ifdef RICH_MPI

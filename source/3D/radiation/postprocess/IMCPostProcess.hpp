@@ -91,10 +91,13 @@ enum class CoolingLimitMode { Temperature, Emission };
 
 // CER boundary luminosity used during radiative-equilibrium temperature
 // relaxation (and kept for the subsequent multigroup Fleck=1 pass).
+// Auto (default): Hydro when flux-source.boundary-mode != legacy-clipped,
+// Fld when legacy-clipped (or when continuing legacy Schema-2/3 restarts).
 // Fld: rescale CER face fluxes uniformly (preserving their 3D angular pattern)
-// so Phase-B escaping luminosity matches the outer-sphere L_FLD(R_obs).
+// so Phase-B escaping luminosity matches the outer-sphere L_FLD(R_obs) (minus
+// escaping non-LTE shock power).
 // Hydro: keep the raw hydro FLD face flux on the CER without rescaling.
-enum class TemperatureRelaxationCerFlux { Fld, Hydro };
+enum class TemperatureRelaxationCerFlux { Auto, Fld, Hydro };
 
 // Command-line spelling of option values, shared by the parser, the logs and
 // the error messages.
@@ -384,7 +387,7 @@ struct PostProcessConfig
         // Transport duration [s] during relaxation iterations
         // (0 = max(20 * transport.duration, 2e7)).
         double transportTime = 0.0;
-        TemperatureRelaxationCerFlux cerFlux = TemperatureRelaxationCerFlux::Fld;
+        TemperatureRelaxationCerFlux cerFlux = TemperatureRelaxationCerFlux::Auto;
         // Minimum cumulative Lucy confidence Lambda_i required to skip Stage-2 cooling-limit fallback.
         double minCumulativeConfidence = 0.5;
         // Fraction of Phase-B packets allocated to non-LTE shock volume emission (rest to CER faces).
@@ -566,6 +569,9 @@ struct PostProcessPassResult
     double crossingLuminosity = 0.0;
     double crossingLuminosityStderr = 0.0;
     double emittedEnergy = 0.0;
+    double coreSinkEnergy = 0.0;
+    double comptonWork = 0.0;
+    double dopplerWork = 0.0;
     double timedOutFraction = 0.0;
     double luminosityWeightedPolarizationDegree = 0.0;
     uint64_t polarizedObserverCount = 0;

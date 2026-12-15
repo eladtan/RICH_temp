@@ -98,15 +98,15 @@ void ApplyStage2CoolingLimitFallback(
     Config const& cfg,
     PostprocessRuntime& runtime);
 
-// The grey pass emits with the grey table's Planck mean. When the multigroup
-// limit used another one (and cfg.volumeEmissionCoolingLimitPerPass), restores
-// the snapshot temperatures of the cells it changed and limits every outside
-// cell again with the grey table and the same t_hydro: temperatures and, in
-// emission mode, runtime.coolingLimitEmissionCaps are replaced; the summary
-// goes to runtime.greyCoolingLimit (rank 0 prints
-// VOLUME_EMISSION_COOLING_LIMIT pass=grey). No-op otherwise. Call once, after
-// the multigroup pass and before the grey pass's first source setup.
-// Collective.
+// The grey pass emits with the grey table's Planck mean. When temperature
+// relaxation ran or the multigroup limit used another Planck mean (and
+// cfg.volumeEmissionCoolingLimitPerPass), restores rank-local (origT, origErad)
+// from localCellState and limits every outside cell again with the grey table
+// and per-cell cells[i].dt: temperatures and rank-local emissionCap /
+// effectiveElectronT are replaced; the summary goes to runtime.greyCoolingLimit
+// (rank 0 prints VOLUME_EMISSION_COOLING_LIMIT pass=grey). No-op otherwise.
+// Call once, after the multigroup pass and before the grey pass's first source
+// setup. Collective.
 void ApplyGreyPassCoolingLimit(
     Config const& cfg,
     PostprocessRuntime& runtime);
@@ -117,16 +117,26 @@ void BuildEscapeOriginHotCells(
     Config const& cfg,
     PostprocessRuntime& runtime);
 
-// Emission scale of a cell under the emission-mode cooling limit
-// (runtime.coolingLimitEmissionCaps): the factor on its gross emission
-// `gross` (erg/s) at which its net emission, gross x scale - absorbed, equals
-// its cap, where `absorbed` is its absorption of the snapshot radiation with
-// the same Planck mean. At most 1; 1 for a cell without a cap.
+// O(1) emission scale of an owned cell under the emission-mode cooling limit
+// (runtime.localCellState[localCellIndex].emissionCap): the factor on its gross
+// emission `gross` (erg/s) at which its net emission, gross x scale - absorbed,
+// equals its cap, where `absorbed` is its absorption of the snapshot radiation
+// with the same Planck mean. At most 1; 1 for a cell without a cap.
 double CoolingLimitEmissionScale(
     PostprocessRuntime const& runtime,
-    size_t cellID,
+    size_t localCellIndex,
     double gross,
     double absorbed);
+
+// Initializes a single cell's volumetric Compton group energy density [erg/cm^3]
+// from snapshot cell.Eg (if usable) or Planck split of rho * origErad at T_rad
+// (never at T_gas).
+void InitializeCellComptonEgFromSnapshot(
+    Config const& cfg,
+    OpacityCalculator const* multigroupOpacity,
+    ComputationalCell3D const& cell,
+    double origErad,
+    std::array<double, ENERGY_GROUPS_NUM>& outEg);
 
 // Multigroup source-spectrum diagnostic of the volume emission, over the cells
 // at or beyond the flux-source surface at their current temperatures: per

@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #ifdef __linux__
@@ -102,65 +103,69 @@ struct LogHistogram
     }
 };
 
-std::vector<PostprocessRuntime::RelaxedCellSnapshot> GatherSortedSnapshots(
-    std::vector<PostprocessRuntime::RelaxedCellSnapshot> const& local)
+std::vector<std::uint8_t> BuildPhaseBFleckZeroMask(PostprocessRuntime const& runtime)
 {
-    std::vector<uint64_t> localIDs(local.size());
-    std::vector<double> localTemps(local.size());
-    std::vector<double> localErads(local.size());
-    for (size_t k = 0; k < local.size(); ++k) {
-        localIDs[k] = static_cast<uint64_t>(local[k].id);
-        localTemps[k] = local[k].temperature;
-        localErads[k] = local[k].erad;
+    size_t const nCells = runtime.tess.GetPointNo();
+    std::vector<std::uint8_t> mask(nCells, 0);
+    if (!runtime.localCellStateInitialized)
+        return mask;
+    using State = PostprocessRuntime::LocalCellPostProcessState;
+    for (size_t i = 0; i < nCells && i < runtime.localCellState.size(); ++i) {
+        if ((runtime.localCellState[i].flags & State::kLteEligible) != 0)
+            mask[i] = 1;
     }
-
-    std::vector<uint64_t> allIDs = localIDs;
-    std::vector<double> allTemps = localTemps;
-    std::vector<double> allErads = localErads;
-#ifdef RICH_MPI
-    int size = 1;
-    MPI_Comm_size(MPI_COMM_WORLD, &size);
-    int const localCount = static_cast<int>(local.size());
-    std::vector<int> counts(static_cast<size_t>(size), 0);
-    std::vector<int> displs(static_cast<size_t>(size), 0);
-    MPI_Allgather(&localCount, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
-    long long total = 0;
-    for (size_t r = 0; r < counts.size(); ++r) {
-        displs[r] = static_cast<int>(total);
-        total += counts[r];
-    }
-    if (total > static_cast<long long>(std::numeric_limits<int>::max()))
-        throw UniversalError("Temperature relaxation: too many relaxed cells to gather");
-    allIDs.assign(static_cast<size_t>(total), 0);
-    allTemps.assign(static_cast<size_t>(total), 0.0);
-    allErads.assign(static_cast<size_t>(total), 0.0);
-    MPI_Allgatherv(localIDs.data(), localCount, MPI_UINT64_T,
-                   allIDs.data(), counts.data(), displs.data(), MPI_UINT64_T, MPI_COMM_WORLD);
-    MPI_Allgatherv(localTemps.data(), localCount, MPI_DOUBLE,
-                   allTemps.data(), counts.data(), displs.data(), MPI_DOUBLE, MPI_COMM_WORLD);
-    MPI_Allgatherv(localErads.data(), localCount, MPI_DOUBLE,
-                   allErads.data(), counts.data(), displs.data(), MPI_DOUBLE, MPI_COMM_WORLD);
-#endif
-
-    std::vector<PostprocessRuntime::RelaxedCellSnapshot> sorted;
-    sorted.reserve(allIDs.size());
-    for (size_t k = 0; k < allIDs.size(); ++k) {
-        sorted.push_back(PostprocessRuntime::RelaxedCellSnapshot{
-            static_cast<size_t>(allIDs[k]), allTemps[k], allErads[k]});
-    }
-    std::sort(sorted.begin(), sorted.end(),
-              [](auto const& a, auto const& b) { return a.id < b.id; });
-    return sorted;
+    return mask;
 }
 
 #ifdef RICH_MPI
+// Refreshes local ID-keyed opacity scale factors evaluated strictly at the
+// frozen snapshot temperature origT after MPI cell migration during Phase B.
+void RefreshFrozenSnapshotOpacityScaleFactors(
+    Config const& cfg,
+    PostprocessRuntime& runtime)
+{
+#if ENERGY_GROUPS_NUM > 1
+    if (cfg.opacityScaleMode == OpacityScaleMode::None || !runtime.opacity ||
+        !runtime.greyOpacity || !runtime.applyOpacityScaleFactors)
+        return;
+    // Clear existing scale factors first so migrated cells do not miss in the
+    // old ID map and ComputeOpacityScaleFactor evaluates unscaled MG opacity.
+    runtime.applyOpacityScaleFactors(std::unordered_map<size_t, double>());
+    size_t const nCells = runtime.tess.GetPointNo();
+    std::unordered_map<size_t, double> factors;
+    factors.reserve(nCells);
+    for (size_t i = 0; i < nCells && i < runtime.cells.size(); ++i) {
+        ComputationalCell3D atSnap = runtime.cells[i];
+        if (runtime.localCellStateInitialized && i < runtime.localCellState.size() &&
+            runtime.localCellState[i].origT > 0.0 &&
+            std::isfinite(runtime.localCellState[i].origT)) {
+            atSnap.temperature = runtime.localCellState[i].origT;
+        }
+        double alpha = 1.0;
+        if (ComputeOpacityScaleFactor(*runtime.opacity, *runtime.greyOpacity, atSnap,
+                                      cfg.opacityScaleMode, alpha)) {
+            if (cfg.opacityScaleAlphaMin > 0.0)
+                alpha = std::max(alpha, cfg.opacityScaleAlphaMin);
+            if (cfg.opacityScaleAlphaMax > 0.0)
+                alpha = std::min(alpha, cfg.opacityScaleAlphaMax);
+        } else {
+            alpha = 1.0;
+        }
+        factors.emplace(runtime.cells[i].ID, alpha);
+    }
+    runtime.applyOpacityScaleFactors(std::move(factors));
+#else
+    (void)cfg;
+    (void)runtime;
+#endif
+}
+
 void RepartitionRuntimeForRelaxation(
     Config const& cfg,
     Config const& relaxCfg,
     PostprocessRuntime& runtime,
     std::vector<double> weights,
-    std::string const& label,
-    std::vector<std::vector<double>*> const& cellFieldsToMigrate)
+    std::string const& label)
 {
     size_t const oldN = runtime.tess.GetPointNo();
     if (weights.size() != oldN)
@@ -189,13 +194,10 @@ void RepartitionRuntimeForRelaxation(
     runtime.tess.BuildParallel(points, weights);
     runtime.tess.ShrinkToFit();
 
+    // Unconditionally enter MPI_exchange_data across ALL ranks, including
+    // N_owned == 0 empty ranks (never guard on vector empty()).
     MPI_exchange_data(runtime.tess, runtime.cells, false, 1, &runtime.dummyCell);
-    for (std::vector<double>* field : cellFieldsToMigrate) {
-        if (field == nullptr || field->empty())
-            continue;
-        double dummy = 0.0;
-        MPI_exchange_data(runtime.tess, *field, false, 1, &dummy);
-    }
+    MigrateLocalPostProcessState(runtime);
 
     size_t const newN = runtime.tess.GetPointNo();
     runtime.nCells = newN;
@@ -214,24 +216,18 @@ void RepartitionRuntimeForRelaxation(
     malloc_trim(0);
 #endif
 
-#if ENERGY_GROUPS_NUM > 1
-    if (cfg.opacityScaleMode != OpacityScaleMode::None) {
-        RecomputeOpacityScaleFactors(
-            *runtime.opacity, *runtime.greyOpacity, runtime.cells, newN, runtime.rank,
-            cfg.opacityScaleMode,
-            cfg.opacityScaleAlphaMin, cfg.opacityScaleAlphaMax,
-            runtime.applyOpacityScaleFactors,
-            label);
-    }
-#endif
+    // Keep alpha_i frozen at snapshot temperature origT across Phase-B migration.
+    RefreshFrozenSnapshotOpacityScaleFactors(cfg, runtime);
 
     runtime.boundary = std::make_shared<VacuumBoundaryCondition<Vector3D, Tessellation3D>>(runtime.tess);
     runtime.physics = std::make_shared<RadiationIMC>(
         runtime.tess, runtime.boundary, runtime.cells, runtime.extensives,
         runtime.eos, runtime.opacity, runtime.params);
     runtime.physics->setObserver(runtime.observer);
+    std::vector<std::uint8_t> const fleckZeroMask = BuildPhaseBFleckZeroMask(runtime);
     ConfigureFluxSourceForCurrentDecomposition(
-        relaxCfg, runtime, *runtime.physics, *runtime.opacity, true);
+        relaxCfg, runtime, *runtime.physics, *runtime.opacity, true, &fleckZeroMask);
+    InstallLocalPhysicsOverrides(relaxCfg, runtime, *runtime.physics, true);
 
     runtime.popControl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(runtime.tess);
     MonteCarloConfig monteCarloConfig;
@@ -351,81 +347,44 @@ void ApplyTemperatureRelaxation(
     if (!(cfg.temperatureRelaxationTransportTime >= 0.0) ||
         !std::isfinite(cfg.temperatureRelaxationTransportTime))
         throw UniversalError("temperature-relaxation.transport-time must be >= 0");
+    if (!(cfg.temperatureRelaxationMinCumulativeConfidence >= 0.0) ||
+        !(cfg.temperatureRelaxationMinCumulativeConfidence <= 1.0) ||
+        !std::isfinite(cfg.temperatureRelaxationMinCumulativeConfidence))
+        throw UniversalError("temperature-relaxation.min-cumulative-confidence must be in [0, 1]");
+    if (!(cfg.temperatureRelaxationShockPacketFraction >= 0.0) ||
+        !(cfg.temperatureRelaxationShockPacketFraction <= 1.0) ||
+        !std::isfinite(cfg.temperatureRelaxationShockPacketFraction))
+        throw UniversalError("temperature-relaxation.shock-packet-fraction must be in [0, 1]");
     if (!runtime.physics || !runtime.manager || !runtime.opacity || !runtime.observer)
         throw UniversalError("Temperature relaxation requires initialized transport runtime");
 
     int const rank = runtime.rank;
+    using State = PostprocessRuntime::LocalCellPostProcessState;
 
-    // Step 1: build the frozen hydro CER face-flux table on the original
-    // snapshot temperatures, with volume emission off.
-    Config relaxCfg = cfg;
-    relaxCfg.volumeEmissionEnabled = false;
-    runtime.fluxSourceLuminosityScale = 1.0;
-    ConfigureFluxSourceForCurrentDecomposition(
-        relaxCfg, runtime, *runtime.physics, *runtime.opacity, true);
+    if (!runtime.localCellStateInitialized)
+        InitializeLocalCellPostProcessState(cfg, runtime);
 
-    if (cfg.temperatureRelaxationCerFlux == TemperatureRelaxationCerFlux::Fld &&
-        runtime.totalFldLuminosity > 0.0 && runtime.fluxSourceRawLuminosity > 0.0) {
-        runtime.fluxSourceLuminosityScale =
-            runtime.totalFldLuminosity / runtime.fluxSourceRawLuminosity;
-        ConfigureFluxSourceForCurrentDecomposition(
-            relaxCfg, runtime, *runtime.physics, *runtime.opacity, true);
-    }
+    // Resolve CER flux mode (Auto defaults to Hydro when boundaryMode != LegacyClipped).
+    TemperatureRelaxationCerFlux const effectiveCerFlux =
+        (cfg.temperatureRelaxationCerFlux == TemperatureRelaxationCerFlux::Auto)
+            ? (cfg.fluxSourceBoundaryMode != FluxSourceBoundaryMode::LegacyClipped
+                   ? TemperatureRelaxationCerFlux::Hydro
+                   : TemperatureRelaxationCerFlux::Fld)
+            : cfg.temperatureRelaxationCerFlux;
 
-#ifdef RICH_MPI
-    // Pre-rebalance across MPI ranks BEFORE iter=0 so CER face cells and
-    // optically thick envelope cells are spread evenly across all ranks
-    // instead of sitting on a handful of ranks in the raw snapshot layout.
-    if (cfg.measuredLoadBalance && runtime.mpiSize > 1) {
-        size_t const preN = runtime.tess.GetPointNo();
-        std::vector<unsigned char> const preOutside = BuildOutsideFluxSourceMask(cfg, runtime);
-        std::vector<double> preWeights(preN, 1.0);
-        for (size_t i = 0; i < preN; ++i) {
-            if (i >= preOutside.size() || preOutside[i] == 0)
-                continue;
-            double const vol = std::max(runtime.tess.GetVolume(i), 0.0);
-            double const length = std::cbrt(vol);
-            double const sigS = runtime.opacity->CalcScatteringOpacity(runtime.cells[i]);
-            double const tauS = (sigS > 0.0 && std::isfinite(sigS)) ? (sigS * length) : 0.0;
-            bool const isFace = i < runtime.fluxSourceCellLuminosity.size() &&
-                                runtime.fluxSourceCellLuminosity[i] > 0.0;
-            if (isFace)
-                preWeights[i] = 500.0 + 50.0 * std::min(tauS, 50.0);
-            else if (tauS > 0.01)
-                preWeights[i] = 20.0 + 100.0 * std::min(tauS, 50.0);
-            else
-                preWeights[i] = 2.0;
-        }
-        RepartitionRuntimeForRelaxation(cfg, relaxCfg, runtime, std::move(preWeights),
-                                        "TEMP_RELAX_PRE_LB", {});
-    }
-#endif
-
-    // Step 2: classify outside cells eligible for LTE envelope relaxation and
-    // record original snapshot (T, Erad) on the current decomposition.
+    // Count global outside and LTE-eligible cells from rank-local state.
     size_t nCells = runtime.tess.GetPointNo();
-    if (runtime.cells.size() < nCells)
-        throw UniversalError("Temperature relaxation: fewer cells than tessellation points");
+    if (runtime.cells.size() < nCells || runtime.localCellState.size() < nCells)
+        throw UniversalError("Temperature relaxation: cell or localCellState size mismatch");
 
-    std::vector<unsigned char> const outside = BuildOutsideFluxSourceMask(cfg, runtime);
-    std::vector<double> eligibleFlag(nCells, 0.0);
-    std::vector<double> origT(nCells, 0.0);
-    std::vector<double> origErad(nCells, 0.0);
-    std::vector<double> updatedFlag(nCells, 0.0);
     uint64_t localOutside = 0;
     uint64_t localEligible = 0;
     for (size_t i = 0; i < nCells; ++i) {
-        origT[i] = runtime.cells[i].temperature;
-        origErad[i] = runtime.cells[i].Erad;
-        if (i >= outside.size() || outside[i] == 0)
-            continue;
-        ++localOutside;
-        double const eradVol = runtime.cells[i].density * runtime.cells[i].Erad;
-        double const tRad = (eradVol > 0.0 && std::isfinite(eradVol))
-            ? std::pow(eradVol / CG::radiation_constant, 0.25) : 0.0;
-        if (IsCellLteEligible(runtime.cells[i].temperature, tRad, cfg.temperatureRelaxationMaxLteRatio)) {
-            eligibleFlag[i] = 1.0;
-            ++localEligible;
+        uint32_t const f = runtime.localCellState[i].flags;
+        if ((f & State::kOutside) != 0) {
+            ++localOutside;
+            if ((f & State::kLteEligible) != 0)
+                ++localEligible;
         }
     }
     uint64_t globalCounts[2] = {localOutside, localEligible};
@@ -435,32 +394,97 @@ void ApplyTemperatureRelaxation(
     uint64_t const globalOutside = globalCounts[0];
     uint64_t const globalEligible = globalCounts[1];
 
+    if (globalEligible == 0) {
+        runtime.fluxSourceLuminosityScale = 1.0;
+        return;
+    }
+
+    // RAII guard ensures runtime.phaseBActive is cleared on any exit path.
+    struct PhaseBGuard
+    {
+        bool& active;
+        explicit PhaseBGuard(bool& flag) : active(flag) { active = true; }
+        ~PhaseBGuard() { active = false; }
+    } phaseBGuard(runtime.phaseBActive);
+
+    // Step 1: configure stratified CER + non-LTE shock volume sources.
+    // LTE cells (fleckZeroMask[i] == 1) have volume emission masked off and
+    // run at Fleck = 0; non-LTE shock cells (fleckZeroMask[i] == 0) stay at
+    // Fleck = 1 with energy-proportional volume emission (burninExact = false)
+    // and their Stage-1 emission caps.
+    Config relaxCfg = cfg;
+    relaxCfg.volumeEmissionBurninExact = false;
+    runtime.fluxSourceLuminosityScale = 1.0;
+    {
+        std::vector<std::uint8_t> const fleckZeroMask = BuildPhaseBFleckZeroMask(runtime);
+        ConfigureFluxSourceForCurrentDecomposition(
+            relaxCfg, runtime, *runtime.physics, *runtime.opacity, true, &fleckZeroMask);
+    }
+
+    if (effectiveCerFlux == TemperatureRelaxationCerFlux::Fld &&
+        runtime.totalFldLuminosity > 0.0 && runtime.fluxSourceRawLuminosity > 0.0) {
+        runtime.fluxSourceLuminosityScale =
+            runtime.totalFldLuminosity / runtime.fluxSourceRawLuminosity;
+        std::vector<std::uint8_t> const fleckZeroMask = BuildPhaseBFleckZeroMask(runtime);
+        ConfigureFluxSourceForCurrentDecomposition(
+            relaxCfg, runtime, *runtime.physics, *runtime.opacity, true, &fleckZeroMask);
+    }
+
     if (rank == 0) {
         std::cout << "TEMP_RELAX_START iterations=" << cfg.temperatureRelaxationIterations
-                  << " cer_flux=" << PostProcessIMC::OptionValueName(cfg.temperatureRelaxationCerFlux)
+                  << " cer_flux=" << PostProcessIMC::OptionValueName(effectiveCerFlux)
                   << " cer_scale_init=" << runtime.fluxSourceLuminosityScale
                   << " max_lte_ratio=" << cfg.temperatureRelaxationMaxLteRatio
                   << " damping=" << cfg.temperatureRelaxationDamping
                   << " min_crossings=" << cfg.temperatureRelaxationMinCrossings
                   << " max_step_factor=" << cfg.temperatureRelaxationMaxStepFactor
+                  << " min_cum_conf=" << cfg.temperatureRelaxationMinCumulativeConfidence
+                  << " shock_frac=" << cfg.temperatureRelaxationShockPacketFraction
                   << " outside_cells=" << globalOutside
                   << " eligible_cells=" << globalEligible
                   << " decoupled_cells=" << (globalOutside - globalEligible)
                   << std::endl;
     }
 
-    if (globalEligible == 0) {
-        runtime.fluxSourceLuminosityScale = 1.0;
-        return;
+#ifdef RICH_MPI
+    // Pre-rebalance across MPI ranks BEFORE iter=0 so CER face cells,
+    // optically thick envelope cells, and active shock cells are spread evenly.
+    if (cfg.measuredLoadBalance && runtime.mpiSize > 1) {
+        size_t const preN = runtime.tess.GetPointNo();
+        std::vector<double> preWeights(preN, 1.0);
+        for (size_t i = 0; i < preN; ++i) {
+            if ((runtime.localCellState[i].flags & State::kOutside) == 0)
+                continue;
+            double const vol = std::max(runtime.tess.GetVolume(i), 0.0);
+            double const length = std::cbrt(vol);
+            double const sigS = runtime.opacity->CalcScatteringOpacity(runtime.cells[i]);
+            double const tauS = (sigS > 0.0 && std::isfinite(sigS)) ? (sigS * length) : 0.0;
+            bool const isFace = i < runtime.fluxSourceCellLuminosity.size() &&
+                                runtime.fluxSourceCellLuminosity[i] > 0.0;
+            bool const isShockEmitter = i < runtime.volumeEmissionCellLuminosity.size() &&
+                                        runtime.volumeEmissionCellLuminosity[i] > 0.0;
+            if (isFace)
+                preWeights[i] = 500.0 + 50.0 * std::min(tauS, 50.0);
+            else if (isShockEmitter)
+                preWeights[i] = 200.0 + 50.0 * std::min(tauS, 50.0);
+            else if (tauS > 0.01)
+                preWeights[i] = 20.0 + 100.0 * std::min(tauS, 50.0);
+            else
+                preWeights[i] = 2.0;
+        }
+        RepartitionRuntimeForRelaxation(cfg, relaxCfg, runtime, std::move(preWeights),
+                                        "TEMP_RELAX_PRE_LB");
+        nCells = runtime.tess.GetPointNo();
     }
+#endif
 
-    // Step 3: configure Fleck=0 CER-only transport with a dedicated observer so
-    // the production observer's tallies and photosphere data stay untouched.
+    // Step 2: configure per-cell Fleck=0 / shock Fleck=1 transport with a
+    // dedicated observer so the production observer's tallies stay untouched.
     double const relaxTransportTime = (cfg.temperatureRelaxationTransportTime > 0.0)
         ? cfg.temperatureRelaxationTransportTime
         : std::max(20.0 * cfg.transportTime, 2.0e7);
-    double const relaxDdmcMinTau = std::min(cfg.ddmcMinCellOpticalDepth, 2.0);
-    double const relaxDdmcFaceTau = std::min(cfg.fluxSourceDDMCFaceOpticalDepth, 2.0);
+    double const relaxDdmcMinTau = std::max(cfg.ddmcMinCellOpticalDepth, 15.0);
+    double const relaxDdmcFaceTau = cfg.fluxSourceDDMCFaceOpticalDepth;
     size_t const faceCells = std::max<size_t>(1, runtime.fluxSourceCellIDs.size());
     size_t const relaxPhotonsPerCell = std::max<size_t>(
         1, (cfg.temperatureRelaxationPacketsPerIteration + 10 * faceCells - 1) / (10 * faceCells));
@@ -470,15 +494,26 @@ void ApplyTemperatureRelaxation(
 
     auto applyRelaxPhysicsSettings = [&]() {
         auto& phys = *runtime.physics;
+        phys.setPostProcessPolarizationEnabled(false);
         phys.setObserver(relaxObserver);
-        phys.setPostProcessForceFleckZero(true);
+        // Use per-cell fleckZeroMask (installed via InstallLocalPhysicsOverrides)
+        // instead of global postProcessForceFleckZero so non-LTE shock cells
+        // keep Fleck = 1 while LTE cells run at Fleck = 0.
+        phys.setPostProcessForceFleckZero(false);
+        InstallLocalPhysicsOverrides(relaxCfg, runtime, phys, true);
         phys.setWithEgTimeAvg(true);
         phys.setPostProcessTransportTime(relaxTransportTime);
-        phys.setPostProcessPolarizationEnabled(false);
         phys.setDDMCMinCellOpticalDepth(relaxDdmcMinTau);
         phys.setDDMCExternalSourceMinFaceOpticalDepth(relaxDdmcFaceTau);
         phys.setNewPhotonsPerCell(relaxPhotonsPerCell);
         phys.setPostProcessWeightSplit(0.0, {}, 1, 0);
+        phys.setPostProcessExplorationMaxWeight(0.0);
+        phys.setPostProcessLearnedMaxWeight(0.0);
+        bool const hasShockVolume = relaxCfg.volumeEmissionEnabled && runtime.volumeEmissionCells > 0;
+        double const shockFrac = hasShockVolume
+            ? std::clamp(cfg.temperatureRelaxationShockPacketFraction, 0.0, 0.95) : 0.0;
+        phys.setPostProcessStratifiedBudget(
+            1.0 - shockFrac, cfg.temperatureRelaxationPacketsPerIteration);
     };
     applyRelaxPhysicsSettings();
 
@@ -501,6 +536,7 @@ void ApplyTemperatureRelaxation(
     for (size_t iter = 0; iter < cfg.temperatureRelaxationIterations; ++iter) {
         auto const iterStart = std::chrono::steady_clock::now();
         relaxObserver->resetTallies();
+        relaxObserver->resetGenerationSourceCellEscapeStats();
         runtime.manager->getParticles().clear();
         runtime.physics->reseedRNG(ApplySeedOffset(
             static_cast<uint64_t>(rank + 91827364ULL) * 1009ULL + static_cast<uint64_t>(iter),
@@ -509,29 +545,46 @@ void ApplyTemperatureRelaxation(
         StepOrAbort(*runtime.manager, runtime.cells, relaxTransportTime,
                     "temperature relaxation", rank);
 
-        double energySums[3] = {
+        double localShockEscaped = 0.0;
+        if (relaxCfg.volumeEmissionEnabled && runtime.volumeEmissionCells > 0) {
+            for (auto const& stat : relaxObserver->getGenerationSourceCellEscapeStats()) {
+                if (runtime.fluxSourceCellIDs.find(stat.cellID) == runtime.fluxSourceCellIDs.end())
+                    localShockEscaped += stat.energy;
+            }
+        }
+        double energySums[5] = {
             relaxObserver->getTotalCrossingEnergy(),
             relaxObserver->getEmittedEnergy(),
-            relaxObserver->getTimedOutEnergy()};
+            relaxObserver->getTimedOutEnergy(),
+            localShockEscaped,
+            relaxObserver->getCoreSinkEnergy()};
 #ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, energySums, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, energySums, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 #endif
-        double const lumIn = runtime.fluxSourceInjectedLuminosity;
+        double const netInjectedEnergy = std::max(0.0, energySums[1] - energySums[4]);
+        double const lumIn = (netInjectedEnergy > 0.0)
+            ? (netInjectedEnergy / cfg.sourceDt) : runtime.fluxSourceInjectedLuminosity;
         double const lumOut = energySums[0] / cfg.sourceDt;
+        double const lumShockOut = energySums[3] / cfg.sourceDt;
+        double const lumCerOut = std::max(0.0, lumOut - lumShockOut);
         double const timedOutFrac = (energySums[1] > 0.0) ? (energySums[2] / energySums[1]) : 0.0;
 
-        // In Fld mode, compensate once after iter 0 (and refine after iter 1)
-        // for any real Doppler/pdV work so L_out tracks outer L_FLD(R_obs).
+        // In Fld mode, subtract escaping non-LTE shock power from L_FLD(R_obs)
+        // and rescale CER faces uniformly so L_CER_out + L_shock_out tracks L_FLD.
         double energyScaleThisIter = 1.0;
-        if (cfg.temperatureRelaxationCerFlux == TemperatureRelaxationCerFlux::Fld &&
+        if (effectiveCerFlux == TemperatureRelaxationCerFlux::Fld &&
             iter < 2 &&
             runtime.totalFldLuminosity > 0.0 &&
-            lumOut > 0.0 &&
+            lumCerOut > 0.0 &&
             timedOutFrac < 0.25) {
-            double const corr = std::clamp(runtime.totalFldLuminosity / lumOut, 0.2, 5.0);
-            if (std::abs(corr - 1.0) > 1.0e-3) {
-                runtime.fluxSourceLuminosityScale *= corr;
-                energyScaleThisIter = corr;
+            double const targetCerOut = std::max(0.0, runtime.totalFldLuminosity - lumShockOut);
+            if (targetCerOut > 0.0) {
+                double const corr = std::clamp(targetCerOut / lumCerOut, 0.2, 5.0);
+                if (std::abs(corr - 1.0) > 1.0e-3) {
+                    runtime.fluxSourceLuminosityScale *= corr;
+                    energyScaleThisIter = (lumOut > 0.0)
+                        ? ((lumCerOut * corr + lumShockOut) / lumOut) : corr;
+                }
             }
         }
 
@@ -546,7 +599,8 @@ void ApplyTemperatureRelaxation(
         uint64_t localUpdated = 0;
 
         for (size_t i = 0; i < nCells; ++i) {
-            if (!(eligibleFlag[i] > 0.5))
+            State& st = runtime.localCellState[i];
+            if ((st.flags & State::kLteEligible) == 0)
                 continue;
             double const crossings = (i < stepCounters.size())
                 ? static_cast<double>(stepCounters[i]) : 0.0;
@@ -582,6 +636,9 @@ void ApplyTemperatureRelaxation(
                 teq = std::pow(eradSS / CG::radiation_constant, 0.25);
             }
 
+            double const confWeight = (cfg.temperatureRelaxationMinCrossings > 0.0)
+                ? (crossings / (crossings + cfg.temperatureRelaxationMinCrossings)) : 1.0;
+            double const lambdaK = std::clamp(cfg.temperatureRelaxationDamping * confWeight, 0.0, 1.0);
             double const nextT = ApplyConfidenceDampedTemperatureStep(
                 oldT, teq, crossings,
                 cfg.temperatureRelaxationDamping,
@@ -592,18 +649,27 @@ void ApplyTemperatureRelaxation(
 
             double const relDelta = std::abs(nextT - oldT) / std::max(oldT, kMinRelaxedTemperature);
             relDeltaHist.add(std::max(relDelta, 1.0e-5));
-            tempRatioHist.add(nextT / std::max(origT[i], kMinRelaxedTemperature));
+            tempRatioHist.add(nextT / std::max(st.origT, kMinRelaxedTemperature));
 
+            st.cumulativeLambda = 1.0 - (1.0 - st.cumulativeLambda) * (1.0 - lambdaK);
             cell.temperature = nextT;
             if (cell.density > 0.0 && std::isfinite(cell.density)) {
-                // Set Erad = a T_next^4 / rho so CoolingLimit sees relaxed
-                // radiative-equilibrium cells as balanced (a T^4 = E) and CER
-                // spectrum temperatures match the relaxed temperature, while
-                // untouched decoupled hot cells retain their snapshot (T, Erad).
                 double const nextT2 = nextT * nextT;
                 cell.Erad = CG::radiation_constant * (nextT2 * nextT2) / cell.density;
             }
-            updatedFlag[i] = 1.0;
+            st.effectiveElectronT = nextT;
+            st.flags |= State::kPhaseBUpdated;
+            if (runtime.localComptonEgActive && i < runtime.localComptonEg.size()) {
+                if (multigroupValid && i < egAvg.size()) {
+                    for (size_t g = 0; g < static_cast<size_t>(ENERGY_GROUPS_NUM); ++g) {
+                        double const eg = egAvg[i][g] * steadyScale;
+                        runtime.localComptonEg[i][g] = (eg > 0.0 && std::isfinite(eg)) ? eg : 0.0;
+                    }
+                } else {
+                    InitializeCellComptonEgFromSnapshot(
+                        cfg, runtime.opacity.get(), cell, cell.Erad, runtime.localComptonEg[i]);
+                }
+            }
             ++localUpdated;
         }
 
@@ -620,8 +686,8 @@ void ApplyTemperatureRelaxation(
         MPI_Allreduce(MPI_IN_PLACE, &iterSeconds, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 #endif
 
-        // Rebalance on the exact measured Fleck=0 step counters whenever rank
-        // imbalance is significant (tighter after iter 0, looser later as T cools).
+        // Rebalance on the exact measured Phase-B step counters whenever rank
+        // imbalance is significant.
         bool repartitionedThisIter = false;
 #ifdef RICH_MPI
         if (iter + 1 < cfg.temperatureRelaxationIterations &&
@@ -670,8 +736,7 @@ void ApplyTemperatureRelaxation(
                 auto measuredWeights = costCalc.CalculateCost(runtime.tess, runtime.cells);
                 RepartitionRuntimeForRelaxation(
                     cfg, relaxCfg, runtime, std::move(measuredWeights),
-                    "TEMP_RELAX_MEASURED_LB",
-                    {&origT, &origErad, &eligibleFlag, &updatedFlag});
+                    "TEMP_RELAX_MEASURED_LB");
                 nCells = runtime.tess.GetPointNo();
                 applyRelaxPhysicsSettings();
                 repartitionedThisIter = true;
@@ -679,20 +744,13 @@ void ApplyTemperatureRelaxation(
         }
 #endif
 
-        if (!repartitionedThisIter) {
-#if ENERGY_GROUPS_NUM > 1
-            if (cfg.opacityScaleMode != OpacityScaleMode::None && globalUpdated > 0) {
-                RecomputeOpacityScaleFactors(
-                    *runtime.opacity, *runtime.greyOpacity, runtime.cells, nCells, rank,
-                    cfg.opacityScaleMode,
-                    cfg.opacityScaleAlphaMin, cfg.opacityScaleAlphaMax,
-                    runtime.applyOpacityScaleFactors,
-                    "temperature relaxation");
-            }
-#endif
-            // Refresh CER spectrum temperatures (and updated scale if adjusted).
+        // Note: alpha_i(T_snap) stays FROZEN throughout all Phase-B iterations
+        // (recomputed once after Stage-2 / before Phase C).
+        if (!repartitionedThisIter && iter + 1 < cfg.temperatureRelaxationIterations) {
+            std::vector<std::uint8_t> const fleckZeroMask = BuildPhaseBFleckZeroMask(runtime);
             ConfigureFluxSourceForCurrentDecomposition(
-                relaxCfg, runtime, *runtime.physics, *runtime.opacity, true);
+                relaxCfg, runtime, *runtime.physics, *runtime.opacity, true, &fleckZeroMask);
+            applyRelaxPhysicsSettings();
         }
 
         summary.updatedCells = globalUpdated;
@@ -711,6 +769,7 @@ void ApplyTemperatureRelaxation(
                       << " iter_s=" << std::setprecision(4) << iterSeconds
                       << " L_in=" << lumIn
                       << " L_out=" << lumOut
+                      << " L_shock_out=" << lumShockOut
                       << " L_out/L_FLD=" << fldRatio
                       << " timed_out=" << timedOutFrac
                       << " cer_scale=" << runtime.fluxSourceLuminosityScale
@@ -724,100 +783,124 @@ void ApplyTemperatureRelaxation(
         }
     }
 
-    // Step 5: restore transport state for Phase C (Fleck=1).
+    // Step 3: restore transport state for Phase C (Fleck=1) and reset step counters.
+    runtime.phaseBActive = false;
     runtime.manager->getParticles().clear();
+    {
+        auto& counters = runtime.manager->GetCellsStepsCounters();
+        std::fill(counters.begin(), counters.end(), size_t(0));
+    }
+    nCells = runtime.tess.GetPointNo();
+    runtime.nCells = nCells;
+    runtime.extensives.resize(nCells);
+    for (size_t i = 0; i < nCells; ++i)
+        PrimitiveToConserved(runtime.cells[i], runtime.tess.GetVolume(i), runtime.extensives[i]);
+
+    runtime.physics->setPostProcessPolarizationEnabled(cfg.polarization);
     runtime.physics->setObserver(runtime.observer);
     runtime.physics->setPostProcessForceFleckZero(false);
+    runtime.physics->setPostProcessFleckZeroMask({});
+    runtime.physics->setPostProcessStratifiedBudget(0.0, 0);
     runtime.physics->setWithEgTimeAvg(runtime.params.withEgTimeAvg);
     runtime.physics->setPostProcessTransportTime(cfg.transportTime);
-    runtime.physics->setPostProcessPolarizationEnabled(cfg.polarization);
     runtime.physics->setDDMCMinCellOpticalDepth(cfg.ddmcMinCellOpticalDepth);
     runtime.physics->setDDMCExternalSourceMinFaceOpticalDepth(cfg.fluxSourceDDMCFaceOpticalDepth);
     runtime.physics->setNewPhotonsPerCell(runtime.params.newPhotonsPerCell);
+    runtime.physics->setPostProcessVolumeEmissionExactBase(cfg.volumeEmissionBurninExact);
 
-    // Gather original (ID, T, Erad) globally so the grey pass restores the exact
-    // original snapshot state even after MPI load-balance migrations in Phase C.
-    nCells = runtime.tess.GetPointNo();
-    std::vector<PostprocessRuntime::RelaxedCellSnapshot> localSnapshots;
-    for (size_t i = 0; i < nCells; ++i) {
-        if (updatedFlag[i] > 0.5) {
-            localSnapshots.push_back(PostprocessRuntime::RelaxedCellSnapshot{
-                runtime.cells[i].ID, origT[i], origErad[i]});
-        }
-    }
-    runtime.temperatureRelaxationSnapshotState = GatherSortedSnapshots(localSnapshots);
     runtime.temperatureRelaxation = summary;
-
-    // Refresh MG observer photospheres on the relaxed temperature field while
-    // preserving the original-snapshot grey photospheres.
-    if (cfg.photosphere) {
-        SphericalObserver::PhotosphereData preservedGrey;
-        bool const hadGrey = runtime.observer->hasPhotosphereData() &&
-                             runtime.observer->getPhotosphereData().hasGrey();
-        if (hadGrey)
-            preservedGrey = runtime.observer->getPhotosphereData();
-        SphericalObserver::PhotosphereData updated = ComputeObserverPhotospheres(cfg, runtime);
-        if (hadGrey) {
-            updated.greyRadiusTauTotal = std::move(preservedGrey.greyRadiusTauTotal);
-            updated.greyRadiusThermalization = std::move(preservedGrey.greyRadiusThermalization);
-            updated.greyValidTauTotal = std::move(preservedGrey.greyValidTauTotal);
-            updated.greyValidThermalization = std::move(preservedGrey.greyValidThermalization);
-        }
-        runtime.observer->setPhotosphereData(std::move(updated));
-        AttachEmissionSurfaceToObserver(cfg, runtime);
-    }
-
     ReportVolumeSourceGroups(cfg, runtime, *runtime.opacity, "relaxed");
 }
 
 void RestoreSnapshotAfterTemperatureRelaxation(PostprocessRuntime& runtime)
 {
     runtime.fluxSourceLuminosityScale = 1.0;
-    auto const& saved = runtime.temperatureRelaxationSnapshotState;
-    if (saved.empty())
+    if (!runtime.localCellStateInitialized || runtime.greySnapshotRestored)
+        return;
+    if (!runtime.temperatureRelaxation.applied)
         return;
 
     size_t const nCells = runtime.tess.GetPointNo();
-    if (runtime.cells.size() < nCells)
-        throw UniversalError("Temperature relaxation restore: fewer cells than tessellation points");
+    if (runtime.cells.size() < nCells || runtime.localCellState.size() < nCells)
+        throw UniversalError("Temperature relaxation restore: cell or localCellState size mismatch");
 
-    uint64_t restored = 0;
+    using State = PostprocessRuntime::LocalCellPostProcessState;
     for (size_t i = 0; i < nCells; ++i) {
-        size_t const id = runtime.cells[i].ID;
-        auto const it = std::lower_bound(
-            saved.begin(), saved.end(), id,
-            [](PostprocessRuntime::RelaxedCellSnapshot const& entry, size_t targetID) {
-                return entry.id < targetID;
-            });
-        if (it == saved.end() || it->id != id)
-            continue;
-        runtime.cells[i].temperature = it->temperature;
-        runtime.cells[i].Erad = it->erad;
-        ++restored;
+        State& st = runtime.localCellState[i];
+        runtime.cells[i].temperature = st.origT;
+        runtime.cells[i].Erad = st.origErad;
+        st.effectiveElectronT = st.origT;
+        st.emissionCap = 0.0;
+        st.cumulativeLambda = 0.0;
+        st.flags &= ~(State::kStage1Cooled | State::kPhaseBUpdated | State::kStage2Cooled);
     }
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &restored, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
-#endif
-    if (restored != saved.size()) {
-        UniversalError eo("Temperature relaxation restore: cell count mismatch after migration");
-        eo.addEntry("Saved cells", static_cast<double>(saved.size()));
-        eo.addEntry("Restored cells", static_cast<double>(restored));
-        throw eo;
-    }
-    runtime.temperatureRelaxationSnapshotState.clear();
-    runtime.temperatureRelaxationSnapshotState.shrink_to_fit();
+    runtime.coolingLimitHasEmissionCaps = false;
+    runtime.greySnapshotRestored = true;
 }
 
-void MigrateLocalPostProcessState(PostprocessRuntime& /*runtime*/)
+void MigrateLocalPostProcessState(PostprocessRuntime& runtime)
 {
+#ifdef RICH_MPI
+    if (runtime.localCellStateInitialized) {
+        PostprocessRuntime::LocalCellPostProcessState dummyState{};
+        MPI_exchange_data(runtime.tess, runtime.localCellState, false, 1, &dummyState);
+        runtime.localCellState.shrink_to_fit();
+        if (runtime.localCellState.size() != runtime.tess.GetPointNo()) {
+            UniversalError eo("MigrateLocalPostProcessState: localCellState size mismatch after migration");
+            eo.addEntry("localCellState.size()", static_cast<double>(runtime.localCellState.size()));
+            eo.addEntry("tess.GetPointNo()", static_cast<double>(runtime.tess.GetPointNo()));
+            throw eo;
+        }
+    }
+    if (runtime.localComptonEgActive) {
+        std::array<double, ENERGY_GROUPS_NUM> dummyEg{};
+        dummyEg.fill(0.0);
+        MPI_exchange_data(runtime.tess, runtime.localComptonEg, false, 1, &dummyEg);
+        runtime.localComptonEg.shrink_to_fit();
+        if (runtime.localComptonEg.size() != runtime.tess.GetPointNo()) {
+            UniversalError eo("MigrateLocalPostProcessState: localComptonEg size mismatch after migration");
+            eo.addEntry("localComptonEg.size()", static_cast<double>(runtime.localComptonEg.size()));
+            eo.addEntry("tess.GetPointNo()", static_cast<double>(runtime.tess.GetPointNo()));
+            throw eo;
+        }
+    }
+#else
+    (void)runtime;
+#endif
 }
 
 void InstallLocalPhysicsOverrides(
-    Config const& /*cfg*/,
-    PostprocessRuntime& /*runtime*/,
-    RadiationIMC& /*physics*/,
-    bool /*multigroupPass*/)
+    Config const& cfg,
+    PostprocessRuntime& runtime,
+    RadiationIMC& physics,
+    bool multigroupPass)
 {
+    physics.setPostProcessExternalSourceAbsorbInward(
+        cfg.fluxSourceCompare && cfg.fluxSourceBoundaryMode == FluxSourceBoundaryMode::Marshak);
+
+    size_t const nCells = runtime.tess.GetPointNo();
+    if (runtime.localCellStateInitialized) {
+        std::vector<double> effT(nCells, 0.0);
+        for (size_t i = 0; i < nCells && i < runtime.localCellState.size(); ++i) {
+            double const t = runtime.localCellState[i].effectiveElectronT;
+            effT[i] = (t > 0.0 && std::isfinite(t)) ? t : runtime.cells[i].temperature;
+        }
+        physics.setPostProcessEffectiveElectronTemperatures(std::move(effT));
+    } else {
+        physics.setPostProcessEffectiveElectronTemperatures({});
+    }
+
+    if (multigroupPass && cfg.compton && runtime.localComptonEgActive) {
+        physics.setPostProcessComptonGroupEnergies(runtime.localComptonEg);
+    } else {
+        physics.setPostProcessComptonGroupEnergies({});
+    }
+
+    if (multigroupPass && runtime.phaseBActive && runtime.localCellStateInitialized) {
+        physics.setPostProcessFleckZeroMask(BuildPhaseBFleckZeroMask(runtime));
+    } else {
+        physics.setPostProcessFleckZeroMask({});
+    }
 }
 
 } // namespace imc_postprocess_tde

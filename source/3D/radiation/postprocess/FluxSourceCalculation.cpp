@@ -4,6 +4,7 @@
 #include "NearestCellOwner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <climits>
 #include <cstdint>
@@ -619,13 +620,371 @@ std::vector<unsigned char> BuildOutsideMaskForRadii(
     return outside;
 }
 
+// Compact-support C1 angular interpolation of ln R across the K nearest
+// resolved construction rays using the (K+1)-th resolved neighbor angle
+// theta_{K+1} as cutoff so moving across ray Voronoi edges produces zero step
+// walls. Applies the same C1 weights to the depth floor and photosphere
+// ceiling, preserves open funnels (nearestRay unresolved -> -1.0), and never
+// applies a photosphere cap raise along directions with photosphere <= 0.
+double EvaluateSmoothC1RadiusImpl(
+    Vector3D const& unitDir,
+    std::vector<Vector3D> const& directions,
+    std::vector<double> const& radii,
+    std::vector<int> const& resolved,
+    size_t mappingNeighbours,
+    size_t nearestRay,
+    std::vector<double> const* mappingFloor,
+    bool applyFloor,
+    std::vector<double> const* photosphereCeiling,
+    bool applyCeiling)
+{
+    size_t const nRays = directions.size();
+    if(nRays == 0 || radii.size() != nRays || resolved.size() != nRays)
+        throw UniversalError("Flux-source C1 surface arrays do not match the direction set");
+    if(nearestRay >= nRays || resolved[nearestRay] == 0)
+        return -1.0;
+    if(mappingNeighbours == 0)
+        return radii[nearestRay];
+
+    size_t const want = mappingNeighbours + 1;
+    constexpr size_t kStackMax = 65;
+    std::array<double, kStackMax> stackDot{};
+    std::array<size_t, kStackMax> stackIdx{};
+    std::vector<double> heapDot;
+    std::vector<size_t> heapIdx;
+    double* bestDot = stackDot.data();
+    size_t* bestIdx = stackIdx.data();
+    if(want > kStackMax)
+    {
+        heapDot.assign(want, -std::numeric_limits<double>::infinity());
+        heapIdx.assign(want, 0);
+        bestDot = heapDot.data();
+        bestIdx = heapIdx.data();
+    }
+
+    size_t found = 0;
+    for(size_t d = 0; d < nRays; ++d)
+    {
+        if(resolved[d] == 0 || !(radii[d] > 0.0) || !std::isfinite(radii[d]))
+            continue;
+        double const dot = ScalarProd(unitDir, directions[d]);
+        if(found == want && !(dot > bestDot[want - 1]))
+            continue;
+        size_t pos = found < want ? found : want - 1;
+        if(found < want)
+            ++found;
+        while(pos > 0 && dot > bestDot[pos - 1])
+        {
+            bestDot[pos] = bestDot[pos - 1];
+            bestIdx[pos] = bestIdx[pos - 1];
+            --pos;
+        }
+        bestDot[pos] = dot;
+        bestIdx[pos] = d;
+    }
+
+    if(found == 0)
+        return -1.0;
+    if(found == 1)
+        return radii[bestIdx[0]];
+
+    size_t const kCount = found - 1;
+    std::array<double, kStackMax> stackTheta{};
+    std::array<double, kStackMax> stackWeight{};
+    std::vector<double> heapTheta;
+    std::vector<double> heapWeight;
+    double* theta = stackTheta.data();
+    double* weight = stackWeight.data();
+    if(found > kStackMax)
+    {
+        heapTheta.assign(found, 0.0);
+        heapWeight.assign(kCount, 0.0);
+        theta = heapTheta.data();
+        weight = heapWeight.data();
+    }
+
+    for(size_t k = 0; k < found; ++k)
+    {
+        double const clampedDot = std::clamp(bestDot[k], -1.0, 1.0);
+        double const crossNorm = abs(CrossProduct(unitDir, directions[bestIdx[k]]));
+        theta[k] = std::atan2(crossNorm, clampedDot);
+    }
+
+    double const epsTheta = 0.25 * std::sqrt(4.0 * M_PI / static_cast<double>(nRays));
+    double const cutDenom = theta[kCount] + epsTheta;
+    double const cutoffInv2 = 1.0 / (cutDenom * cutDenom);
+    double wSum = 0.0;
+    for(size_t k = 0; k < kCount; ++k)
+    {
+        double const denom = theta[k] + epsTheta;
+        double const diff = std::max(0.0, 1.0 / (denom * denom) - cutoffInv2);
+        weight[k] = diff * diff;
+        wSum += weight[k];
+    }
+    if(!(wSum > 0.0) || !std::isfinite(wSum))
+    {
+        wSum = 0.0;
+        for(size_t k = 0; k < kCount; ++k)
+        {
+            if(theta[k] <= theta[0] + 1.0e-12)
+            {
+                weight[k] = 1.0;
+                wSum += 1.0;
+            }
+            else
+            {
+                weight[k] = 0.0;
+            }
+        }
+        if(!(wSum > 0.0))
+        {
+            weight[0] = 1.0;
+            wSum = 1.0;
+        }
+    }
+
+    double logR = 0.0;
+    for(size_t k = 0; k < kCount; ++k)
+    {
+        if(weight[k] > 0.0)
+            logR += weight[k] * std::log(radii[bestIdx[k]]);
+    }
+    double radius = std::exp(logR / wSum);
+
+    if(applyFloor && mappingFloor != nullptr && mappingFloor->size() == nRays)
+    {
+        double floorSum = 0.0;
+        for(size_t k = 0; k < kCount; ++k)
+        {
+            if(!(weight[k] > 0.0))
+                continue;
+            double const f = (*mappingFloor)[bestIdx[k]];
+            if(f > 0.0 && std::isfinite(f))
+                floorSum += weight[k] * f;
+        }
+        double const floorRadius = floorSum / wSum;
+        if(std::isfinite(floorRadius) && floorRadius > radius)
+            radius = floorRadius;
+    }
+
+    if(applyCeiling && photosphereCeiling != nullptr && photosphereCeiling->size() == nRays)
+    {
+        if((*photosphereCeiling)[nearestRay] <= 0.0)
+        {
+            if(radii[nearestRay] > 0.0 && std::isfinite(radii[nearestRay]) &&
+               radius > radii[nearestRay])
+                radius = radii[nearestRay];
+        }
+        else
+        {
+            double ceilLogSum = 0.0;
+            double ceilWSum = 0.0;
+            for(size_t k = 0; k < kCount; ++k)
+            {
+                if(!(weight[k] > 0.0))
+                    continue;
+                double const c = (*photosphereCeiling)[bestIdx[k]];
+                if(c > 0.0 && std::isfinite(c))
+                {
+                    ceilLogSum += weight[k] * std::log(c);
+                    ceilWSum += weight[k];
+                }
+            }
+            if(ceilWSum > 0.0)
+            {
+                double const ceilRadius = std::exp(ceilLogSum / ceilWSum);
+                if(std::isfinite(ceilRadius) && ceilRadius < radius)
+                    radius = ceilRadius;
+            }
+        }
+    }
+
+    return radius;
+}
+
+std::vector<unsigned char> BuildSmoothC1OutsideMask(
+    Config const& cfg,
+    PostprocessRuntime const& runtime,
+    std::vector<size_t> const& nearestDirection,
+    std::vector<double> const& surfaceRadii,
+    std::vector<int> const& surfaceResolved,
+    std::vector<double> const* mappingFloor,
+    bool applyFloor,
+    std::vector<double> const* photosphereCeiling,
+    bool applyCeiling)
+{
+    size_t const pointCount = runtime.tess.getMeshPoints().size();
+    std::vector<unsigned char> outside(pointCount, 0);
+    std::vector<Vector3D> const& directions = runtime.fluxSourceDirections;
+    if(surfaceRadii.size() != directions.size() || surfaceResolved.size() != directions.size())
+        throw UniversalError("Flux-source C1 surface radii do not match the direction set");
+    for(size_t pointIndex = 0; pointIndex < pointCount; ++pointIndex)
+    {
+        size_t const nearestRay = nearestDirection[pointIndex];
+        if(nearestRay == std::numeric_limits<size_t>::max())
+            continue;
+        if(nearestRay >= surfaceRadii.size())
+            throw UniversalError("Flux-source angular surface index is out of range");
+        if(surfaceResolved[nearestRay] == 0)
+        {
+            outside[pointIndex] = 1;
+            continue;
+        }
+        Vector3D const radial = runtime.tess.GetMeshPoint(pointIndex) - cfg.center;
+        double const radius = fastabs(radial);
+        if(!(radius > 0.0))
+            continue;
+        Vector3D const unitDir = radial * (1.0 / radius);
+        double const surfaceRadius = EvaluateSmoothC1RadiusImpl(
+            unitDir, directions, surfaceRadii, surfaceResolved,
+            cfg.fluxSourceMappingNeighbours, nearestRay,
+            mappingFloor, applyFloor, photosphereCeiling, applyCeiling);
+        outside[pointIndex] = (!(surfaceRadius > 0.0) || radius >= surfaceRadius) ? 1 : 0;
+    }
+    return outside;
+}
+
+std::vector<unsigned char> BuildOutsideSurfaceMaskWithNearest(
+    Config const& cfg,
+    PostprocessRuntime const& runtime,
+    std::vector<size_t> const& nearestDirection)
+{
+    if(cfg.fluxSourceBoundaryMode == FluxSourceBoundaryMode::LegacyClipped)
+    {
+        return BuildOutsideMaskForRadii(
+            cfg, runtime, nearestDirection,
+            runtime.fluxSourceRadius, runtime.fluxSourceRadiusDirectlyResolved);
+    }
+    std::vector<double> const& knotRadii =
+        runtime.fluxSourceSmoothedRadius.empty()
+            ? runtime.fluxSourceRadius
+            : runtime.fluxSourceSmoothedRadius;
+    bool const applyFloor =
+        cfg.fluxSourceMappingNeighbours > 0 &&
+        cfg.fluxSourceMappingMaxDepthFactor > 0.0 &&
+        runtime.fluxSourceMappingFloor.size() == runtime.fluxSourceDirections.size();
+    bool const applyCeiling =
+        cfg.fluxSourceSmoothingPhotosphereCap &&
+        runtime.fluxSourceSurfacePhotosphere.size() == runtime.fluxSourceDirections.size();
+    return BuildSmoothC1OutsideMask(
+        cfg, runtime, nearestDirection,
+        knotRadii, runtime.fluxSourceRadiusDirectlyResolved,
+        applyFloor ? &runtime.fluxSourceMappingFloor : nullptr, applyFloor,
+        applyCeiling ? &runtime.fluxSourceSurfacePhotosphere : nullptr, applyCeiling);
+}
+
 std::vector<unsigned char> BuildOutsideSurfaceMask(
     Config const& cfg,
     PostprocessRuntime const& runtime)
 {
-    return BuildOutsideMaskForRadii(
-        cfg, runtime, BuildNearestDirectionIndex(cfg, runtime),
-        runtime.fluxSourceRadius, runtime.fluxSourceRadiusDirectlyResolved);
+    return BuildOutsideSurfaceMaskWithNearest(
+        cfg, runtime, BuildNearestDirectionIndex(cfg, runtime));
+}
+
+// Symmetric relativistic factor chi(beta_n, beta_perp) such that the exact
+// stationary lab-frame outward and inward half-range fluxes of an isotropic
+// comoving blackbody E_0 moving at beta = (beta_n, beta_perp) are:
+//   F_BB^+ = 0.25 c E_0 * chi + 0.5 * (4/3) gamma^2 v_n E_0
+//   F_BB^- = 0.25 c E_0 * chi - 0.5 * (4/3) gamma^2 v_n E_0
+// so F_BB^+ - F_BB^- = (4/3) gamma^2 v_n E_0 identically to all orders in beta.
+double MovingBlackbodySymmetricHalfRangeFactor(double betaN, double betaPerp)
+{
+    double const beta2 = betaN * betaN + betaPerp * betaPerp;
+    if(!(beta2 > 0.0))
+        return 1.0;
+    double const invGamma2 = 1.0 - beta2;
+    if(!(invGamma2 > 0.0))
+        return 1.0;
+    double const gamma2 = 1.0 / invGamma2;
+    if(betaPerp * betaPerp <= 1.0e-30)
+    {
+        double const bn2 = betaN * betaN;
+        return gamma2 * (1.0 + 2.0 * bn2 - (1.0 / 3.0) * bn2 * bn2);
+    }
+    if(betaN * betaN <= 1.0e-30)
+        return std::sqrt(gamma2);
+
+    // 8-point Gauss-Legendre on [-1, 1], mapped to mu in [0, 1].
+    static constexpr double kNodes[8] = {
+        -0.96028985649753623168, -0.79666647741362673959,
+        -0.52553240991632898582, -0.18343464249564980494,
+         0.18343464249564980494,  0.52553240991632898582,
+         0.79666647741362673959,  0.96028985649753623168};
+    static constexpr double kWeights[8] = {
+        0.10122853629037625915, 0.22238103445337447054,
+        0.31370664587788728734, 0.36268378337836198297,
+        0.36268378337836198297, 0.31370664587788728734,
+        0.22238103445337447054, 0.10122853629037625915};
+
+    double const invGamma4 = invGamma2 * invGamma2;
+    double const bp2 = betaPerp * betaPerp;
+    double sum = 0.0;
+    for(int q = 0; q < 8; ++q)
+    {
+        double const mu = 0.5 * (1.0 + kNodes[q]);
+        double const w = 0.5 * kWeights[q];
+        double const qs2 = bp2 * (1.0 - mu * mu);
+        double const pPlus = 1.0 - betaN * mu;
+        double const pMinus = 1.0 + betaN * mu;
+        double const dPlus = pPlus * pPlus - qs2;
+        double const dMinus = pMinus * pMinus - qs2;
+        double const termPlus = pPlus * (pPlus * pPlus + 1.5 * qs2) /
+            (dPlus * dPlus * dPlus * std::sqrt(dPlus));
+        double const termMinus = pMinus * (pMinus * pMinus + 1.5 * qs2) /
+            (dMinus * dMinus * dMinus * std::sqrt(dMinus));
+        sum += w * mu * (termPlus + termMinus);
+    }
+    return invGamma4 * sum;
+}
+
+void BuildFullFluxSourceFaceTable(
+    PostprocessRuntime::FluxSourceFaceTable& table,
+    size_t channelCount,
+    std::vector<uint64_t> const& ids,
+    std::vector<double> const& faceValues,
+    std::vector<double> const& faceEnergies,
+    std::vector<double> const& faceTradSnap,
+    std::vector<double> const& faceVn)
+{
+    size_t const faces = ids.size() / 2;
+    if(channelCount == 0 || ids.size() != 2 * faces ||
+       faceValues.size() != faces * channelCount ||
+       faceEnergies.size() != faces * channelCount ||
+       faceTradSnap.size() != faces ||
+       faceVn.size() != faces)
+        throw UniversalError("Flux-source face table: inconsistent frozen per-face data");
+    std::vector<size_t> order(faces);
+    for(size_t f = 0; f < faces; ++f)
+        order[f] = f;
+    std::sort(order.begin(), order.end(), [&ids](size_t a, size_t b) {
+        return std::make_pair(ids[2 * a], ids[2 * a + 1]) < std::make_pair(ids[2 * b], ids[2 * b + 1]);
+    });
+    table.channels = channelCount;
+    table.keys.resize(faces);
+    table.values.resize(faces * channelCount);
+    table.faceEnergies.resize(faces * channelCount);
+    table.faceTradSnap.resize(faces);
+    table.faceVn.resize(faces);
+    for(size_t k = 0; k < faces; ++k)
+    {
+        size_t const f = order[k];
+        table.keys[k] = std::make_pair(ids[2 * f], ids[2 * f + 1]);
+        if(k > 0 && table.keys[k] == table.keys[k - 1])
+        {
+            UniversalError eo("Duplicate CER face in the flux-source face table");
+            eo.addEntry("Outer cell ID", table.keys[k].first);
+            eo.addEntry("Interior cell ID", table.keys[k].second);
+            throw eo;
+        }
+        std::copy(faceValues.begin() + static_cast<std::ptrdiff_t>(f * channelCount),
+                  faceValues.begin() + static_cast<std::ptrdiff_t>((f + 1) * channelCount),
+                  table.values.begin() + static_cast<std::ptrdiff_t>(k * channelCount));
+        std::copy(faceEnergies.begin() + static_cast<std::ptrdiff_t>(f * channelCount),
+                  faceEnergies.begin() + static_cast<std::ptrdiff_t>((f + 1) * channelCount),
+                  table.faceEnergies.begin() + static_cast<std::ptrdiff_t>(k * channelCount));
+        table.faceTradSnap[k] = faceTradSnap[f];
+        table.faceVn[k] = faceVn[f];
+    }
 }
 
 // The grey FLD flux of every cell from `cells` (the owned cells, possibly with
@@ -1057,8 +1416,15 @@ std::vector<size_t> FindEnclosedOutsideCells(
 {
     double seedRadius = 0.0;
     for(size_t d = 0; d < runtime.fluxSourceRadius.size(); ++d)
+    {
         if(runtime.fluxSourceRadiusDirectlyResolved[d])
+        {
             seedRadius = std::max(seedRadius, runtime.fluxSourceRadius[d]);
+            if(d < runtime.fluxSourceSmoothedRadius.size() &&
+               runtime.fluxSourceSmoothedRadius[d] > 0.0)
+                seedRadius = std::max(seedRadius, runtime.fluxSourceSmoothedRadius[d]);
+        }
+    }
     size_t const nLocal = runtime.tess.GetPointNo();
     size_t const nPoints = outside.size();
     std::vector<size_t> reached(nPoints, 0);
@@ -1154,6 +1520,38 @@ std::vector<unsigned char> BuildOutsideFluxSourceMask(
     if(!runtime.fluxSourceEnabled || runtime.fluxSourceRadius.empty())
         throw UniversalError("Flux-source surface was not initialized");
     return BuildOutsideSurfaceMask(cfg, runtime);
+}
+
+double EvaluateSmoothC1FluxSourceRadius(
+    Config const& cfg,
+    PostprocessRuntime const& runtime,
+    Vector3D const& direction)
+{
+    if(!runtime.fluxSourceEnabled || runtime.fluxSourceDirections.empty())
+        throw UniversalError("Flux-source surface was not initialized");
+    double const norm = abs(direction);
+    if(!(norm > 0.0) || !std::isfinite(norm))
+        return -1.0;
+    Vector3D const unitDir = direction * (1.0 / norm);
+    size_t const nearestRay = NearestObserverDirection(
+        cfg.center + unitDir, cfg.center, runtime.fluxSourceDirections);
+    std::vector<double> const& knotRadii =
+        runtime.fluxSourceSmoothedRadius.empty()
+            ? runtime.fluxSourceRadius
+            : runtime.fluxSourceSmoothedRadius;
+    bool const applyFloor =
+        cfg.fluxSourceMappingNeighbours > 0 &&
+        cfg.fluxSourceMappingMaxDepthFactor > 0.0 &&
+        runtime.fluxSourceMappingFloor.size() == runtime.fluxSourceDirections.size();
+    bool const applyCeiling =
+        cfg.fluxSourceSmoothingPhotosphereCap &&
+        runtime.fluxSourceSurfacePhotosphere.size() == runtime.fluxSourceDirections.size();
+    return EvaluateSmoothC1RadiusImpl(
+        unitDir, runtime.fluxSourceDirections, knotRadii,
+        runtime.fluxSourceRadiusDirectlyResolved,
+        cfg.fluxSourceMappingNeighbours, nearestRay,
+        applyFloor ? &runtime.fluxSourceMappingFloor : nullptr, applyFloor,
+        applyCeiling ? &runtime.fluxSourceSurfacePhotosphere : nullptr, applyCeiling);
 }
 
 void InitializeFluxSourceSurface(
@@ -1600,32 +1998,71 @@ void InitializeFluxSourceSurface(
         std::cerr << warning.str() << std::endl;
     }
 
-    // Neighbour mapping: a cell takes the radius of its nearest direction, so
-    // lowering each direction to the smallest radius among itself and its
-    // neighbours keeps every cell between directions below all of them.
+    // Neighbour mapping: LegacyClipped preserves the exact nearest-ray
+    // min-neighbour mapping for Schema-2/3 restart compatibility; NetReflective
+    // and Marshak evaluate the compact-support C1 angular surface from
+    // pre-mapping fluxSourceSmoothedRadius.
     runtime.fluxSourceSmoothedRadius = runtime.fluxSourceRadius;
     runtime.fluxSourceMappingNeighbours = cfg.fluxSourceMappingNeighbours;
-    std::vector<double> const noFloor;
-    runtime.fluxSourceMappedDirections = ApplyNeighbourMapping(
-        neighbours, runtime.fluxSourceRadius,
-        runtime.fluxSourceRadiusDirectlyResolved, cfg.fluxSourceMappingNeighbours,
-        mappingFloorTau > 0.0 ? runtime.fluxSourceMappingFloor : noFloor,
-        runtime.fluxSourceFloorHeldDirections);
-    if(runtime.rank == 0 && cfg.fluxSourceMappingNeighbours > 0)
+    if(cfg.fluxSourceBoundaryMode == FluxSourceBoundaryMode::LegacyClipped)
     {
-        std::pair<double, double> const factor = MedianAndMaxRatio(
-            runtime.fluxSourceMappedDirections, runtime.fluxSourceSmoothedRadius,
-            runtime.fluxSourceRadius);
-        RadiusSummary const mapped = SummarizeRadii(
-            runtime.fluxSourceRadius, runtime.fluxSourceRadiusDirectlyResolved);
-        std::cout << "FLUX_SOURCE_MAPPING neighbours=" << cfg.fluxSourceMappingNeighbours
-                  << " lowered=" << runtime.fluxSourceMappedDirections.size() << "/" << nSourceRays
-                  << " radius_lowered_by_median/max=x" << factor.first << "/x" << factor.second
-                  << " depth_floor_tau_eff=" << mappingFloorTau
-                  << " held_by_depth_floor=" << runtime.fluxSourceFloorHeldDirections.size()
-                  << "/" << nSourceRays
-                  << " surface_radius_p05/med/p95=" << mapped.p05 << "/" << mapped.median
-                  << "/" << mapped.p95 << " cm" << std::endl;
+        std::vector<double> const noFloor;
+        runtime.fluxSourceMappedDirections = ApplyNeighbourMapping(
+            neighbours, runtime.fluxSourceRadius,
+            runtime.fluxSourceRadiusDirectlyResolved, cfg.fluxSourceMappingNeighbours,
+            mappingFloorTau > 0.0 ? runtime.fluxSourceMappingFloor : noFloor,
+            runtime.fluxSourceFloorHeldDirections);
+        if(runtime.rank == 0 && cfg.fluxSourceMappingNeighbours > 0)
+        {
+            std::pair<double, double> const factor = MedianAndMaxRatio(
+                runtime.fluxSourceMappedDirections, runtime.fluxSourceSmoothedRadius,
+                runtime.fluxSourceRadius);
+            RadiusSummary const mapped = SummarizeRadii(
+                runtime.fluxSourceRadius, runtime.fluxSourceRadiusDirectlyResolved);
+            std::cout << "FLUX_SOURCE_MAPPING mode=legacy-clipped neighbours=" << cfg.fluxSourceMappingNeighbours
+                      << " lowered=" << runtime.fluxSourceMappedDirections.size() << "/" << nSourceRays
+                      << " radius_lowered_by_median/max=x" << factor.first << "/x" << factor.second
+                      << " depth_floor_tau_eff=" << mappingFloorTau
+                      << " held_by_depth_floor=" << runtime.fluxSourceFloorHeldDirections.size()
+                      << "/" << nSourceRays
+                      << " surface_radius_p05/med/p95=" << mapped.p05 << "/" << mapped.median
+                      << "/" << mapped.p95 << " cm" << std::endl;
+        }
+    }
+    else
+    {
+        runtime.fluxSourceMappedDirections.clear();
+        runtime.fluxSourceFloorHeldDirections.clear();
+        bool const applyFloor =
+            cfg.fluxSourceMappingNeighbours > 0 &&
+            mappingFloorTau > 0.0 &&
+            runtime.fluxSourceMappingFloor.size() == nSourceRays;
+        bool const applyCeiling =
+            cfg.fluxSourceSmoothingPhotosphereCap &&
+            runtime.fluxSourceSurfacePhotosphere.size() == nSourceRays;
+        for(size_t d = 0; d < nSourceRays; ++d)
+        {
+            if(runtime.fluxSourceRadiusDirectlyResolved[d] == 0)
+                continue;
+            double const rSmooth = EvaluateSmoothC1RadiusImpl(
+                directions[d], directions, runtime.fluxSourceSmoothedRadius,
+                runtime.fluxSourceRadiusDirectlyResolved,
+                cfg.fluxSourceMappingNeighbours, d,
+                applyFloor ? &runtime.fluxSourceMappingFloor : nullptr, applyFloor,
+                applyCeiling ? &runtime.fluxSourceSurfacePhotosphere : nullptr, applyCeiling);
+            if(rSmooth > 0.0 && std::isfinite(rSmooth))
+                runtime.fluxSourceRadius[d] = rSmooth;
+        }
+        if(runtime.rank == 0)
+        {
+            RadiusSummary const mapped = SummarizeRadii(
+                runtime.fluxSourceRadius, runtime.fluxSourceRadiusDirectlyResolved);
+            std::cout << "FLUX_SOURCE_MAPPING mode=smooth-c1 neighbours=" << cfg.fluxSourceMappingNeighbours
+                      << " depth_floor_tau_eff=" << mappingFloorTau
+                      << " photosphere_cap=" << (applyCeiling ? 1 : 0)
+                      << " surface_radius_p05/med/p95=" << mapped.p05 << "/" << mapped.median
+                      << "/" << mapped.p95 << " cm" << std::endl;
+        }
     }
 
     size_t const directCount = static_cast<size_t>(std::count(
@@ -1653,6 +2090,7 @@ void InitializeFluxSourceSurface(
         std::cout << "FLUX_SOURCE_SURFACE tau_eff="
                   << runtime.fluxSourceTau
                   << " surface_mode=" << (mgSurface ? "mg-innermost" : "grey")
+                  << " boundary_mode=" << PostProcessIMC::OptionValueName(cfg.fluxSourceBoundaryMode)
                   << " source_rays=" << nSourceRays
                   << " output_observers=" << runtime.observer->getNumObservers()
                   << " directly_resolved=" << directCount << "/"
@@ -1685,6 +2123,8 @@ void InitializeFluxSourceSurface(
         writer.WriteElement("/mapping_neighbours", cfg.fluxSourceMappingNeighbours);
         writer.WriteElement("/mapping_floor_tau", runtime.fluxSourceMappingFloorTau);
         writer.WriteElement("/surface_mode", std::string(mgSurface ? "mg-innermost" : "grey"));
+        writer.WriteElement("/boundary_mode",
+                            std::string(PostProcessIMC::OptionValueName(cfg.fluxSourceBoundaryMode)));
         // radius: the final surface (after smoothing and the neighbour
         // mapping); radius_before_mapping: after smoothing only;
         // radius_before_smoothing: as the probe found it.
@@ -1730,8 +2170,18 @@ void AttachEmissionSurfaceToObserver(
     {
         size_t const ray = NearestObserverDirection(
             cfg.center + observerDirections[obs], cfg.center, runtime.fluxSourceDirections);
-        if(runtime.fluxSourceRadiusDirectlyResolved[ray])
-            data.emissionSurfaceRadius[obs] = runtime.fluxSourceRadius[ray];
+        if(cfg.fluxSourceBoundaryMode == FluxSourceBoundaryMode::LegacyClipped)
+        {
+            if(runtime.fluxSourceRadiusDirectlyResolved[ray])
+                data.emissionSurfaceRadius[obs] = runtime.fluxSourceRadius[ray];
+        }
+        else
+        {
+            double const smoothR = EvaluateSmoothC1FluxSourceRadius(
+                cfg, runtime, observerDirections[obs]);
+            if(smoothR > 0.0 && std::isfinite(smoothR))
+                data.emissionSurfaceRadius[obs] = smoothR;
+        }
         if(runtime.fluxSourceGreyResolved[ray])
             data.emissionSurfaceGreyRadius[obs] = runtime.fluxSourceGreyRadius[ray];
         for(size_t g = 0; g < groupCount; ++g)
@@ -1749,12 +2199,12 @@ void ConfigureFluxSourceForCurrentDecomposition(
     bool multigroupPass,
     std::vector<std::uint8_t> const* fleckZeroMask)
 {
-    (void)fleckZeroMask;
     if(cfg.fluxSourceCompare && cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::Auto)
         throw UniversalError("Flux-source face flux auto was not resolved from the snapshot");
     if(!cfg.fluxSourceCompare)
     {
         physics.clearPostProcessExternalSources();
+        physics.setPostProcessExternalSourceAbsorbInward(false);
         physics.setPostProcessExternalSourceSpectrumTemperatures({});
         runtime.volumeEmissionCellLuminosity.clear();
         runtime.fluxSourceCellLuminosity.clear();
@@ -1789,13 +2239,15 @@ void ConfigureFluxSourceForCurrentDecomposition(
     // The construction ray of every point, once for the surface mask, the
     // photosphere check and the per-group volume-emission masks.
     std::vector<size_t> const nearestDirection = BuildNearestDirectionIndex(cfg, runtime);
-    std::vector<unsigned char> outside = BuildOutsideMaskForRadii(
-        cfg, runtime, nearestDirection, runtime.fluxSourceRadius,
-        runtime.fluxSourceRadiusDirectlyResolved);
+    std::vector<unsigned char> outside = BuildOutsideSurfaceMaskWithNearest(
+        cfg, runtime, nearestDirection);
     size_t const nCells = runtime.tess.GetPointNo();
     if(runtime.cells.size() < nCells)
         throw UniversalError(
             "Flux-source setup has fewer owned cells than tessellation points");
+    if(fleckZeroMask != nullptr && fleckZeroMask->size() != nCells)
+        throw UniversalError(
+            "Flux-source setup fleckZeroMask size does not match owned cell count");
 
     // FLD and surface-mask arrays contain MPI ghost slots.  Build the same
     // point-indexed view of stable cell IDs so a CER face whose interior
@@ -1923,37 +2375,61 @@ void ConfigureFluxSourceForCurrentDecomposition(
     // faces, one grey value otherwise (runtime.fluxSourceFaceTable).
     bool const multigroupFaces = cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::HydroMultigroup;
     size_t const faceChannels = multigroupFaces ? spectrumGroups : 1;
+    bool const legacyClipped = cfg.fluxSourceBoundaryMode == FluxSourceBoundaryMode::LegacyClipped;
+    bool const netReflective = cfg.fluxSourceBoundaryMode == FluxSourceBoundaryMode::NetReflective;
+    bool const marshakMode = cfg.fluxSourceBoundaryMode == FluxSourceBoundaryMode::Marshak;
     if(firstSetup && multigroupFaces && !runtime.opacity)
         throw UniversalError("flux-source.face-flux hydro-multigroup: the multigroup opacity is not available "
                              "to build the face table");
     if(!firstSetup && runtime.fluxSourceFaceTable.channels != faceChannels)
         throw UniversalError("Flux-source face table was built for a different face-flux mode");
-    std::vector<uint64_t> tableIDs;       // (outer, interior) cell IDs of this rank's faces
-    std::vector<double> tableValues;      // their signed luminosities, faceChannels each
+    std::vector<uint64_t> tableIDs;        // (outer, interior) cell IDs of this rank's faces
+    std::vector<double> tableValues;       // signed luminosities [erg/s], faceChannels each
+    std::vector<double> tableEnergies;     // face energy densities [erg/cm^3], faceChannels each
+    std::vector<double> tableTradSnap;     // frozen snapshot face T_rad [K]
+    std::vector<double> tableVn;           // face normal velocity [cm/s]
     std::vector<double> faceValues(faceChannels, 0.0);
+    std::vector<double> faceEnergy(faceChannels, 0.0);
     std::vector<ComputationalCell3D> const pointCells =
         firstSetup || reportGroups
             ? PointCellsWithGhosts(runtime, firstSetup ? faceCells : runtime.cells)
             : std::vector<ComputationalCell3D>();
-    // Spectrum temperature of each source (outer) cell, by cell ID, and the
-    // face-luminosity weighted diagnostics of the FLUX_SOURCE_SPECTRUM line.
-    std::unordered_map<size_t, double> spectrumTemperature;
-    double localHotLuminosity = 0.0;      // faces with T_gas > 10 T_rad
-    double localLogRadiationT = 0.0;      // sum L ln T_rad
-    double localLogGasT = 0.0;            // sum L ln T_gas
+
+    struct LocalCerFace
+    {
+        size_t outerCell = 0;
+        size_t faceIndex = 0;
+        size_t interiorCellID = 0;
+        Vector3D location = Vector3D(0.0, 0.0, 0.0);
+        Vector3D normal = Vector3D(0.0, 0.0, 1.0);
+        double area = 0.0;
+        double tradSnap = 0.0;
+        double vn = 0.0;
+        size_t patch = 0;
+        size_t channelOffset = 0;
+    };
+    std::vector<LocalCerFace> localFaces;
+    std::vector<double> localFaceSignedFlux;
+    std::vector<double> localFaceEnergy;
+    std::vector<Vector3D> const& patchDirections =
+        runtime.observer ? runtime.observer->getDirections() : runtime.fluxSourceDirections;
+    size_t const nPatches = netReflective ? patchDirections.size() : 0;
+    std::vector<double> patchNet(nPatches * faceChannels, 0.0);
+    std::vector<double> patchPos(nPatches * faceChannels, 0.0);
+
     std::vector<size_t> neighbors;
-    double localLuminosity = 0.0;
     double localNetLuminosity = 0.0;
     double localInwardLuminosity = 0.0;
     uint64_t localBoundaryFaces = 0;
-    uint64_t localEmittingFaces = 0;
     // Photosphere check of the first setup (later setups only repartition the
     // same faces): each face against the photosphere of the construction ray
     // its outer cell is mapped to, grey (entry 0), per group, and the deepest
     // one. A face is either above a photosphere that exists, or on a ray
     // where the channel never reaches total depth 2/3 (transparent).
     bool const checkPhotosphere = !runtime.fluxSourcePhotosphereCheck.computed &&
-        runtime.fluxSourceSurfacePhotosphere.size() == runtime.fluxSourceDirections.size();
+        runtime.fluxSourceSurfacePhotosphere.size() == runtime.fluxSourceDirections.size() &&
+        runtime.fluxSourceGreyPhotosphere.size() == runtime.fluxSourceDirections.size() &&
+        runtime.fluxSourceGreyPhotosphereResolved.size() == runtime.fluxSourceDirections.size();
     size_t const checkChannels = 2 + runtime.fluxSourceGroupPhotosphere.size();  // deepest, grey, groups
     std::vector<uint64_t> checkFaces(2 * checkChannels, 0);      // [above | transparent] per channel
     std::vector<double> checkLuminosity(2 * checkChannels, 0.0);
@@ -2005,12 +2481,15 @@ void ConfigureFluxSourceForCurrentDecomposition(
                 throw eo;
             }
 
-            double signedLuminosity = 0.0;
-            double luminosity = 0.0;      // emitted (outward) face luminosity
-            double inwardLuminosity = 0.0;
             uint64_t const outerID = static_cast<uint64_t>(runtime.cells[outerCell].ID);
+            double tradSnap = 0.0;
+            double vn = 0.0;
             if(firstSetup)
             {
+                if(innerCell >= pointCells.size() || outerCell >= pointCells.size())
+                    throw UniversalError("Flux-source setup is missing face cell data (ghost exchange)");
+                ComputationalCell3D const& innerSnap = pointCells[innerCell];
+                ComputationalCell3D const& outerSnap = pointCells[outerCell];
                 if(multigroupFaces)
                 {
                     HydroMultigroupFaceStatus const status = HydroMultigroupFaceLuminosity(
@@ -2024,19 +2503,86 @@ void ConfigureFluxSourceForCurrentDecomposition(
                         eo.addEntry("Interior cell ID", interiorCellID);
                         throw eo;
                     }
+                    for(size_t g = 0; g < faceChannels; ++g)
+                    {
+                        double const egInner = innerSnap.density * innerSnap.Eg[g];
+                        double const egOuter = outerSnap.density * outerSnap.Eg[g];
+                        double const egMean = 0.5 * (egInner + egOuter);
+                        faceEnergy[g] = (std::isfinite(egMean) && egMean > 0.0) ? egMean : 0.0;
+                    }
                 }
-                else if(cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::Hydro)
-                    faceValues[0] = HydroFldFaceLuminosity(runtime, pointCells, innerCell, outerCell, faces[j]);
                 else
-                    faceValues[0] = ScalarProd(0.5 * (fldFlux[outerCell] + fldFlux[innerCell]), normal) * area;
+                {
+                    if(cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::Hydro)
+                        faceValues[0] = HydroFldFaceLuminosity(runtime, pointCells, innerCell, outerCell, faces[j]);
+                    else
+                        faceValues[0] = ScalarProd(0.5 * (fldFlux[outerCell] + fldFlux[innerCell]), normal) * area;
+                    double const eInner = innerSnap.density * innerSnap.Erad;
+                    double const eOuter = outerSnap.density * outerSnap.Erad;
+                    double const eMean = 0.5 * (eInner + eOuter);
+                    faceEnergy[0] = (std::isfinite(eMean) && eMean > 0.0) ? eMean : 0.0;
+                }
+
+                double const eOuterTot = outerSnap.density * outerSnap.Erad;
+                double const eFaceTot = 0.5 * (innerSnap.density * innerSnap.Erad + eOuterTot);
+                // Marshak half-range emission uses face-midpoint E_f (0.25*c*E_f = sigma*T_f^4);
+                // reflective modes (NetReflective, LegacyClipped) preserve the frozen snapshot
+                // outer-cell T_rad so sharp core/envelope jumps keep outer-cell spectra.
+                double const eForTrad = marshakMode
+                    ? ((eFaceTot > 0.0 && std::isfinite(eFaceTot)) ? eFaceTot : eOuterTot)
+                    : eOuterTot;
+                tradSnap = (eForTrad > 0.0 && std::isfinite(eForTrad))
+                    ? std::pow(eForTrad / CG::radiation_constant, 0.25) : 0.0;
+                if(!(tradSnap > 0.0) || !std::isfinite(tradSnap) ||
+                   !(outerSnap.temperature > 0.0) || !std::isfinite(outerSnap.temperature))
+                {
+                    UniversalError eo("Flux-source cell has no valid radiation or gas temperature");
+                    eo.addEntry("Cell ID", outerSnap.ID);
+                    eo.addEntry("Radiation energy density", eForTrad);
+                    eo.addEntry("Gas temperature", outerSnap.temperature);
+                    throw eo;
+                }
+
+                Vector3D const vFace = 0.5 * (innerSnap.velocity + outerSnap.velocity);
+                vn = ScalarProd(vFace, normal);
+                if(!std::isfinite(vn))
+                    vn = 0.0;
+
+                if(marshakMode && cfg.useCellVelocities)
+                {
+                    double const cLight = CG::speed_of_light;
+                    double const beta2 = ScalarProd(vFace, vFace) / (cLight * cLight);
+                    if(!(beta2 < 1.0 - 1.0e-12) || !std::isfinite(beta2))
+                    {
+                        UniversalError eo("Flux-source Marshak face velocity must be subluminal");
+                        eo.addEntry("Outer cell ID", outerID);
+                        eo.addEntry("Interior cell ID", interiorCellID);
+                        eo.addEntry("beta^2", beta2);
+                        throw eo;
+                    }
+                    double const gamma2 = 1.0 / (1.0 - beta2);
+                    double const betaN = vn / cLight;
+                    double const betaPerp = std::sqrt(std::max(0.0, beta2 - betaN * betaN));
+                    double const chi = MovingBlackbodySymmetricHalfRangeFactor(betaN, betaPerp);
+                    for(size_t c = 0; c < faceChannels; ++c)
+                    {
+                        faceValues[c] += (4.0 / 3.0) * gamma2 * vn * faceEnergy[c] * area;
+                        faceEnergy[c] *= chi;
+                    }
+                }
+
                 tableIDs.push_back(outerID);
                 tableIDs.push_back(static_cast<uint64_t>(interiorCellID));
                 tableValues.insert(tableValues.end(), faceValues.begin(), faceValues.end());
+                tableEnergies.insert(tableEnergies.end(), faceEnergy.begin(), faceEnergy.end());
+                tableTradSnap.push_back(tradSnap);
+                tableVn.push_back(vn);
             }
             else
             {
-                double const* stored = runtime.fluxSourceFaceTable.Find(outerID, interiorCellID);
-                if(stored == nullptr)
+                PostprocessRuntime::FluxSourceFaceRecord record;
+                if(!runtime.fluxSourceFaceTable.FindRecord(outerID, interiorCellID, record) ||
+                   record.signedFlux == nullptr)
                 {
                     UniversalError eo("Flux-source CER face is missing from the face table "
                                       "(surface changed after the first setup)");
@@ -2044,116 +2590,76 @@ void ConfigureFluxSourceForCurrentDecomposition(
                     eo.addEntry("Interior cell ID", interiorCellID);
                     throw eo;
                 }
-                std::copy(stored, stored + faceChannels, faceValues.begin());
+                std::copy(record.signedFlux, record.signedFlux + faceChannels, faceValues.begin());
+                if(record.faceEnergy != nullptr)
+                    std::copy(record.faceEnergy, record.faceEnergy + faceChannels, faceEnergy.begin());
+                else
+                    std::fill(faceEnergy.begin(), faceEnergy.end(), 0.0);
+                tradSnap = record.tradSnap;
+                if(!(tradSnap > 0.0) || !std::isfinite(tradSnap))
+                {
+                    ComputationalCell3D const& outer = runtime.cells[outerCell];
+                    tradSnap = std::pow(outer.density * outer.Erad / CG::radiation_constant, 0.25);
+                }
+                vn = record.advectiveVelocityNormal;
             }
-            // Each group's (or the grey) outward flux is emitted; inward flux
-            // is reported, not emitted.
+
+            double signedLuminosity = 0.0;
+            double inwardLuminosity = 0.0;
             for(double const value : faceValues)
             {
+                if(!std::isfinite(value))
+                    throw UniversalError("Flux-source surface has non-finite face flux");
                 signedLuminosity += value;
-                luminosity += std::max(0.0, value);
                 inwardLuminosity += std::max(0.0, -value);
             }
-            if(!std::isfinite(signedLuminosity) || !std::isfinite(luminosity))
-                throw UniversalError("Flux-source surface has non-finite face flux");
             localNetLuminosity += signedLuminosity;
             localInwardLuminosity += inwardLuminosity;
-            RadiationIMC::PostProcessExternalSource source;
-            source.faceIndex = faces[j];
-            source.cellID = runtime.cells[outerCell].ID;
-            source.interiorCellID = interiorCellID;
-            source.location = runtime.tess.FaceCM(faces[j]);
-            source.outwardNormal = normal;
-            source.luminosity = luminosity;
-            if(multigroupFaces && multigroupPass)
+            ++localBoundaryFaces;
+
+            LocalCerFace faceRecord;
+            faceRecord.outerCell = outerCell;
+            faceRecord.faceIndex = faces[j];
+            faceRecord.interiorCellID = interiorCellID;
+            faceRecord.location = runtime.tess.FaceCM(faces[j]);
+            faceRecord.normal = normal;
+            faceRecord.area = area;
+            faceRecord.tradSnap = tradSnap;
+            faceRecord.vn = vn;
+            faceRecord.channelOffset = localFaceSignedFlux.size();
+            if(netReflective && nPatches > 0)
             {
-                source.groupLuminosity.resize(faceValues.size());
-                for(size_t g = 0; g < faceValues.size(); ++g)
-                    source.groupLuminosity[g] = std::max(0.0, faceValues[g]);
-            }
-            sources.push_back(source);
-            runtime.fluxSourceCellLuminosity[outerCell] += luminosity;
-            {
-                ComputationalCell3D const& outer = runtime.cells[outerCell];
-                double const radiationT = std::pow(
-                    outer.density * outer.Erad / CG::radiation_constant, 0.25);
-                if(!(radiationT > 0.0) || !std::isfinite(radiationT) ||
-                   !(outer.temperature > 0.0) || !std::isfinite(outer.temperature))
+                faceRecord.patch = NearestObserverDirection(
+                    faceRecord.location, cfg.center, patchDirections);
+                for(size_t c = 0; c < faceChannels; ++c)
                 {
-                    UniversalError eo("Flux-source cell has no valid radiation or gas temperature");
-                    eo.addEntry("Cell ID", outer.ID);
-                    eo.addEntry("Radiation energy density", outer.density * outer.Erad);
-                    eo.addEntry("Gas temperature", outer.temperature);
-                    throw eo;
+                    size_t const slot = faceRecord.patch * faceChannels + c;
+                    patchNet[slot] += faceValues[c];
+                    patchPos[slot] += std::max(0.0, faceValues[c]);
                 }
-                spectrumTemperature[outer.ID] = radiationT;
-                if(outer.temperature > 10.0 * radiationT)
-                    localHotLuminosity += luminosity;
-                if(reportGroups && luminosity > 0.0)
-                {
-                    double const Tspectrum =
-                        cfg.fluxSourceSpectrumTemperature == FluxSourceSpectrumTemperature::Radiation
-                            ? radiationT : outer.temperature;
-                    double const aT4 = CG::radiation_constant * std::pow(Tspectrum, 4);
-                    double snapshotTotal = 0.0;
-                    if(cfg.snapshotGroupEnergyUsable && outer.Eg.size() == spectrumGroups)
-                        for(size_t g = 0; g < spectrumGroups; ++g)
-                            snapshotTotal += std::max(0.0, outer.Eg[g]);
+            }
+            localFaceSignedFlux.insert(localFaceSignedFlux.end(), faceValues.begin(), faceValues.end());
+            localFaceEnergy.insert(localFaceEnergy.end(), faceEnergy.begin(), faceEnergy.end());
+            localFaces.push_back(faceRecord);
+
+            if(reportGroups && cfg.snapshotGroupEnergyUsable)
+            {
+                HydroMultigroupFaceStatus status = HydroMultigroupFaceStatus::Computed;
+                if(multigroupFaces)
+                    faceGroupLuminosity = faceValues;
+                else
+                    status = HydroMultigroupFaceLuminosity(
+                        runtime, pointCells, emissionOpacity, innerCell, outerCell, faces[j],
+                        faceGroupLuminosity);
+                if(status == HydroMultigroupFaceStatus::Computed)
                     for(size_t g = 0; g < spectrumGroups; ++g)
                     {
-                        localFaceGroups[g] += luminosity *
-                            planck_integral::planck_energy_density_group_integral(
-                                groupEdges[g], groupEdges[g + 1], Tspectrum) / aT4;
-                        if(snapshotTotal > 0.0)
-                            localFaceGroups[spectrumGroups + g] +=
-                                luminosity * std::max(0.0, outer.Eg[g]) / snapshotTotal;
+                        localHydroGroups[g] += faceGroupLuminosity[g];
+                        localHydroGroups[spectrumGroups + g] += std::max(0.0, faceGroupLuminosity[g]);
                     }
-                    if(!(snapshotTotal > 0.0))
-                        localFaceGroups[2 * spectrumGroups] += luminosity;
-                    localFaceGroups[2 * spectrumGroups + 1] =
-                        std::max(localFaceGroups[2 * spectrumGroups + 1], Tspectrum);
-                }
-                if(reportGroups && cfg.snapshotGroupEnergyUsable)
-                {
-                    // Hydro-multigroup faces already hold this face's group fluxes.
-                    HydroMultigroupFaceStatus status = HydroMultigroupFaceStatus::Computed;
-                    if(multigroupFaces)
-                        faceGroupLuminosity = faceValues;
-                    else
-                        status = HydroMultigroupFaceLuminosity(
-                            runtime, pointCells, emissionOpacity, innerCell, outerCell, faces[j],
-                            faceGroupLuminosity);
-                    if(status == HydroMultigroupFaceStatus::Computed)
-                        for(size_t g = 0; g < spectrumGroups; ++g)
-                        {
-                            localHydroGroups[g] += faceGroupLuminosity[g];
-                            localHydroGroups[spectrumGroups + g] += std::max(0.0, faceGroupLuminosity[g]);
-                        }
-                    else
-                        localHydroGroups[2 * spectrumGroups +
-                                         (status == HydroMultigroupFaceStatus::NoGroupEnergy ? 0 : 1)] += 1.0;
-                }
-                localLogRadiationT += luminosity * std::log(radiationT);
-                localLogGasT += luminosity * std::log(outer.temperature);
-            }
-            ++localBoundaryFaces;
-            if(luminosity > 0.0)
-            {
-                localLuminosity += luminosity;
-                ++localEmittingFaces;
-            }
-            size_t const ray = outerCell < nearestDirection.size()
-                ? nearestDirection[outerCell] : std::numeric_limits<size_t>::max();
-            if(checkPhotosphere && ray < runtime.fluxSourceDirections.size())
-            {
-                double const faceRadius = fastabs(source.location - cfg.center);
-                double const deepest = runtime.fluxSourceSurfacePhotosphere[ray];
-                checkFace(0, faceRadius, deepest, deepest > 0.0, luminosity);
-                checkFace(1, faceRadius, runtime.fluxSourceGreyPhotosphere[ray],
-                          runtime.fluxSourceGreyPhotosphereResolved[ray] != 0, luminosity);
-                for(size_t g = 0; g + 2 < checkChannels; ++g)
-                    checkFace(2 + g, faceRadius, runtime.fluxSourceGroupPhotosphere[g][ray],
-                              runtime.fluxSourceGroupPhotosphereResolved[g][ray] != 0, luminosity);
+                else
+                    localHydroGroups[2 * spectrumGroups +
+                                     (status == HydroMultigroupFaceStatus::NoGroupEnergy ? 0 : 1)] += 1.0;
             }
         }
     }
@@ -2208,42 +2714,228 @@ void ConfigureFluxSourceForCurrentDecomposition(
 
     if(firstSetup)
     {
-        // Every rank keeps the whole surface's table: after a repartition a
-        // face may belong to any rank.
+        // Every rank keeps the whole surface's frozen per-face table (0 B global
+        // cell map): after a repartition a face may belong to any rank.
         std::vector<uint64_t> allIDs = tableIDs;
         std::vector<double> allValues = tableValues;
+        std::vector<double> allEnergies = tableEnergies;
+        std::vector<double> allTradSnap = tableTradSnap;
+        std::vector<double> allVn = tableVn;
 #ifdef RICH_MPI
         int const faceCount = static_cast<int>(tableIDs.size() / 2);
         std::vector<int> faceCounts(static_cast<size_t>(runtime.mpiSize), 0);
         MPI_Allgather(&faceCount, 1, MPI_INT, faceCounts.data(), 1, MPI_INT, MPI_COMM_WORLD);
         std::vector<int> idCounts(faceCounts.size()), idDispls(faceCounts.size());
         std::vector<int> valueCounts(faceCounts.size()), valueDispls(faceCounts.size());
+        std::vector<int> scalarCounts(faceCounts.size()), scalarDispls(faceCounts.size());
         long long idTotal = 0;
         long long valueTotal = 0;
+        long long faceTotal = 0;
         for(size_t r = 0; r < faceCounts.size(); ++r)
         {
             idCounts[r] = 2 * faceCounts[r];
             valueCounts[r] = faceCounts[r] * static_cast<int>(faceChannels);
+            scalarCounts[r] = faceCounts[r];
             idDispls[r] = static_cast<int>(idTotal);
             valueDispls[r] = static_cast<int>(valueTotal);
+            scalarDispls[r] = static_cast<int>(faceTotal);
             idTotal += idCounts[r];
             valueTotal += valueCounts[r];
+            faceTotal += scalarCounts[r];
         }
         if(valueTotal > static_cast<long long>(std::numeric_limits<int>::max()) ||
-           idTotal > static_cast<long long>(std::numeric_limits<int>::max()))
+           idTotal > static_cast<long long>(std::numeric_limits<int>::max()) ||
+           faceTotal > static_cast<long long>(std::numeric_limits<int>::max()))
             throw UniversalError("Flux-source face table too large to gather");
         allIDs.assign(static_cast<size_t>(idTotal), 0);
         allValues.assign(static_cast<size_t>(valueTotal), 0.0);
+        allEnergies.assign(static_cast<size_t>(valueTotal), 0.0);
+        allTradSnap.assign(static_cast<size_t>(faceTotal), 0.0);
+        allVn.assign(static_cast<size_t>(faceTotal), 0.0);
         MPI_Allgatherv(tableIDs.data(), idCounts[static_cast<size_t>(runtime.rank)], MPI_UINT64_T,
                        allIDs.data(), idCounts.data(), idDispls.data(), MPI_UINT64_T, MPI_COMM_WORLD);
         MPI_Allgatherv(tableValues.data(), valueCounts[static_cast<size_t>(runtime.rank)], MPI_DOUBLE,
                        allValues.data(), valueCounts.data(), valueDispls.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+        MPI_Allgatherv(tableEnergies.data(), valueCounts[static_cast<size_t>(runtime.rank)], MPI_DOUBLE,
+                       allEnergies.data(), valueCounts.data(), valueDispls.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+        MPI_Allgatherv(tableTradSnap.data(), scalarCounts[static_cast<size_t>(runtime.rank)], MPI_DOUBLE,
+                       allTradSnap.data(), scalarCounts.data(), scalarDispls.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+        MPI_Allgatherv(tableVn.data(), scalarCounts[static_cast<size_t>(runtime.rank)], MPI_DOUBLE,
+                       allVn.data(), scalarCounts.data(), scalarDispls.data(), MPI_DOUBLE, MPI_COMM_WORLD);
 #endif
         if(allIDs.empty())
             throw UniversalError("Flux-source CER has no faces");
-        runtime.fluxSourceFaceTable.Build(faceChannels, allIDs, allValues);
+        BuildFullFluxSourceFaceTable(
+            runtime.fluxSourceFaceTable, faceChannels,
+            allIDs, allValues, allEnergies, allTradSnap, allVn);
         // Only the first setup needs the snapshot temperatures.
         std::vector<double>().swap(runtime.fluxSourceSnapshotTemperature);
+    }
+
+    std::vector<double> patchEta(nPatches * faceChannels, 0.0);
+    if(netReflective && nPatches > 0)
+    {
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, patchNet.data(), static_cast<int>(patchNet.size()),
+                      MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, patchPos.data(), static_cast<int>(patchPos.size()),
+                      MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+        for(size_t idx = 0; idx < patchEta.size(); ++idx)
+        {
+            if(patchPos[idx] > 0.0 && patchNet[idx] > 1.0e-12 * patchPos[idx])
+                patchEta[idx] = std::clamp(patchNet[idx] / patchPos[idx], 0.0, 1.0);
+            else
+                patchEta[idx] = 0.0;
+        }
+    }
+
+    double const cerScale =
+        (runtime.fluxSourceLuminosityScale > 0.0 && std::isfinite(runtime.fluxSourceLuminosityScale))
+            ? runtime.fluxSourceLuminosityScale : 1.0;
+
+    // Spectrum temperature of each source (outer) cell, by cell ID (luminosity-
+    // or area-weighted fallback for DDMC), and FLUX_SOURCE_SPECTRUM diagnostics.
+    std::unordered_map<size_t, double> spectrumTemperature;
+    std::unordered_map<size_t, std::pair<double, double>> cellTradAccum;
+    double localHotLuminosity = 0.0;      // faces with T_gas > 10 T_rad
+    double localLogRadiationT = 0.0;      // sum L ln T_rad
+    double localLogGasT = 0.0;            // sum L ln T_gas
+    double localRawLuminosity = 0.0;
+    double localInjectedLuminosity = 0.0;
+    uint64_t localEmittingFaces = 0;
+
+    sources.reserve(localFaces.size());
+    std::vector<double> rawChannelLum(faceChannels, 0.0);
+    std::vector<double> scaledChannelLum(faceChannels, 0.0);
+    for(LocalCerFace const& face : localFaces)
+    {
+        double rawFaceLum = 0.0;
+        double scaledFaceLum = 0.0;
+        for(size_t c = 0; c < faceChannels; ++c)
+        {
+            double const signedVal = localFaceSignedFlux[face.channelOffset + c];
+            double const eVal = localFaceEnergy[face.channelOffset + c];
+            if(netReflective)
+            {
+                double const eta = nPatches > 0 ? patchEta[face.patch * faceChannels + c] : 1.0;
+                rawChannelLum[c] = eta * std::max(0.0, signedVal);
+                scaledChannelLum[c] = rawChannelLum[c] * cerScale;
+            }
+            else if(marshakMode)
+            {
+                double const isoHalf = 0.25 * CG::speed_of_light * eVal * face.area;
+                rawChannelLum[c] = std::max(0.0, isoHalf + 0.5 * signedVal);
+                scaledChannelLum[c] = std::max(0.0, isoHalf + 0.5 * cerScale * signedVal);
+            }
+            else
+            {
+                rawChannelLum[c] = std::max(0.0, signedVal);
+                scaledChannelLum[c] = rawChannelLum[c] * cerScale;
+            }
+            rawFaceLum += rawChannelLum[c];
+            scaledFaceLum += scaledChannelLum[c];
+        }
+        if(!std::isfinite(rawFaceLum) || !std::isfinite(scaledFaceLum))
+            throw UniversalError("Flux-source surface has non-finite emitted face luminosity");
+
+        RadiationIMC::PostProcessExternalSource source;
+        source.faceIndex = face.faceIndex;
+        source.cellID = runtime.cells[face.outerCell].ID;
+        source.interiorCellID = face.interiorCellID;
+        source.location = face.location;
+        source.outwardNormal = face.normal;
+        source.luminosity = scaledFaceLum;
+        source.spectrumTemperature =
+            cfg.fluxSourceSpectrumTemperature == FluxSourceSpectrumTemperature::Radiation
+                ? face.tradSnap : 0.0;
+        if(multigroupFaces && multigroupPass && scaledFaceLum > 0.0)
+        {
+            source.groupLuminosity = scaledChannelLum;
+        }
+        sources.push_back(std::move(source));
+        runtime.fluxSourceCellLuminosity[face.outerCell] += scaledFaceLum;
+
+        ComputationalCell3D const& outer = runtime.cells[face.outerCell];
+        double const radiationT = face.tradSnap;
+        if(!(radiationT > 0.0) || !std::isfinite(radiationT) ||
+           !(outer.temperature > 0.0) || !std::isfinite(outer.temperature))
+        {
+            UniversalError eo("Flux-source cell has no valid radiation or gas temperature");
+            eo.addEntry("Cell ID", outer.ID);
+            eo.addEntry("Radiation temperature", radiationT);
+            eo.addEntry("Gas temperature", outer.temperature);
+            throw eo;
+        }
+        if(legacyClipped)
+        {
+            spectrumTemperature[outer.ID] = radiationT;
+        }
+        else
+        {
+            double const weight = rawFaceLum > 0.0 ? rawFaceLum : face.area;
+            auto& acc = cellTradAccum[outer.ID];
+            acc.first += weight * radiationT;
+            acc.second += weight;
+        }
+
+        if(outer.temperature > 10.0 * radiationT)
+            localHotLuminosity += rawFaceLum;
+        if(reportGroups && rawFaceLum > 0.0)
+        {
+            double const Tspectrum =
+                cfg.fluxSourceSpectrumTemperature == FluxSourceSpectrumTemperature::Radiation
+                    ? radiationT : outer.temperature;
+            double const aT4 = CG::radiation_constant * std::pow(Tspectrum, 4);
+            double snapshotTotal = 0.0;
+            if(cfg.snapshotGroupEnergyUsable && outer.Eg.size() == spectrumGroups)
+                for(size_t g = 0; g < spectrumGroups; ++g)
+                    snapshotTotal += std::max(0.0, outer.Eg[g]);
+            for(size_t g = 0; g < spectrumGroups; ++g)
+            {
+                localFaceGroups[g] += rawFaceLum *
+                    planck_integral::planck_energy_density_group_integral(
+                        groupEdges[g], groupEdges[g + 1], Tspectrum) / aT4;
+                if(snapshotTotal > 0.0)
+                    localFaceGroups[spectrumGroups + g] +=
+                        rawFaceLum * std::max(0.0, outer.Eg[g]) / snapshotTotal;
+            }
+            if(!(snapshotTotal > 0.0))
+                localFaceGroups[2 * spectrumGroups] += rawFaceLum;
+            localFaceGroups[2 * spectrumGroups + 1] =
+                std::max(localFaceGroups[2 * spectrumGroups + 1], Tspectrum);
+        }
+        localLogRadiationT += rawFaceLum * std::log(radiationT);
+        localLogGasT += rawFaceLum * std::log(outer.temperature);
+
+        if(rawFaceLum > 0.0)
+        {
+            localRawLuminosity += rawFaceLum;
+            ++localEmittingFaces;
+        }
+        localInjectedLuminosity += scaledFaceLum;
+
+        size_t const ray = face.outerCell < nearestDirection.size()
+            ? nearestDirection[face.outerCell] : std::numeric_limits<size_t>::max();
+        if(checkPhotosphere && ray < runtime.fluxSourceDirections.size())
+        {
+            double const faceRadius = fastabs(face.location - cfg.center);
+            double const deepest = runtime.fluxSourceSurfacePhotosphere[ray];
+            checkFace(0, faceRadius, deepest, deepest > 0.0, rawFaceLum);
+            checkFace(1, faceRadius, runtime.fluxSourceGreyPhotosphere[ray],
+                      runtime.fluxSourceGreyPhotosphereResolved[ray] != 0, rawFaceLum);
+            for(size_t g = 0; g + 2 < checkChannels; ++g)
+                checkFace(2 + g, faceRadius, runtime.fluxSourceGroupPhotosphere[g][ray],
+                          runtime.fluxSourceGroupPhotosphereResolved[g][ray] != 0, rawFaceLum);
+        }
+    }
+    if(!legacyClipped)
+    {
+        for(auto const& entry : cellTradAccum)
+        {
+            if(entry.second.second > 0.0)
+                spectrumTemperature[entry.first] = entry.second.first / entry.second.second;
+        }
     }
 
     double spectrumSums[3] = {localHotLuminosity, localLogRadiationT, localLogGasT};
@@ -2304,13 +2996,16 @@ void ConfigureFluxSourceForCurrentDecomposition(
             std::cout << line.str() << std::endl;
         }
     }
-    double rawGlobalLuminosity = localLuminosity;
+    double rawGlobalLuminosity = localRawLuminosity;
+    double injectedGlobalLuminosity = localInjectedLuminosity;
     double globalNetLuminosity = localNetLuminosity;
     double globalInwardLuminosity = localInwardLuminosity;
     uint64_t globalBoundaryFaces = localBoundaryFaces;
     uint64_t globalEmittingFaces = localEmittingFaces;
 #ifdef RICH_MPI
     MPI_Allreduce(MPI_IN_PLACE, &rawGlobalLuminosity, 1,
+                  MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &injectedGlobalLuminosity, 1,
                   MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &globalNetLuminosity, 1,
                   MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -2321,29 +3016,35 @@ void ConfigureFluxSourceForCurrentDecomposition(
     MPI_Allreduce(MPI_IN_PLACE, &globalEmittingFaces, 1,
                   MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
 #endif
-    if(!(rawGlobalLuminosity > 0.0) || globalBoundaryFaces == 0 ||
-       globalEmittingFaces == 0)
+    if(globalBoundaryFaces == 0 || !std::isfinite(rawGlobalLuminosity) ||
+       !(rawGlobalLuminosity >= 0.0) ||
+       (!netReflective && (!(rawGlobalLuminosity > 0.0) || globalEmittingFaces == 0)))
         throw UniversalError(
             "Flux-source CER produced no outward positive-flux faces");
 
-    double luminosityScale = 1.0;
-    if(runtime.fluxSourceRawLuminosity > 0.0)
+    double rebuildScale = 1.0;
+    if(runtime.fluxSourceBoundaryFaceCount > 0)
     {
         double const reference = runtime.fluxSourceRawLuminosity;
-        double const relDifference = std::abs(rawGlobalLuminosity - reference) /
-            std::max({rawGlobalLuminosity, reference,
-                      std::numeric_limits<double>::min()});
-        if(relDifference > 1.0e-8)
+        if(reference > 0.0 || rawGlobalLuminosity > 0.0)
         {
-            UniversalError eo(
-                "Flux-source luminosity changed after MPI repartition/rebuild");
-            eo.addEntry("Reference luminosity", reference);
-            eo.addEntry("Rebuilt luminosity", rawGlobalLuminosity);
-            eo.addEntry("Relative difference", relDifference);
-            throw eo;
+            double const relDifference = std::abs(rawGlobalLuminosity - reference) /
+                std::max({rawGlobalLuminosity, reference,
+                          std::numeric_limits<double>::min()});
+            if(relDifference > 1.0e-8)
+            {
+                UniversalError eo(
+                    "Flux-source luminosity changed after MPI repartition/rebuild");
+                eo.addEntry("Reference luminosity", reference);
+                eo.addEntry("Rebuilt luminosity", rawGlobalLuminosity);
+                eo.addEntry("Relative difference", relDifference);
+                throw eo;
+            }
+            if(!marshakMode && rawGlobalLuminosity > 0.0)
+                rebuildScale = reference / rawGlobalLuminosity;
         }
         if(runtime.fluxSourceBoundaryFaceCount != globalBoundaryFaces ||
-           runtime.fluxSourceEmittingFaceCount != globalEmittingFaces)
+           (!netReflective && runtime.fluxSourceEmittingFaceCount != globalEmittingFaces))
             throw UniversalError(
                 "Flux-source face topology changed after MPI repartition/rebuild");
         // Signed fluxes can be near zero after cancellation.  Normalize their
@@ -2354,19 +3055,18 @@ void ConfigureFluxSourceForCurrentDecomposition(
             reference,
             std::abs(runtime.fluxSourceNetLuminosity),
             std::abs(globalNetLuminosity),
-            std::numeric_limits<double>::min()});
+            1.0});
         double const inwardScale = std::max({
             reference,
             runtime.fluxSourceInwardLuminosity,
             globalInwardLuminosity,
-            std::numeric_limits<double>::min()});
+            1.0});
         if(std::abs(runtime.fluxSourceNetLuminosity - globalNetLuminosity) /
                netScale > 1.0e-8 ||
            std::abs(runtime.fluxSourceInwardLuminosity -
                     globalInwardLuminosity) / inwardScale > 1.0e-8)
             throw UniversalError(
                 "Flux-source signed flux changed after MPI repartition/rebuild");
-        luminosityScale = reference / rawGlobalLuminosity;
     }
     else
     {
@@ -2376,11 +3076,9 @@ void ConfigureFluxSourceForCurrentDecomposition(
         runtime.fluxSourceBoundaryFaceCount = globalBoundaryFaces;
         runtime.fluxSourceEmittingFaceCount = globalEmittingFaces;
     }
-    double const cerScale =
-        (runtime.fluxSourceLuminosityScale > 0.0 && std::isfinite(runtime.fluxSourceLuminosityScale))
-            ? runtime.fluxSourceLuminosityScale : 1.0;
-    luminosityScale *= cerScale;
-    runtime.fluxSourceInjectedLuminosity = runtime.fluxSourceRawLuminosity * cerScale;
+    runtime.fluxSourceInjectedLuminosity = marshakMode
+        ? injectedGlobalLuminosity
+        : (runtime.fluxSourceRawLuminosity * cerScale);
 
     if(checkPhotosphere)
     {
@@ -2440,16 +3138,16 @@ void ConfigureFluxSourceForCurrentDecomposition(
         }
     }
 
-    if(luminosityScale != 1.0)
+    if(rebuildScale != 1.0)
     {
         for(auto& source : sources)
         {
-            source.luminosity *= luminosityScale;
+            source.luminosity *= rebuildScale;
             for(double& gLum : source.groupLuminosity)
-                gLum *= luminosityScale;
+                gLum *= rebuildScale;
         }
         for(double& cellLum : runtime.fluxSourceCellLuminosity)
-            cellLum *= luminosityScale;
+            cellLum *= rebuildScale;
     }
     // Every rank needs the full set of face-cell IDs to tell face cells from
     // volume cells in the learned allocation.
@@ -2483,6 +3181,7 @@ void ConfigureFluxSourceForCurrentDecomposition(
     }
 
     physics.setPostProcessExternalSources(std::move(sources));
+    physics.setPostProcessExternalSourceAbsorbInward(marshakMode);
     // Multigroup face and re-emitted packets take a Planck spectrum at this
     // temperature (an empty map keeps the cell's gas temperature).
     physics.setPostProcessExternalSourceSpectrumTemperatures(
@@ -2507,11 +3206,19 @@ void ConfigureFluxSourceForCurrentDecomposition(
             if(!cfg.volumeEmissionGateGroups)
                 outsideGroup[g] = outside;  // full spectrum from every cell outside the deep surface
             else if(perGroupRadii)
-                outsideGroup[g] = BuildOutsideMaskForRadii(
-                    cfg, runtime, nearest, runtime.fluxSourceGroupRadius[g], runtime.fluxSourceGroupResolved[g]);
+                outsideGroup[g] = legacyClipped
+                    ? BuildOutsideMaskForRadii(
+                        cfg, runtime, nearest, runtime.fluxSourceGroupRadius[g], runtime.fluxSourceGroupResolved[g])
+                    : BuildSmoothC1OutsideMask(
+                        cfg, runtime, nearest, runtime.fluxSourceGroupRadius[g], runtime.fluxSourceGroupResolved[g],
+                        nullptr, false, nullptr, false);
             else if(!multigroupPass && !runtime.fluxSourceGreyRadius.empty())
-                outsideGroup[g] = BuildOutsideMaskForRadii(
-                    cfg, runtime, nearest, runtime.fluxSourceGreyRadius, runtime.fluxSourceGreyResolved);
+                outsideGroup[g] = legacyClipped
+                    ? BuildOutsideMaskForRadii(
+                        cfg, runtime, nearest, runtime.fluxSourceGreyRadius, runtime.fluxSourceGreyResolved)
+                    : BuildSmoothC1OutsideMask(
+                        cfg, runtime, nearest, runtime.fluxSourceGreyRadius, runtime.fluxSourceGreyResolved,
+                        nullptr, false, nullptr, false);
             else
                 outsideGroup[g] = outside;
             // A group surface is never inside the deepest one, so its mask is
@@ -2522,6 +3229,11 @@ void ConfigureFluxSourceForCurrentDecomposition(
         std::vector<std::uint16_t> groupBits(nCells, 0);
         for(size_t i = 0; i < nCells; ++i)
         {
+            if(fleckZeroMask != nullptr && (*fleckZeroMask)[i] != 0)
+            {
+                groupBits[i] = 0;
+                continue;
+            }
             std::uint16_t bits = 0;
             for(size_t g = 0; g < groupCount; ++g)
                 if(i < outsideGroup[g].size() && outsideGroup[g][i])
@@ -2546,8 +3258,8 @@ void ConfigureFluxSourceForCurrentDecomposition(
         double localHydroGross = 0.0;
         double localHydroAbsorbed = 0.0;
         uint64_t localOutside = 0;
-        // Emission-mode cooling limit: per local cell factor on the emission.
-        bool const emissionScaling = !runtime.coolingLimitEmissionCaps.empty();
+        // Emission-mode cooling limit: O(1) rank-local lookup from localCellState.
+        bool const emissionScaling = runtime.coolingLimitHasEmissionCaps;
         std::vector<double> emissionScale(emissionScaling ? nCells : 0, 1.0);
         for(size_t i = 0; i < nCells; ++i)
         {
@@ -2594,7 +3306,7 @@ void ConfigureFluxSourceForCurrentDecomposition(
                     // hydro; with volume-emission.gate-groups the gated
                     // groups are then dropped as they are without the limit
                     // (the temperature mode does the same).
-                    double const scale = CoolingLimitEmissionScale(runtime, cell.ID, grossAll, absorbed);
+                    double const scale = CoolingLimitEmissionScale(runtime, i, grossAll, absorbed);
                     emissionScale[i] = scale;
                     luminosity *= scale;
                     grossAll *= scale;
@@ -2634,6 +3346,8 @@ void ConfigureFluxSourceForCurrentDecomposition(
         double localKeptLuminosity = 0.0;
         for(size_t i = 0; i < nCells; ++i)
         {
+            if(fleckZeroMask != nullptr && (*fleckZeroMask)[i] != 0)
+                continue;
             if(cellLuminosity[i] > 0.0 && cellLuminosity[i] >= cutoff)
             {
                 mask[i] = 1;
@@ -2660,6 +3374,8 @@ void ConfigureFluxSourceForCurrentDecomposition(
         physics.setPostProcessVolumeEmission(std::move(mask), std::move(groupBits), 1.0, 0);
         if(emissionScaling)
             physics.setPostProcessVolumeEmissionScale(std::move(emissionScale));
+        else
+            physics.setPostProcessVolumeEmissionScale({});
         physics.setPostProcessVolumeEmissionExactBase(cfg.volumeEmissionBurninExact);
         if(runtime.rank == 0 && (changed || !runtime.volumeEmissionReported))
         {
@@ -2703,6 +3419,8 @@ void ConfigureFluxSourceForCurrentDecomposition(
                       ? globalInwardLuminosity / rawGlobalLuminosity : 0.0)
                   << " face_flux="
                   << PostProcessIMC::OptionValueName(cfg.fluxSourceFaceFlux)
+                  << " boundary_mode="
+                  << PostProcessIMC::OptionValueName(cfg.fluxSourceBoundaryMode)
                   << " erg/s" << std::endl;
     if(runtime.rank == 0 && rawGlobalLuminosity > 0.0)
         std::cout << "FLUX_SOURCE_SPECTRUM temperature="

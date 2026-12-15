@@ -323,6 +323,7 @@ void MergeHdf5(
     writer.WriteElement("/comparison/source_surface/directly_resolved_fraction", runtime.fluxSourceDirectlyResolvedFraction);
     writer.WriteElement("/comparison/source_surface/boundary_face_count", runtime.fluxSourceBoundaryFaceCount);
     writer.WriteElement("/comparison/source_surface/emitting_face_count", runtime.fluxSourceEmittingFaceCount);
+    writer.WriteElement("/comparison/source_surface/raw_luminosity", runtime.fluxSourceRawLuminosity);
     writer.WriteElement("/comparison/source_surface/injected_luminosity", runtime.fluxSourceInjectedLuminosity);
     writer.WriteElement("/comparison/source_surface/net_luminosity", runtime.fluxSourceNetLuminosity);
     writer.WriteElement("/comparison/source_surface/inward_luminosity", runtime.fluxSourceInwardLuminosity);
@@ -402,9 +403,15 @@ void MergeHdf5(
     writer.WriteElement("/passes/forward/summary/ran", forward.ran ? 1 : 0);
     writer.WriteElement("/passes/forward/summary/crossing_luminosity", forward.crossingLuminosity);
     writer.WriteElement("/passes/forward/summary/crossing_luminosity_stderr", forward.crossingLuminosityStderr);
+    writer.WriteElement("/passes/forward/summary/core_sink_energy", forward.coreSinkEnergy);
+    writer.WriteElement("/passes/forward/summary/compton_work", forward.comptonWork);
+    writer.WriteElement("/passes/forward/summary/doppler_work", forward.dopplerWork);
     writer.WriteElement("/passes/grey/summary/ran", grey.ran ? 1 : 0);
     writer.WriteElement("/passes/grey/summary/crossing_luminosity", grey.crossingLuminosity);
     writer.WriteElement("/passes/grey/summary/crossing_luminosity_stderr", grey.crossingLuminosityStderr);
+    writer.WriteElement("/passes/grey/summary/core_sink_energy", grey.coreSinkEnergy);
+    writer.WriteElement("/passes/grey/summary/compton_work", grey.comptonWork);
+    writer.WriteElement("/passes/grey/summary/doppler_work", grey.dopplerWork);
     writer.Close();
 
     std::remove(scratchPath.c_str());

@@ -52,6 +52,21 @@ void requireIndividualTimeStepSupport(PhysicsStep const& physics_step)
     throw std::invalid_argument(message);
 }
 
+void StampIndividualCellTimeSteps(
+    IndividualTimeStepScheduler const* scheduler,
+    std::vector<ComputationalCell3D>& cells)
+{
+    if(scheduler == nullptr || !scheduler->initialized())
+        return;
+    double const time_quantum = scheduler->timeQuantum();
+    if(!(std::isfinite(time_quantum) && time_quantum > 0.0))
+        return;
+    std::vector<CellTimeState> const& states = scheduler->states();
+    std::size_t const count = std::min(cells.size(), states.size());
+    for(std::size_t i = 0; i < count; ++i)
+        cells[i].dt = std::ldexp(time_quantum, static_cast<int>(states[i].time_bin));
+}
+
 struct IndividualSignalTreePoint
 {
     using coord_type = double;
@@ -3520,6 +3535,7 @@ Simulation::GrowDomainAtSynchronizedIndividualState(
         scheduler.invalidateCachedAccelerations();
     if(!scheduler.options().force_synchronized)
         scheduler.enforceNeighborBinClosure(this->tess, this->cells);
+    StampIndividualCellTimeSteps(this->individualScheduler.get(), this->cells);
 #ifdef RICH_MPI
     MPI_Allreduce(MPI_IN_PLACE, after, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &reseeded, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
@@ -4517,6 +4533,9 @@ void Simulation::SetTime(double t)
 void Simulation::SetTimeStep(double dt)
 {
     this->tsc->SetTimeStep(dt);
+    if(this->timeIntegrationMode == TimeIntegrationMode::Individual &&
+       this->individualScheduler && this->individualScheduler->initialized())
+        StampIndividualCellTimeSteps(this->individualScheduler.get(), this->cells);
 }
 
 double Simulation::GetTimeStep(void) const
@@ -4552,6 +4571,7 @@ double Simulation::GetTimeStep(void) const
             this->cells.resize(this->tess.GetPointNo());
             this->extensives.resize(this->tess.GetPointNo());
             this->individualScheduler->rebuildIndex(this->cells);
+            StampIndividualCellTimeSteps(this->individualScheduler.get(), this->cells);
         }
     }
 
@@ -4855,6 +4875,11 @@ void Simulation::step(void)
     }
     
     double dt_used = this->tsc->GetTimeStep();
+    if(std::isfinite(dt_used) && dt_used > 0.0)
+    {
+        for(ComputationalCell3D& cell : this->cells)
+            cell.dt = dt_used;
+    }
     if(detailed_runtime_log && this->rank == 0)
         std::cout << "Advancing time by dt=" << dt_used << ", next suggested dt=" << next_time_step << std::endl;
     this->tracker.updateTime(dt_used);
@@ -6408,6 +6433,7 @@ void Simulation::stepIndividual(void)
                       << " first_interval=" << this->individualScheduler->nextEventTimeStep() << std::endl;
         this->individualScheduler->enforceNeighborBinClosure(
             this->tess, this->cells);
+        StampIndividualCellTimeSteps(this->individualScheduler.get(), this->cells);
     }
 
     this->lastPhysicsTimes.clear();
@@ -6775,6 +6801,7 @@ void Simulation::stepIndividual(void)
                                            this->cells, timeStepLimits,
                                            signalWakeDeadlines,
                                            changeWakeRatios);
+    StampIndividualCellTimeSteps(this->individualScheduler.get(), this->cells);
     individual_commit_seconds += seconds_since(commit_start);
     if(full_source_sweep.performed)
     {
@@ -7040,6 +7067,7 @@ void Simulation::stepIndividual(void)
         change_wake_next_tick = wakes.next_tick_after;
         individual_commit_seconds += seconds_since(finalize_start);
     }
+    StampIndividualCellTimeSteps(this->individualScheduler.get(), this->cells);
     std::uint64_t next_tick = this->individualScheduler->nextEventTick();
 #ifdef RICH_MPI
     MPI_Allreduce(MPI_IN_PLACE, &next_tick, 1, MPI_UINT64_T,

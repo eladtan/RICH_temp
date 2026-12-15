@@ -16,11 +16,33 @@ struct StartupDtResult
 {
     CoolingLimitTimeMode resolvedMode = CoolingLimitTimeMode::GlobalCourant;
     double globalMinDt = 0.0;
+    double globalMaxDt = 0.0;
+    double globalCourantDt = 0.0;
     size_t minDtCellID = 0;
     double minDtCellRadius = 0.0;
     double minDtCellDensity = 0.0;
     double minDtCellTemperature = 0.0;
 };
+
+// Resolves CoolingLimitTimeMode::Auto safely across MPI ranks (including
+// empty ranks with nOwned == 0 and mpiSize != fileRanks).
+// Collective across MPI ranks.
+CoolingLimitTimeMode ResolveCoolingLimitTimeMode(
+    CoolingLimitTimeMode requested,
+    std::vector<ComputationalCell3D> const& cells,
+    size_t nOwned,
+    bool legacyRestartGlobalCourant = false);
+
+// Dimensionally exact, NaN-free CGS flux-limited radiation acceleration:
+//   a_rad = -(tilde_lambda / (3 * rho)) * grad(E_r)   [cm/s^2]
+// where tilde_lambda = CG::CalcSingleFluxLimiter(gradEr, D, Er_vol) in (0, 1].
+// Returns (0, 0, 0) whenever Er_vol <= 0, density <= 0, D <= 0, or any input
+// is non-finite (smoothly approaches 0 with zero Inf/Inf = NaN as D -> inf).
+Vector3D ComputeFluxLimitedRadiationAcceleration(
+    Vector3D const& gradEr,
+    double D,
+    double Er_vol,
+    double density);
 
 // One-shot startup computation of per-cell hydro time steps stored directly
 // into cells[i].dt before releasing temporary startup FLD arrays (Component 2).
@@ -33,7 +55,8 @@ StartupDtResult ComputeStartupPerCellDt(
     int rank,
     std::vector<double> const& Er_vol,
     std::vector<double> const& D_cell,
-    std::vector<Vector3D> const& gradEr);
+    std::vector<Vector3D> const& gradEr,
+    bool legacyRestartGlobalCourant = false);
 
 } // namespace imc_postprocess_tde
 

@@ -258,6 +258,44 @@ public:
     }
 
     bool ComptonIncludedInTransport() const override { return true; }
+
+    double CalcFreeElectronsPerAmu(ComputationalCell3D const& cell) const override
+    {
+        return CalcFreeElectronsPerAmuAtTemperature(cell, cell.temperature);
+    }
+
+    double CalcFreeElectronsPerAmuAtTemperature(
+        ComputationalCell3D const& cell, double temperature) const override
+    {
+        if (!(cell.density > 0.0) || !std::isfinite(cell.density) ||
+            !(temperature > 0.0) || !std::isfinite(temperature) ||
+            energy_groups_center.empty() || T_.empty() || rho_.empty())
+            return 0.0;
+        double const sigmaS0 = CalcScatteringOpacityAtTemperature(
+            cell, energy_groups_center[0], temperature);
+        double const denom = cell.density * units::Navogadro * units::sigma_thomson;
+        if (!(sigmaS0 >= 0.0) || !std::isfinite(sigmaS0) ||
+            !(denom > 0.0) || !std::isfinite(denom))
+            return 0.0;
+        double ye = sigmaS0 / denom;
+        double const tMin = std::exp(T_[0]);
+        if (temperature < tMin && tMin > 0.0 && std::isfinite(tMin))
+        {
+            // Smooth Saha hydrogen-recombination decay below the lowest STA table temperature:
+            // Y_e(T) / Y_e(T_min) = (T / T_min)^(3/4) * exp(-(I_H / (2 k_B)) * (1/T - 1/T_min))
+            constexpr double kHalfIonizationTempK = 13.5984 * units::ev_kelvin * 0.5;
+            double const exponent = -kHalfIonizationTempK * (1.0 / temperature - 1.0 / tMin);
+            if (exponent <= -700.0)
+                return 0.0;
+            double const decay = std::pow(temperature / tMin, 0.75) * std::exp(exponent);
+            if (!std::isfinite(decay) || decay <= 0.0)
+                return 0.0;
+            ye *= decay;
+        }
+        if (!std::isfinite(ye))
+            return 0.0;
+        return std::clamp(ye, 0.0, 1.0);
+    }
 };
 
 
@@ -539,15 +577,18 @@ public:
     // The grey pass's own limit (ApplyGreyPassCoolingLimit), when the
     // multigroup one did not use the grey table; applied = false otherwise.
     CoolingLimitSummary greyCoolingLimit;
-    // (cell ID, snapshot temperature) of every cell, in the whole snapshot,
-    // whose temperature the multigroup limit changed, sorted by ID. Kept only
-    // when the grey pass redoes the limit, which starts from these.
-    std::vector<std::pair<size_t, double>> coolingLimitSnapshotTemperatures;
-    // volume-emission.cooling-limit-mode emission: (cell ID, cap on the net
-    // emission in erg/s) of every hot-limited cell of the whole snapshot,
-    // sorted by ID. The cells keep their temperature; each source setup turns
-    // the cap into an emission scale (CoolingLimitEmissionScale).
-    std::vector<std::pair<size_t, double>> coolingLimitEmissionCaps;
+    // Startup per-cell hydro time-step summary populated by ComputeStartupPerCellDt.
+    bool startupPerCellDtComputed = false;
+    CoolingLimitTimeMode resolvedCoolingLimitTimeMode = CoolingLimitTimeMode::GlobalCourant;
+    double startupMinDt = 0.0;
+    double startupMaxDt = 0.0;
+    double startupGlobalCourantDt = 0.0;
+    size_t startupMinDtCellID = 0;
+    double startupMinDtCellRadius = 0.0;
+    double startupMinDtCellDensity = 0.0;
+    double startupMinDtCellTemperature = 0.0;
+    // True iff any cell (globally) holds an emission-mode cooling cap in localCellState.
+    bool coolingLimitHasEmissionCaps = false;
     // Escape-origin diagnostic: (cell ID, class) of every volume cell at or
     // beyond the flux-source surface hotter than 1e5 K after the cooling limit
     // (class 2 [1e5,1e6) K, 3 [1e6,1e7) K, 4 >= 1e7 K), sorted by ID, the same
@@ -568,16 +609,6 @@ public:
         double finalP90RelDeltaT = 0.0;
         double finalMedianTempRatio = 1.0;
     } temperatureRelaxation;
-    // Original snapshot (T, Erad) of every cell modified by temperature
-    // relaxation, sorted by cell ID and identical on every rank so the grey
-    // pass restores the exact original snapshot state even after MPI migration.
-    struct RelaxedCellSnapshot
-    {
-        size_t id = 0;
-        double temperature = 0.0;
-        double erad = 0.0;
-    };
-    std::vector<RelaxedCellSnapshot> temperatureRelaxationSnapshotState;
     // Rank-local per-cell post-process state (zero-Allgatherv architecture,
     // migrated across MPI rebalances via MPI_exchange_data).
     struct LocalCellPostProcessState
@@ -601,6 +632,8 @@ public:
     std::vector<std::array<double, ENERGY_GROUPS_NUM>> localComptonEg;
     bool localCellStateInitialized = false;
     bool localComptonEgActive = false;
+    bool phaseBActive = false;
+    bool greySnapshotRestored = false;
     bool temperatureRelaxationRestoredFromRestart = false;
 };
 
@@ -651,6 +684,9 @@ struct ForwardPostprocessResult
     double crossingLuminosity = 0.0;
     double crossingLuminosityStderr = 0.0;
     double emittedEnergy = 0.0;
+    double coreSinkEnergy = 0.0;
+    double comptonWork = 0.0;
+    double dopplerWork = 0.0;
     double timedOutFraction = 0.0;
     double luminosityWeightedPolarizationDegree = 0.0;
     uint64_t polarizedObserverCount = 0;

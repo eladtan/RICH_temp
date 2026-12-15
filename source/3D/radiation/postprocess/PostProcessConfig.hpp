@@ -131,7 +131,7 @@ struct Config
     double temperatureRelaxationMaxStepFactor = 2.0;
     double temperatureRelaxationMaxLteRatio = 3.0;
     double temperatureRelaxationTransportTime = 0.0;
-    TemperatureRelaxationCerFlux temperatureRelaxationCerFlux = TemperatureRelaxationCerFlux::Fld;
+    TemperatureRelaxationCerFlux temperatureRelaxationCerFlux = TemperatureRelaxationCerFlux::Auto;
     double temperatureRelaxationMinCumulativeConfidence = 0.5;
     double temperatureRelaxationShockPacketFraction = 0.25;
     bool adaptiveSourceCells = false;

@@ -41,17 +41,18 @@ double ApplyConfidenceDampedTemperatureStep(
     double minTemperature = 100.0,
     double maxTemperature = 1.0e11);
 
-// Phase B: runs cfg.temperatureRelaxationIterations Fleck=0 Lucy iterations on
-// the outside LTE cells with CER-only injection, then updates those cells'
-// (temperature, Erad) and refreshes MG photospheres before the Fleck=1 forward
-// pass. Saves original (ID, T, Erad) globally so the grey pass restores them.
+// Phase B: runs cfg.temperatureRelaxationIterations stratified per-cell
+// Fleck=0 Lucy iterations on kLteEligible outside cells (keeping !kLteEligible
+// shock cells at Fleck=1 with their Stage-1 cooling-limit caps and frozen
+// alpha_i(T_snap)), updating rank-local localCellState (cumulativeLambda,
+// effectiveElectronT, kPhaseBUpdated) and localComptonEg.
 // Collective across MPI ranks. No-op when cfg.temperatureRelaxationIterations == 0.
 void ApplyTemperatureRelaxation(
     Config const& cfg,
     PostprocessRuntime& runtime);
 
-// Restores the original snapshot (temperature, Erad) for every cell modified by
-// ApplyTemperatureRelaxation and resets fluxSourceLuminosityScale to 1.0.
+// O(N_owned) rank-local restore of original snapshot (temperature, Erad) from
+// runtime.localCellState and reset of fluxSourceLuminosityScale to 1.0.
 // Collective across MPI ranks. Safe to call when relaxation was not applied or
 // was already restored.
 void RestoreSnapshotAfterTemperatureRelaxation(

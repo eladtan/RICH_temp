@@ -1801,7 +1801,12 @@ void SphericalObserver::accumulateCurrentTalliesForStatistics(double sourceDt)
     addScalarStat(generationStats_.timedOutEnergy, timedOutEnergy_);
     addScalarStat(generationStats_.cutoffEnergy, cutoffEnergy_);
     addScalarStat(generationStats_.compressionWork, compressionWork_);
-    double const transportSinkResidual = emittedEnergy_ + compressionWork_ - absorbedEnergy_
+    addScalarStat(generationStats_.coreSinkEnergy, coreSinkEnergy_);
+    addScalarStat(generationStats_.comptonWork, comptonWork_);
+    addScalarStat(generationStats_.dopplerWork, dopplerWork_);
+    double const transportSinkResidual = emittedEnergy_ + compressionWork_
+        + comptonWork_ + dopplerWork_
+        - absorbedEnergy_ - coreSinkEnergy_
         - boxEscapeEnergy_ - timedOutEnergy_ - cutoffEnergy_;
     double const timedOutFraction = (emittedEnergy_ > 0.0)
         ? timedOutEnergy_ / emittedEnergy_ : 0.0;
@@ -1882,6 +1887,9 @@ void SphericalObserver::loadStatisticalMeanTallies()
     timedOutEnergy_ = scalarMean(generationStats_.timedOutEnergy, samples);
     cutoffEnergy_ = scalarMean(generationStats_.cutoffEnergy, samples);
     compressionWork_ = scalarMean(generationStats_.compressionWork, samples);
+    coreSinkEnergy_ = scalarMean(generationStats_.coreSinkEnergy, samples);
+    comptonWork_ = scalarMean(generationStats_.comptonWork, samples);
+    dopplerWork_ = scalarMean(generationStats_.dopplerWork, samples);
     observerEnergyWeightSq_ = generationStats_.energyWeightSqSum;
     groupEnergyWeightSq_ = generationStats_.groupEnergyWeightSqSum;
     observerCrossingCount_ = generationStats_.observerCrossingCountSum;
@@ -2030,6 +2038,9 @@ void SphericalObserver::writeStatisticsState(HDF5Writer& writer, std::string con
     writeScalarRunning(writer, prefix + "/timed_out_energy", s.timedOutEnergy);
     writeScalarRunning(writer, prefix + "/cutoff_energy", s.cutoffEnergy);
     writeScalarRunning(writer, prefix + "/compression_work", s.compressionWork);
+    writeScalarRunning(writer, prefix + "/core_sink_energy", s.coreSinkEnergy);
+    writeScalarRunning(writer, prefix + "/compton_work", s.comptonWork);
+    writeScalarRunning(writer, prefix + "/doppler_work", s.dopplerWork);
     writeScalarRunning(writer, prefix + "/transport_sink_residual", s.transportSinkResidual);
     writeScalarRunning(writer, prefix + "/timed_out_fraction", s.timedOutFraction);
     state_hdf5::WriteVector(writer, prefix + "/energy_weight_sq_sum", s.energyWeightSqSum);
@@ -2139,6 +2150,12 @@ void SphericalObserver::readStatisticsState(HDF5Reader const& reader, std::strin
     readScalarRunning(reader, prefix + "/timed_out_energy", s.timedOutEnergy);
     readScalarRunning(reader, prefix + "/cutoff_energy", s.cutoffEnergy);
     readScalarRunning(reader, prefix + "/compression_work", s.compressionWork);
+    if (reader.Exists(prefix + "/core_sink_energy/sum"))
+        readScalarRunning(reader, prefix + "/core_sink_energy", s.coreSinkEnergy);
+    if (reader.Exists(prefix + "/compton_work/sum"))
+        readScalarRunning(reader, prefix + "/compton_work", s.comptonWork);
+    if (reader.Exists(prefix + "/doppler_work/sum"))
+        readScalarRunning(reader, prefix + "/doppler_work", s.dopplerWork);
     readScalarRunning(reader, prefix + "/transport_sink_residual", s.transportSinkResidual);
     readScalarRunning(reader, prefix + "/timed_out_fraction", s.timedOutFraction);
     s.energyWeightSqSum = state_hdf5::ReadVector<double>(reader, prefix + "/energy_weight_sq_sum", n);
@@ -2207,12 +2224,20 @@ SphericalObserver::getGenerationPolarizationError(size_t observer, size_t group)
 #ifdef MONTECARLO_POLARIZATION
     GenerationStatistics const& s = generationStats_;
     size_t const n = s.samples;
-    if (observer >= numObservers_ || group > numGroups_ ||
-        s.energyStokesQCrossSum.size() != numObservers_)
+    if (observer >= numObservers_ || group > numGroups_)
         return result;
     double sumI = 0.0, sumI2 = 0.0, sumQ = 0.0, sumQ2 = 0.0, sumU = 0.0, sumU2 = 0.0;
     double crossQ = 0.0, crossU = 0.0;
     if (group == numGroups_) {
+        if (s.energy.sum.size() != numObservers_ ||
+            s.energy.sumSq.size() != numObservers_ ||
+            s.stokesQ.sum.size() != numObservers_ ||
+            s.stokesQ.sumSq.size() != numObservers_ ||
+            s.stokesU.sum.size() != numObservers_ ||
+            s.stokesU.sumSq.size() != numObservers_ ||
+            s.energyStokesQCrossSum.size() != numObservers_ ||
+            s.energyStokesUCrossSum.size() != numObservers_)
+            return result;
         sumI = s.energy.sum[observer];
         sumI2 = s.energy.sumSq[observer];
         sumQ = s.stokesQ.sum[observer];
@@ -2222,6 +2247,23 @@ SphericalObserver::getGenerationPolarizationError(size_t observer, size_t group)
         crossQ = s.energyStokesQCrossSum[observer];
         crossU = s.energyStokesUCrossSum[observer];
     } else {
+        if (s.groupEnergy.sum.size() != numObservers_ ||
+            s.groupEnergy.sumSq.size() != numObservers_ ||
+            s.groupStokesQ.sum.size() != numObservers_ ||
+            s.groupStokesQ.sumSq.size() != numObservers_ ||
+            s.groupStokesU.sum.size() != numObservers_ ||
+            s.groupStokesU.sumSq.size() != numObservers_ ||
+            s.groupEnergyStokesQCrossSum.size() != numObservers_ ||
+            s.groupEnergyStokesUCrossSum.size() != numObservers_ ||
+            s.groupEnergy.sum[observer].size() <= group ||
+            s.groupEnergy.sumSq[observer].size() <= group ||
+            s.groupStokesQ.sum[observer].size() <= group ||
+            s.groupStokesQ.sumSq[observer].size() <= group ||
+            s.groupStokesU.sum[observer].size() <= group ||
+            s.groupStokesU.sumSq[observer].size() <= group ||
+            s.groupEnergyStokesQCrossSum[observer].size() <= group ||
+            s.groupEnergyStokesUCrossSum[observer].size() <= group)
+            return result;
         sumI = s.groupEnergy.sum[observer][group];
         sumI2 = s.groupEnergy.sumSq[observer][group];
         sumQ = s.groupStokesQ.sum[observer][group];
@@ -2632,10 +2674,11 @@ void SphericalObserver::mpiReduceToRank0()
                 groupCrossingCount_[i][g] = flatCountRecv[i * numGroups_ + g];
     }
 
-    double scalars[6] = {emittedEnergy_, absorbedEnergy_, boxEscapeEnergy_,
-                         timedOutEnergy_, cutoffEnergy_, compressionWork_};
-    double scalarRecv[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    MPI_Reduce(scalars, scalarRecv, 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double scalars[9] = {emittedEnergy_, absorbedEnergy_, boxEscapeEnergy_,
+                         timedOutEnergy_, cutoffEnergy_, compressionWork_,
+                         coreSinkEnergy_, comptonWork_, dopplerWork_};
+    double scalarRecv[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    MPI_Reduce(scalars, scalarRecv, 9, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     if (rank == 0) {
         emittedEnergy_ = scalarRecv[0];
         absorbedEnergy_ = scalarRecv[1];
@@ -2643,6 +2686,9 @@ void SphericalObserver::mpiReduceToRank0()
         timedOutEnergy_ = scalarRecv[3];
         cutoffEnergy_ = scalarRecv[4];
         compressionWork_ = scalarRecv[5];
+        coreSinkEnergy_ = scalarRecv[6];
+        comptonWork_ = scalarRecv[7];
+        dopplerWork_ = scalarRecv[8];
     }
     for (auto* histogram : {&escapeWeightEnergy_, &escapeWeightCount_}) {
         std::vector<double> histogramRecv(histogram->size(), 0.0);
@@ -2991,9 +3037,13 @@ void SphericalObserver::writeHDF5(std::string const& filename,
     writer.WriteElement("/diagnostics/timed_out_energy", diagnostics.timedOutEnergy);
     writer.WriteElement("/diagnostics/cutoff_energy", diagnostics.cutoffEnergy);
     writer.WriteElement("/diagnostics/compression_work", diagnostics.compressionWork);
+    writer.WriteElement("/diagnostics/core_sink_energy", diagnostics.coreSinkEnergy);
+    writer.WriteElement("/diagnostics/compton_work", diagnostics.comptonWork);
+    writer.WriteElement("/diagnostics/doppler_work", diagnostics.dopplerWork);
 
     double residual = diagnostics.emittedEnergy + diagnostics.compressionWork
-                    - diagnostics.absorbedEnergy
+                    + diagnostics.comptonWork + diagnostics.dopplerWork
+                    - diagnostics.absorbedEnergy - diagnostics.coreSinkEnergy
                     - diagnostics.boxEscapeEnergy - diagnostics.timedOutEnergy
                     - diagnostics.cutoffEnergy;
     writer.WriteElement("/diagnostics/transport_sink_residual", residual);
@@ -3246,6 +3296,12 @@ void SphericalObserver::writeHDF5(std::string const& filename,
                               generationStats_.cutoffEnergy, diagnostics.cutoffEnergy, samples);
         writeScalarStatErrors(writer, "/diagnostics/compression_work",
                               generationStats_.compressionWork, diagnostics.compressionWork, samples);
+        writeScalarStatErrors(writer, "/diagnostics/core_sink_energy",
+                              generationStats_.coreSinkEnergy, diagnostics.coreSinkEnergy, samples);
+        writeScalarStatErrors(writer, "/diagnostics/compton_work",
+                              generationStats_.comptonWork, diagnostics.comptonWork, samples);
+        writeScalarStatErrors(writer, "/diagnostics/doppler_work",
+                              generationStats_.dopplerWork, diagnostics.dopplerWork, samples);
     }
 #ifdef MONTECARLO_POLARIZATION
     writer.WriteElement("/diagnostics/polarization_compiled", 1);

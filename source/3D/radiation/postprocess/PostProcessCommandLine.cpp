@@ -74,6 +74,7 @@ std::string OptionValueName(MissingRadiation mode)
 std::string OptionValueName(TemperatureRelaxationCerFlux mode)
 {
     switch (mode) {
+    case TemperatureRelaxationCerFlux::Auto: return "auto";
     case TemperatureRelaxationCerFlux::Fld: return "fld";
     case TemperatureRelaxationCerFlux::Hydro: return "hydro";
     }
@@ -424,17 +425,20 @@ void AddTemperatureRelaxationCerFlux(
     std::vector<Option>& options, TemperatureRelaxationCerFlux& target)
 {
     options.push_back(Option{
-        "temperature-relaxation.cer-flux", "fld|hydro",
+        "temperature-relaxation.cer-flux", "auto|fld|hydro",
         "CER boundary luminosity during temperature relaxation (and the subsequent multigroup Fleck=1 pass): "
+        "auto selects hydro for net-reflective/marshak and fld for legacy-clipped; "
         "fld rescales CER faces uniformly (keeping their 3D angular pattern) so Phase-B escaping luminosity matches outer L_FLD; "
         "hydro keeps the raw hydro FLD face flux.",
         [&target](std::string const& text, std::string& error) {
-            if (text == "fld")
+            if (text == "auto")
+                target = TemperatureRelaxationCerFlux::Auto;
+            else if (text == "fld")
                 target = TemperatureRelaxationCerFlux::Fld;
             else if (text == "hydro")
                 target = TemperatureRelaxationCerFlux::Hydro;
             else {
-                error = "expected fld or hydro";
+                error = "expected auto, fld, or hydro";
                 return false;
             }
             return true;

@@ -222,9 +222,28 @@ private:
         return std::isfinite(random) ? std::clamp(random, 0.0, upper) : 0.5;
     }
 
-    static GroupArray energyCenters(const GroupBoundaries &boundaries)
+    GroupArray energyCenters(const GroupBoundaries &boundaries) const
     {
         GroupArray centers{};
+        if(this->opacity_ && this->opacity_->energy_groups_center.size() == ENERGY_GROUPS_NUM)
+        {
+            bool valid = true;
+            for(std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+            {
+                double const c = this->opacity_->energy_groups_center[g];
+                if(!std::isfinite(c) || !(c > 0.0) ||
+                   c < boundaries[g] || c > boundaries[g + 1])
+                {
+                    valid = false;
+                    break;
+                }
+                centers[g] = c;
+            }
+            if(valid)
+            {
+                return centers;
+            }
+        }
         for(std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
         {
             centers[g] = 0.5 * (boundaries[g] + boundaries[g + 1]);
@@ -892,13 +911,25 @@ public:
     {
         this->impl_.setPostProcessFleckZeroMask(std::move(mask));
     }
+    std::vector<std::uint8_t> const &getPostProcessFleckZeroMask() const
+    {
+        return this->impl_.getPostProcessFleckZeroMask();
+    }
     void setPostProcessEffectiveElectronTemperatures(std::vector<double> temperatures)
     {
         this->impl_.setPostProcessEffectiveElectronTemperatures(std::move(temperatures));
     }
+    std::vector<double> const &getPostProcessEffectiveElectronTemperatures() const
+    {
+        return this->impl_.getPostProcessEffectiveElectronTemperatures();
+    }
     void setPostProcessComptonGroupEnergies(std::vector<std::array<double, ENERGY_GROUPS_NUM>> groupEnergies)
     {
         this->impl_.setPostProcessComptonGroupEnergies(std::move(groupEnergies));
+    }
+    std::vector<std::array<double, ENERGY_GROUPS_NUM>> const &getPostProcessComptonGroupEnergies() const
+    {
+        return this->impl_.getPostProcessComptonGroupEnergies();
     }
     void setPostProcessStratifiedBudget(double faceFraction, std::size_t totalPackets)
     {

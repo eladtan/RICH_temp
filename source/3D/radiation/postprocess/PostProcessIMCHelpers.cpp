@@ -35,8 +35,6 @@ void NormalizeAndValidateConfig(RadiationIMCPostProcessConfig &config,
 #ifndef MONTECARLO_POLARIZATION
         throw UniversalError("PostProcess polarization requested, but binary was compiled without MONTECARLO_POLARIZATION");
 #else
-        if(withCompton)
-            throw UniversalError("PostProcess polarization does not support Compton yet");
         if(config.polarization.manualScatteringsAfterAcceleration < 0)
             throw UniversalError("PostProcess polarization manualScatteringsAfterAcceleration must be non-negative");
         if(config.polarization.manualScatteringsAfterAcceleration > 128)

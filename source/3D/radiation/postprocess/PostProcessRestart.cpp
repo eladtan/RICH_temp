@@ -5,7 +5,9 @@
 #include <cmath>
 #include <exception>
 #include <functional>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <type_traits>
@@ -744,35 +746,45 @@ std::vector<std::string> const& MustMatchOptions()
 // Must-match options added after earlier results were written, with the
 // value that reproduces those results. A file without the option can be
 // continued only by a run that uses that value.
+// Matches PostProcessCommandLine.cpp::FormatDouble (std::setprecision(17)) so
+// IEEE-754 decimals such as 0.3 ("0.29999999999999999") compare equal on
+// legacy Schema-2/3 restarts.
+std::string FormatLegacyDouble(double value)
+{
+    std::ostringstream stream;
+    stream << std::setprecision(17) << value;
+    return stream.str();
+}
+
 std::unordered_map<std::string, std::string> const& LegacyOptionValues()
 {
     static std::unordered_map<std::string, std::string> const values = {
         {"flux-source.smoothing-photosphere-cap", "false"},
         {"flux-source.mapping-neighbours", "0"},
-        {"flux-source.mg-min-group-planck-fraction", "0"},
+        {"flux-source.mg-min-group-planck-fraction", FormatLegacyDouble(0.0)},
         {"flux-source.boundary-mode", "legacy-clipped"},
         {"volume-emission.cooling-limit-mode", "temperature"},
         {"volume-emission.cooling-limit-time-mode", "global-courant"},
-        {"volume-emission.cooling-limit-bh-mass", "0"},
-        {"volume-emission.cooling-limit-source-cfl", "0.3"},
+        {"volume-emission.cooling-limit-bh-mass", FormatLegacyDouble(0.0)},
+        {"volume-emission.cooling-limit-source-cfl", FormatLegacyDouble(0.3)},
         {"volume-emission.cooling-limit-per-pass", "false"},
-        {"transport.weight-cutoff-fraction", "0.001"},
+        {"transport.weight-cutoff-fraction", FormatLegacyDouble(0.001)},
         {"input.missing-radiation", "auto"},
         {"transport.split-per-group", "false"},
-        {"transport.split-group-scale", "1"},
-        {"transport.split-group-floor", "0.001"},
-        {"transport.split-importance-floor", "0"},
+        {"transport.split-group-scale", FormatLegacyDouble(1.0)},
+        {"transport.split-group-floor", FormatLegacyDouble(0.001)},
+        {"transport.split-importance-floor", FormatLegacyDouble(0.0)},
         {"transport.seed-offset", "0"},
         {"temperature-relaxation.iterations", "0"},
         {"temperature-relaxation.packets-per-iteration", "2000000"},
-        {"temperature-relaxation.damping", "0.5"},
-        {"temperature-relaxation.min-crossings", "10"},
-        {"temperature-relaxation.max-step-factor", "2"},
-        {"temperature-relaxation.max-lte-ratio", "3"},
-        {"temperature-relaxation.transport-time", "0"},
+        {"temperature-relaxation.damping", FormatLegacyDouble(0.5)},
+        {"temperature-relaxation.min-crossings", FormatLegacyDouble(10.0)},
+        {"temperature-relaxation.max-step-factor", FormatLegacyDouble(2.0)},
+        {"temperature-relaxation.max-lte-ratio", FormatLegacyDouble(3.0)},
+        {"temperature-relaxation.transport-time", FormatLegacyDouble(0.0)},
         {"temperature-relaxation.cer-flux", "fld"},
-        {"temperature-relaxation.min-cumulative-confidence", "0.5"},
-        {"temperature-relaxation.shock-packet-fraction", "0.25"},
+        {"temperature-relaxation.min-cumulative-confidence", FormatLegacyDouble(0.5)},
+        {"temperature-relaxation.shock-packet-fraction", FormatLegacyDouble(0.25)},
     };
     return values;
 }
@@ -936,8 +948,10 @@ void CheckRestartSourceSurface(
     RunOnRankZero(rank, [&]() {
         HDF5Reader reader;
         OpenRestartReader(reader, path);
-        double const storedInjected = state_hdf5::ReadScalar<double>(
-            reader, "/comparison/source_surface/injected_luminosity");
+        bool const hasRaw = reader.Exists("/comparison/source_surface/raw_luminosity");
+        double const storedSource = hasRaw
+            ? state_hdf5::ReadScalar<double>(reader, "/comparison/source_surface/raw_luminosity")
+            : state_hdf5::ReadScalar<double>(reader, "/comparison/source_surface/injected_luminosity");
         double const storedFld = state_hdf5::ReadScalar<double>(
             reader, "/comparison/fld_total_luminosity");
         int const storedFldQuadrature = reader.Exists("/comparison/fld_quadrature_version")
@@ -950,10 +964,13 @@ void CheckRestartSourceSurface(
                       << "quadrature; FLD luminosity checked at relative tolerance "
                       << fldTolerance << " (file " << storedFld << ", run "
                       << runtime.totalFldLuminosity << " erg/s)" << std::endl;
+        double const currentSource = (runtime.fluxSourceRawLuminosity > 0.0 || !runtime.fluxSourceEnabled)
+            ? runtime.fluxSourceRawLuminosity
+            : runtime.fluxSourceInjectedLuminosity;
         std::ostringstream differences;
-        if (!RelativelyEqual(storedInjected, runtime.fluxSourceInjectedLuminosity, tolerance))
-            differences << "\n  source-surface injected luminosity: file " << storedInjected
-                        << " vs run " << runtime.fluxSourceInjectedLuminosity
+        if (!RelativelyEqual(storedSource, currentSource, tolerance))
+            differences << "\n  source-surface raw luminosity: file " << storedSource
+                        << " vs run " << currentSource
                         << " erg/s (relative tolerance " << tolerance << ")";
         if (!RelativelyEqual(storedFld, runtime.totalFldLuminosity, fldTolerance))
             differences << "\n  FLD total luminosity: file " << storedFld
@@ -1473,8 +1490,8 @@ void RestoreWeightSplitState(
                       stored.spectrumValid ? 1L : 0L, stored.spectrumGeneration};
     unsigned long long count = rank == 0 ? stored.cellIDs.size() : 0;
     std::vector<double> spectrum = stored.spectrum;
-    unsigned long long spectrumSize = rank == 0 ? spectrum.size() : 0;
 #ifdef RICH_MPI
+    unsigned long long spectrumSize = rank == 0 ? spectrum.size() : 0;
     MPI_Bcast(header, 4, MPI_LONG, 0, MPI_COMM_WORLD);
     MPI_Bcast(&count, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
     MPI_Bcast(&spectrumSize, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
@@ -1573,21 +1590,754 @@ size_t GreyGenerationCount(Config const& cfg)
         ? cfg.nGenerations : std::max<size_t>(1, cfg.nGenerations / 2);
 }
 
-bool LoadRestartTemperatureRelaxationState(
-    std::string const& /*path*/,
-    PostprocessRuntime& /*runtime*/,
-    bool /*loadComptonEg*/,
-    int /*rank*/)
+bool RestartFileHasConfigOption(
+    std::string const& path,
+    std::string const& optionName,
+    int rank)
 {
-    return false;
+    int present = 0;
+    if (rank == 0) {
+        try {
+            H5::Exception::dontPrint();
+            HDF5Reader reader;
+            reader.Load(path);
+            if (reader.GetFileId() >= 0 && reader.Exists(ConfigDatasetPath(optionName)))
+                present = 1;
+        } catch (...) {
+            present = 0;
+        }
+    }
+#ifdef RICH_MPI
+    MPI_Bcast(&present, 1, MPI_INT, 0, MPI_COMM_WORLD);
+#endif
+    return present != 0;
+}
+
+namespace {
+
+constexpr size_t kRelaxRestartChunkCells = 262144; // 256k cells (~10-16 MB/chunk)
+constexpr int kRelaxRestartGatherTag = 7319;
+
+struct StoredRelaxCellRecord
+{
+    uint64_t cellID = 0;
+    double phaseCT = 0.0;
+    double phaseCErad = 0.0;
+    double origT = 0.0;
+    double origErad = 0.0;
+    double effectiveElectronT = 0.0;
+    double emissionCap = 0.0;
+    double cumulativeLambda = 0.0;
+    uint32_t flags = 0;
+    uint32_t reserved = 0;
+};
+static_assert(std::is_trivially_copyable<StoredRelaxCellRecord>::value,
+              "StoredRelaxCellRecord must be trivially copyable");
+
+template <typename T>
+void ReadDatasetSlice(
+    H5::H5File const& file,
+    std::string const& path,
+    H5::PredType const& memType,
+    hsize_t offset,
+    hsize_t count,
+    T* out)
+{
+    if (count == 0)
+        return;
+    H5::DataSet ds = file.openDataSet(path);
+    H5::DataSpace fspace = ds.getSpace();
+    fspace.selectHyperslab(H5S_SELECT_SET, &count, &offset);
+    H5::DataSpace mspace(1, &count);
+    ds.read(out, memType, mspace, fspace);
+}
+
+void Create1DDataset(
+    H5::H5File& file,
+    std::string const& path,
+    H5::PredType const& fileType,
+    hsize_t totalLength)
+{
+    if (totalLength == 0)
+        return;
+    H5::DataSpace space(1, &totalLength);
+    file.createDataSet(path, fileType, space);
+}
+
+template <typename T>
+void WriteDatasetSlice(
+    H5::H5File& file,
+    std::string const& path,
+    H5::PredType const& memType,
+    hsize_t offset,
+    hsize_t count,
+    T const* data)
+{
+    if (count == 0)
+        return;
+    H5::DataSet ds = file.openDataSet(path);
+    H5::DataSpace fspace = ds.getSpace();
+    fspace.selectHyperslab(H5S_SELECT_SET, &count, &offset);
+    H5::DataSpace mspace(1, &count);
+    ds.write(data, memType, mspace, fspace);
+}
+
+} // namespace
+
+bool LoadRestartTemperatureRelaxationState(
+    std::string const& path,
+    PostprocessRuntime& runtime,
+    bool loadComptonEg,
+    int rank)
+{
+    std::string const group = "/passes/forward/learned_state/temperature_relaxation";
+
+    // Rank 0 checks whether this is a Schema-4 file with saved temperature-relaxation
+    // / cooling-limit state and reads all summary scalars.
+    int headerInt[6] = {0, 0, 0, 0, 0, 0}; // present, hasComptonEg, hasCaps, relaxApplied, coolApplied, coolFromCourant
+    int headerInt2[2] = {0, 0};            // coolGreyPlanck, schemaVersion
+    unsigned long long headerU64[8] = {0, 0, 0, 0, 0, 0, 0, 0}; // count, comptonGroups, relaxIter, relaxElig, relaxUpd, coolOutside, coolHot, coolCold
+    double headerDbl[12] = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+    RunOnRankZero(rank, [&]() {
+        HDF5Reader reader;
+        OpenRestartReader(reader, path);
+        int const schema = reader.Exists("/restart/schema_version")
+            ? state_hdf5::ReadScalar<int>(reader, "/restart/schema_version") : 0;
+        headerInt2[1] = schema;
+        if (schema < 4)
+            return;
+        if (!reader.Exists(group) || !reader.Exists(group + "/present"))
+            return;
+        int const present = state_hdf5::ReadScalar<int>(reader, group + "/present");
+        if (present != 1)
+            return;
+        headerInt[0] = 1;
+        headerInt[1] = reader.Exists(group + "/has_compton_eg")
+            ? state_hdf5::ReadScalar<int>(reader, group + "/has_compton_eg") : 0;
+        headerInt[2] = reader.Exists(group + "/cooling_limit_has_emission_caps")
+            ? state_hdf5::ReadScalar<int>(reader, group + "/cooling_limit_has_emission_caps") : 0;
+        headerInt[3] = reader.Exists(group + "/relaxation_applied")
+            ? state_hdf5::ReadScalar<int>(reader, group + "/relaxation_applied") : 0;
+        headerInt[4] = reader.Exists(group + "/cooling_limit_applied")
+            ? state_hdf5::ReadScalar<int>(reader, group + "/cooling_limit_applied") : 0;
+        headerInt[5] = reader.Exists(group + "/cooling_limit_from_courant")
+            ? state_hdf5::ReadScalar<int>(reader, group + "/cooling_limit_from_courant") : 0;
+        headerInt2[0] = reader.Exists(group + "/cooling_limit_grey_planck")
+            ? state_hdf5::ReadScalar<int>(reader, group + "/cooling_limit_grey_planck") : 1;
+
+        headerU64[0] = state_hdf5::ReadScalar<unsigned long long>(reader, group + "/count");
+        headerU64[1] = reader.Exists(group + "/compton_groups")
+            ? state_hdf5::ReadScalar<unsigned long long>(reader, group + "/compton_groups") : 0ULL;
+        headerU64[2] = reader.Exists(group + "/relaxation_iterations")
+            ? state_hdf5::ReadScalar<unsigned long long>(reader, group + "/relaxation_iterations") : 0ULL;
+        headerU64[3] = reader.Exists(group + "/relaxation_eligible_cells")
+            ? state_hdf5::ReadScalar<unsigned long long>(reader, group + "/relaxation_eligible_cells") : 0ULL;
+        headerU64[4] = reader.Exists(group + "/relaxation_updated_cells")
+            ? state_hdf5::ReadScalar<unsigned long long>(reader, group + "/relaxation_updated_cells") : 0ULL;
+        headerU64[5] = reader.Exists(group + "/cooling_limit_outside_cells")
+            ? state_hdf5::ReadScalar<unsigned long long>(reader, group + "/cooling_limit_outside_cells") : 0ULL;
+        headerU64[6] = reader.Exists(group + "/cooling_limit_hot_limited")
+            ? state_hdf5::ReadScalar<unsigned long long>(reader, group + "/cooling_limit_hot_limited") : 0ULL;
+        headerU64[7] = reader.Exists(group + "/cooling_limit_cold_limited")
+            ? state_hdf5::ReadScalar<unsigned long long>(reader, group + "/cooling_limit_cold_limited") : 0ULL;
+
+        headerDbl[0] = reader.Exists(group + "/cer_luminosity_scale")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/cer_luminosity_scale") : 1.0;
+        headerDbl[1] = reader.Exists(group + "/relaxation_final_luminosity_in")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/relaxation_final_luminosity_in") : 0.0;
+        headerDbl[2] = reader.Exists(group + "/relaxation_final_luminosity_out")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/relaxation_final_luminosity_out") : 0.0;
+        headerDbl[3] = reader.Exists(group + "/relaxation_final_timed_out_fraction")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/relaxation_final_timed_out_fraction") : 0.0;
+        headerDbl[4] = reader.Exists(group + "/relaxation_final_median_rel_dt")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/relaxation_final_median_rel_dt") : 0.0;
+        headerDbl[5] = reader.Exists(group + "/relaxation_final_p90_rel_dt")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/relaxation_final_p90_rel_dt") : 0.0;
+        headerDbl[6] = reader.Exists(group + "/relaxation_final_median_temp_ratio")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/relaxation_final_median_temp_ratio") : 1.0;
+        headerDbl[7] = reader.Exists(group + "/cooling_limit_hydro_time")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/cooling_limit_hydro_time") : 0.0;
+        headerDbl[8] = reader.Exists(group + "/cooling_limit_net_before")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/cooling_limit_net_before") : 0.0;
+        headerDbl[9] = reader.Exists(group + "/cooling_limit_net_after")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/cooling_limit_net_after") : 0.0;
+        headerDbl[10] = reader.Exists(group + "/cooling_limit_max_rel_dt")
+            ? state_hdf5::ReadScalar<double>(reader, group + "/cooling_limit_max_rel_dt") : 0.0;
+
+        if (headerInt[1] != 0 && headerU64[1] != static_cast<uint64_t>(ENERGY_GROUPS_NUM)) {
+            throw UniversalError(
+                "Restart temperature_relaxation compton_Eg group count does not match ENERGY_GROUPS_NUM");
+        }
+    });
+#ifdef RICH_MPI
+    MPI_Bcast(headerInt, 6, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(headerInt2, 2, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(headerU64, 8, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
+    MPI_Bcast(headerDbl, 12, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+#endif
+    if (headerInt[0] == 0)
+        return false;
+
+    uint64_t const totalCount = static_cast<uint64_t>(headerU64[0]);
+    bool const fileHasComptonEg = headerInt[1] != 0;
+    if (loadComptonEg && !fileHasComptonEg) {
+        throw UniversalError(
+            "Restart temperature_relaxation state does not contain saved compton_Eg; "
+            "cannot restore Phase-B Compton radiation field");
+    }
+    bool const doLoadComptonEg = loadComptonEg && fileHasComptonEg && runtime.localComptonEgActive;
+
+    size_t const nCells = runtime.tess.GetPointNo();
+    if (!runtime.localCellStateInitialized || runtime.localCellState.size() < nCells)
+        throw UniversalError("LoadRestartTemperatureRelaxationState: localCellState must be initialized first");
+    if (doLoadComptonEg && runtime.localComptonEg.size() < nCells)
+        throw UniversalError("LoadRestartTemperatureRelaxationState: localComptonEg size mismatch");
+
+    std::unordered_map<unsigned long long, size_t> localIndexByID;
+    localIndexByID.reserve(nCells);
+    for (size_t i = 0; i < nCells; ++i)
+        localIndexByID.emplace(static_cast<unsigned long long>(runtime.cells[i].ID), i);
+
+    std::unique_ptr<H5::H5File> h5File;
+    RunOnRankZero(rank, [&]() {
+        if (totalCount > 0)
+            h5File = std::make_unique<H5::H5File>(path, H5F_ACC_RDONLY);
+    });
+
+    using State = PostprocessRuntime::LocalCellPostProcessState;
+    unsigned long long localMatched = 0;
+    int localHasCap = 0;
+
+    std::vector<unsigned long long> chunkIDs;
+    std::vector<double> chunkPhaseCT, chunkPhaseCErad, chunkOrigT, chunkOrigErad;
+    std::vector<double> chunkEffT, chunkCap, chunkCumLambda;
+    std::vector<int> chunkFlags;
+    std::vector<double> chunkEg;
+
+    for (uint64_t begin = 0; begin < totalCount; begin += kRelaxRestartChunkCells) {
+        size_t const n = static_cast<size_t>(
+            std::min<uint64_t>(kRelaxRestartChunkCells, totalCount - begin));
+        chunkIDs.assign(n, 0ULL);
+        chunkPhaseCT.assign(n, 0.0);
+        chunkPhaseCErad.assign(n, 0.0);
+        chunkOrigT.assign(n, 0.0);
+        chunkOrigErad.assign(n, 0.0);
+        chunkEffT.assign(n, 0.0);
+        chunkCap.assign(n, 0.0);
+        chunkCumLambda.assign(n, 0.0);
+        chunkFlags.assign(n, 0);
+        if (doLoadComptonEg)
+            chunkEg.assign(n * static_cast<size_t>(ENERGY_GROUPS_NUM), 0.0);
+
+        RunOnRankZero(rank, [&]() {
+            hsize_t const off = static_cast<hsize_t>(begin);
+            hsize_t const cnt = static_cast<hsize_t>(n);
+            ReadDatasetSlice(*h5File, group + "/cell_ids", H5::PredType::NATIVE_ULLONG, off, cnt, chunkIDs.data());
+            ReadDatasetSlice(*h5File, group + "/phase_c_T", H5::PredType::NATIVE_DOUBLE, off, cnt, chunkPhaseCT.data());
+            ReadDatasetSlice(*h5File, group + "/phase_c_Erad", H5::PredType::NATIVE_DOUBLE, off, cnt, chunkPhaseCErad.data());
+            ReadDatasetSlice(*h5File, group + "/orig_T", H5::PredType::NATIVE_DOUBLE, off, cnt, chunkOrigT.data());
+            ReadDatasetSlice(*h5File, group + "/orig_Erad", H5::PredType::NATIVE_DOUBLE, off, cnt, chunkOrigErad.data());
+            ReadDatasetSlice(*h5File, group + "/effective_electron_T", H5::PredType::NATIVE_DOUBLE, off, cnt, chunkEffT.data());
+            ReadDatasetSlice(*h5File, group + "/emission_cap", H5::PredType::NATIVE_DOUBLE, off, cnt, chunkCap.data());
+            ReadDatasetSlice(*h5File, group + "/cumulative_lambda", H5::PredType::NATIVE_DOUBLE, off, cnt, chunkCumLambda.data());
+            ReadDatasetSlice(*h5File, group + "/flags", H5::PredType::NATIVE_INT, off, cnt, chunkFlags.data());
+            if (doLoadComptonEg) {
+                hsize_t const egOff = off * static_cast<hsize_t>(ENERGY_GROUPS_NUM);
+                hsize_t const egCnt = cnt * static_cast<hsize_t>(ENERGY_GROUPS_NUM);
+                ReadDatasetSlice(*h5File, group + "/compton_Eg", H5::PredType::NATIVE_DOUBLE, egOff, egCnt, chunkEg.data());
+            }
+        });
+
+#ifdef RICH_MPI
+        MPI_Bcast(chunkIDs.data(), static_cast<int>(n), MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
+        MPI_Bcast(chunkPhaseCT.data(), static_cast<int>(n), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(chunkPhaseCErad.data(), static_cast<int>(n), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(chunkOrigT.data(), static_cast<int>(n), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(chunkOrigErad.data(), static_cast<int>(n), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(chunkEffT.data(), static_cast<int>(n), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(chunkCap.data(), static_cast<int>(n), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(chunkCumLambda.data(), static_cast<int>(n), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(chunkFlags.data(), static_cast<int>(n), MPI_INT, 0, MPI_COMM_WORLD);
+        if (doLoadComptonEg) {
+            MPI_Bcast(chunkEg.data(), static_cast<int>(n * static_cast<size_t>(ENERGY_GROUPS_NUM)),
+                      MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        }
+#endif
+
+        uint32_t constexpr kStageMask =
+            State::kStage1Cooled | State::kPhaseBUpdated | State::kStage2Cooled;
+        for (size_t k = 0; k < n; ++k) {
+            auto const it = localIndexByID.find(chunkIDs[k]);
+            if (it == localIndexByID.end())
+                continue;
+            size_t const idx = it->second;
+            runtime.cells[idx].temperature = chunkPhaseCT[k];
+            runtime.cells[idx].Erad = chunkPhaseCErad[k];
+            State& st = runtime.localCellState[idx];
+            st.origT = chunkOrigT[k];
+            st.origErad = chunkOrigErad[k];
+            st.effectiveElectronT = chunkEffT[k];
+            st.emissionCap = chunkCap[k];
+            st.cumulativeLambda = chunkCumLambda[k];
+            uint32_t const storedFlags = static_cast<uint32_t>(chunkFlags[k]);
+            st.flags = (st.flags & ~kStageMask) | (storedFlags & kStageMask);
+            if (st.emissionCap > 0.0)
+                localHasCap = 1;
+            if (doLoadComptonEg) {
+                for (size_t g = 0; g < static_cast<size_t>(ENERGY_GROUPS_NUM); ++g)
+                    runtime.localComptonEg[idx][g] =
+                        chunkEg[k * static_cast<size_t>(ENERGY_GROUPS_NUM) + g];
+            }
+            ++localMatched;
+        }
+    }
+
+    h5File.reset();
+
+    unsigned long long globalMatched = localMatched;
+    int globalHasCap = localHasCap;
+#ifdef RICH_MPI
+    MPI_Allreduce(&localMatched, &globalMatched, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &globalHasCap, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+    if (static_cast<uint64_t>(globalMatched) != totalCount) {
+        UniversalError eo("Restart temperature_relaxation state names cells not found in this mesh");
+        eo.addEntry("stored cells", static_cast<double>(totalCount));
+        eo.addEntry("cells found", static_cast<double>(globalMatched));
+        throw eo;
+    }
+
+    runtime.fluxSourceLuminosityScale = headerDbl[0];
+    runtime.coolingLimitHasEmissionCaps = (headerInt[2] != 0) || (globalHasCap != 0);
+
+    runtime.temperatureRelaxation.applied = headerInt[3] != 0;
+    runtime.temperatureRelaxation.iterations = static_cast<size_t>(headerU64[2]);
+    runtime.temperatureRelaxation.eligibleCells = headerU64[3];
+    runtime.temperatureRelaxation.updatedCells = headerU64[4];
+    runtime.temperatureRelaxation.cerLuminosityScale = headerDbl[0];
+    runtime.temperatureRelaxation.finalLuminosityIn = headerDbl[1];
+    runtime.temperatureRelaxation.finalLuminosityOut = headerDbl[2];
+    runtime.temperatureRelaxation.finalTimedOutFraction = headerDbl[3];
+    runtime.temperatureRelaxation.finalMedianRelDeltaT = headerDbl[4];
+    runtime.temperatureRelaxation.finalP90RelDeltaT = headerDbl[5];
+    runtime.temperatureRelaxation.finalMedianTempRatio = headerDbl[6];
+
+    runtime.coolingLimit.applied = headerInt[4] != 0;
+    runtime.coolingLimit.hydroTime = headerDbl[7];
+    runtime.coolingLimit.hydroTimeFromCourant = headerInt[5] != 0;
+    runtime.coolingLimit.greyPlanckOpacity = headerInt2[0] != 0;
+    runtime.coolingLimit.outsideCells = headerU64[5];
+    runtime.coolingLimit.hotLimitedCells = headerU64[6];
+    runtime.coolingLimit.coldLimitedCells = headerU64[7];
+    runtime.coolingLimit.netEmissionBefore = headerDbl[8];
+    runtime.coolingLimit.netEmissionAfter = headerDbl[9];
+    runtime.coolingLimit.maxRelativeTemperatureChange = headerDbl[10];
+    runtime.coolingLimit.courantCellID = runtime.startupMinDtCellID;
+    runtime.coolingLimit.courantCellRadius = runtime.startupMinDtCellRadius;
+    runtime.coolingLimit.courantCellDensity = runtime.startupMinDtCellDensity;
+    runtime.coolingLimit.courantCellTemperature = runtime.startupMinDtCellTemperature;
+
+    runtime.temperatureRelaxationRestoredFromRestart = true;
+    if (rank == 0) {
+        std::cout << "Schema-4 restart: restored " << totalCount
+                  << " relaxed/cooled cells from " << path
+                  << " (cer_scale=" << runtime.fluxSourceLuminosityScale
+                  << ", compton_Eg=" << (doLoadComptonEg ? "yes" : "no")
+                  << "); skipping Stage-1, Phase B, and Stage-2." << std::endl;
+    }
+    return true;
 }
 
 void WriteTemperatureRelaxationRestartState(
-    std::string const& /*filename*/,
-    PostprocessRuntime const& /*runtime*/,
-    bool /*writeComptonEg*/,
-    int /*rank*/)
+    std::string const& filename,
+    PostprocessRuntime const& runtime,
+    bool writeComptonEg,
+    int rank)
 {
+    if (!runtime.localCellStateInitialized)
+        return;
+
+    using State = PostprocessRuntime::LocalCellPostProcessState;
+    uint32_t constexpr kPersistMask =
+        State::kStage1Cooled | State::kPhaseBUpdated | State::kStage2Cooled;
+
+    size_t const nCells = runtime.tess.GetPointNo();
+    bool const includeEg = writeComptonEg && runtime.localComptonEgActive;
+
+    std::vector<StoredRelaxCellRecord> localRecords;
+    std::vector<std::array<double, ENERGY_GROUPS_NUM>> localEg;
+    for (size_t i = 0; i < nCells && i < runtime.localCellState.size(); ++i) {
+        State const& st = runtime.localCellState[i];
+        if ((st.flags & kPersistMask) == 0)
+            continue;
+        StoredRelaxCellRecord rec;
+        rec.cellID = static_cast<uint64_t>(runtime.cells[i].ID);
+        rec.phaseCT = runtime.cells[i].temperature;
+        rec.phaseCErad = runtime.cells[i].Erad;
+        rec.origT = st.origT;
+        rec.origErad = st.origErad;
+        rec.effectiveElectronT = st.effectiveElectronT;
+        rec.emissionCap = st.emissionCap;
+        rec.cumulativeLambda = st.cumulativeLambda;
+        rec.flags = st.flags & kPersistMask;
+        localRecords.push_back(rec);
+        if (includeEg) {
+            if (i < runtime.localComptonEg.size())
+                localEg.push_back(runtime.localComptonEg[i]);
+            else {
+                std::array<double, ENERGY_GROUPS_NUM> zero{};
+                zero.fill(0.0);
+                localEg.push_back(zero);
+            }
+        }
+    }
+
+    // Sort local records (and parallel localEg) deterministically by cell ID so
+    // global ID-slab chunking writes cell_id-sorted HDF5 datasets in bounded
+    // <= 256k-cell rank-0 memory (~50 MB peak even at 70M cells / 1,536 ranks).
+    size_t const localCount = localRecords.size();
+    {
+        std::vector<size_t> localOrder(localCount);
+        std::iota(localOrder.begin(), localOrder.end(), size_t(0));
+        std::sort(localOrder.begin(), localOrder.end(), [&](size_t a, size_t b) {
+            return localRecords[a].cellID < localRecords[b].cellID;
+        });
+        std::vector<StoredRelaxCellRecord> sortedRecords(localCount);
+        std::vector<std::array<double, ENERGY_GROUPS_NUM>> sortedEg(includeEg ? localCount : 0);
+        for (size_t k = 0; k < localCount; ++k) {
+            sortedRecords[k] = localRecords[localOrder[k]];
+            if (includeEg)
+                sortedEg[k] = localEg[localOrder[k]];
+        }
+        localRecords.swap(sortedRecords);
+        if (includeEg)
+            localEg.swap(sortedEg);
+    }
+
+    uint64_t totalCount = static_cast<uint64_t>(localCount);
+#ifdef RICH_MPI
+    int mpiSize = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &mpiSize);
+    MPI_Allreduce(MPI_IN_PLACE, &totalCount, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+#endif
+
+    std::string const p = "/learned_state/temperature_relaxation/";
+    std::unique_ptr<H5::H5File> h5File;
+    RunOnRankZero(rank, [&]() {
+        HDF5Writer writer(filename, false);
+        writer.WriteElement(p + "present", 1);
+        writer.WriteElement(p + "count", static_cast<unsigned long long>(totalCount));
+        writer.WriteElement(p + "has_compton_eg", includeEg ? 1 : 0);
+        writer.WriteElement(p + "compton_groups", includeEg ? static_cast<unsigned long long>(ENERGY_GROUPS_NUM) : 0ULL);
+        writer.WriteElement(p + "cer_luminosity_scale", runtime.fluxSourceLuminosityScale);
+        writer.WriteElement(p + "cooling_limit_has_emission_caps", runtime.coolingLimitHasEmissionCaps ? 1 : 0);
+
+        writer.WriteElement(p + "relaxation_applied", runtime.temperatureRelaxation.applied ? 1 : 0);
+        writer.WriteElement(p + "relaxation_iterations", static_cast<unsigned long long>(runtime.temperatureRelaxation.iterations));
+        writer.WriteElement(p + "relaxation_eligible_cells", static_cast<unsigned long long>(runtime.temperatureRelaxation.eligibleCells));
+        writer.WriteElement(p + "relaxation_updated_cells", static_cast<unsigned long long>(runtime.temperatureRelaxation.updatedCells));
+        writer.WriteElement(p + "relaxation_final_luminosity_in", runtime.temperatureRelaxation.finalLuminosityIn);
+        writer.WriteElement(p + "relaxation_final_luminosity_out", runtime.temperatureRelaxation.finalLuminosityOut);
+        writer.WriteElement(p + "relaxation_final_timed_out_fraction", runtime.temperatureRelaxation.finalTimedOutFraction);
+        writer.WriteElement(p + "relaxation_final_median_rel_dt", runtime.temperatureRelaxation.finalMedianRelDeltaT);
+        writer.WriteElement(p + "relaxation_final_p90_rel_dt", runtime.temperatureRelaxation.finalP90RelDeltaT);
+        writer.WriteElement(p + "relaxation_final_median_temp_ratio", runtime.temperatureRelaxation.finalMedianTempRatio);
+
+        writer.WriteElement(p + "cooling_limit_applied", runtime.coolingLimit.applied ? 1 : 0);
+        writer.WriteElement(p + "cooling_limit_hydro_time", runtime.coolingLimit.hydroTime);
+        writer.WriteElement(p + "cooling_limit_from_courant", runtime.coolingLimit.hydroTimeFromCourant ? 1 : 0);
+        writer.WriteElement(p + "cooling_limit_grey_planck", runtime.coolingLimit.greyPlanckOpacity ? 1 : 0);
+        writer.WriteElement(p + "cooling_limit_outside_cells", static_cast<unsigned long long>(runtime.coolingLimit.outsideCells));
+        writer.WriteElement(p + "cooling_limit_hot_limited", static_cast<unsigned long long>(runtime.coolingLimit.hotLimitedCells));
+        writer.WriteElement(p + "cooling_limit_cold_limited", static_cast<unsigned long long>(runtime.coolingLimit.coldLimitedCells));
+        writer.WriteElement(p + "cooling_limit_net_before", runtime.coolingLimit.netEmissionBefore);
+        writer.WriteElement(p + "cooling_limit_net_after", runtime.coolingLimit.netEmissionAfter);
+        writer.WriteElement(p + "cooling_limit_max_rel_dt", runtime.coolingLimit.maxRelativeTemperatureChange);
+
+        std::vector<size_t> const cellShape{static_cast<size_t>(totalCount)};
+        writer.WriteElement(p + "cell_ids_shape", cellShape);
+        writer.WriteElement(p + "phase_c_T_shape", cellShape);
+        writer.WriteElement(p + "phase_c_Erad_shape", cellShape);
+        writer.WriteElement(p + "orig_T_shape", cellShape);
+        writer.WriteElement(p + "orig_Erad_shape", cellShape);
+        writer.WriteElement(p + "effective_electron_T_shape", cellShape);
+        writer.WriteElement(p + "emission_cap_shape", cellShape);
+        writer.WriteElement(p + "cumulative_lambda_shape", cellShape);
+        writer.WriteElement(p + "flags_shape", cellShape);
+        if (includeEg) {
+            std::vector<size_t> const egShape{
+                static_cast<size_t>(totalCount) * static_cast<size_t>(ENERGY_GROUPS_NUM)};
+            writer.WriteElement(p + "compton_Eg_shape", egShape);
+        }
+        writer.Close();
+
+        if (totalCount > 0) {
+            h5File = std::make_unique<H5::H5File>(filename, H5F_ACC_RDWR);
+            hsize_t const totalLen = static_cast<hsize_t>(totalCount);
+            Create1DDataset(*h5File, p + "cell_ids", H5::PredType::NATIVE_ULLONG, totalLen);
+            Create1DDataset(*h5File, p + "phase_c_T", H5::PredType::NATIVE_DOUBLE, totalLen);
+            Create1DDataset(*h5File, p + "phase_c_Erad", H5::PredType::NATIVE_DOUBLE, totalLen);
+            Create1DDataset(*h5File, p + "orig_T", H5::PredType::NATIVE_DOUBLE, totalLen);
+            Create1DDataset(*h5File, p + "orig_Erad", H5::PredType::NATIVE_DOUBLE, totalLen);
+            Create1DDataset(*h5File, p + "effective_electron_T", H5::PredType::NATIVE_DOUBLE, totalLen);
+            Create1DDataset(*h5File, p + "emission_cap", H5::PredType::NATIVE_DOUBLE, totalLen);
+            Create1DDataset(*h5File, p + "cumulative_lambda", H5::PredType::NATIVE_DOUBLE, totalLen);
+            Create1DDataset(*h5File, p + "flags", H5::PredType::NATIVE_INT, totalLen);
+            if (includeEg) {
+                Create1DDataset(
+                    *h5File, p + "compton_Eg", H5::PredType::NATIVE_DOUBLE,
+                    totalLen * static_cast<hsize_t>(ENERGY_GROUPS_NUM));
+            }
+        }
+    });
+
+    if (totalCount == 0)
+        return;
+
+    // Reusable bounded slab buffers (at most one <= 256k-cell slab on rank 0).
+    std::vector<StoredRelaxCellRecord> slabRecords;
+    std::vector<std::array<double, ENERGY_GROUPS_NUM>> slabEg;
+    std::vector<unsigned long long> slabIDs;
+    std::vector<double> slabPhaseCT, slabPhaseCErad, slabOrigT, slabOrigErad;
+    std::vector<double> slabEffT, slabCaps, slabCumLambda, slabFlatEg;
+    std::vector<int> slabFlags;
+#ifdef RICH_MPI
+    std::vector<uint64_t> slabCounts(rank == 0 ? static_cast<size_t>(mpiSize) : 0, 0);
+    std::vector<StoredRelaxCellRecord> recvRec;
+    std::vector<double> xferEg;
+#endif
+
+    size_t localCursor = 0;
+    uint64_t fileOffset = 0;
+
+    auto findLocalEnd = [&](uint64_t pivot) -> size_t {
+        auto const it = std::upper_bound(
+            localRecords.begin() + static_cast<std::ptrdiff_t>(localCursor),
+            localRecords.end(),
+            pivot,
+            [](uint64_t id, StoredRelaxCellRecord const& rec) { return id < rec.cellID; });
+        return static_cast<size_t>(it - localRecords.begin());
+    };
+
+    auto countGlobalUpTo = [&](uint64_t pivot) -> uint64_t {
+        uint64_t cnt = static_cast<uint64_t>(findLocalEnd(pivot) - localCursor);
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &cnt, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+#endif
+        return cnt;
+    };
+
+    while (fileOffset < totalCount) {
+        uint64_t const remainingGlobal = totalCount - fileOffset;
+        size_t localEnd = localCursor;
+
+#ifdef RICH_MPI
+        if (remainingGlobal <= kRelaxRestartChunkCells) {
+            localEnd = localCount;
+        } else {
+            uint64_t localMin = (localCursor < localCount)
+                ? localRecords[localCursor].cellID
+                : std::numeric_limits<uint64_t>::max();
+            uint64_t localMax = (localCursor < localCount)
+                ? localRecords.back().cellID
+                : 0ULL;
+            uint64_t globalMin = localMin;
+            uint64_t globalMax = localMax;
+            MPI_Allreduce(&localMin, &globalMin, 1, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+            MPI_Allreduce(&localMax, &globalMax, 1, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+
+            // Fast 1-shot dense ID stride (O(1) Allreduce for dense 0..N-1 IDs),
+            // with overflow-safe binary-search fallback for sparse/gapped IDs.
+            uint64_t const span = globalMax - globalMin;
+            uint64_t const densePivot = (span < kRelaxRestartChunkCells)
+                ? globalMax
+                : (globalMin + static_cast<uint64_t>(kRelaxRestartChunkCells) - 1ULL);
+            uint64_t const denseCount = countGlobalUpTo(densePivot);
+
+            uint64_t pivot = densePivot;
+            if ((denseCount >= kRelaxRestartChunkCells / 2 && denseCount <= kRelaxRestartChunkCells) ||
+                (densePivot == globalMax && denseCount <= kRelaxRestartChunkCells)) {
+                pivot = densePivot;
+            } else {
+                uint64_t lo = globalMin;
+                uint64_t hi = globalMax;
+                bool done = false;
+                if (denseCount > kRelaxRestartChunkCells) {
+                    if (countGlobalUpTo(globalMin) > kRelaxRestartChunkCells) {
+                        pivot = globalMin;
+                        done = true;
+                    } else {
+                        lo = globalMin;
+                        hi = densePivot - 1ULL;
+                    }
+                } else {
+                    lo = densePivot;
+                    hi = globalMax - 1ULL;
+                }
+                while (!done && lo < hi) {
+                    uint64_t const diff = hi - lo;
+                    uint64_t const mid = lo + (diff / 2ULL) + (diff & 1ULL);
+                    if (countGlobalUpTo(mid) <= kRelaxRestartChunkCells)
+                        lo = mid;
+                    else
+                        hi = mid - 1ULL;
+                }
+                if (!done)
+                    pivot = lo;
+            }
+            localEnd = findLocalEnd(pivot);
+        }
+
+        uint64_t const localSlabCount = static_cast<uint64_t>(localEnd - localCursor);
+        MPI_Gather(&localSlabCount, 1, MPI_UINT64_T, slabCounts.data(), 1, MPI_UINT64_T, 0, MPI_COMM_WORLD);
+
+        uint64_t slabTotal = 0;
+        if (rank == 0) {
+            for (uint64_t c : slabCounts)
+                slabTotal += c;
+            slabRecords.clear();
+            slabRecords.reserve(static_cast<size_t>(slabTotal));
+            slabRecords.insert(
+                slabRecords.end(),
+                localRecords.begin() + static_cast<std::ptrdiff_t>(localCursor),
+                localRecords.begin() + static_cast<std::ptrdiff_t>(localEnd));
+            if (includeEg) {
+                slabEg.clear();
+                slabEg.reserve(static_cast<size_t>(slabTotal));
+                slabEg.insert(
+                    slabEg.end(),
+                    localEg.begin() + static_cast<std::ptrdiff_t>(localCursor),
+                    localEg.begin() + static_cast<std::ptrdiff_t>(localEnd));
+            }
+            for (int r = 1; r < mpiSize; ++r) {
+                uint64_t const rem = slabCounts[static_cast<size_t>(r)];
+                if (rem == 0)
+                    continue;
+                for (uint64_t off = 0; off < rem; off += kRelaxRestartChunkCells) {
+                    size_t const n = static_cast<size_t>(
+                        std::min<uint64_t>(kRelaxRestartChunkCells, rem - off));
+                    recvRec.resize(n);
+                    MPI_Recv(recvRec.data(), static_cast<int>(n * sizeof(StoredRelaxCellRecord)),
+                             MPI_BYTE, r, kRelaxRestartGatherTag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                    slabRecords.insert(slabRecords.end(), recvRec.begin(), recvRec.end());
+                    if (includeEg) {
+                        xferEg.resize(n * static_cast<size_t>(ENERGY_GROUPS_NUM));
+                        MPI_Recv(xferEg.data(), static_cast<int>(xferEg.size()),
+                                 MPI_DOUBLE, r, kRelaxRestartGatherTag + 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                        for (size_t k = 0; k < n; ++k) {
+                            std::array<double, ENERGY_GROUPS_NUM> arr{};
+                            for (size_t g = 0; g < static_cast<size_t>(ENERGY_GROUPS_NUM); ++g)
+                                arr[g] = xferEg[k * static_cast<size_t>(ENERGY_GROUPS_NUM) + g];
+                            slabEg.push_back(arr);
+                        }
+                    }
+                }
+            }
+        } else if (localSlabCount > 0) {
+            for (uint64_t off = 0; off < localSlabCount; off += kRelaxRestartChunkCells) {
+                size_t const n = static_cast<size_t>(
+                    std::min<uint64_t>(kRelaxRestartChunkCells, localSlabCount - off));
+                MPI_Send(localRecords.data() + localCursor + off,
+                         static_cast<int>(n * sizeof(StoredRelaxCellRecord)),
+                         MPI_BYTE, 0, kRelaxRestartGatherTag, MPI_COMM_WORLD);
+                if (includeEg) {
+                    xferEg.resize(n * static_cast<size_t>(ENERGY_GROUPS_NUM));
+                    for (size_t k = 0; k < n; ++k) {
+                        for (size_t g = 0; g < static_cast<size_t>(ENERGY_GROUPS_NUM); ++g)
+                            xferEg[k * static_cast<size_t>(ENERGY_GROUPS_NUM) + g] =
+                                localEg[localCursor + static_cast<size_t>(off) + k][g];
+                    }
+                    MPI_Send(xferEg.data(), static_cast<int>(xferEg.size()),
+                             MPI_DOUBLE, 0, kRelaxRestartGatherTag + 1, MPI_COMM_WORLD);
+                }
+            }
+        }
+        MPI_Bcast(&slabTotal, 1, MPI_UINT64_T, 0, MPI_COMM_WORLD);
+#else
+        (void)rank;
+        (void)countGlobalUpTo;
+        (void)findLocalEnd;
+        size_t const serialChunk = static_cast<size_t>(
+            std::min<uint64_t>(kRelaxRestartChunkCells, remainingGlobal));
+        localEnd = localCursor + serialChunk;
+        uint64_t const slabTotal = static_cast<uint64_t>(serialChunk);
+        slabRecords.assign(
+            localRecords.begin() + static_cast<std::ptrdiff_t>(localCursor),
+            localRecords.begin() + static_cast<std::ptrdiff_t>(localEnd));
+        if (includeEg) {
+            slabEg.assign(
+                localEg.begin() + static_cast<std::ptrdiff_t>(localCursor),
+                localEg.begin() + static_cast<std::ptrdiff_t>(localEnd));
+        }
+#endif
+
+        if (slabTotal == 0)
+            throw UniversalError("WriteTemperatureRelaxationRestartState: empty slab during chunked write");
+
+        RunOnRankZero(rank, [&]() {
+            size_t const n = slabRecords.size();
+            std::vector<size_t> order(n);
+            std::iota(order.begin(), order.end(), size_t(0));
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return slabRecords[a].cellID < slabRecords[b].cellID;
+            });
+
+            slabIDs.resize(n);
+            slabPhaseCT.resize(n);
+            slabPhaseCErad.resize(n);
+            slabOrigT.resize(n);
+            slabOrigErad.resize(n);
+            slabEffT.resize(n);
+            slabCaps.resize(n);
+            slabCumLambda.resize(n);
+            slabFlags.resize(n);
+            if (includeEg)
+                slabFlatEg.resize(n * static_cast<size_t>(ENERGY_GROUPS_NUM));
+
+            for (size_t k = 0; k < n; ++k) {
+                size_t const src = order[k];
+                auto const& rec = slabRecords[src];
+                slabIDs[k] = static_cast<unsigned long long>(rec.cellID);
+                slabPhaseCT[k] = rec.phaseCT;
+                slabPhaseCErad[k] = rec.phaseCErad;
+                slabOrigT[k] = rec.origT;
+                slabOrigErad[k] = rec.origErad;
+                slabEffT[k] = rec.effectiveElectronT;
+                slabCaps[k] = rec.emissionCap;
+                slabCumLambda[k] = rec.cumulativeLambda;
+                slabFlags[k] = static_cast<int>(rec.flags);
+                if (includeEg) {
+                    for (size_t g = 0; g < static_cast<size_t>(ENERGY_GROUPS_NUM); ++g)
+                        slabFlatEg[k * static_cast<size_t>(ENERGY_GROUPS_NUM) + g] = slabEg[src][g];
+                }
+            }
+
+            hsize_t const off = static_cast<hsize_t>(fileOffset);
+            hsize_t const cnt = static_cast<hsize_t>(n);
+            WriteDatasetSlice(*h5File, p + "cell_ids", H5::PredType::NATIVE_ULLONG, off, cnt, slabIDs.data());
+            WriteDatasetSlice(*h5File, p + "phase_c_T", H5::PredType::NATIVE_DOUBLE, off, cnt, slabPhaseCT.data());
+            WriteDatasetSlice(*h5File, p + "phase_c_Erad", H5::PredType::NATIVE_DOUBLE, off, cnt, slabPhaseCErad.data());
+            WriteDatasetSlice(*h5File, p + "orig_T", H5::PredType::NATIVE_DOUBLE, off, cnt, slabOrigT.data());
+            WriteDatasetSlice(*h5File, p + "orig_Erad", H5::PredType::NATIVE_DOUBLE, off, cnt, slabOrigErad.data());
+            WriteDatasetSlice(*h5File, p + "effective_electron_T", H5::PredType::NATIVE_DOUBLE, off, cnt, slabEffT.data());
+            WriteDatasetSlice(*h5File, p + "emission_cap", H5::PredType::NATIVE_DOUBLE, off, cnt, slabCaps.data());
+            WriteDatasetSlice(*h5File, p + "cumulative_lambda", H5::PredType::NATIVE_DOUBLE, off, cnt, slabCumLambda.data());
+            WriteDatasetSlice(*h5File, p + "flags", H5::PredType::NATIVE_INT, off, cnt, slabFlags.data());
+            if (includeEg) {
+                WriteDatasetSlice(
+                    *h5File, p + "compton_Eg", H5::PredType::NATIVE_DOUBLE,
+                    off * static_cast<hsize_t>(ENERGY_GROUPS_NUM),
+                    cnt * static_cast<hsize_t>(ENERGY_GROUPS_NUM),
+                    slabFlatEg.data());
+            }
+        });
+
+        localCursor = localEnd;
+        fileOffset += slabTotal;
+    }
+
+    h5File.reset();
 }
 
 } // namespace imc_postprocess_tde
