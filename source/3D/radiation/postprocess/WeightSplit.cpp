@@ -76,6 +76,31 @@ std::vector<double> FetchEscapedEnergy(
 
 } // namespace
 
+double ComputeScalarWeightWindow(double splitObserverFraction,
+                                 double lastEscapingLuminosity,
+                                 double sourceDt,
+                                 size_t nObservers,
+                                 double weightScale)
+{
+    if (!(weightScale > 0.0) || !std::isfinite(weightScale)) {
+        UniversalError eo("ComputeScalarWeightWindow: weight scale must be positive and finite");
+        eo.addEntry("weightScale", weightScale);
+        throw eo;
+    }
+    if (!(splitObserverFraction > 0.0) || nObservers == 0 ||
+        !(lastEscapingLuminosity > 0.0) || !(sourceDt > 0.0))
+        return 0.0;
+    double const window = splitObserverFraction * lastEscapingLuminosity * sourceDt * weightScale /
+        static_cast<double>(nObservers);
+    if (!(window > 0.0) || !std::isfinite(window)) {
+        UniversalError eo("ComputeScalarWeightWindow: scalar weight window underflowed or overflowed");
+        eo.addEntry("window", window);
+        eo.addEntry("weightScale", weightScale);
+        throw eo;
+    }
+    return window;
+}
+
 std::vector<double> ComputeGroupWindows(double scalarWindow, double scale, double floor,
                                         std::vector<double> const& spectrum)
 {
@@ -183,8 +208,14 @@ void InstallWeightSplit(
     PostprocessRuntime const& runtime,
     RadiationIMC& physics,
     WeightSplitState& state,
-    bool multigroupPass)
+    bool multigroupPass,
+    double weightScale)
 {
+    if (!(weightScale > 0.0) || !std::isfinite(weightScale)) {
+        UniversalError eo("InstallWeightSplit: weight scale must be positive and finite");
+        eo.addEntry("weightScale", weightScale);
+        throw eo;
+    }
     if(!(cfg.splitObserverFraction > 0.0))
         return;
     size_t const nCells = runtime.tess.GetPointNo();
@@ -193,10 +224,9 @@ void InstallWeightSplit(
         state.escapedEnergy.resize(nCells, 0.0);
         state.emittedEnergy.resize(nCells, 0.0);
     }
-    state.maxWeight = cfg.nObservers > 0 && runtime.lastEscapingLuminosity > 0.0
-        ? cfg.splitObserverFraction * runtime.lastEscapingLuminosity * cfg.sourceDt /
-              static_cast<double>(cfg.nObservers)
-        : 0.0;
+    state.maxWeight = ComputeScalarWeightWindow(
+        cfg.splitObserverFraction, runtime.lastEscapingLuminosity, cfg.sourceDt,
+        cfg.nObservers, weightScale);
     std::vector<double> importance(nCells, 0.0);
     unsigned long long important = 0;
     for(size_t i = 0; i < nCells; ++i)
@@ -211,7 +241,8 @@ void InstallWeightSplit(
     MPI_Allreduce(MPI_IN_PLACE, &important, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 #endif
     state.importantCells = important;
-    physics.setPostProcessWeightSplit(state.maxWeight, std::move(importance), cfg.splitMaxCopies, cfg.splitCopyBudget);
+    physics.setPostProcessWeightSplit(state.maxWeight, std::move(importance), cfg.splitMaxCopies,
+                                      cfg.splitCopyBudget, static_cast<double>(cfg.splitMaxCopies));
 
     state.groupMaxWeight.clear();
     for (auto& candidate : state.candidateMaxWeight)

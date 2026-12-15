@@ -14,6 +14,7 @@
 
 #include "AdaptiveStatistics.hpp"
 #include "FluxSourceCalculation.hpp"
+#include "TemperatureRelaxation.hpp"
 #include "source/newtonian/three_dimensional/CourantFriedrichsLewy.hpp"
 #include "source/newtonian/three_dimensional/SourceTerm3D.hpp"
 #include "source/Radiation/conj_grad_solve.hpp"
@@ -512,7 +513,9 @@ void ApplyVolumeEmissionCoolingLimit(
     summary.greyPlanckOpacity = !(multigroupPlanck || rosselandScaled);
 
     // The grey pass's limit starts from the snapshot temperatures.
-    bool const keepSnapshotTemperatures = cfg.volumeEmissionCoolingLimitPerPass && !summary.greyPlanckOpacity;
+    bool const keepSnapshotTemperatures =
+        (cfg.volumeEmissionCoolingLimitPerPass && !summary.greyPlanckOpacity) ||
+        runtime.temperatureRelaxation.applied;
     std::vector<std::pair<uint64_t, double>> changed;
     LimitSweep const sweep = LimitOutsideCells(
         cfg, runtime, summary.hydroTime, planckOpacity, rosselandScaled,
@@ -543,7 +546,9 @@ void ApplyGreyPassCoolingLimit(
     PostprocessRuntime& runtime)
 {
     PostprocessRuntime::CoolingLimitSummary const& transport = runtime.coolingLimit;
-    if(!transport.applied || transport.greyPlanckOpacity || !cfg.volumeEmissionCoolingLimitPerPass)
+    if(!transport.applied ||
+       (!runtime.temperatureRelaxation.applied &&
+        (transport.greyPlanckOpacity || !cfg.volumeEmissionCoolingLimitPerPass)))
         return;
     if(runtime.greyCoolingLimit.applied)
         throw UniversalError("Grey-pass cooling limit applied twice");
@@ -577,6 +582,9 @@ void ApplyGreyPassCoolingLimit(
         eo.addEntry("Restored cells", restored);
         throw eo;
     }
+    // If temperature relaxation also ran before the multigroup cooling limit,
+    // restore the original snapshot (T, Erad) before running the grey limit.
+    RestoreSnapshotAfterTemperatureRelaxation(runtime);
 
     PostprocessRuntime::CoolingLimitSummary summary;
     summary.hydroTime = transport.hydroTime;
@@ -789,7 +797,7 @@ void PrintCompressionReport(
 {
     if (!cfg.ddmc)
         return;
-    double values[9] = {
+    double values[10] = {
         static_cast<double>(physics.getDDMCCompressionCutoffCount()),
         physics.getDDMCCompressionCutoffEnergy(),
         static_cast<double>(physics.getDDMCCompressionLimitedStepCount()),
@@ -798,9 +806,10 @@ void PrintCompressionReport(
         static_cast<double>(physics.getDDMCStepCount()),
         static_cast<double>(physics.getDDMCCompressionMovingStepCount()),
         static_cast<double>(physics.getDDMCLeakCount()),
-        static_cast<double>(physics.getDDMCCensusCount())};
+        static_cast<double>(physics.getDDMCCensusCount()),
+        static_cast<double>(physics.getPostProcessImcClockExpiredSteps())};
 #ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, values, 9, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, values, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 #endif
     if (rank != 0)
         return;
@@ -810,6 +819,7 @@ void PrintCompressionReport(
          << " band_top_conversions=" << values[0]
          << " conversion_energy=" << values[1] << " erg"
          << " clock_ran_out=" << values[2]
+         << " imc_clock_expired_steps=" << values[9]
          << " work_gain=" << values[3] << " work_loss=" << values[4] << " erg"
          << " ddmc_steps=" << values[5] << " moving_steps=" << values[6]
          << " leaks=" << values[7] << " census=" << values[8];

@@ -781,9 +781,10 @@ public:
         this->impl_.setPostProcessLearnedMaxWeight(maxWeight);
     }
     void setPostProcessWeightSplit(double maxWeight, std::vector<double> importance, std::size_t maxCopies,
-                                   std::size_t copyBudget)
+                                   std::size_t copyBudget,
+                                   double maxSplitFactor = STORM::postprocess_split::kMaxSplitFactor)
     {
-        this->impl_.setPostProcessWeightSplit(maxWeight, std::move(importance), maxCopies, copyBudget);
+        this->impl_.setPostProcessWeightSplit(maxWeight, std::move(importance), maxCopies, copyBudget, maxSplitFactor);
     }
     std::size_t getPostProcessSplitRefused() const { return this->impl_.getPostProcessSplitRefused(); }
     void setPostProcessExternalSourceSpectrumTemperatures(std::unordered_map<std::size_t, double> temperatures)
@@ -798,6 +799,7 @@ public:
     std::size_t getDDMCCompressionMovingStepCount() const { return this->impl_.getDDMCCompressionMovingStepCount(); }
     double getDDMCCompressionWorkGain() const { return this->impl_.getDDMCCompressionWorkGain(); }
     double getDDMCCompressionWorkLoss() const { return this->impl_.getDDMCCompressionWorkLoss(); }
+    std::size_t getPostProcessImcClockExpiredSteps() const { return this->impl_.getPostProcessImcClockExpiredSteps(); }
     std::size_t getPostProcessSplitCopies() const { return this->impl_.getPostProcessSplitCopies(); }
     std::size_t getPostProcessSplitCapped() const { return this->impl_.getPostProcessSplitCapped(); }
     std::size_t getPostProcessSplitFactorLimited() const { return this->impl_.getPostProcessSplitFactorLimited(); }
@@ -835,6 +837,34 @@ public:
     bool hasPostProcessVolumeEmission() const
     {
         return this->impl_.hasPostProcessVolumeEmission();
+    }
+    void setPostProcessForceFleckZero(bool enable)
+    {
+        this->impl_.setPostProcessForceFleckZero(enable);
+    }
+    bool hasPostProcessForceFleckZero() const
+    {
+        return this->impl_.hasPostProcessForceFleckZero();
+    }
+    void setWithEgTimeAvg(bool enable)
+    {
+        this->impl_.setWithEgTimeAvg(enable);
+    }
+    void setPostProcessTransportTime(double transportTime)
+    {
+        this->impl_.setPostProcessTransportTime(transportTime);
+    }
+    void setPostProcessPolarizationEnabled(bool enable)
+    {
+        this->impl_.setPostProcessPolarizationEnabled(enable);
+    }
+    void setDDMCMinCellOpticalDepth(double tau)
+    {
+        this->impl_.setDDMCMinCellOpticalDepth(tau);
+    }
+    void setDDMCExternalSourceMinFaceOpticalDepth(double tau)
+    {
+        this->impl_.setDDMCExternalSourceMinFaceOpticalDepth(tau);
     }
     double getLastVolumeEmissionEnergy() const { return this->impl_.getLastVolumeEmissionEnergy(); }
     std::size_t getLastVolumeEmissionCells() const { return this->impl_.getLastVolumeEmissionCells(); }

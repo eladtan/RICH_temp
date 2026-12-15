@@ -456,7 +456,8 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                     gen < mgFinalStartGeneration;
                 size_t const rampStage = rampThisGen ? gen - mgProbeEndGeneration : 0;
                 // The extra packets (learned-weight cap, exploration splitting)
-                // follow the ramp through their weight bound.
+                // and the weight-split window follow the ramp through their
+                // weight bound.
                 double const rampWeightScale = rampThisGen
                     ? mgRampFullBudget / mgRampBudgets[rampStage] : 1.0;
                 bool const finalThisGen =
@@ -629,7 +630,7 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                         static_cast<uint64_t>(rank+12345678) * mgTotalGenerations + gen, cfg.seedOffset));
 
                 manager->getParticles().clear();
-                InstallWeightSplit(cfg, runtime, *physics, mgSplit, true);
+                InstallWeightSplit(cfg, runtime, *physics, mgSplit, true, rampWeightScale);
                 observer->setOverweightThreshold(mgSplit.maxWeight);
                 observer->setOverweightGroupThresholds(mgSplit.groupMaxWeight);
                 if (cfg.packetProvenance) {

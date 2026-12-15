@@ -192,10 +192,6 @@ SnapshotRadiationResolution ResolveSnapshotRadiation(
         result.groupEnergyUsable = true;
         break;
     case SnapshotRadiationType::Grey:
-        if(request.scaling == OpacityScaleMode::None)
-            Refuse(info, "opacity-scaling.mode", "none",
-                   "a grey snapshot was made with the grey opacity; the group opacities must be "
-                   "normalized to it: use planck or rosseland (or leave it auto)");
         if(request.faceFlux == FluxSourceFaceFlux::HydroMultigroup)
             Refuse(info, "flux-source.face-flux", "hydro-multigroup",
                    "a grey snapshot has no group energies; use hydro or cell-average (or leave it auto)");

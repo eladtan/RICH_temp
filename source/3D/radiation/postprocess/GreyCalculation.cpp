@@ -33,6 +33,7 @@
 #include "WeightSplit.hpp"
 #include "CoolingLimit.hpp"
 #include "PostProcessRestart.hpp"
+#include "TemperatureRelaxation.hpp"
 #include "source/3D/radiation/IMCMeasuredLoadBalance.hpp"
 #include "source/3D/radiation/IMCStepCounterCostCalculator.hpp"
 
@@ -94,10 +95,12 @@ ForwardPostprocessResult RunGreyPostprocess(
                 std::cout << "\n=== Starting Grey IMC run (" << nGreyGens << " generations) ===" << std::endl;
 
             // The grey pass's own cooling limit, with the grey Planck mean,
-            // when the multigroup one used the group opacities; the
-            // escape-origin classes follow its temperatures.
+            // when the multigroup one used the group opacities; also ensure
+            // original snapshot (T, Erad) and CER scale are restored if
+            // temperature relaxation ran and the grey cooling limit was a no-op.
             ApplyGreyPassCoolingLimit(cfg, runtime);
-            if (runtime.greyCoolingLimit.applied)
+            RestoreSnapshotAfterTemperatureRelaxation(runtime);
+            if (runtime.greyCoolingLimit.applied || runtime.temperatureRelaxation.applied)
                 BuildEscapeOriginHotCells(cfg, runtime);
 
             auto greyObserver = std::make_shared<SphericalObserver>(
@@ -464,7 +467,8 @@ ForwardPostprocessResult RunGreyPostprocess(
                     gen < greyFinalStartGeneration;
                 size_t const greyRampStage = greyRampThisGen ? gen - greyProbeEndGeneration : 0;
                 // The extra packets (learned-weight cap, exploration splitting)
-                // follow the ramp through their weight bound.
+                // and the weight-split window follow the ramp through their
+                // weight bound.
                 double const greyRampWeightScale = greyRampThisGen
                     ? greyRampFullBudget / greyRampBudgets[greyRampStage] : 1.0;
                 bool const greyFinalThisGen =
@@ -604,7 +608,7 @@ ForwardPostprocessResult RunGreyPostprocess(
                         static_cast<uint64_t>(rank + 87654321) * greyTotalGenerations + gen, cfg.seedOffset));
 
                 greyManager->getParticles().clear();
-                InstallWeightSplit(cfg, runtime, *greyPhysics, greySplit, false);
+                InstallWeightSplit(cfg, runtime, *greyPhysics, greySplit, false, greyRampWeightScale);
                 greyObserver->setGenerationRecords(cfg.generationStokes);
                 if (greyGenerationOrigin < 0)
                     greyGenerationOrigin = static_cast<long>(greyFinalStartGeneration + greyCompletedFinalGenerations);

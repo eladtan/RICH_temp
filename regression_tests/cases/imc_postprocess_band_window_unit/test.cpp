@@ -68,6 +68,35 @@ bool close(double a, double b, double rel = 1e-14)
     return std::abs(a - b) <= rel * std::max(std::abs(a), std::abs(b));
 }
 
+void TestScalarWeightWindow()
+{
+    using imc_postprocess_tde::ComputeScalarWeightWindow;
+    using imc_postprocess_tde::ComputeGroupWindows;
+    double const wFull = ComputeScalarWeightWindow(0.05, 1.0e44, 1.0, 512);
+    double const wRamp = ComputeScalarWeightWindow(0.05, 1.0e44, 1.0, 512, 1600.0);
+    check(close(wFull, 0.05 * 1.0e44 / 512.0), "scalar window = fraction x L x dt / observers");
+    check(close(wRamp, 1600.0 * wFull), "scalar window scales linearly with ramp weightScale");
+    std::vector<double> const spectrum = {1.0, 3.0, 6.0, 0.0};
+    auto const gFull = ComputeGroupWindows(wFull, 0.2, 1e-3, spectrum);
+    auto const gRamp = ComputeGroupWindows(wRamp, 0.2, 1e-3, spectrum);
+    bool groupScaled = gFull.size() == gRamp.size();
+    for (size_t g = 0; g < gFull.size() && groupScaled; ++g)
+        groupScaled = close(gRamp[g], 1600.0 * gFull[g]);
+    check(groupScaled, "group windows inherit ramp weightScale");
+    check(ComputeScalarWeightWindow(0.0, 1.0e44, 1.0, 512, 1600.0) == 0.0 &&
+              ComputeScalarWeightWindow(0.05, 0.0, 1.0, 512, 1600.0) == 0.0 &&
+              ComputeScalarWeightWindow(0.05, 1.0e44, 1.0, 0, 1600.0) == 0.0,
+          "scalar window is 0 when fraction, luminosity or observer count is 0");
+    check(throws([&] { ComputeScalarWeightWindow(0.05, 1.0e44, 1.0, 512, 0.0); }),
+          "zero weightScale rejected");
+    check(throws([&] { ComputeScalarWeightWindow(0.05, 1.0e44, 1.0, 512, -2.0); }),
+          "negative weightScale rejected");
+    check(throws([&] { ComputeScalarWeightWindow(0.05, 1.0e44, 1.0, 512, std::nan("")); }),
+          "NaN weightScale rejected");
+    check(throws([&] { ComputeScalarWeightWindow(0.05, 1.0e44, 1.0, 512, std::numeric_limits<double>::infinity()); }),
+          "infinite weightScale rejected");
+}
+
 void TestGroupWindows()
 {
     using imc_postprocess_tde::ComputeGroupWindows;
@@ -503,6 +532,25 @@ void TestSplitter()
         bool threw = false;
         try { run(beyond, out, c, gc, &w); } catch (STORM::StormError const&) { threw = true; }
         check(threw, "split factor beyond 2^24 is a data error");
+        // Custom cumulative lineage cap (maxSplitFactor < 2^24): reduces a
+        // split to floor(maxSplitFactor / splitFactor) and stops at the cap.
+        Inputs cappedIn = in;
+        cappedIn.groupWindow = &w;
+        cappedIn.maxCopies = 100;
+        cappedIn.maxSplitFactor = 100.0;
+        ScalarCounters cCap;
+        GroupCounters gcCap;
+        std::vector<Packet> outCap;
+        Packet lin = MakePacket(800.0, 3.5, 0);   // window 8 -> wants 100
+        lin.splitFactor = 40.0f;                   // room for floor(100 / 40) = 2
+        std::size_t const capMade = ps::apply<kG>(lin, outCap, cappedIn, cCap, gcCap, LabGroup, InitRng);
+        check(capMade == 2 && outCap.size() == 1 && lin.splitFactor == 80.0f && close(lin.weight, 400.0) &&
+                  cCap.factorLimited == 1,
+              "custom maxSplitFactor caps cumulative lineage and conserves weight");
+        outCap.clear();
+        std::size_t const capNext = ps::apply<kG>(lin, outCap, cappedIn, cCap, gcCap, LabGroup, InitRng);
+        check(capNext == 0 && outCap.empty() && lin.splitFactor == 80.0f && cCap.factorLimited == 2,
+              "at custom maxSplitFactor ceiling (room < 2): no further splits");
     }
     {   // provenance candidates and fast-reject ordering
         Window w;
@@ -659,6 +707,7 @@ int main()
 {
     gMetrics.open("imc_postprocess_band_window_unit_metrics.txt");
     try {
+        TestScalarWeightWindow();
         TestGroupWindows();
         TestSpectrumCapture();
         TestImportanceFloorGate();

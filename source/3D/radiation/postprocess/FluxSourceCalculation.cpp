@@ -119,6 +119,8 @@ struct ThermalizationProbeChannel
 {
     std::string name;
     std::function<ChannelOpacity(ComputationalCell3D const&)> opacity;
+    double energyLow = 0.0;
+    double energyHigh = 0.0;
 };
 
 struct FluxSourceSlowRayReport
@@ -340,6 +342,7 @@ public:
           depthValid_(channels_.size(), std::vector<int>(rayCount, 0)),
           photosphereRadius_(channels_.size(), std::vector<double>(rayCount, -1.0)),
           photosphereValid_(channels_.size(), std::vector<int>(rayCount, 0)),
+          planckFraction_(channels_.size(), std::vector<double>(rayCount, 0.0)),
           slowRayMonitor_(std::make_unique<FluxSourceSlowRayMonitor>(
               cells, monitorOpacity, center, targetTau))
     {
@@ -418,6 +421,32 @@ public:
                 radius_[channel][ray] = crossingRadius(
                     particle.location, direction, dsEffective, sigma, oldTau, targetTau_);
                 valid_[channel][ray] = 1;
+                double const eLow = channels_[channel].energyLow;
+                double const eHigh = channels_[channel].energyHigh;
+                if(eHigh > eLow && eLow > 0.0)
+                {
+                    ComputationalCell3D const& cell = cells_[particle.cellIndex];
+                    double const eradVol = cell.density * cell.Erad;
+                    double const tLocal = (eradVol > 0.0 && std::isfinite(eradVol))
+                        ? std::pow(eradVol / CG::radiation_constant, 0.25)
+                        : cell.temperature;
+                    double const kT = CG::boltzmann_constant * tLocal;
+                    if(kT > 0.0 && std::isfinite(kT))
+                    {
+                        double const a = eLow / kT;
+                        double const b = std::min(eHigh / kT, 500.0);
+                        if(b > a && a < 500.0)
+                        {
+                            double const bg = planck_integral::planck_integral(a, b);
+                            if(bg > 0.0 && std::isfinite(bg))
+                                planckFraction_[channel][ray] = bg;
+                        }
+                    }
+                }
+                else
+                {
+                    planckFraction_[channel][ray] = 1.0;
+                }
             }
             if(depthTau_ > 0.0 && oldTau < depthTau_ && newTau >= depthTau_)
             {
@@ -456,6 +485,7 @@ public:
     std::vector<int> const& photosphereValid(size_t channel) const { return photosphereValid_[channel]; }
     std::vector<double> const& depthRadius(size_t channel) const { return depthRadius_[channel]; }
     std::vector<int> const& depthValid(size_t channel) const { return depthValid_[channel]; }
+    std::vector<double> const& planckFraction(size_t channel) const { return planckFraction_[channel]; }
 
 private:
     // Radius where the depth accumulated over this step reaches `target`.
@@ -479,6 +509,7 @@ private:
     std::vector<std::vector<int>> depthValid_;           // [channel][ray]
     std::vector<std::vector<double>> photosphereRadius_; // [channel][ray]
     std::vector<std::vector<int>> photosphereValid_;     // [channel][ray]
+    std::vector<std::vector<double>> planckFraction_;    // [channel][ray]
     std::unique_ptr<FluxSourceSlowRayMonitor> slowRayMonitor_;
 };
 
@@ -1184,11 +1215,17 @@ void InitializeFluxSourceSurface(
         for(size_t group = 0; group < static_cast<size_t>(ENERGY_GROUPS_NUM); ++group)
         {
             double const energy = mg.energy_groups_center[group];
+            double const eLow = (group + 1 < mg.energy_groups_boundary.size())
+                ? mg.energy_groups_boundary[group] : 0.0;
+            double const eHigh = (group + 1 < mg.energy_groups_boundary.size())
+                ? mg.energy_groups_boundary[group + 1] : 0.0;
             channels.push_back(ThermalizationProbeChannel{
                 "group" + std::to_string(group),
                 [&mg, energy](ComputationalCell3D const& cell) {
                     return GroupChannelOpacity(mg, cell, energy);
-                }});
+                },
+                eLow,
+                eHigh});
         }
     }
 #else
@@ -1330,6 +1367,7 @@ void InitializeFluxSourceSurface(
     std::vector<std::vector<int>> channelPhotosphereValid(channelCount);
     std::vector<std::vector<double>> channelDepth(channelCount);
     std::vector<std::vector<int>> channelDepthValid(channelCount);
+    std::vector<std::vector<double>> channelPlanckFraction(channelCount);
     for(size_t channel = 0; channel < channelCount; ++channel)
     {
         channelRadius[channel] = physics->radius(channel);
@@ -1338,6 +1376,7 @@ void InitializeFluxSourceSurface(
         channelPhotosphereValid[channel] = physics->photosphereValid(channel);
         channelDepth[channel] = physics->depthRadius(channel);
         channelDepthValid[channel] = physics->depthValid(channel);
+        channelPlanckFraction[channel] = physics->planckFraction(channel);
 #ifdef RICH_MPI
         if(!channelRadius[channel].empty())
         {
@@ -1354,6 +1393,8 @@ void InitializeFluxSourceSurface(
                           MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             MPI_Allreduce(MPI_IN_PLACE, channelDepthValid[channel].data(), count,
                           MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, channelPlanckFraction[channel].data(), count,
+                          MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         }
 #endif
     }
@@ -1366,6 +1407,12 @@ void InitializeFluxSourceSurface(
     runtime.fluxSourceGroupPhotosphere.clear();
     runtime.fluxSourceGroupPhotosphereResolved.clear();
 
+    double const minGroupPlanck = (cfg.fluxSourceMinGroupPlanckFraction > 0.0)
+        ? cfg.fluxSourceMinGroupPlanckFraction
+        : (cfg.temperatureRelaxationIterations > 0 ? 1.0e-4 : 0.0);
+    std::vector<std::vector<unsigned char>> channelIncluded(
+        channelCount, std::vector<unsigned char>(nSourceRays, 1));
+    uint64_t excludedLowPlanckGroupRays = 0;
     size_t directionsMissingAGroup = 0;
     if(!mgSurface || channelCount == 1)
     {
@@ -1376,7 +1423,10 @@ void InitializeFluxSourceSurface(
     {
         // Innermost resolved group radius per direction. A group that never
         // reaches the target along a ray has no thermalization surface there
-        // and is left out of the minimum; count those directions.
+        // and is left out of the minimum; count those directions. When
+        // minGroupPlanck > 0, trace groups with b_g(T_rad) < minGroupPlanck at
+        // their crossing are excluded so empty high-energy bands do not pull
+        // the CER deep into the core.
         runtime.fluxSourceRadius.assign(nSourceRays, -1.0);
         runtime.fluxSourceRadiusDirectlyResolved.assign(nSourceRays, 0);
         for(size_t i = 0; i < nSourceRays; ++i)
@@ -1384,8 +1434,32 @@ void InitializeFluxSourceSurface(
             double innermost = std::numeric_limits<double>::infinity();
             bool anyGroup = false;
             bool allGroups = true;
+            if(minGroupPlanck > 0.0)
+            {
+                bool anyPassing = false;
+                for(size_t channel = 1; channel < channelCount; ++channel)
+                {
+                    if(channelValid[channel][i] &&
+                       channelPlanckFraction[channel][i] >= minGroupPlanck)
+                        anyPassing = true;
+                }
+                if(anyPassing)
+                {
+                    for(size_t channel = 1; channel < channelCount; ++channel)
+                    {
+                        if(channelValid[channel][i] &&
+                           channelPlanckFraction[channel][i] < minGroupPlanck)
+                        {
+                            channelIncluded[channel][i] = 0;
+                            ++excludedLowPlanckGroupRays;
+                        }
+                    }
+                }
+            }
             for(size_t channel = 1; channel < channelCount; ++channel)
             {
+                if(!channelIncluded[channel][i])
+                    continue;
                 if(channelValid[channel][i])
                 {
                     anyGroup = true;
@@ -1419,7 +1493,7 @@ void InitializeFluxSourceSurface(
     {
         double deepest = std::numeric_limits<double>::infinity();
         for(size_t channel = firstSurfaceChannel; channel < channelCount; ++channel)
-            if(channelPhotosphereValid[channel][i])
+            if(channelIncluded[channel][i] && channelPhotosphereValid[channel][i])
                 deepest = std::min(deepest, channelPhotosphere[channel][i]);
         if(std::isfinite(deepest))
             runtime.fluxSourceSurfacePhotosphere[i] = deepest;
@@ -1438,7 +1512,7 @@ void InitializeFluxSourceSurface(
             double floor = std::numeric_limits<double>::infinity();
             for(size_t channel = firstSurfaceChannel; channel < channelCount; ++channel)
             {
-                if(!channelValid[channel][i])
+                if(!channelIncluded[channel][i] || !channelValid[channel][i])
                     continue;
                 floor = channelDepthValid[channel][i] ? std::min(floor, channelDepth[channel][i]) : 0.0;
                 if(!(floor > 0.0))
@@ -1474,7 +1548,11 @@ void InitializeFluxSourceSurface(
                       << " median_ratio_to_grey="
                       << (grey.median > 0.0 ? surface.median / grey.median : 0.0)
                       << " directions_missing_a_group=" << directionsMissingAGroup
-                      << "/" << nSourceRays << std::endl;
+                      << "/" << nSourceRays;
+            if(minGroupPlanck > 0.0)
+                std::cout << " min_group_planck_fraction=" << minGroupPlanck
+                          << " excluded_low_planck_group_rays=" << excludedLowPlanckGroupRays;
+            std::cout << std::endl;
         }
     }
 
@@ -2247,9 +2325,9 @@ void ConfigureFluxSourceForCurrentDecomposition(
             "Flux-source CER produced no outward positive-flux faces");
 
     double luminosityScale = 1.0;
-    if(runtime.fluxSourceInjectedLuminosity > 0.0)
+    if(runtime.fluxSourceRawLuminosity > 0.0)
     {
-        double const reference = runtime.fluxSourceInjectedLuminosity;
+        double const reference = runtime.fluxSourceRawLuminosity;
         double const relDifference = std::abs(rawGlobalLuminosity - reference) /
             std::max({rawGlobalLuminosity, reference,
                       std::numeric_limits<double>::min()});
@@ -2290,12 +2368,17 @@ void ConfigureFluxSourceForCurrentDecomposition(
     }
     else
     {
-        runtime.fluxSourceInjectedLuminosity = rawGlobalLuminosity;
+        runtime.fluxSourceRawLuminosity = rawGlobalLuminosity;
         runtime.fluxSourceNetLuminosity = globalNetLuminosity;
         runtime.fluxSourceInwardLuminosity = globalInwardLuminosity;
         runtime.fluxSourceBoundaryFaceCount = globalBoundaryFaces;
         runtime.fluxSourceEmittingFaceCount = globalEmittingFaces;
     }
+    double const cerScale =
+        (runtime.fluxSourceLuminosityScale > 0.0 && std::isfinite(runtime.fluxSourceLuminosityScale))
+            ? runtime.fluxSourceLuminosityScale : 1.0;
+    luminosityScale *= cerScale;
+    runtime.fluxSourceInjectedLuminosity = runtime.fluxSourceRawLuminosity * cerScale;
 
     if(checkPhotosphere)
     {
@@ -2358,7 +2441,13 @@ void ConfigureFluxSourceForCurrentDecomposition(
     if(luminosityScale != 1.0)
     {
         for(auto& source : sources)
+        {
             source.luminosity *= luminosityScale;
+            for(double& gLum : source.groupLuminosity)
+                gLum *= luminosityScale;
+        }
+        for(double& cellLum : runtime.fluxSourceCellLuminosity)
+            cellLum *= luminosityScale;
     }
     // Every rank needs the full set of face-cell IDs to tell face cells from
     // volume cells in the learned allocation.

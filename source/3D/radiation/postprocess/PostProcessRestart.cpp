@@ -703,6 +703,7 @@ std::vector<std::string> const& MustMatchOptions()
         "flux-source.smoothing-floor",
         "flux-source.smoothing-photosphere-cap",
         "flux-source.mapping-neighbours",
+        "flux-source.mg-min-group-planck-fraction",
         "flux-source.spectrum-temperature",
         "flux-source.face-flux",
         "volume-emission.enabled",
@@ -717,6 +718,14 @@ std::vector<std::string> const& MustMatchOptions()
         "input.missing-radiation",
         "opacity-scaling.alpha-min",
         "opacity-scaling.alpha-max",
+        "temperature-relaxation.iterations",
+        "temperature-relaxation.packets-per-iteration",
+        "temperature-relaxation.damping",
+        "temperature-relaxation.min-crossings",
+        "temperature-relaxation.max-step-factor",
+        "temperature-relaxation.max-lte-ratio",
+        "temperature-relaxation.transport-time",
+        "temperature-relaxation.cer-flux",
         // The learned state's structure depends on these.
         "adaptive.source.enabled",
         "adaptive.group.quality",
@@ -734,6 +743,7 @@ std::unordered_map<std::string, std::string> const& LegacyOptionValues()
     static std::unordered_map<std::string, std::string> const values = {
         {"flux-source.smoothing-photosphere-cap", "false"},
         {"flux-source.mapping-neighbours", "0"},
+        {"flux-source.mg-min-group-planck-fraction", "0"},
         {"volume-emission.cooling-limit-mode", "temperature"},
         {"volume-emission.cooling-limit-per-pass", "false"},
         {"transport.weight-cutoff-fraction", "0.001"},
@@ -743,6 +753,14 @@ std::unordered_map<std::string, std::string> const& LegacyOptionValues()
         {"transport.split-group-floor", "0.001"},
         {"transport.split-importance-floor", "0"},
         {"transport.seed-offset", "0"},
+        {"temperature-relaxation.iterations", "0"},
+        {"temperature-relaxation.packets-per-iteration", "2000000"},
+        {"temperature-relaxation.damping", "0.5"},
+        {"temperature-relaxation.min-crossings", "10"},
+        {"temperature-relaxation.max-step-factor", "2"},
+        {"temperature-relaxation.max-lte-ratio", "3"},
+        {"temperature-relaxation.transport-time", "0"},
+        {"temperature-relaxation.cer-flux", "fld"},
     };
     return values;
 }

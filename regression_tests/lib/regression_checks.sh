@@ -3465,6 +3465,67 @@ check_imc_postprocess_cooling_limit_case() {
     return 0
 }
 
+check_imc_postprocess_snapshot_radiation_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_snapshot_radiation_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_snapshot_radiation_metrics.txt"
+        return 1
+    fi
+
+    local pass_flag energy_err
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    energy_err=$(awk '$1 == "lte_energy_rel_error" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_postprocess_snapshot_radiation metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "imc_postprocess_snapshot_radiation reported pass=0; see the FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "snapshot radiation rules resolved and refused as specified; LTE energy rel error ${energy_err:-?}"
+    return 0
+}
+
+check_imc_postprocess_temperature_relaxation_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_temperature_relaxation_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_temperature_relaxation_metrics.txt"
+        return 1
+    fi
+
+    local pass_flag lucy_rel l_mg
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    lucy_rel=$(awk '$1 == "lucy_exact_rel" { print $2 }' "$metrics_file")
+    l_mg=$(awk '$1 == "L_MG" { print "R0=" $3 " R1=" $5 " R2=" $9 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_postprocess_temperature_relaxation metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "imc_postprocess_temperature_relaxation reported pass=0; see the FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "temperature relaxation exact (Lucy rel ${lucy_rel:-?}), MG L ${l_mg:-?}"
+    return 0
+}
+
 check_imc_postprocess_weight_split_case() {
     local run_dir="$1"
     local run_start_epoch="$2"

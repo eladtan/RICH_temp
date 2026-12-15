@@ -68,6 +68,7 @@
 #include "FluxSourceCalculation.hpp"
 #include "CoolingLimit.hpp"
 #include "SnapshotRadiation.hpp"
+#include "TemperatureRelaxation.hpp"
 
 using namespace imc_postprocess_tde;
 
@@ -211,6 +212,10 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.fluxSourceSmoothingPhotosphereCap = publicConfig.fluxSource.smoothingPhotosphereCap;
     cfg.fluxSourceMappingNeighbours = publicConfig.fluxSource.mappingNeighbours;
     cfg.fluxSourceMappingMaxDepthFactor = publicConfig.fluxSource.mappingMaxDepthFactor;
+    cfg.fluxSourceMinGroupPlanckFraction = publicConfig.fluxSource.mgMinGroupPlanckFraction;
+    if (!(cfg.fluxSourceMinGroupPlanckFraction >= 0.0) || !(cfg.fluxSourceMinGroupPlanckFraction <= 1.0) ||
+        !std::isfinite(cfg.fluxSourceMinGroupPlanckFraction))
+        throw UniversalError("flux-source.mg-min-group-planck-fraction must be in [0, 1]");
     cfg.fluxSourceSpectrumTemperature = publicConfig.fluxSource.spectrumTemperature;
     cfg.fluxSourceFaceFlux = publicConfig.fluxSource.faceFlux;
     // Volume emission is the flux-source mode's outside emission: without
@@ -263,6 +268,15 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     if (cfg.opacityScaleAlphaMin < 0.0 || cfg.opacityScaleAlphaMax < 0.0 ||
         (cfg.opacityScaleAlphaMax > 0.0 && cfg.opacityScaleAlphaMin > cfg.opacityScaleAlphaMax))
         throw UniversalError("opacity-scaling.alpha-min/alpha-max must be >= 0 with min <= max");
+    cfg.temperatureRelaxationIterations = publicConfig.temperatureRelaxation.iterations;
+    cfg.temperatureRelaxationPacketsPerIteration =
+        publicConfig.temperatureRelaxation.packetsPerIteration;
+    cfg.temperatureRelaxationDamping = publicConfig.temperatureRelaxation.damping;
+    cfg.temperatureRelaxationMinCrossings = publicConfig.temperatureRelaxation.minCrossings;
+    cfg.temperatureRelaxationMaxStepFactor = publicConfig.temperatureRelaxation.maxStepFactor;
+    cfg.temperatureRelaxationMaxLteRatio = publicConfig.temperatureRelaxation.maxLteRatio;
+    cfg.temperatureRelaxationTransportTime = publicConfig.temperatureRelaxation.transportTime;
+    cfg.temperatureRelaxationCerFlux = publicConfig.temperatureRelaxation.cerFlux;
     cfg.adaptiveSourceCells = publicConfig.adaptive.source.enabled;
     cfg.adaptiveSourceBurnin = publicConfig.adaptive.source.burninGenerations;
     cfg.adaptiveSourceStrength = publicConfig.adaptive.source.strength;
@@ -718,6 +732,19 @@ int PostProcessIMC::RunPostProcessMain(
                                                       ? "auto (from the snapshot, SNAPSHOT_RADIATION below)" : "disabled")
                       << " alpha bounds [" << cfg.opacityScaleAlphaMin << ", "
                       << (cfg.opacityScaleAlphaMax > 0.0 ? std::to_string(cfg.opacityScaleAlphaMax) : std::string("inf")) << "]\n"
+                      << "Temp relaxation: "
+                      << (cfg.temperatureRelaxationIterations > 0
+                          ? std::to_string(cfg.temperatureRelaxationIterations) + " Fleck=0 Lucy iterations (cer_flux=" +
+                            PostProcessIMC::OptionValueName(cfg.temperatureRelaxationCerFlux) +
+                            ", damping=" + std::to_string(cfg.temperatureRelaxationDamping) +
+                            ", min_crossings=" + std::to_string(cfg.temperatureRelaxationMinCrossings) +
+                            ", max_step=" + std::to_string(cfg.temperatureRelaxationMaxStepFactor) +
+                            ", max_lte_ratio=" +
+                            (std::isinf(cfg.temperatureRelaxationMaxLteRatio)
+                                ? std::string("inf")
+                                : std::to_string(cfg.temperatureRelaxationMaxLteRatio)) +
+                            ", packets/iter=" + std::to_string(cfg.temperatureRelaxationPacketsPerIteration) + ")"
+                          : std::string("disabled")) << "\n"
                       << "Adaptive source: " << (cfg.adaptiveSourceCells ? "enabled" : "disabled") << "\n"
                       << "  MG schedule:   1 exact-1 burn-in, 19 exact-3 burn-in, learned-only exact-"
                       << (cfg.volumeEmissionEnabled ? 10 : 75) << " probe, "
@@ -903,8 +930,16 @@ int PostProcessIMC::RunPostProcessMain(
             scenario.defaults.fluxSource.faceFlux = resolved.faceFlux;
             if (resolved.lteRadiation != MissingRadiation::Auto)
                 scenario.defaults.input.missingRadiation = resolved.lteRadiation;
-            if (rank == 0)
+            if (rank == 0) {
                 std::cout << line.str() << std::endl;
+                if (radiationInfo.type == SnapshotRadiationType::Grey &&
+                    resolved.scaling == OpacityScaleMode::None) {
+                    std::cout << "SNAPSHOT_RADIATION WARNING: grey snapshot with explicit "
+                                 "opacity-scaling.mode=none; multigroup opacities are not "
+                                 "normalized to the snapshot's grey opacity."
+                              << std::endl;
+                }
+            }
         }
 
         if (!cfg.restartFrom.empty()) {
@@ -1294,6 +1329,10 @@ int PostProcessIMC::RunPostProcessMain(
             runtime.fluxSourceSnapshotTemperature.resize(Ncells);
             for (size_t i = 0; i < Ncells; ++i)
                 runtime.fluxSourceSnapshotTemperature[i] = cells[i].temperature;
+            // Optional Fleck=0 Lucy radiative-equilibrium relaxation on
+            // thermally coupled (near-LTE) outside cells before the Fleck=1
+            // forward pass; the grey pass restores the original snapshot.
+            ApplyTemperatureRelaxation(cfg, runtime);
             // After the surface, the FLD luminosity and the photospheres
             // (all from the snapshot temperatures), before any source setup.
             ApplyVolumeEmissionCoolingLimit(cfg, runtime);
@@ -1345,6 +1384,18 @@ int PostProcessIMC::RunPostProcessMain(
             std::cout << "MG_BENCHMARK seconds=" << std::setprecision(12) << MultigroupSeconds
                       << " ranks=" << mpiSize << " rank_hours=" << MultigroupSeconds * mpiSize / 3600.0
                       << std::endl;
+            if (runtime.temperatureRelaxation.applied) {
+                double const lPhaseB = runtime.temperatureRelaxation.finalLuminosityOut;
+                double const lPhaseC = forwardResult.crossingLuminosity;
+                double const lFld = runtime.totalFldLuminosity;
+                std::cout << "TEMP_RELAX_CONSISTENCY L_MG_Fleck1=" << std::setprecision(6) << lPhaseC
+                          << " L_PhaseB_Fleck0=" << lPhaseB
+                          << " L_MG/L_PhaseB=" << (lPhaseB > 0.0 ? lPhaseC / lPhaseB : 0.0)
+                          << " L_FLD=" << lFld
+                          << " L_MG/L_FLD=" << (lFld > 0.0 ? lPhaseC / lFld : 0.0)
+                          << " cer_scale=" << runtime.temperatureRelaxation.cerLuminosityScale
+                          << std::endl;
+            }
         }
         ForwardPostprocessResult greyResult =
             RunGreyPostprocess(passConfig, runtime, forwardResult);
@@ -1370,6 +1421,22 @@ int PostProcessIMC::RunPostProcessMain(
             };
             embeddedResultSink->coolingLimit = toPublic(runtime.coolingLimit);
             embeddedResultSink->greyCoolingLimit = toPublic(runtime.greyCoolingLimit);
+            {
+                auto const& tr = runtime.temperatureRelaxation;
+                PostProcessIMC::PostProcessTemperatureRelaxationResult out;
+                out.applied = tr.applied;
+                out.iterations = tr.iterations;
+                out.eligibleCells = tr.eligibleCells;
+                out.updatedCells = tr.updatedCells;
+                out.cerLuminosityScale = tr.cerLuminosityScale;
+                out.finalLuminosityIn = tr.finalLuminosityIn;
+                out.finalLuminosityOut = tr.finalLuminosityOut;
+                out.finalTimedOutFraction = tr.finalTimedOutFraction;
+                out.finalMedianRelDeltaT = tr.finalMedianRelDeltaT;
+                out.finalP90RelDeltaT = tr.finalP90RelDeltaT;
+                out.finalMedianTempRatio = tr.finalMedianTempRatio;
+                embeddedResultSink->temperatureRelaxation = out;
+            }
             embeddedResultSink->hdf5Path = cfg.outputPath;
             embeddedResultSink->vtkPath = BaseVtkOutputPath(cfg);
         }

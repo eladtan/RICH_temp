@@ -14,6 +14,7 @@ namespace imc_postprocess_tde {
 
 using OpacityScaleMode = PostProcessIMC::OpacityScaleMode;
 using CoolingLimitMode = PostProcessIMC::CoolingLimitMode;
+using TemperatureRelaxationCerFlux = PostProcessIMC::TemperatureRelaxationCerFlux;
 using FluxSourceSurfaceMode = PostProcessIMC::FluxSourceSurfaceMode;
 using FluxSourceSpectrumTemperature = PostProcessIMC::FluxSourceSpectrumTemperature;
 using FluxSourceFaceFlux = PostProcessIMC::FluxSourceFaceFlux;
@@ -90,6 +91,7 @@ struct Config
     bool fluxSourceSmoothingPhotosphereCap = true;
     size_t fluxSourceMappingNeighbours = 6;
     double fluxSourceMappingMaxDepthFactor = 3.0;
+    double fluxSourceMinGroupPlanckFraction = 0.0;
     FluxSourceSpectrumTemperature fluxSourceSpectrumTemperature = FluxSourceSpectrumTemperature::Radiation;
     FluxSourceFaceFlux fluxSourceFaceFlux = FluxSourceFaceFlux::Auto;  // resolved from the snapshot
     bool volumeEmissionEnabled = false;  // set from the public config (only with the flux source)
@@ -116,6 +118,14 @@ struct Config
     OpacityScaleMode opacityScaleMode = OpacityScaleMode::Auto;  // resolved from the snapshot
     double opacityScaleAlphaMin = 0.0;  // 0 = unbounded
     double opacityScaleAlphaMax = 0.0;  // 0 = unbounded
+    size_t temperatureRelaxationIterations = 0;
+    size_t temperatureRelaxationPacketsPerIteration = 2000000;
+    double temperatureRelaxationDamping = 0.5;
+    double temperatureRelaxationMinCrossings = 10.0;
+    double temperatureRelaxationMaxStepFactor = 2.0;
+    double temperatureRelaxationMaxLteRatio = 3.0;
+    double temperatureRelaxationTransportTime = 0.0;
+    TemperatureRelaxationCerFlux temperatureRelaxationCerFlux = TemperatureRelaxationCerFlux::Fld;
     bool adaptiveSourceCells = false;
     size_t adaptiveSourceBurnin = 3;
     double adaptiveSourceStrength = 0.95;

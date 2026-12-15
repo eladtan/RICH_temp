@@ -71,6 +71,16 @@ struct WeightSplitState
 // the diagnostic classifies against).
 constexpr std::array<double, 2> kProvenanceCandidateScales = {1.0, 0.2};
 
+// Scalar weight window w_max = fraction x lastEscapingLuminosity x sourceDt x
+// weightScale / nObservers (0 when nObservers == 0 or lastEscapingLuminosity
+// <= 0). Throws UniversalError on a non-positive or non-finite weightScale or
+// an overflowed/underflowed window. Pure (unit tested).
+double ComputeScalarWeightWindow(double splitObserverFraction,
+                                 double lastEscapingLuminosity,
+                                 double sourceDt,
+                                 size_t nObservers,
+                                 double weightScale = 1.0);
+
 // Group windows W_g = scalarWindow x scale x max(floor, f_g), f_g the share
 // of group g in `spectrum`. Throws UniversalError on an invalid input or an
 // underflowed window. Pure (unit tested).
@@ -106,17 +116,19 @@ void AccumulateWeightSplitStatistics(
 void MigrateWeightSplitState(PostprocessRuntime const& runtime, WeightSplitState& state);
 
 // Sets the window of the next generation on physics: w_max from
-// runtime.lastEscapingLuminosity and the importance of every local cell.
-// For the multigroup pass (multigroupPass) it also installs the per-group
-// windows (cfg.splitPerGroup) and the provenance candidates
-// (cfg.packetProvenance) from state.groupSpectrum. No-op when the window is
-// off. Collective.
+// runtime.lastEscapingLuminosity (scaled by weightScale, e.g. during the
+// final-budget ramp so the window matches the stage's packet weights) and the
+// importance of every local cell. For the multigroup pass (multigroupPass) it
+// also installs the per-group windows (cfg.splitPerGroup) and the provenance
+// candidates (cfg.packetProvenance) from state.groupSpectrum. No-op when the
+// window is off. Collective.
 void InstallWeightSplit(
     Config const& cfg,
     PostprocessRuntime const& runtime,
     RadiationIMC& physics,
     WeightSplitState& state,
-    bool multigroupPass);
+    bool multigroupPass,
+    double weightScale = 1.0);
 
 // Rank 0 prints WEIGHT_SPLIT with the counters of the last transport and
 // every rank gets the global number of copies made. Collective; returns 0

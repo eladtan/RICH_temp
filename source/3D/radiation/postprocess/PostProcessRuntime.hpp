@@ -351,6 +351,8 @@ public:
     std::vector<std::vector<int>> fluxSourceGroupPhotosphereResolved;
     std::vector<double> fluxSourceSurfacePhotosphere;
     double fluxSourceDirectlyResolvedFraction = 0.0;
+    double fluxSourceRawLuminosity = 0.0;
+    double fluxSourceLuminosityScale = 1.0;
     double fluxSourceInjectedLuminosity = 0.0;
     double fluxSourceNetLuminosity = 0.0;
     double fluxSourceInwardLuminosity = 0.0;
@@ -524,6 +526,31 @@ public:
     // (class 2 [1e5,1e6) K, 3 [1e6,1e7) K, 4 >= 1e7 K), sorted by ID, the same
     // on every rank. See SphericalObserver::setEscapeOriginClassification.
     std::vector<std::pair<size_t, unsigned char>> escapeOriginHotCells;
+    // Radiative-equilibrium temperature relaxation summary (Phase B).
+    struct TemperatureRelaxationSummary
+    {
+        bool applied = false;
+        size_t iterations = 0;
+        uint64_t eligibleCells = 0;
+        uint64_t updatedCells = 0;
+        double cerLuminosityScale = 1.0;
+        double finalLuminosityIn = 0.0;
+        double finalLuminosityOut = 0.0;
+        double finalTimedOutFraction = 0.0;
+        double finalMedianRelDeltaT = 0.0;
+        double finalP90RelDeltaT = 0.0;
+        double finalMedianTempRatio = 1.0;
+    } temperatureRelaxation;
+    // Original snapshot (T, Erad) of every cell modified by temperature
+    // relaxation, sorted by cell ID and identical on every rank so the grey
+    // pass restores the exact original snapshot state even after MPI migration.
+    struct RelaxedCellSnapshot
+    {
+        size_t id = 0;
+        double temperature = 0.0;
+        double erad = 0.0;
+    };
+    std::vector<RelaxedCellSnapshot> temperatureRelaxationSnapshotState;
 };
 
 using PostprocessRuntime = PostProcessSession;
