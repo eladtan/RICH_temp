@@ -218,6 +218,7 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
         throw UniversalError("flux-source.mg-min-group-planck-fraction must be in [0, 1]");
     cfg.fluxSourceSpectrumTemperature = publicConfig.fluxSource.spectrumTemperature;
     cfg.fluxSourceFaceFlux = publicConfig.fluxSource.faceFlux;
+    cfg.fluxSourceBoundaryMode = publicConfig.fluxSource.boundaryMode;
     // Volume emission is the flux-source mode's outside emission: without
     // the flux source it has no surface to be outside of.
     cfg.volumeEmissionEnabled = publicConfig.volumeEmission.enabled && publicConfig.fluxSource.enabled;
@@ -242,6 +243,9 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.volumeEmissionCoolingLimitCfl = publicConfig.volumeEmission.coolingLimitCfl;
     cfg.volumeEmissionCoolingLimitDt = publicConfig.volumeEmission.coolingLimitDt;
     cfg.volumeEmissionCoolingLimitMode = publicConfig.volumeEmission.coolingLimitMode;
+    cfg.volumeEmissionCoolingLimitTimeMode = publicConfig.volumeEmission.coolingLimitTimeMode;
+    cfg.volumeEmissionCoolingLimitBhMass = publicConfig.volumeEmission.coolingLimitBhMass;
+    cfg.volumeEmissionCoolingLimitSourceCfl = publicConfig.volumeEmission.coolingLimitSourceCfl;
     cfg.volumeEmissionCoolingLimitPerPass = publicConfig.volumeEmission.coolingLimitPerPass;
     cfg.polarizationManualScatterings =
         publicConfig.polarization.manualScatteringsAfterAcceleration;
@@ -277,6 +281,8 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.temperatureRelaxationMaxLteRatio = publicConfig.temperatureRelaxation.maxLteRatio;
     cfg.temperatureRelaxationTransportTime = publicConfig.temperatureRelaxation.transportTime;
     cfg.temperatureRelaxationCerFlux = publicConfig.temperatureRelaxation.cerFlux;
+    cfg.temperatureRelaxationMinCumulativeConfidence = publicConfig.temperatureRelaxation.minCumulativeConfidence;
+    cfg.temperatureRelaxationShockPacketFraction = publicConfig.temperatureRelaxation.shockPacketFraction;
     cfg.adaptiveSourceCells = publicConfig.adaptive.source.enabled;
     cfg.adaptiveSourceBurnin = publicConfig.adaptive.source.burninGenerations;
     cfg.adaptiveSourceStrength = publicConfig.adaptive.source.strength;

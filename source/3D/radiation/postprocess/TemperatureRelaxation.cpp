@@ -808,4 +808,16 @@ void RestoreSnapshotAfterTemperatureRelaxation(PostprocessRuntime& runtime)
     runtime.temperatureRelaxationSnapshotState.shrink_to_fit();
 }
 
+void MigrateLocalPostProcessState(PostprocessRuntime& /*runtime*/)
+{
+}
+
+void InstallLocalPhysicsOverrides(
+    Config const& /*cfg*/,
+    PostprocessRuntime& /*runtime*/,
+    RadiationIMC& /*physics*/,
+    bool /*multigroupPass*/)
+{
+}
+
 } // namespace imc_postprocess_tde

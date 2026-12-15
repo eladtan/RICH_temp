@@ -1746,8 +1746,10 @@ void ConfigureFluxSourceForCurrentDecomposition(
     PostprocessRuntime& runtime,
     RadiationIMC& physics,
     OpacityCalculator const& emissionOpacity,
-    bool multigroupPass)
+    bool multigroupPass,
+    std::vector<std::uint8_t> const* fleckZeroMask)
 {
+    (void)fleckZeroMask;
     if(cfg.fluxSourceCompare && cfg.fluxSourceFaceFlux == FluxSourceFaceFlux::Auto)
         throw UniversalError("Flux-source face flux auto was not resolved from the snapshot");
     if(!cfg.fluxSourceCompare)

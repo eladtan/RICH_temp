@@ -188,6 +188,20 @@ uint64_t ApplySeedOffset(uint64_t legacySeed, uint64_t offset);
 // Final generations a pass runs this segment.
 size_t GreyGenerationCount(Config const& cfg);
 
+// Schema-4 rank-0 chunked broadcast/gather of Phase-B / Stage-1 / Stage-2
+// relaxed & cooled per-cell state (Component 3).
+bool LoadRestartTemperatureRelaxationState(
+    std::string const& path,
+    PostprocessRuntime& runtime,
+    bool loadComptonEg,
+    int rank);
+
+void WriteTemperatureRelaxationRestartState(
+    std::string const& filename,
+    PostprocessRuntime const& runtime,
+    bool writeComptonEg,
+    int rank);
+
 } // namespace imc_postprocess_tde
 
 #endif // RICH_IMC_POSTPROCESS_RESTART_HPP

@@ -71,6 +71,14 @@ public:
 
     virtual bool ComptonIncludedInTransport() const { return false; }
 
+    // Effective free electrons per amu (n_e / (rho * N_A)) for Compton scattering.
+    // Default 1.0 corresponds to fully ionized hydrogen (A = 1, Z = 1).
+    virtual double CalcFreeElectronsPerAmu(ComputationalCell3D const& /*cell*/) const
+    { return 1.0; }
+
+    virtual double CalcFreeElectronsPerAmuAtTemperature(ComputationalCell3D const& cell, double /*temperature*/) const
+    { return CalcFreeElectronsPerAmu(cell); }
+
     // Opt-in contracts that let STORM run multigroup transport through its portable
     // (GPU / Kokkos) kernels; see STORM::RadiationOpacityModel. Opting in also promises
     // isotropic, frequency-independent scattering. Unsupported keeps the host path.

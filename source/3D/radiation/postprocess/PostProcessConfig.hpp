@@ -14,10 +14,12 @@ namespace imc_postprocess_tde {
 
 using OpacityScaleMode = PostProcessIMC::OpacityScaleMode;
 using CoolingLimitMode = PostProcessIMC::CoolingLimitMode;
+using CoolingLimitTimeMode = PostProcessIMC::CoolingLimitTimeMode;
 using TemperatureRelaxationCerFlux = PostProcessIMC::TemperatureRelaxationCerFlux;
 using FluxSourceSurfaceMode = PostProcessIMC::FluxSourceSurfaceMode;
 using FluxSourceSpectrumTemperature = PostProcessIMC::FluxSourceSpectrumTemperature;
 using FluxSourceFaceFlux = PostProcessIMC::FluxSourceFaceFlux;
+using FluxSourceBoundaryMode = PostProcessIMC::FluxSourceBoundaryMode;
 using MissingRadiation = PostProcessIMC::MissingRadiation;
 
 //! \brief Monte Carlo particle-exchange engine selection
@@ -94,6 +96,7 @@ struct Config
     double fluxSourceMinGroupPlanckFraction = 0.0;
     FluxSourceSpectrumTemperature fluxSourceSpectrumTemperature = FluxSourceSpectrumTemperature::Radiation;
     FluxSourceFaceFlux fluxSourceFaceFlux = FluxSourceFaceFlux::Auto;  // resolved from the snapshot
+    FluxSourceBoundaryMode fluxSourceBoundaryMode = FluxSourceBoundaryMode::NetReflective;
     bool volumeEmissionEnabled = false;  // set from the public config (only with the flux source)
     double volumeEmissionCutoffFraction = 1e-10;
     size_t volumeEmissionBurninPacketsTarget = 2000000;
@@ -110,6 +113,9 @@ struct Config
     double volumeEmissionCoolingLimitCfl = 0.25;
     double volumeEmissionCoolingLimitDt = 0.0;  // 0 = Courant step
     CoolingLimitMode volumeEmissionCoolingLimitMode = CoolingLimitMode::Emission;
+    CoolingLimitTimeMode volumeEmissionCoolingLimitTimeMode = CoolingLimitTimeMode::Auto;
+    double volumeEmissionCoolingLimitBhMass = 0.0;
+    double volumeEmissionCoolingLimitSourceCfl = 0.3;
     bool volumeEmissionCoolingLimitPerPass = true;
     int polarizationManualScatterings = 128;
     double polarizationDepolarizationScatterings = 0.5;
@@ -126,6 +132,8 @@ struct Config
     double temperatureRelaxationMaxLteRatio = 3.0;
     double temperatureRelaxationTransportTime = 0.0;
     TemperatureRelaxationCerFlux temperatureRelaxationCerFlux = TemperatureRelaxationCerFlux::Fld;
+    double temperatureRelaxationMinCumulativeConfidence = 0.5;
+    double temperatureRelaxationShockPacketFraction = 0.25;
     bool adaptiveSourceCells = false;
     size_t adaptiveSourceBurnin = 3;
     double adaptiveSourceStrength = 0.95;

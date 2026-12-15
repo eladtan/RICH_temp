@@ -49,7 +49,8 @@ void ConfigureFluxSourceForCurrentDecomposition(
     PostprocessRuntime& runtime,
     RadiationIMC& physics,
     OpacityCalculator const& emissionOpacity,
-    bool multigroupPass);
+    bool multigroupPass,
+    std::vector<std::uint8_t> const* fleckZeroMask = nullptr);
 
 FluxSourcePolarizationSummary ComputeFluxSourcePolarizationSummary(
     SphericalObserver::ObserverQualitySnapshot const& snapshot);

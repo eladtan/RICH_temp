@@ -79,6 +79,25 @@ void ApplyVolumeEmissionCoolingLimit(
     Config const& cfg,
     PostprocessRuntime& runtime);
 
+// Initializes rank-local LocalCellPostProcessState (origT, origErad,
+// effectiveElectronT, kOutside, kLteEligible) for all owned cells. Collective.
+void InitializeLocalCellPostProcessState(
+    Config const& cfg,
+    PostprocessRuntime& runtime);
+
+// Stage-1 cooling limit on non-LTE shock cells (!kLteEligible) when Phase B is
+// enabled, or all outside cells otherwise, using per-cell cells[i].dt. Collective.
+void ApplyStage1CoolingLimit(
+    Config const& cfg,
+    PostprocessRuntime& runtime);
+
+// Stage-2 cooling limit fallback on under-sampled LTE cells
+// (cumulativeLambda < minCumulativeConfidence), restoring (origT, origErad)
+// before capping and merging into localCellState. Collective.
+void ApplyStage2CoolingLimitFallback(
+    Config const& cfg,
+    PostprocessRuntime& runtime);
+
 // The grey pass emits with the grey table's Planck mean. When the multigroup
 // limit used another one (and cfg.volumeEmissionCoolingLimitPerPass), restores
 // the snapshot temperatures of the cells it changed and limits every outside

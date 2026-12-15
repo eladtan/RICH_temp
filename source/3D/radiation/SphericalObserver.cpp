@@ -1034,6 +1034,9 @@ void SphericalObserver::addBoxEscapeEnergy(double energy) { boxEscapeEnergy_ += 
 void SphericalObserver::addTimedOutEnergy(double energy) { timedOutEnergy_ += energy; }
 void SphericalObserver::addCutoffEnergy(double energy) { cutoffEnergy_ += energy; }
 void SphericalObserver::addCompressionWork(double energy) { compressionWork_ += energy; }
+void SphericalObserver::addCoreSinkEnergy(double energy) { coreSinkEnergy_ += energy; }
+void SphericalObserver::addComptonWork(double energy) { comptonWork_ += energy; }
+void SphericalObserver::addDopplerWork(double energy) { dopplerWork_ += energy; }
 
 void SphericalObserver::setPhotosphereData(PhotosphereData data)
 {
@@ -1668,6 +1671,9 @@ void SphericalObserver::resetTallies()
     timedOutEnergy_ = 0.0;
     cutoffEnergy_ = 0.0;
     compressionWork_ = 0.0;
+    coreSinkEnergy_ = 0.0;
+    comptonWork_ = 0.0;
+    dopplerWork_ = 0.0;
 }
 
 void SphericalObserver::clearGenerationStatistics()
@@ -2402,6 +2408,9 @@ double SphericalObserver::getBoxEscapeEnergy() const { return boxEscapeEnergy_; 
 double SphericalObserver::getTimedOutEnergy() const { return timedOutEnergy_; }
 double SphericalObserver::getCutoffEnergy() const { return cutoffEnergy_; }
 double SphericalObserver::getCompressionWork() const { return compressionWork_; }
+double SphericalObserver::getCoreSinkEnergy() const { return coreSinkEnergy_; }
+double SphericalObserver::getComptonWork() const { return comptonWork_; }
+double SphericalObserver::getDopplerWork() const { return dopplerWork_; }
 
 std::vector<Vector3D> const& SphericalObserver::getDirections() const { return directions_; }
 Vector3D SphericalObserver::getCenter() const { return center_; }
@@ -2460,6 +2469,9 @@ void SphericalObserver::scale(double factor)
     timedOutEnergy_ *= factor;
     cutoffEnergy_ *= factor;
     compressionWork_ *= factor;
+    coreSinkEnergy_ *= factor;
+    comptonWork_ *= factor;
+    dopplerWork_ *= factor;
 }
 
 void SphericalObserver::mpiReduceToRank0()

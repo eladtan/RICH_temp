@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -430,11 +431,22 @@ public:
     // opacity, which the grey pass releases) and read by every later setup,
     // so both passes and every repartition emit the same faces. Flat, sorted
     // arrays: every rank holds the whole table.
+    struct FluxSourceFaceRecord
+    {
+        double const* signedFlux = nullptr;   // [channels] erg/s
+        double const* faceEnergy = nullptr;   // [channels] erg/cm^3 (optional)
+        double tradSnap = 0.0;                // K (frozen snapshot T_rad,f)
+        double advectiveVelocityNormal = 0.0; // cm/s (v_n on face)
+    };
+
     struct FluxSourceFaceTable
     {
         size_t channels = 0;
         std::vector<std::pair<uint64_t, uint64_t>> keys;  // sorted
         std::vector<double> values;                      // channels per key, in key order
+        std::vector<double> faceEnergies;                // optional channels per key (erg/cm^3)
+        std::vector<double> faceTradSnap;                // optional K per key
+        std::vector<double> faceVn;                      // optional cm/s per key
 
         bool empty() const { return keys.empty(); }
 
@@ -478,6 +490,21 @@ public:
             if(it == keys.end() || *it != key)
                 return nullptr;
             return values.data() + static_cast<size_t>(it - keys.begin()) * channels;
+        }
+
+        bool FindRecord(uint64_t outer, uint64_t interior, FluxSourceFaceRecord& out) const
+        {
+            auto const key = std::make_pair(outer, interior);
+            auto const it = std::lower_bound(keys.begin(), keys.end(), key);
+            if(it == keys.end() || *it != key)
+                return false;
+            size_t const idx = static_cast<size_t>(it - keys.begin());
+            out.signedFlux = values.data() + idx * channels;
+            out.faceEnergy = (faceEnergies.size() == keys.size() * channels)
+                ? (faceEnergies.data() + idx * channels) : nullptr;
+            out.tradSnap = (idx < faceTradSnap.size()) ? faceTradSnap[idx] : 0.0;
+            out.advectiveVelocityNormal = (idx < faceVn.size()) ? faceVn[idx] : 0.0;
+            return true;
         }
     } fluxSourceFaceTable;
     // Temperatures of the owned cells before the cooling limit, for the face
@@ -551,9 +578,45 @@ public:
         double erad = 0.0;
     };
     std::vector<RelaxedCellSnapshot> temperatureRelaxationSnapshotState;
+    // Rank-local per-cell post-process state (zero-Allgatherv architecture,
+    // migrated across MPI rebalances via MPI_exchange_data).
+    struct LocalCellPostProcessState
+    {
+        static constexpr uint32_t kOutside       = 1u << 0;
+        static constexpr uint32_t kLteEligible   = 1u << 1;
+        static constexpr uint32_t kStage1Cooled  = 1u << 2;
+        static constexpr uint32_t kPhaseBUpdated = 1u << 3;
+        static constexpr uint32_t kStage2Cooled  = 1u << 4;
+        double origT = 0.0;
+        double origErad = 0.0;
+        double effectiveElectronT = 0.0; // >0 => overrides T_e in Compton & DDMC Morel T_F
+        double emissionCap = 0.0;        // >0 => net emission cap [erg/s] in Emission mode
+        double cumulativeLambda = 0.0;   // 1 - prod_k (1 - lambda_{i,k})
+        uint32_t flags = 0;
+        uint32_t reserved = 0;
+    };
+    static_assert(std::is_trivially_copyable<LocalCellPostProcessState>::value,
+                  "LocalCellPostProcessState must be trivially copyable for MPI_exchange_data");
+    std::vector<LocalCellPostProcessState> localCellState;
+    std::vector<std::array<double, ENERGY_GROUPS_NUM>> localComptonEg;
+    bool localCellStateInitialized = false;
+    bool localComptonEgActive = false;
+    bool temperatureRelaxationRestoredFromRestart = false;
 };
 
 using PostprocessRuntime = PostProcessSession;
+
+// Migrates rank-local post-process state (localCellState, localComptonEg)
+// unconditionally across MPI load-balance decompositions (empty-rank safe).
+void MigrateLocalPostProcessState(PostprocessRuntime& runtime);
+
+// Re-installs rank-local physics overrides (effectiveElectronT, localComptonEg,
+// fleckZeroMask when active, absorbInward) onto `physics` after any rebuild.
+void InstallLocalPhysicsOverrides(
+    Config const& cfg,
+    PostprocessRuntime& runtime,
+    RadiationIMC& physics,
+    bool multigroupPass);
 
 struct ForwardPostprocessResult
 {

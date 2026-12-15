@@ -706,6 +706,7 @@ std::vector<std::string> const& MustMatchOptions()
         "flux-source.mg-min-group-planck-fraction",
         "flux-source.spectrum-temperature",
         "flux-source.face-flux",
+        "flux-source.boundary-mode",
         "volume-emission.enabled",
         "volume-emission.cutoff-fraction",
         "volume-emission.gate-groups",
@@ -713,6 +714,9 @@ std::vector<std::string> const& MustMatchOptions()
         "volume-emission.cooling-limit-cfl",
         "volume-emission.cooling-limit-dt",
         "volume-emission.cooling-limit-mode",
+        "volume-emission.cooling-limit-time-mode",
+        "volume-emission.cooling-limit-bh-mass",
+        "volume-emission.cooling-limit-source-cfl",
         "volume-emission.cooling-limit-per-pass",
         "opacity-scaling.mode",
         "input.missing-radiation",
@@ -726,6 +730,8 @@ std::vector<std::string> const& MustMatchOptions()
         "temperature-relaxation.max-lte-ratio",
         "temperature-relaxation.transport-time",
         "temperature-relaxation.cer-flux",
+        "temperature-relaxation.min-cumulative-confidence",
+        "temperature-relaxation.shock-packet-fraction",
         // The learned state's structure depends on these.
         "adaptive.source.enabled",
         "adaptive.group.quality",
@@ -744,7 +750,11 @@ std::unordered_map<std::string, std::string> const& LegacyOptionValues()
         {"flux-source.smoothing-photosphere-cap", "false"},
         {"flux-source.mapping-neighbours", "0"},
         {"flux-source.mg-min-group-planck-fraction", "0"},
+        {"flux-source.boundary-mode", "legacy-clipped"},
         {"volume-emission.cooling-limit-mode", "temperature"},
+        {"volume-emission.cooling-limit-time-mode", "global-courant"},
+        {"volume-emission.cooling-limit-bh-mass", "0"},
+        {"volume-emission.cooling-limit-source-cfl", "0.3"},
         {"volume-emission.cooling-limit-per-pass", "false"},
         {"transport.weight-cutoff-fraction", "0.001"},
         {"input.missing-radiation", "auto"},
@@ -761,6 +771,8 @@ std::unordered_map<std::string, std::string> const& LegacyOptionValues()
         {"temperature-relaxation.max-lte-ratio", "3"},
         {"temperature-relaxation.transport-time", "0"},
         {"temperature-relaxation.cer-flux", "fld"},
+        {"temperature-relaxation.min-cumulative-confidence", "0.5"},
+        {"temperature-relaxation.shock-packet-fraction", "0.25"},
     };
     return values;
 }
@@ -1559,6 +1571,23 @@ size_t GreyGenerationCount(Config const& cfg)
         return 0;
     return cfg.fluxSourceCompare
         ? cfg.nGenerations : std::max<size_t>(1, cfg.nGenerations / 2);
+}
+
+bool LoadRestartTemperatureRelaxationState(
+    std::string const& /*path*/,
+    PostprocessRuntime& /*runtime*/,
+    bool /*loadComptonEg*/,
+    int /*rank*/)
+{
+    return false;
+}
+
+void WriteTemperatureRelaxationRestartState(
+    std::string const& /*filename*/,
+    PostprocessRuntime const& /*runtime*/,
+    bool /*writeComptonEg*/,
+    int /*rank*/)
+{
 }
 
 } // namespace imc_postprocess_tde

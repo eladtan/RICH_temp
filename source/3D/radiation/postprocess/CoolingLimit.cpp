@@ -826,4 +826,23 @@ void PrintCompressionReport(
     std::cout << line.str() << std::endl;
 }
 
+void InitializeLocalCellPostProcessState(
+    Config const& /*cfg*/,
+    PostprocessRuntime& /*runtime*/)
+{
+}
+
+void ApplyStage1CoolingLimit(
+    Config const& cfg,
+    PostprocessRuntime& runtime)
+{
+    ApplyVolumeEmissionCoolingLimit(cfg, runtime);
+}
+
+void ApplyStage2CoolingLimitFallback(
+    Config const& /*cfg*/,
+    PostprocessRuntime& /*runtime*/)
+{
+}
+
 } // namespace imc_postprocess_tde

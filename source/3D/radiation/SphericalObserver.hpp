@@ -80,6 +80,12 @@ public:
         double cutoffEnergy = 0.0;
         // Signed pdV work of the comoving-frame shift on DDMC packets.
         double compressionWork = 0.0;
+        // Energy absorbed inward across a Marshak core/CER boundary.
+        double coreSinkEnergy = 0.0;
+        // Signed comoving Compton energy work.
+        double comptonWork = 0.0;
+        // Signed bulk-fluid Lorentz/Doppler energy work.
+        double dopplerWork = 0.0;
         double snapshotTime = 0.0;
         int snapshotCycle = 0;
         int nGenerations = 1;
@@ -294,6 +300,9 @@ public:
     // Signed work of the DDMC comoving-frame compression (+) and expansion
     // (-) on packet weights; part of the energy budget.
     void addCompressionWork(double energy);
+    void addCoreSinkEnergy(double energy);
+    void addComptonWork(double energy);
+    void addDopplerWork(double energy);
 
     void resetGenerationSourceCellEscapeStats();
     std::vector<SourceCellEscapeStat> getGenerationSourceCellEscapeStats() const;
@@ -438,6 +447,9 @@ public:
     double getTimedOutEnergy() const;
     double getCutoffEnergy() const;
     double getCompressionWork() const;
+    double getCoreSinkEnergy() const;
+    double getComptonWork() const;
+    double getDopplerWork() const;
 
     std::vector<Vector3D> const& getDirections() const;
     Vector3D getCenter() const;
@@ -573,6 +585,9 @@ private:
     double timedOutEnergy_ = 0.0;
     double cutoffEnergy_ = 0.0;
     double compressionWork_ = 0.0;
+    double coreSinkEnergy_ = 0.0;
+    double comptonWork_ = 0.0;
+    double dopplerWork_ = 0.0;
 
 public:
     struct RunningScalarStats
@@ -629,6 +644,9 @@ private:
         RunningScalarStats timedOutEnergy;
         RunningScalarStats cutoffEnergy;
         RunningScalarStats compressionWork;
+        RunningScalarStats coreSinkEnergy;
+        RunningScalarStats comptonWork;
+        RunningScalarStats dopplerWork;
         RunningScalarStats transportSinkResidual;
         RunningScalarStats timedOutFraction;
         std::vector<double> energyWeightSqSum;

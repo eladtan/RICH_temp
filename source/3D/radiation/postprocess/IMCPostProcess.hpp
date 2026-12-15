@@ -64,6 +64,15 @@ enum class FluxSourceSpectrumTemperature { Radiation, Gas };
 // otherwise (ResolveSnapshotRadiation).
 enum class FluxSourceFaceFlux { Hydro, CellAverage, HydroMultigroup, Auto };
 
+// CER boundary formulation. NetReflective: smooth C1 surface with per-patch
+// signed/positive flux scaling and 100% reflective re-emission. Marshak:
+// half-range diffusive emission with inward core sink absorption.
+// LegacyClipped: legacy nearest-ray/min-neighbour surface and raw positive clip.
+enum class FluxSourceBoundaryMode { NetReflective, Marshak, LegacyClipped };
+
+// Hydro time-step source for the volume-emission cooling limit.
+enum class CoolingLimitTimeMode { Auto, Snapshot, ItsRung, LocalCourant, GlobalCourant };
+
 // A snapshot without radiation (Erad and E_g zero everywhere) is given LTE
 // radiation before the post-process. ConserveEnergy (Auto): each cell's gas
 // and radiation share its snapshot internal energy at one temperature,
@@ -91,6 +100,8 @@ enum class TemperatureRelaxationCerFlux { Fld, Hydro };
 // the error messages.
 std::string OptionValueName(OpacityScaleMode mode);
 std::string OptionValueName(FluxSourceFaceFlux mode);
+std::string OptionValueName(FluxSourceBoundaryMode mode);
+std::string OptionValueName(CoolingLimitTimeMode mode);
 std::string OptionValueName(MissingRadiation mode);
 std::string OptionValueName(TemperatureRelaxationCerFlux mode);
 
@@ -258,6 +269,7 @@ struct PostProcessConfig
         double mgMinGroupPlanckFraction = 0.0;
         FluxSourceSpectrumTemperature spectrumTemperature = FluxSourceSpectrumTemperature::Radiation;
         FluxSourceFaceFlux faceFlux = FluxSourceFaceFlux::Auto;
+        FluxSourceBoundaryMode boundaryMode = FluxSourceBoundaryMode::NetReflective;
     } fluxSource;
 
     // Thermal emission from every cell outside the flux-source surface at its
@@ -320,6 +332,11 @@ struct PostProcessConfig
         // Explicit hydro time step in seconds; 0 uses the Courant step.
         double coolingLimitDt = 0.0;
         CoolingLimitMode coolingLimitMode = CoolingLimitMode::Emission;
+        CoolingLimitTimeMode coolingLimitTimeMode = CoolingLimitTimeMode::Auto;
+        // Central BH mass [g] for source-term acceleration time step in ItsRung/LocalCourant (0 = none).
+        double coolingLimitBhMass = 0.0;
+        // Acceleration/source CFL factor for ItsRung/LocalCourant time-step reconstruction.
+        double coolingLimitSourceCfl = 0.3;
         // Limit each pass with the Planck mean it emits with. The multigroup
         // pass's limit uses the unscaled group opacities when post-processing
         // a multigroup hydro run (or alpha-scaled ones with Rosseland
@@ -368,6 +385,10 @@ struct PostProcessConfig
         // (0 = max(20 * transport.duration, 2e7)).
         double transportTime = 0.0;
         TemperatureRelaxationCerFlux cerFlux = TemperatureRelaxationCerFlux::Fld;
+        // Minimum cumulative Lucy confidence Lambda_i required to skip Stage-2 cooling-limit fallback.
+        double minCumulativeConfidence = 0.5;
+        // Fraction of Phase-B packets allocated to non-LTE shock volume emission (rest to CER faces).
+        double shockPacketFraction = 0.25;
     } temperatureRelaxation;
 
     struct Adaptive

@@ -203,6 +203,16 @@ public:
         return this->energyCenters(boundaries);
     }
 
+    double CalcFreeElectronsPerAmu(const ComputationalCell3D &cell) const
+    {
+        return this->opacity_->CalcFreeElectronsPerAmu(cell);
+    }
+
+    double CalcFreeElectronsPerAmuAtTemperature(const ComputationalCell3D &cell, double temperature) const
+    {
+        return this->opacity_->CalcFreeElectronsPerAmuAtTemperature(cell, temperature);
+    }
+
     const OpacityCalculator &richOpacity() const { return *this->opacity_; }
 
 private:
@@ -437,6 +447,9 @@ public:
         void addTimedOutEnergy(double energy) override { observer_->addTimedOutEnergy(energy); }
         void addCutoffEnergy(double energy) override { observer_->addCutoffEnergy(energy); }
         void addCompressionWork(double energy) override { observer_->addCompressionWork(energy); }
+        void addCoreSinkEnergy(double energy) override { observer_->addCoreSinkEnergy(energy); }
+        void addComptonWork(double energy) override { observer_->addComptonWork(energy); }
+        void addDopplerWork(double energy) override { observer_->addDopplerWork(energy); }
         void resetTallies() override { observer_->resetTallies(); }
 
     private:
@@ -745,6 +758,7 @@ public:
             target.location = source.location;
             target.outwardNormal = source.outwardNormal;
             target.luminosity = source.luminosity;
+            target.spectrumTemperature = source.spectrumTemperature;
             if(!source.groupLuminosity.empty())
             {
                 if(source.groupLuminosity.size() != target.groupLuminosity.size())
@@ -865,6 +879,30 @@ public:
     void setDDMCExternalSourceMinFaceOpticalDepth(double tau)
     {
         this->impl_.setDDMCExternalSourceMinFaceOpticalDepth(tau);
+    }
+    void setPostProcessExternalSourceAbsorbInward(bool enable)
+    {
+        this->impl_.setPostProcessExternalSourceAbsorbInward(enable);
+    }
+    bool hasPostProcessExternalSourceAbsorbInward() const
+    {
+        return this->impl_.hasPostProcessExternalSourceAbsorbInward();
+    }
+    void setPostProcessFleckZeroMask(std::vector<std::uint8_t> mask)
+    {
+        this->impl_.setPostProcessFleckZeroMask(std::move(mask));
+    }
+    void setPostProcessEffectiveElectronTemperatures(std::vector<double> temperatures)
+    {
+        this->impl_.setPostProcessEffectiveElectronTemperatures(std::move(temperatures));
+    }
+    void setPostProcessComptonGroupEnergies(std::vector<std::array<double, ENERGY_GROUPS_NUM>> groupEnergies)
+    {
+        this->impl_.setPostProcessComptonGroupEnergies(std::move(groupEnergies));
+    }
+    void setPostProcessStratifiedBudget(double faceFraction, std::size_t totalPackets)
+    {
+        this->impl_.setPostProcessStratifiedBudget(faceFraction, totalPackets);
     }
     double getLastVolumeEmissionEnergy() const { return this->impl_.getLastVolumeEmissionEnergy(); }
     std::size_t getLastVolumeEmissionCells() const { return this->impl_.getLastVolumeEmissionCells(); }
