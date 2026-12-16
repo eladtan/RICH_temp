@@ -135,6 +135,7 @@ namespace
 			res[i].density = 2e-21;
 			extensive.mass *= d_factor;
 			extensive.momentum *= d_factor;
+			extensive.energy *= d_factor;
 			extensive.internal_energy *= d_factor;
 			for (size_t j = 0; j < Ntracers; ++j)
 				extensive.tracers[j] *= d_factor;

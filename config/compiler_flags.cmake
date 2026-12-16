@@ -24,11 +24,7 @@ list(APPEND CXX_WARNING_FLAGS
 
 list(APPEND CMAKE_CXX_FLAGS ${CXX_WARNING_FLAGS})
 list(APPEND CMAKE_CXX_FLAGS
-    "-g3"
-    "-fno-omit-frame-pointer"
-    "-fno-optimize-sibling-calls"
-    "-fno-common"
-    "-fstack-protector-all")
+    "-fno-common")
 
 # energy groups
 if(NOT DEFINED ENERGY_GROUPS_NUM)
@@ -44,7 +40,7 @@ endif()
 
 if(DEFINED ASAN)
     message(STATUS "Address Sanitizer Enabled")
-    list(APPEND CMAKE_CXX_FLAGS "-fsanitize=address,undefined,bounds" "-shared-libasan")
+    list(APPEND CMAKE_CXX_FLAGS "-fsanitize=address,undefined,bounds" "-shared-libasan" "-fno-omit-frame-pointer" "-g1")
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=address,undefined,bounds -shared-libasan")
 endif()
 
@@ -99,7 +95,11 @@ endif()
 list(APPEND CMAKE_CXX_FLAGS_RELEASE "${RICH_CXX_OPTIMIZATION}")
 list(APPEND CMAKE_CXX_FLAGS_DEBUG
         "-O0"
+        "-g3"
         "-gdwarf-3"
+        "-fno-omit-frame-pointer"
+        "-fno-optimize-sibling-calls"
+        "-fstack-protector-all"
         "-D_GLIBCXX_ASSERTIONS" # "-D_GLIBCXX_DEBUG"
         "-DDEBUG")
 

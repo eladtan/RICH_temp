@@ -40,6 +40,10 @@ template<typename Mass_T, typename T>
 T CalculateLeafGravityContribution(const Mass_T &nodeValue, const T &point, bool quadrupole = false)
 {
     T gravity;
+    if(nodeValue.mass == 0)
+    {
+        return gravity;
+    }
     const T &CM = nodeValue.CM;
     const T &temp = point - CM;
     gravity_result_t length = abs(temp); // abs(temp);
@@ -147,6 +151,10 @@ bool GravityTree<T>::build(const std::vector<MassedPoint<T>> &points)
 template<typename T>
 void GravityTree<T>::addExternalValue(const MassedValue<T> &value)
 {
+    if(value.mass == 0)
+    {
+        return;
+    }
     MassedValue<T> correctedValue;
     correctedValue.value = value.CM;
     correctedValue.CM = value.CM;
@@ -296,7 +304,15 @@ void GravityTree<T>::combineChildren(Node *node)
                 value.mass += childValue.mass;
             }
         }
-        value.CM = value.CM  / value.mass;
+        if(value.mass != 0)
+        {
+            value.CM = value.CM / value.mass;
+        }
+        else
+        {
+            value.CM = (node->boundingBox.getLL() + node->boundingBox.getUR()) *
+                       static_cast<typename T::coord_type>(0.5);
+        }
 
         // reset Q
         for(int i = 0; i < 6; i++)
@@ -305,7 +321,7 @@ void GravityTree<T>::combineChildren(Node *node)
         }
 
         // calculate Q
-        if(this->quadrupole)
+        if(this->quadrupole && value.mass != 0)
         {
             for(int i = 0; i < CHILDREN; i++)
             {

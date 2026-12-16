@@ -17,10 +17,6 @@
 #include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include "VOLT/Host.hpp"
 
-#ifndef SKELETON_DEPTH
-#define SKELETON_DEPTH 3
-#endif
-
 class DistributedGravityCalculator
 {
 public:
@@ -97,9 +93,10 @@ private:
     double theta;
     double thetaSquared;
     bool quadrupole;
+    bool hasLocalSources = false;
     GravityTree<Vector3D> *gravityTree;
     std::vector<std::vector<GravityNodeData>> topNodesOfRanks;
-    mutable std::vector<boost::container::flat_set<int>> relevantRanksByDepths;
+    boost::container::flat_set<int> relevantRanks;
     const GravityTree<Vector3D>::Node *realRootOfGravityTree;
     std::vector<int> prunedRanks;
     boost::container::flat_set<int> prunedSet;
@@ -108,17 +105,33 @@ private:
 
     void initialize(const std::vector<MassedPoint<Vector3D>> &massedPoints);
     void validateCollective(bool localInputValid) const;
+    bool remoteRequiresOpeningNode(const LocalNode *localNode,
+                                   const std::vector<GravityNodeData> &remoteNodes) const;
 
     void getSendListHelper(const LocalNode *localNode,
                            std::vector<std::vector<MassedValue<Vector3D>>> &result,
-                           const boost::container::flat_set<int> &relevantRanks) const;
+                           const boost::container::flat_set<int> &targetRanks) const;
 
     std::vector<int> getActiveExchangeNeighbors(const std::vector<std::vector<MassedValue<Vector3D>>> &sendList) const;
 
     inline std::vector<std::vector<MassedValue<Vector3D>>> getSendList() const
     {
         std::vector<std::vector<MassedValue<Vector3D>>> result(this->size);
-        this->getSendListHelper(this->realRootOfGravityTree, result, this->relevantRanksByDepths[0]);
+        if(!this->hasLocalSources || this->realRootOfGravityTree == nullptr ||
+           this->relevantRanks.empty())
+            return result;
+        if(this->realRootOfGravityTree->isLeaf)
+        {
+            this->getSendListHelper(this->realRootOfGravityTree, result, this->relevantRanks);
+        }
+        else
+        {
+            for(size_t i = 0; i < CHILDREN; ++i)
+            {
+                if(this->realRootOfGravityTree->children[i] != nullptr)
+                    this->getSendListHelper(this->realRootOfGravityTree->children[i], result, this->relevantRanks);
+            }
+        }
         return result;
     }
 };
@@ -138,8 +151,7 @@ DistributedGravityCalculator::DistributedGravityCalculator(const Tessellation3D 
     this->treeLower = this->domainLower;
     this->treeUpper = this->domainUpper;
     bool localInputValid = tess_.GetPointNo() == masses_.size() &&
-                           tess_.GetPointNo() > 0 &&
-                           std::isfinite(theta_) && theta_ > 0.0;
+                           std::isfinite(theta_) && theta_ >= 0.0;
     if(tess_.GetPointNo() == masses_.size())
     {
         for(size_t pointIdx = 0; pointIdx < tess_.GetPointNo(); ++pointIdx)
@@ -148,6 +160,7 @@ DistributedGravityCalculator::DistributedGravityCalculator(const Tessellation3D 
             localInputValid = localInputValid &&
                 std::isfinite(point.x) && std::isfinite(point.y) &&
                 std::isfinite(point.z) && std::isfinite(masses_[pointIdx]) &&
+                masses_[pointIdx] >= 0.0 &&
                 point.x >= this->domainLower.x &&
                 point.x <= this->domainUpper.x &&
                 point.y >= this->domainLower.y &&
@@ -184,8 +197,7 @@ DistributedGravityCalculator::DistributedGravityCalculator(
     MPI_Comm_size(this->comm, &this->size);
     MPI_Comm_rank(this->comm, &this->rank);
     bool localInputValid = sourcePoints.size() == masses.size() &&
-                           !sourcePoints.empty() &&
-                           std::isfinite(theta_) && theta_ > 0.0;
+                           std::isfinite(theta_) && theta_ >= 0.0;
     if(sourcePoints.size() == masses.size())
     {
         for(size_t pointIdx = 0; pointIdx < sourcePoints.size(); ++pointIdx)
@@ -194,6 +206,7 @@ DistributedGravityCalculator::DistributedGravityCalculator(
             localInputValid = localInputValid &&
                 std::isfinite(point.x) && std::isfinite(point.y) &&
                 std::isfinite(point.z) && std::isfinite(masses[pointIdx]) &&
+                masses[pointIdx] >= 0.0 &&
                 point.x >= this->domainLower.x &&
                 point.x <= this->domainUpper.x &&
                 point.y >= this->domainLower.y &&
@@ -210,33 +223,36 @@ DistributedGravityCalculator::DistributedGravityCalculator(
     // the local tree to every peer.  Use a tight, padded local box for the local
     // tree while retaining the common global domain for validation and for the
     // received remote tree.
-    this->treeLower = sourcePoints.front();
-    this->treeUpper = sourcePoints.front();
-    for(const Vector3D &point : sourcePoints)
+    if(!sourcePoints.empty())
     {
+        this->treeLower = sourcePoints.front();
+        this->treeUpper = sourcePoints.front();
+        for(const Vector3D &point : sourcePoints)
+        {
+            for(size_t axis = 0; axis < 3; ++axis)
+            {
+                this->treeLower[axis] = std::min(this->treeLower[axis], point[axis]);
+                this->treeUpper[axis] = std::max(this->treeUpper[axis], point[axis]);
+            }
+        }
         for(size_t axis = 0; axis < 3; ++axis)
         {
-            this->treeLower[axis] = std::min(this->treeLower[axis], point[axis]);
-            this->treeUpper[axis] = std::max(this->treeUpper[axis], point[axis]);
-        }
-    }
-    for(size_t axis = 0; axis < 3; ++axis)
-    {
-        const double domainWidth = this->domainUpper[axis] - this->domainLower[axis];
-        const double localWidth = this->treeUpper[axis] - this->treeLower[axis];
-        const double scale = std::max({1.0,
-            std::abs(this->domainLower[axis]),
-            std::abs(this->domainUpper[axis]),
-            std::abs(this->treeLower[axis]),
-            std::abs(this->treeUpper[axis])});
-        const double padding = std::max(64.0 * std::numeric_limits<double>::epsilon() * scale,
-            1e-12 * std::max(domainWidth, localWidth));
-        this->treeLower[axis] = std::max(this->domainLower[axis], this->treeLower[axis] - padding);
-        this->treeUpper[axis] = std::min(this->domainUpper[axis], this->treeUpper[axis] + padding);
-        if(!(this->treeLower[axis] < this->treeUpper[axis]))
-        {
-            this->treeLower[axis] = this->domainLower[axis];
-            this->treeUpper[axis] = this->domainUpper[axis];
+            const double domainWidth = this->domainUpper[axis] - this->domainLower[axis];
+            const double localWidth = this->treeUpper[axis] - this->treeLower[axis];
+            const double scale = std::max({1.0,
+                std::abs(this->domainLower[axis]),
+                std::abs(this->domainUpper[axis]),
+                std::abs(this->treeLower[axis]),
+                std::abs(this->treeUpper[axis])});
+            const double padding = std::max(64.0 * std::numeric_limits<double>::epsilon() * scale,
+                1e-12 * std::max(domainWidth, localWidth));
+            this->treeLower[axis] = std::max(this->domainLower[axis], this->treeLower[axis] - padding);
+            this->treeUpper[axis] = std::min(this->domainUpper[axis], this->treeUpper[axis] + padding);
+            if(!(this->treeLower[axis] < this->treeUpper[axis]))
+            {
+                this->treeLower[axis] = this->domainLower[axis];
+                this->treeUpper[axis] = this->domainUpper[axis];
+            }
         }
     }
 
@@ -279,19 +295,45 @@ void DistributedGravityCalculator::validateCollective(bool localInputValid) cons
     }
 }
 
+bool DistributedGravityCalculator::remoteRequiresOpeningNode(
+    const LocalNode *localNode,
+    const std::vector<GravityNodeData> &remoteNodes) const
+{
+    if(localNode == nullptr || remoteNodes.empty())
+        return false;
+    if(this->theta == 0.0)
+        return true;
+
+    size_t const firstRemoteNode = remoteNodes.size() > 1 ? 1 : 0;
+    for(size_t ri = firstRemoteNode; ri < remoteNodes.size(); ++ri)
+    {
+        const GravityNodeData &remote = remoteNodes[ri];
+        if(remote.boundingBox.intersects(localNode->boundingBox))
+            return true;
+        Vector3D const cp = remote.boundingBox.closestPoint(localNode->value.CM);
+        if(ShouldOpenBox(cp, localNode->boundingBox, localNode->value.CM, this->thetaSquared))
+            return true;
+    }
+    return false;
+}
+
 void DistributedGravityCalculator::initialize(
     const std::vector<MassedPoint<Vector3D>> &massedPoints)
 {
+    this->hasLocalSources = !massedPoints.empty();
     std::unique_ptr<GravityTree<Vector3D>> gravTree;
     int localBuildSucceeded = 1;
-    try
+    if(this->hasLocalSources)
     {
-        gravTree.reset(new GravityTree<Vector3D>(this->treeLower, this->treeUpper, this->theta, this->quadrupole));
-        gravTree->build(massedPoints);
-    }
-    catch(...)
-    {
-        localBuildSucceeded = 0;
+        try
+        {
+            gravTree.reset(new GravityTree<Vector3D>(this->treeLower, this->treeUpper, this->theta, this->quadrupole));
+            gravTree->build(massedPoints);
+        }
+        catch(...)
+        {
+            localBuildSucceeded = 0;
+        }
     }
     int globalBuildSucceeded = 0;
     MPI_Allreduce(&localBuildSucceeded, &globalBuildSucceeded, 1, MPI_INT,
@@ -301,177 +343,155 @@ void DistributedGravityCalculator::initialize(
             "DistributedGravityCalculator: local tree construction failed on at least one rank");
 
     this->gravityTree = gravTree.get();
-
-    // Find the "real root": the first node with more than 1 child
-    this->realRootOfGravityTree = this->gravityTree->getOctTree()->getRoot();   
-    while(true)
-    {
-        const LocalNode *nonNullChild = nullptr;
-        bool severalChildren = false;
-        for(const LocalNode *child : this->realRootOfGravityTree->children)
-        {
-            if(child == nullptr)
-                continue;
-            if(nonNullChild == nullptr)
-                nonNullChild = child;
-            else
-            {
-                severalChildren = true;
-                break;
-            }
-        }
-        if(severalChildren or (nonNullChild == nullptr))
-            break;
-        this->realRootOfGravityTree = nonNullChild;
-    }
+    this->realRootOfGravityTree = nullptr;
 
     // Phase 2: Collect real root + children, Allgather across all ranks.
     // Entry [0] is the root; entries [1..] are its non-null children.
+    // Empty ranks publish an empty vector while participating in all collectives.
     std::vector<GravityNodeData> myTopNodes;
+    if(this->hasLocalSources && this->gravityTree != nullptr)
     {
-        GravityNodeData rootData;
-        rootData.boundingBox = this->realRootOfGravityTree->boundingBox;
-        rootData.CM = this->realRootOfGravityTree->value.CM;
-        rootData.mass = this->realRootOfGravityTree->value.mass;
-        rootData.Q = this->realRootOfGravityTree->value.Q;
-        myTopNodes.push_back(rootData);
-
-        if(!this->realRootOfGravityTree->isLeaf)
+        // Find the "real root": the first node with more than 1 child
+        this->realRootOfGravityTree = this->gravityTree->getOctTree()->getRoot();
+        while(this->realRootOfGravityTree != nullptr)
         {
-            for(size_t i = 0; i < CHILDREN; i++)
+            const LocalNode *nonNullChild = nullptr;
+            bool severalChildren = false;
+            for(const LocalNode *child : this->realRootOfGravityTree->children)
             {
-                const LocalNode *child = this->realRootOfGravityTree->children[i];
                 if(child == nullptr)
                     continue;
-                GravityNodeData childData;
-                childData.boundingBox = child->boundingBox;
-                childData.CM = child->value.CM;
-                childData.mass = child->value.mass;
-                childData.Q = child->value.Q;
-                myTopNodes.push_back(childData);
+                if(nonNullChild == nullptr)
+                    nonNullChild = child;
+                else
+                {
+                    severalChildren = true;
+                    break;
+                }
+            }
+            if(severalChildren or (nonNullChild == nullptr))
+                break;
+            this->realRootOfGravityTree = nonNullChild;
+        }
+
+        if(this->realRootOfGravityTree != nullptr)
+        {
+            GravityNodeData rootData;
+            rootData.boundingBox = this->realRootOfGravityTree->boundingBox;
+            rootData.CM = this->realRootOfGravityTree->value.CM;
+            rootData.mass = this->realRootOfGravityTree->value.mass;
+            rootData.Q = this->realRootOfGravityTree->value.Q;
+            myTopNodes.push_back(rootData);
+
+            if(!this->realRootOfGravityTree->isLeaf)
+            {
+                for(size_t i = 0; i < CHILDREN; i++)
+                {
+                    const LocalNode *child = this->realRootOfGravityTree->children[i];
+                    if(child == nullptr)
+                        continue;
+                    GravityNodeData childData;
+                    childData.boundingBox = child->boundingBox;
+                    childData.CM = child->value.CM;
+                    childData.mass = child->value.mass;
+                    childData.Q = child->value.Q;
+                    myTopNodes.push_back(childData);
+                }
             }
         }
     }
     this->topNodesOfRanks = MPI_All_cast_by_ranks(myTopNodes, this->comm);
 
-    // Phase 3: Pruning decision. Walk local tree top-down to SKELETON_DEPTH
-    // against each remote rank's allgathered top nodes.
-    this->relevantRanksByDepths.resize(this->gravityTree->getOctTree()->getDepth() + 1);
+    // Phase 3: Asymmetric pruning decision.
+    // Determine remoteNeedsMyTree[r]: whether rank r requires opening any of MY
+    // non-leaf top nodes (myTopNodes[1..]) rather than using my allgathered summaries.
+    this->relevantRanks.clear();
 
-    for(int _rank = 0; _rank < this->size; _rank++)
+    std::vector<int> remoteNeedsMyTree(this->size, 0);
+    if(this->hasLocalSources && this->realRootOfGravityTree != nullptr &&
+       !this->realRootOfGravityTree->isLeaf)
     {
-        if(_rank == this->rank)
-            continue;
-
-        bool needsExchange = false;
-        std::vector<std::pair<const LocalNode*, int>> nodeStack;
-        nodeStack.push_back({this->realRootOfGravityTree, 0});
-
-        while(!nodeStack.empty() && !needsExchange)
+        for(int _rank = 0; _rank < this->size; ++_rank)
         {
-            auto [node, depth] = nodeStack.back();
-            nodeStack.pop_back();
-            if(node == nullptr)
+            if(_rank == this->rank)
+                continue;
+            const std::vector<GravityNodeData> &remoteNodes = this->topNodesOfRanks[_rank];
+            if(remoteNodes.empty())
                 continue;
 
-            bool anyOpens = false;
-            const std::vector<GravityNodeData> &remoteNodes = this->topNodesOfRanks[_rank];
-            size_t firstRemoteNode = remoteNodes.size() > 1 ? 1 : 0;
-            for(size_t ri = firstRemoteNode; ri < remoteNodes.size(); ri++)
+            for(size_t i = 0; i < CHILDREN; ++i)
             {
-                const GravityNodeData &remote = remoteNodes[ri];
-                if(remote.boundingBox.contains(node->boundingBox))
+                const LocalNode *child = this->realRootOfGravityTree->children[i];
+                if(child == nullptr || child->isLeaf || child->value.mass == 0)
+                    continue;
+                if(this->remoteRequiresOpeningNode(child, remoteNodes))
                 {
-                    anyOpens = true;
+                    remoteNeedsMyTree[_rank] = 1;
                     break;
                 }
-                Vector3D cp = remote.boundingBox.closestPoint(node->value.CM);
-                if(ShouldOpenBox(node->value.CM, node->boundingBox, cp, this->thetaSquared))
-                {
-                    anyOpens = true;
-                    break;
-                }
-            }
-
-            if(!anyOpens)
-                continue;
-
-            if(depth >= SKELETON_DEPTH || node->isLeaf)
-            {
-                needsExchange = true;
-            }
-            else
-            {
-                for(size_t i = 0; i < CHILDREN; i++)
-                    nodeStack.push_back({node->children[i], depth + 1});
-            }
-        }
-
-        if(needsExchange)
-        {
-            this->relevantRanksByDepths[0].insert(_rank);
-        }
-        else
-        {
-            this->prunedRanks.push_back(_rank);
-            const std::vector<GravityNodeData> &remoteNodes = this->topNodesOfRanks[_rank];
-            if(remoteNodes.size() > 1)
-            {
-                for(size_t i = 1; i < remoteNodes.size(); i++)
-                    this->prunedSummaries.emplace_back(remoteNodes[i].CM, remoteNodes[i].mass, remoteNodes[i].Q);
-            }
-            else if(!remoteNodes.empty())
-            {
-                this->prunedSummaries.emplace_back(remoteNodes[0].CM, remoteNodes[0].mass, remoteNodes[0].Q);
             }
         }
     }
 
-    // Phase 4: Pruning flag exchange. Tell each rank whether we pruned it
-    // so it can stop sending us detailed data and fall back to allgathered
-    // coarse data for our contribution instead.
+    // Phase 4: Exchange directional needs via MPI_Alltoall.
+    // iNeedRemoteTree[r] tells me whether I need rank r's fine tree (1) or can
+    // use rank r's allgathered coarse top nodes in prunedSummaries (0).
+    std::vector<int> iNeedRemoteTree(this->size, 0);
+    MPI_Alltoall(remoteNeedsMyTree.data(), 1, MPI_INT,
+                 iNeedRemoteTree.data(), 1, MPI_INT, this->comm);
+
+    for(int r = 0; r < this->size; ++r)
     {
-        std::vector<int> sendFlags(this->size, 0);
-        for(int r : this->prunedRanks)
-            sendFlags[r] = 1;
+        if(r == this->rank)
+            continue;
 
-        std::vector<int> recvFlags(this->size, 0);
-        MPI_Alltoall(sendFlags.data(), 1, MPI_INT, recvFlags.data(), 1, MPI_INT, this->comm);
-
-        boost::container::flat_set<int> alreadyPruned(this->prunedRanks.begin(),
-                                                       this->prunedRanks.end());
-        for(int r = 0; r < this->size; r++)
+        if(remoteNeedsMyTree[r] != 0)
         {
-            if(recvFlags[r] == 0 || r == this->rank)
-                continue;
-            if(alreadyPruned.find(r) != alreadyPruned.end())
-                continue;
+            this->relevantRanks.insert(r);
+        }
 
-            this->relevantRanksByDepths[0].erase(r);
+        if(iNeedRemoteTree[r] == 0)
+        {
             this->prunedRanks.push_back(r);
-
             const std::vector<GravityNodeData> &remoteNodes = this->topNodesOfRanks[r];
             if(remoteNodes.size() > 1)
             {
-                for(size_t i = 1; i < remoteNodes.size(); i++)
-                    this->prunedSummaries.emplace_back(remoteNodes[i].CM, remoteNodes[i].mass, remoteNodes[i].Q);
+                for(size_t i = 1; i < remoteNodes.size(); ++i)
+                {
+                    if(remoteNodes[i].mass != 0)
+                        this->prunedSummaries.emplace_back(remoteNodes[i].CM, remoteNodes[i].mass, remoteNodes[i].Q);
+                }
             }
-            else if(!remoteNodes.empty())
+            else if(!remoteNodes.empty() && remoteNodes[0].mass != 0)
             {
                 this->prunedSummaries.emplace_back(remoteNodes[0].CM, remoteNodes[0].mass, remoteNodes[0].Q);
             }
         }
 
-        this->prunedSet = boost::container::flat_set<int>(this->prunedRanks.begin(),this->prunedRanks.end());
+        // Union of outgoing and incoming peers keeps sparse P2P communication
+        // symmetric and deadlock-free even under asymmetric rank pruning.
+        if(remoteNeedsMyTree[r] != 0 || iNeedRemoteTree[r] != 0)
+        {
+            this->exchangeNeighbors.push_back(r);
+        }
     }
 
-    this->exchangeNeighbors.assign(this->relevantRanksByDepths[0].begin(), this->relevantRanksByDepths[0].end());
+    this->prunedSet = boost::container::flat_set<int>(this->prunedRanks.begin(), this->prunedRanks.end());
     gravTree.release();
 }
 
 
 std::vector<Vector3D> DistributedGravityCalculator::getAcceleration(const std::vector<Vector3D> &points) const
 {
+    int localEmptySourceQuery = (!this->hasLocalSources && !points.empty()) ? 1 : 0;
+    int globalEmptySourceQuery = 0;
+    MPI_Allreduce(&localEmptySourceQuery, &globalEmptySourceQuery, 1, MPI_INT, MPI_LOR, this->comm);
+    if(globalEmptySourceQuery != 0)
+    {
+        throw UniversalError(
+            "DistributedGravityCalculator::getAcceleration: empty-source rank cannot query non-empty targets");
+    }
+
 	bool const detailedTiming = detailedTimingEnabled();
 	lastSolveTiming_ = SolveTiming();
 	double const solveStart = detailedTiming ? MPI_Wtime() : 0.0;
@@ -552,7 +572,13 @@ std::vector<Vector3D> DistributedGravityCalculator::getAcceleration(const std::v
     std::vector<Vector3D> results(points.size());
 	double localWalkStart = 0.0;
 	double localWalkEnd = walk_t0;
+	const LocalNode *localRoot =
+		(this->hasLocalSources && this->gravityTree != nullptr)
+			? this->gravityTree->getOctTree()->getRoot()
+			: nullptr;
+	if(localRoot != nullptr)
 	{
+		const BoundingBox<Vector3D> &localRootBB = localRoot->boundingBox;
 		FlatGravityTree localFlat(*this->gravityTree);
 		localWalkStart = detailedTiming ? MPI_Wtime() : 0.0;
 		if(detailedTiming)
@@ -562,14 +588,15 @@ std::vector<Vector3D> DistributedGravityCalculator::getAcceleration(const std::v
 			thread_local FlatGravityTree::TraversalStack localScratch;
 			if(localScratch.capacity() < 128)
 				localScratch.reserve(128);
-			results[i] = localFlat.gravity(points[i], true, localScratch);
+			results[i] = localFlat.gravity(points[i], localRootBB.contains(points[i]), localScratch);
 		}, true, VOLT::Sched::Dynamic);
 		localWalkEnd = MPI_Wtime();
 	}
     this->walkTime_ = localWalkEnd - walk_t0;
 	if(detailedTiming)
 	{
-		lastSolveTiming_.localWalk = localWalkEnd - localWalkStart;
+		lastSolveTiming_.localWalk = (localRoot != nullptr)
+			? (localWalkEnd - localWalkStart) : 0.0;
 		phaseStart = localWalkEnd;
 	}
 
@@ -579,6 +606,7 @@ std::vector<Vector3D> DistributedGravityCalculator::getAcceleration(const std::v
 	recordReceivedValues();
 
 	std::unique_ptr<FlatGravityTree> remoteFlat;
+	BoundingBox<Vector3D> remoteRootBB(this->domainLower, this->domainUpper);
 	double rwalk_t0 = 0.0;
 	{
 	    // Build temporary tree from received data (non-pruned ranks only)
@@ -630,6 +658,10 @@ std::vector<Vector3D> DistributedGravityCalculator::getAcceleration(const std::v
 			insertToTreeByRanks);
 	}
     remoteTree.calculateMasses();
+    if(remoteTree.getOctTree()->getRoot() != nullptr)
+    {
+        remoteRootBB = remoteTree.getOctTree()->getRoot()->boundingBox;
+    }
 	if(detailedTiming)
 	{
 		double const now = MPI_Wtime();
@@ -650,7 +682,7 @@ std::vector<Vector3D> DistributedGravityCalculator::getAcceleration(const std::v
         thread_local FlatGravityTree::TraversalStack remoteScratch;
         if(remoteScratch.capacity() < 128)
             remoteScratch.reserve(128);
-        results[i] += remoteFlat->gravity(points[i], true, remoteScratch);
+        results[i] += remoteFlat->gravity(points[i], remoteRootBB.contains(points[i]), remoteScratch);
     }, true, VOLT::Sched::Dynamic);
 	double const remoteWalkEnd = MPI_Wtime();
     this->walkTime_ += remoteWalkEnd - rwalk_t0;
@@ -706,18 +738,14 @@ std::vector<int> DistributedGravityCalculator::getActiveExchangeNeighbors(
 
 void DistributedGravityCalculator::getSendListHelper(const LocalNode *localNode,
     std::vector<std::vector<MassedValue<Vector3D>>> &result,
-    const boost::container::flat_set<int> &relevantRanks) const
+    const boost::container::flat_set<int> &targetRanks) const
 {
-    if(localNode == nullptr)
+    if(localNode == nullptr || localNode->value.mass == 0 || targetRanks.empty())
         return;
-    if(relevantRanks.empty())
-    {
-        return;
-    }
 
     if(localNode->isLeaf)
     {
-        for(int _rank : relevantRanks)
+        for(int _rank : targetRanks)
             result[_rank].emplace_back(localNode->value.CM, localNode->value.mass, localNode->value.Q);
         return;
     }
@@ -726,78 +754,44 @@ void DistributedGravityCalculator::getSendListHelper(const LocalNode *localNode,
     typename EnvironmentAgent<Vector3D>::RanksSet tempRanks;
     bool tempRanksReady = false;
 
-    for(int _rank : relevantRanks)
+    for(int _rank : targetRanks)
     {
-        bool contained = this->topNodesOfRanks[_rank][0].boundingBox.contains(localNode->boundingBox);
+        const std::vector<GravityNodeData> &remoteNodes = this->topNodesOfRanks[_rank];
+        if(remoteNodes.empty())
+            continue;
+
         bool shouldOpen = false;
-        if(contained)
+        if(this->theta == 0.0)
         {
-            if(!this->environmentAgent)
-            {
-                // Vector-only users do not have a domain-intersection agent.
-                // Open conservatively; the geometric test below may still
-                // collapse the node to a single multipole summary.
-                shouldOpen = true;
-            }
-            else
-            {
-                if(!tempRanksReady)
-                {
-                    double radius = localNode->boundingBox.getWidth() / this->theta;
-                    tempRanks = std::move(this->environmentAgent->getIntersectingRanks(localNode->value.CM, radius));
-                    tempRanksReady = true;
-                }
-                shouldOpen = (tempRanks.find(_rank) != tempRanks.end());
-            }
+            shouldOpen = true;
         }
         else
         {
-            const std::vector<GravityNodeData> &remoteNodes = this->topNodesOfRanks[_rank];
-            size_t firstRemoteNode = remoteNodes.size() > 1 ? 1 : 0;
-            Vector3D closestRemotePoint;
-            double minDist2 = std::numeric_limits<double>::max();
-            for(size_t ri = firstRemoteNode; ri < remoteNodes.size(); ri++)
+            bool const contained = remoteNodes[0].boundingBox.contains(localNode->boundingBox);
+            if(contained && this->environmentAgent)
             {
-                Vector3D cp = remoteNodes[ri].boundingBox.closestPoint(localNode->value.CM);
-                Vector3D diff = cp - localNode->value.CM;
-                double d2 = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
-                if(d2 < minDist2)
+                if(!tempRanksReady)
                 {
-                    minDist2 = d2;
-                    closestRemotePoint = cp;
+                    double const localWidth = localNode->boundingBox.getWidth();
+                    double const radius = std::max(localWidth / this->theta,
+                                                   1.73205080756887729353 * localWidth);
+                    tempRanks = this->environmentAgent->getIntersectingRanks(localNode->value.CM, radius);
+                    tempRanksReady = true;
+                }
+                if(tempRanks.find(_rank) != tempRanks.end())
+                {
+                    shouldOpen = this->remoteRequiresOpeningNode(localNode, remoteNodes);
                 }
             }
-            shouldOpen = minDist2 < std::numeric_limits<double>::max() &&
-                ShouldOpenBox(localNode->value.CM, localNode->boundingBox,
-                    closestRemotePoint, this->thetaSquared);
+            else
+            {
+                shouldOpen = this->remoteRequiresOpeningNode(localNode, remoteNodes);
+            }
         }
 
         if(shouldOpen)
         {
-            if(contained)
-            {
-                const std::vector<GravityNodeData> &remoteNodes = this->topNodesOfRanks[_rank];
-                size_t firstRemoteNode = remoteNodes.size() > 1 ? 1 : 0;
-                double minDist2 = std::numeric_limits<double>::max();
-                for(size_t ri = firstRemoteNode; ri < remoteNodes.size(); ri++)
-                {
-                    double d2 = remoteNodes[ri].boundingBox.distanceSquared(localNode->value.CM);
-                    if(d2 == 0) { minDist2 = 0; break; }
-                    minDist2 = std::min(minDist2, d2);
-                }
-                if(minDist2 > 0 && localNode->boundingBox.getWidthSquared() < minDist2 * this->thetaSquared)
-                {
-                    result[_rank].emplace_back(localNode->value.CM, localNode->value.mass, localNode->value.Q);
-                }
-                else
-                {
-                    ranksToOpen.insert(_rank);
-                }
-            }
-            else
-            {
-                ranksToOpen.insert(_rank);
-            }
+            ranksToOpen.insert(_rank);
         }
         else
         {

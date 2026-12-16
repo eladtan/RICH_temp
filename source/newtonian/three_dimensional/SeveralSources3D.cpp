@@ -132,3 +132,26 @@ void SeveralSources3D::ApplyIndividualFirstHalfFromCache(
 		source->ApplyIndividualFirstHalfFromCache(cells, point_velocities,
 			time, context, extensives);
 }
+
+bool SeveralSources3D::HasStageEnergyExcess(void) const
+{
+	for(auto const& source : sources_)
+		if(source->HasStageEnergyExcess())
+			return true;
+	return false;
+}
+
+void SeveralSources3D::ApplyWithStageEnergyExcess(
+	const Tessellation3D& tess,
+	const vector<ComputationalCell3D>& cells,
+	const vector<Conserved3D>& fluxes,
+	const vector<Vector3D>& point_velocities,
+	const double t,
+	double dt,
+	vector<Conserved3D>& extensives,
+	vector<double>& stage_energy_excess) const
+{
+	for(auto const& source : sources_)
+		source->ApplyWithStageEnergyExcess(tess, cells, fluxes, point_velocities,
+			t, dt, extensives, stage_energy_excess);
+}

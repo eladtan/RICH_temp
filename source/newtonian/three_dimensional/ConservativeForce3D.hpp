@@ -139,7 +139,29 @@ public:
 		const IndividualStepContext& context,
 		vector<Conserved3D>& extensives) const override;
 
+	bool HasStageEnergyExcess(void) const override { return true; }
+
+	void ApplyWithStageEnergyExcess(
+		const Tessellation3D& tess,
+		const vector<ComputationalCell3D>& cells,
+		const vector<Conserved3D>& fluxes,
+		const vector<Vector3D>& point_velocities,
+		const double t,
+		double dt,
+		vector<Conserved3D>& extensives,
+		vector<double>& stage_energy_excess) const override;
+
 private:
+	void ApplyImpl(
+		const Tessellation3D& tess,
+		const vector<ComputationalCell3D>& cells,
+		const vector<Conserved3D>& fluxes,
+		const vector<Vector3D>& point_velocities,
+		const double t,
+		double dt,
+		vector<Conserved3D>& extensives,
+		vector<double>* stage_energy_excess) const;
+
 	const Acceleration3D& acc_;
 	const bool mass_flux_;
 	mutable double dt_;

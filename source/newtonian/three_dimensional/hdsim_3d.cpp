@@ -991,12 +991,16 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 	double time,
 	double dt,
 	bool source_before_extensive_update,
-	vector<Conserved3D>& full_candidate)
+	vector<Conserved3D>& full_candidate,
+	vector<double>* stage_energy_excess)
 {
 	if (!spherical_shell_projector_)
 		return;
 
 	size_t const local_count = tess_.GetPointNo();
+	if (stage_energy_excess != nullptr && stage_energy_excess->size() != local_count)
+		throw std::logic_error(
+			"HDSim3D::ApplySphericalBackgroundCorrection: stage energy excess size mismatch");
 	vector<Conserved3D> background_extensives;
 	spherical_shell_projector_->ProjectExtensives(tess_,
 		stage_input_extensives, background_extensives);
@@ -1041,10 +1045,22 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 	fc_.Calculate(background_fluxes, tess_, face_velocities, background_cells, background_extensives, eos_, time, dt, background_face_values);
 
 	vector<Conserved3D> background_candidate = background_extensives;
+	vector<double> background_excess;
+	auto apply_background_source = [&]()
+	{
+		if (stage_energy_excess != nullptr) {
+			background_excess.assign(local_count, 0.0);
+			source_.ApplyWithStageEnergyExcess(tess_, background_cells, background_fluxes, point_velocities,
+				time, dt, background_candidate, background_excess);
+		}
+		else {
+			source_(tess_, background_cells, background_fluxes, point_velocities,
+				time, dt, background_candidate);
+		}
+	};
 	if (source_before_extensive_update) {
 		double const source_start = StepDiagnosticWallTime();
-		source_(tess_, background_cells, background_fluxes, point_velocities,
-			time, dt, background_candidate);
+		apply_background_source();
 		last_source_step_timing_.second_seconds +=
 			StepDiagnosticWallTime() - source_start;
 		++last_source_step_timing_.calls;
@@ -1057,8 +1073,7 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 			background_candidate, time, face_velocities,
 			point_velocities, background_face_values);
 		double const source_start = StepDiagnosticWallTime();
-		source_(tess_, background_cells, background_fluxes, point_velocities,
-			time, dt, background_candidate);
+		apply_background_source();
 		last_source_step_timing_.first_seconds +=
 			StepDiagnosticWallTime() - source_start;
 		++last_source_step_timing_.calls;
@@ -1078,6 +1093,22 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 	// P L_S(PU) + L(U) - L_S(PU).
 	if (!symmetric_to_roundoff)
 		++spherical_perturbation_evaluation_count_;
+
+	if (stage_energy_excess != nullptr) {
+		vector<Conserved3D> background_excess_conserved(local_count);
+		for (size_t i = 0; i < local_count; ++i)
+			background_excess_conserved[i].energy = background_excess[i];
+		vector<Conserved3D> projected_background_excess;
+		spherical_shell_projector_->ProjectRates(tess_,
+			background_excess_conserved, projected_background_excess);
+		for (size_t i = 0; i < local_count; ++i) {
+			if (symmetric_to_roundoff)
+				(*stage_energy_excess)[i] = projected_background_excess[i].energy;
+			else
+				(*stage_energy_excess)[i] = projected_background_excess[i].energy +
+					((*stage_energy_excess)[i] - background_excess[i]);
+		}
+	}
 
 	for(size_t i = 0; i < local_count; ++i)
 	{
@@ -1592,17 +1623,29 @@ void HDSim3D::timeAdvance2(void)
 	eu_(fluxes, tess_, dt, cells_, mid_extensives, time,
 		face_vel, point_vel, face_values);
 	MEMORY_DEBUG_PRINT("hydro: after extensive update");
+	bool const track_stage_energy_excess = source_.HasStageEnergyExcess();
+	vector<double> stage1_energy_excess;
 	t1 = get_time();
 	double const first_source_start = StepDiagnosticWallTime();
-	source_(tess_, cells_, fluxes, point_vel, time, dt,
-		mid_extensives);
+	if (track_stage_energy_excess)
+	{
+		stage1_energy_excess.assign(tess_.GetPointNo(), 0.0);
+		source_.ApplyWithStageEnergyExcess(tess_, cells_, fluxes, point_vel, time, dt,
+			mid_extensives, stage1_energy_excess);
+	}
+	else
+	{
+		source_(tess_, cells_, fluxes, point_vel, time, dt,
+			mid_extensives);
+	}
 	last_source_step_timing_.first_seconds +=
 		StepDiagnosticWallTime() - first_source_start;
 	++last_source_step_timing_.calls;
 	t2 = get_time();
 	DisplayTime(t1, t2, "Source time ");
 	ApplySphericalBackgroundCorrection(cells_, extensive_, face_vel,
-		point_vel, time, dt, false, mid_extensives);
+		point_vel, time, dt, false, mid_extensives,
+		track_stage_energy_excess ? &stage1_energy_excess : nullptr);
 	MEMORY_DEBUG_PRINT("hydro: after source terms");
 	// if (pt_.getCycle() % 10 == 0 && pm_.MovedPoints())
 	// {
@@ -1644,6 +1687,8 @@ void HDSim3D::timeAdvance2(void)
 		MPI_exchange_data(tess_, mid_extensives, false);
 		MPI_exchange_data(tess_, extensive_, false);
 		MPI_exchange_data(tess_, cells_, false);
+		if (track_stage_energy_excess)
+			MPI_exchange_data(tess_, stage1_energy_excess, false);
 		MPI_exchange_data(tess_, point_vel, false);
 		MPI_exchange_data(tess_, point_vel, true);
 #endif
@@ -1662,17 +1707,61 @@ MPI_exchange_data(tess_, cells_, true);
 	GetFullStateFluxCalculator().Calculate(
 		fluxes, tess_, face_vel, cells_,
 		mid_extensives, eos_, time + dt, dt, face_values);
+	vector<double> stage2_energy_excess;
 	t1 = get_time();
 	double const second_source_start = StepDiagnosticWallTime();
-	source_(tess_, cells_, fluxes, point_vel, time + dt, dt,
-		mid_extensives);
+	if (track_stage_energy_excess)
+	{
+		stage2_energy_excess.assign(tess_.GetPointNo(), 0.0);
+		source_.ApplyWithStageEnergyExcess(tess_, cells_, fluxes, point_vel, time + dt, dt,
+			mid_extensives, stage2_energy_excess);
+	}
+	else
+	{
+		source_(tess_, cells_, fluxes, point_vel, time + dt, dt,
+			mid_extensives);
+	}
 	last_source_step_timing_.second_seconds +=
 		StepDiagnosticWallTime() - second_source_start;
 	++last_source_step_timing_.calls;
 	t2 = get_time();
 	DisplayTime(t1, t2, "Second source time ");
 	eu_(fluxes, tess_, dt, cells_, mid_extensives, time + dt, face_vel, point_vel, face_values);
-	ApplySphericalBackgroundCorrection(cells_, stage_two_input_extensives, face_vel, point_vel, time + dt, dt, true, mid_extensives);
+	ApplySphericalBackgroundCorrection(cells_, stage_two_input_extensives, face_vel, point_vel,
+		time + dt, dt, true, mid_extensives,
+		track_stage_energy_excess ? &stage2_energy_excess : nullptr);
+	if (track_stage_energy_excess)
+	{
+		size_t const N_final = tess_.GetPointNo();
+		if (stage1_energy_excess.size() != N_final || stage2_energy_excess.size() != N_final)
+			throw std::logic_error(
+				"HDSim3D::timeAdvance2: stage energy excess size mismatch");
+		// DefaultExtensiveUpdater's dual-energy branch sets mid.energy = mid.internal_energy + Ek_2,
+		// so capping excess at the exact ExtensiveAvg Jensen kinetic excess guarantees
+		// E_int^{n+1} >= 0.5*(E_int^n + mid.internal_energy) without suppressing shock heating
+		// or conservative-branch cancellation.
+		bool const clamp_to_jensen =
+			(dynamic_cast<DefaultExtensiveUpdater const*>(&eu_) != nullptr);
+		VOLT::HostParallelFor("rich.hydro.update", N_final, [&](size_t i)
+		{
+			double excess = stage1_energy_excess[i] + stage2_energy_excess[i];
+			if (clamp_to_jensen)
+			{
+				double const m0 = extensive_[i].mass;
+				double const m2 = mid_extensives[i].mass;
+				if (m0 > 0.0 && m2 > 0.0)
+				{
+					Vector3D const dv = (mid_extensives[i].momentum / m2) - (extensive_[i].momentum / m0);
+					double const jensen_excess =
+						(0.5 * m0 * m2 / (m0 + m2)) * ScalarProd(dv, dv);
+					if (excess > jensen_excess)
+						excess = jensen_excess;
+				}
+			}
+			if (excess != 0.0)
+				mid_extensives[i].energy -= excess;
+		});
+	}
 	ExtensiveAvg(extensive_, mid_extensives);
 cu_(cells_, eos_, tess_, extensive_);
 #ifdef RICH_MPI

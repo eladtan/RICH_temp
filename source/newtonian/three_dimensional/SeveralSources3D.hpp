@@ -67,6 +67,18 @@ public:
 		const IndividualStepContext& context,
 		vector<Conserved3D>& extensives) const override;
 
+	bool HasStageEnergyExcess(void) const override;
+
+	void ApplyWithStageEnergyExcess(
+		const Tessellation3D& tess,
+		const vector<ComputationalCell3D>& cells,
+		const vector<Conserved3D>& fluxes,
+		const vector<Vector3D>& point_velocities,
+		const double t,
+		double dt,
+		vector<Conserved3D>& extensives,
+		vector<double>& stage_energy_excess) const override;
+
 private:
 	vector<std::shared_ptr<SourceTerm3D>> sources_;
 };

@@ -418,7 +418,8 @@ private:
     double time,
     double dt,
     bool source_before_extensive_update,
-    vector<Conserved3D>& full_candidate);
+    vector<Conserved3D>& full_candidate,
+    vector<double>* stage_energy_excess = nullptr);
 
   FluxCalculator3D const& GetSphericalPerturbationFluxCalculator(void) const;
 

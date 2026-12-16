@@ -1,4 +1,5 @@
 #include "ConservativeForce3D.hpp"
+#include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -6,6 +7,7 @@
 #include "VOLT/Host.hpp"
 #ifdef RICH_MPI
 #include <mpi.h>
+#include "mpi/mpi_commands.hpp"
 #endif
 
 namespace
@@ -22,21 +24,94 @@ namespace
 			throw std::runtime_error(message);
 	}
 
-	Vector3D MassFlux(Tessellation3D const& tess, size_t point,vector<Conserved3D> const& fluxes)
+	void FillLocalPeriodicHydrostaticFlags(Tessellation3D const& tess, vector<unsigned char>& hydrostatic)
 	{
-		Vector3D dm;
-		Vector3D center = tess.GetMeshPoint(point);
+		if(!tess.HasPeriodic())
+			return;
+		size_t const norg = tess.GetPointNo();
+		size_t const total = tess.GetTotalPointNumber();
+		if(hydrostatic.size() < total)
+			hydrostatic.resize(total, 0);
+		vector<unsigned char> mpi_ghost_mask(total, 0);
+#ifdef RICH_MPI
+		for(auto const& indices : tess.GetGhostIndeces())
+			for(size_t index : indices)
+				if(index < total)
+					mpi_ghost_mask[index] = 1;
+#endif
+		for(size_t index = norg; index < total; ++index)
+		{
+			if(mpi_ghost_mask[index] != 0 || !tess.IsPeriodicImage(index))
+				continue;
+			size_t const physical = tess.ResolvePeriodicImageIndex(index);
+			if(physical < norg)
+				hydrostatic[index] = hydrostatic[physical];
+		}
+	}
+
+	void SyncFullMeshHydrostaticFlags(Tessellation3D const& tess, vector<unsigned char>& hydrostatic)
+	{
+#ifdef RICH_MPI
+		unsigned char const zero_flag = 0;
+		MPI_exchange_data(tess, hydrostatic, true, 1, &zero_flag);
+#endif
+		FillLocalPeriodicHydrostaticFlags(tess, hydrostatic);
+	}
+
+	void SyncIndividualHydrostaticFlags(Tessellation3D const& tess, vector<unsigned char>& hydrostatic)
+	{
+		// Only genuine partial builds (subset of canonical cells or extra same-rank
+		// supports) need canonical-map sync; full builds use direct MPI_exchange_data.
+		// On a partial build, SyncPartialBuildDataWithoutCanonical leaves non-target
+		// geometric supports at 0 (conservative non-hydrostatic default across
+		// target-to-support faces).
+		bool has_map = !tess.GetIndicesInAllPoints().empty();
+		bool is_partial = (tess.GetPointNo() < tess.GetAllPointsNo()) ||
+			(tess.GetIndicesInAllPoints().size() > tess.GetPointNo());
+#ifdef RICH_MPI
+		int flags[2] = {has_map ? 1 : 0, is_partial ? 1 : 0};
+		MPI_Allreduce(MPI_IN_PLACE, flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+		has_map = flags[0] != 0;
+		is_partial = flags[1] != 0;
+#endif
+		if(has_map && is_partial)
+		{
+			tess.SyncPartialBuildDataWithoutCanonical(hydrostatic);
+			FillLocalPeriodicHydrostaticFlags(tess, hydrostatic);
+		}
+		else
+		{
+			SyncFullMeshHydrostaticFlags(tess, hydrostatic);
+		}
+	}
+
+	Vector3D MassFluxSymmetric(
+		Tessellation3D const& tess,
+		size_t point,
+		vector<Conserved3D> const& fluxes,
+		vector<unsigned char> const& hydrostatic)
+	{
+		Vector3D dm(0.0, 0.0, 0.0);
+		Vector3D const center = tess.GetMeshPoint(point);
 		face_vec const& faces = tess.GetCellFaces(point);
-		size_t Nfaces = faces.size();
+		size_t const Nfaces = faces.size();
 
 		for (size_t i = 0; i < Nfaces; ++i)
 		{
-			if (point == tess.GetFaceNeighbors(faces[i]).first)
-				dm -= tess.GetArea(faces[i])*fluxes[faces[i]].mass*(center -
-					tess.GetMeshPoint(tess.GetFaceNeighbors(faces[i]).second));
+			size_t const face = faces[i];
+			auto const neighbors = tess.GetFaceNeighbors(face);
+			bool const is_first = (point == neighbors.first);
+			size_t const other = is_first ? neighbors.second : neighbors.first;
+			bool const face_hydrostatic = tess.BoundaryFace(face) ||
+				(other < hydrostatic.size() && hydrostatic[other] != 0);
+			if (!face_hydrostatic)
+				continue;
+			Vector3D const contrib = tess.GetArea(face) * fluxes[face].mass *
+				(center - tess.GetMeshPoint(other));
+			if (is_first)
+				dm -= contrib;
 			else
-				dm += tess.GetArea(faces[i])*fluxes[faces[i]].mass*(center -
-					tess.GetMeshPoint(tess.GetFaceNeighbors(faces[i]).first));
+				dm += contrib;
 		}
 		return dm;
 	}
@@ -50,6 +125,35 @@ void ConservativeForce3D::operator()(const Tessellation3D& tess,const vector<Com
 	const vector<Conserved3D>& fluxes,const vector<Vector3D>& point_velocities,const double t,double dt,
 	vector<Conserved3D> & extensives) const
 {
+	ApplyImpl(tess, cells, fluxes, point_velocities, t, dt, extensives, nullptr);
+}
+
+void ConservativeForce3D::ApplyWithStageEnergyExcess(
+	const Tessellation3D& tess,
+	const vector<ComputationalCell3D>& cells,
+	const vector<Conserved3D>& fluxes,
+	const vector<Vector3D>& point_velocities,
+	const double t,
+	double dt,
+	vector<Conserved3D>& extensives,
+	vector<double>& stage_energy_excess) const
+{
+	if (stage_energy_excess.size() < tess.GetPointNo())
+		throw std::logic_error(
+			"ConservativeForce3D::ApplyWithStageEnergyExcess: stage energy excess size is smaller than local cell count");
+	ApplyImpl(tess, cells, fluxes, point_velocities, t, dt, extensives, &stage_energy_excess);
+}
+
+void ConservativeForce3D::ApplyImpl(
+	const Tessellation3D& tess,
+	const vector<ComputationalCell3D>& cells,
+	const vector<Conserved3D>& fluxes,
+	const vector<Vector3D>& point_velocities,
+	const double t,
+	double dt,
+	vector<Conserved3D>& extensives,
+	vector<double>* stage_energy_excess) const
+{
 	size_t N = tess.GetPointNo();
 	acc_buf_.clear();
 	acc_(tess, cells, fluxes, t, acc_buf_);
@@ -59,25 +163,49 @@ void ConservativeForce3D::operator()(const Tessellation3D& tess,const vector<Com
  #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
+	vector<unsigned char> hydrostatic;
+	if (mass_flux_)
+	{
+		hydrostatic.assign(N, 0);
+		VOLT::HostParallelFor("rich.hydro.sources", N, [&](size_t i)
+		{
+			if ((fastabs(acc_buf_[i]) * tess.GetWidth(i) * cells[i].density) < (0.5 * cells[i].pressure))
+				hydrostatic[i] = 1;
+		});
+		SyncFullMeshHydrostaticFlags(tess, hydrostatic);
+	}
 	// Each cell's update and inverse time step on the host's threads, then the largest, in order, as one loop over
 	// the cells finds it
-	vector<double> inverse_dt(N);
+	vector<double> inverse_dt(N, 0.0);
 	VOLT::HostParallelFor("rich.hydro.sources", N, [&](size_t i)
 	{
-		inverse_dt[i] = fastsqrt(fastabs(acc_buf_[i])/ tess.GetWidth(i));
-		double volume = tess.GetVolume(i);
-		double Ek = 0.5 * ScalarProd(extensives[i].momentum, extensives[i].momentum) / extensives[i].mass;
-		extensives[i].momentum += volume*cells[i].density*acc_buf_[i]*dt;
-		if (mass_flux_ && (fastabs(acc_buf_[i])*tess.GetWidth(i)*cells[i].density)<(0.5*cells[i].pressure))
+		double const width = tess.GetWidth(i);
+		if (width > 0.0)
+			inverse_dt[i] = fastsqrt(fastabs(acc_buf_[i]) / width);
+		Conserved3D& extensive = extensives[i];
+		double const mass = extensive.mass;
+		if (!(mass > 0.0))
+			return;
+		// Use the stage-start source mass rho*V matching acc_ so self-gravity
+		// satisfies Newton's 3rd law and RK2 remains 2nd-order with mass fluxes.
+		double const m_src = tess.GetVolume(i) * cells[i].density;
+		Vector3D const dp = (m_src * dt) * acc_buf_[i];
+		Vector3D const p_old = extensive.momentum;
+		extensive.momentum += dp;
+		if (mass_flux_ && hydrostatic[i] != 0)
 		{
-			double part0 = volume*cells[i].density*ScalarProd(point_velocities[i], acc_buf_[i]);
-			double part1 = 0.5*ScalarProd(MassFlux(tess, i, fluxes), acc_buf_[i]);
-			extensives[i].energy += (part0+part1)*dt;
+			double const part0 = m_src * ScalarProd(point_velocities[i], acc_buf_[i]);
+			double const part1 = 0.5 * ScalarProd(MassFluxSymmetric(tess, i, fluxes, hydrostatic), acc_buf_[i]);
+			extensive.energy += (part0 + part1) * dt;
+			double const dE_int_mf = (m_src * ScalarProd(point_velocities[i] - cells[i].velocity, acc_buf_[i]) + part1) * dt;
+			extensive.internal_energy += dE_int_mf;
 		}
 		else
 		{
-			double Eknew = 0.5 * ScalarProd(extensives[i].momentum, extensives[i].momentum) / extensives[i].mass;
-			extensives[i].energy += Eknew - Ek;
+			double const dEk = ScalarProd(p_old + 0.5 * dp, dp) / mass;
+			extensive.energy += dEk;
+			if (stage_energy_excess != nullptr)
+				(*stage_energy_excess)[i] += ScalarProd(p_old - mass * cells[i].velocity + 0.5 * dp, dp) / mass;
 		}
 	});
 	for (size_t i = 0; i < N; ++i)
@@ -117,7 +245,7 @@ void ConservativeForce3D::operator()(const Tessellation3D& tess,const vector<Com
 #ifdef RICH_MPI
     MPI_Bcast(&report, sizeof(report), MPI_BYTE, max_data.mpi_id, MPI_COMM_WORLD);
 #endif
-    if(rank == 0 && report.valid != 0)
+    if(rank == 0 && report.valid != 0 && RuntimeLogDetailed())
         std::cout<<"ConservativeForce3D dt ID "<<report.id<<" width "<<report.width<<" r "<<report.radius<<" acc "<<report.acceleration<<" next dt "<<dt_<<std::endl;
 
 }
@@ -271,6 +399,22 @@ void ConservativeForce3D::ApplyIndividual(
 		acc_buf_ = context.cached_accelerations;
 
 	const double fraction = phase == IndividualSourcePhase::Full ? 1.0 : 0.5;
+	// FirstHalf runs with zero-initialized fluxes; use the pure kinetic kick
+	// there (matching ApplyIndividualFirstHalfFromCache) so internal_energy is
+	// not perturbed by uncompensated (w - v) . g work.
+	bool const apply_mass_flux = mass_flux_ && phase != IndividualSourcePhase::FirstHalf;
+	vector<unsigned char> hydrostatic;
+	if(apply_mass_flux)
+	{
+		hydrostatic.assign(norg, 0);
+		VOLT::HostParallelFor("rich.hydro.sources", norg, [&](std::size_t index)
+		{
+			if(fastabs(acc_buf_[index]) * tess.GetWidth(index) * cells[index].density <
+				0.5 * cells[index].pressure)
+				hydrostatic[index] = 1;
+		});
+		SyncIndividualHydrostaticFlags(tess, hydrostatic);
+	}
 	VOLT::HostParallelFor("rich.hydro.sources", context.active_indices.size(), [&](std::size_t target)
 	{
 		std::size_t const index = context.active_indices[target];
@@ -278,25 +422,30 @@ void ConservativeForce3D::ApplyIndividual(
 			context.cached_accelerations[index] = acc_buf_[index];
 		context.gravity_half_kick_pending[index] =
 			phase == IndividualSourcePhase::FirstHalf ? 0 : 1;
-		const double acceleration = fastabs(acc_buf_[index]);
 
 		const double dt = fraction * context.cellTimeStep(index);
-		const double old_kinetic = 0.5 * ScalarProd(extensives[index].momentum,
-			extensives[index].momentum) / extensives[index].mass;
-		extensives[index].momentum += extensives[index].mass * acc_buf_[index] * dt;
-		if(mass_flux_ && acceleration * tess.GetWidth(index) * cells[index].density <
-			0.5 * cells[index].pressure)
+		Conserved3D& extensive = extensives[index];
+		const double mass = extensive.mass;
+		if(!(mass > 0.0))
+			return;
+		Vector3D const dv = acc_buf_[index] * dt;
+		Vector3D const p_old = extensive.momentum;
+		extensive.momentum += mass * dv;
+		if(apply_mass_flux && hydrostatic[index] != 0)
 		{
-			const double part0 = extensives[index].mass *
+			const double part0 = mass *
 				ScalarProd(point_velocities[index], acc_buf_[index]);
-			const double part1 = 0.5 * ScalarProd(MassFlux(tess, index, fluxes), acc_buf_[index]);
-			extensives[index].energy += (part0 + part1) * dt;
+			const double part1 = 0.5 * ScalarProd(
+				MassFluxSymmetric(tess, index, fluxes, hydrostatic), acc_buf_[index]);
+			extensive.energy += (part0 + part1) * dt;
+			const double dE_int_mf = (mass *
+				ScalarProd(point_velocities[index] - cells[index].velocity, acc_buf_[index]) + part1) * dt;
+			extensive.internal_energy += dE_int_mf;
 		}
 		else
 		{
-			const double new_kinetic = 0.5 * ScalarProd(extensives[index].momentum,
-				extensives[index].momentum) / extensives[index].mass;
-			extensives[index].energy += new_kinetic - old_kinetic;
+			double const dEk = ScalarProd(p_old + 0.5 * mass * dv, dv);
+			extensive.energy += dEk;
 		}
 	});
 }
@@ -347,12 +496,14 @@ void ConservativeForce3D::ApplyIndividualFirstHalfFromCache(
 		context.gravity_half_kick_pending[index] = 0;
 		const double dt = 0.5 * context.cellTimeStep(index);
 		Conserved3D& extensive = extensives[index];
-		const double old_kinetic = 0.5 * ScalarProd(extensive.momentum,
-			extensive.momentum) / extensive.mass;
-		extensive.momentum += extensive.mass * acceleration * dt;
-		const double new_kinetic = 0.5 * ScalarProd(extensive.momentum,
-			extensive.momentum) / extensive.mass;
-		extensive.energy += new_kinetic - old_kinetic;
+		const double mass = extensive.mass;
+		if(!(mass > 0.0))
+			return;
+		Vector3D const dv = acceleration * dt;
+		Vector3D const p_old = extensive.momentum;
+		extensive.momentum += mass * dv;
+		double const dEk = ScalarProd(p_old + 0.5 * mass * dv, dv);
+		extensive.energy += dEk;
 	});
 }
 

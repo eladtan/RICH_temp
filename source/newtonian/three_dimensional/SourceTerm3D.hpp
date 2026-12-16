@@ -138,6 +138,27 @@ public:
 		const IndividualStepContext& context,
 		vector<Conserved3D>& extensives) const;
 
+	/*! \brief Whether global operator() can produce a per-cell quadratic stage energy
+	  excess over the linear RK2 work rate m * (v . g) * dt.
+	*/
+	virtual bool HasStageEnergyExcess(void) const { return false; }
+
+	/*! \brief Apply the source term and accumulate per-cell quadratic stage energy
+	  excess over the linear RK2 work rate m * (v . g) * dt into `stage_energy_excess`.
+	*/
+	virtual void ApplyWithStageEnergyExcess(
+		const Tessellation3D& tess,
+		const vector<ComputationalCell3D>& cells,
+		const vector<Conserved3D>& fluxes,
+		const vector<Vector3D>& point_velocities,
+		const double t,
+		double dt,
+		vector<Conserved3D>& extensives,
+		vector<double>& /*stage_energy_excess*/) const
+	{
+		(*this)(tess, cells, fluxes, point_velocities, t, dt, extensives);
+	}
+
 };
 
 //! \brief No force

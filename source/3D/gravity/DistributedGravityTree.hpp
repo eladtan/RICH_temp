@@ -165,7 +165,6 @@ std::pair<Vector3D, boost::container::flat_set<int>> DistributedGravityTree::gra
                 {
                     ranksToRequest.insert(node->owner);
                 }
-                ranksToRequest.insert(node->owner);
             }
             else
             {
@@ -222,7 +221,18 @@ void DistributedGravityTree::updateData(DistributedGravityTree::Node *node)
         }
     }
     node->boundingBox = BoundingBox<Vector3D>(newLL, newUR);
-    value.CM = value.CM  / value.mass;
+    if(value.mass != 0)
+    {
+        value.CM = value.CM / value.mass;
+    }
+    else if(newLL[0] <= newUR[0] && newLL[1] <= newUR[1] && newLL[2] <= newUR[2])
+    {
+        value.CM = (newLL + newUR) * 0.5;
+    }
+    else
+    {
+        value.CM = Vector3D();
+    }
 
     // reset Q
     for(int i = 0; i < 6; i++)
@@ -231,7 +241,7 @@ void DistributedGravityTree::updateData(DistributedGravityTree::Node *node)
     }
 
     // calculate Q
-    if(this->quadrupole)
+    if(this->quadrupole && value.mass != 0)
     {
         for(const Node *child : node->children)
         {
