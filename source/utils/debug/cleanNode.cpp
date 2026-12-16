@@ -61,28 +61,40 @@ std::vector<RogueProcess> findRogueProcesses(const std::set<int> &knownPids,
                                               double cpuThreshold)
 {
     std::vector<RogueProcess> rogues;
-    FILE *fp = popen("ps -eo pid,user,pcpu,stat,comm --no-headers", "r");
+    FILE *fp = popen("ps -eo pid,ppid,user,pcpu,stat,comm --no-headers", "r");
     if (!fp)
         return rogues;
 
+    std::vector<std::pair<RogueProcess, int>> processes; // with their parents
     char line[1024];
     while (fgets(line, sizeof(line), fp))
     {
         std::istringstream iss(line);
         RogueProcess rp;
-        if (!(iss >> rp.pid >> rp.user >> rp.cpuPercent >> rp.stat))
+        int parent = 0;
+        if (!(iss >> rp.pid >> parent >> rp.user >> rp.cpuPercent >> rp.stat))
             continue;
         std::getline(iss >> std::ws, rp.command);
         if (rp.command.empty())
             continue;
+        processes.emplace_back(std::move(rp), parent);
+    }
+    pclose(fp);
 
-        if (knownPids.count(rp.pid) or launcherCommands.count(rp.command))
+    // This check's own ps (and the shell popen runs it in) is busy while it runs
+    const int self = static_cast<int>(getpid());
+    std::set<int> children;
+    for (const auto &[rp, parent] : processes)
+        if (parent == self)
+            children.insert(rp.pid);
+    for (auto &[rp, parent] : processes)
+    {
+        if (knownPids.count(rp.pid) or launcherCommands.count(rp.command) or parent == self or children.count(parent))
             continue;
 
         if (rp.cpuPercent > cpuThreshold)
             rogues.push_back(std::move(rp));
     }
-    pclose(fp);
     return rogues;
 }
 

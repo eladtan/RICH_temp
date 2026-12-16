@@ -526,9 +526,6 @@ public:
 
     const std::vector<double> &getFactorFleck() const { return this->impl_.getFactorFleck(); }
     const std::vector<double> &getPlanckOpacities() const { return this->impl_.getPlanckOpacities(); }
-    const std::vector<ComptonCellData> &getComptonData() const { return this->impl_.getComptonData(); }
-    const GroupArray &getComptonGroupCenters() const { return this->impl_.getComptonGroupCenters(); }
-    const GroupArray &getComptonGroupWidths() const { return this->impl_.getComptonGroupWidths(); }
 
     // Without this, the base default (true) makes every step treat the census as
     // modified on the host, which defeats keeping it resident in the transport executor.
@@ -541,7 +538,7 @@ public:
         return this->impl_.UsesWaveTransport();
     }
 
-    STORM::wave::GreyIMCViews<STORM::wave::WaveVec3> GetWaveTransportViews() const
+    STORM::wave::GreyIMCViews<Vector3D> GetWaveTransportViews() const
     {
         return this->impl_.GetWaveTransportViews();
     }
@@ -565,7 +562,7 @@ public:
         return this->impl_.SupportsWaveSourceGeneration();
     }
 
-    std::vector<Particle> preStepWave(STORM::wave::WaveSourceContext &context)
+    std::vector<Particle> preStepWave(STORM::wave::WaveSourceContext<Vector3D> &context)
     {
         return this->impl_.preStepWave(context);
     }
@@ -785,26 +782,13 @@ public:
     {
         this->impl_.setPostProcessWeightSplit(maxWeight, std::move(importance), maxCopies, copyBudget);
     }
-    std::size_t getPostProcessSplitRefused() const { return this->impl_.getPostProcessSplitRefused(); }
     void setPostProcessExternalSourceSpectrumTemperatures(std::unordered_map<std::size_t, double> temperatures)
     {
         this->impl_.setPostProcessExternalSourceSpectrumTemperatures(std::move(temperatures));
     }
-    std::size_t getPostProcessSplitEvents() const { return this->impl_.getPostProcessSplitEvents(); }
-    // DDMC comoving-frame compression since the last step (STORM DDMCDiagnostics).
-    std::size_t getDDMCCompressionCutoffCount() const { return this->impl_.getDDMCCompressionCutoffCount(); }
-    double getDDMCCompressionCutoffEnergy() const { return this->impl_.getDDMCCompressionCutoffEnergy(); }
-    std::size_t getDDMCCompressionLimitedStepCount() const { return this->impl_.getDDMCCompressionLimitedStepCount(); }
-    std::size_t getDDMCCompressionMovingStepCount() const { return this->impl_.getDDMCCompressionMovingStepCount(); }
-    double getDDMCCompressionWorkGain() const { return this->impl_.getDDMCCompressionWorkGain(); }
-    double getDDMCCompressionWorkLoss() const { return this->impl_.getDDMCCompressionWorkLoss(); }
-    std::size_t getPostProcessSplitCopies() const { return this->impl_.getPostProcessSplitCopies(); }
-    std::size_t getPostProcessSplitCapped() const { return this->impl_.getPostProcessSplitCapped(); }
-    std::size_t getPostProcessSplitFactorLimited() const { return this->impl_.getPostProcessSplitFactorLimited(); }
-    // Steps heavier than the smallest window taken without a split
-    // opportunity (DDMC resident or pending flux; no cell importance).
-    std::size_t getPostProcessSplitSkippedResidentSteps() const { return this->impl_.getPostProcessSplitSkippedResidentSteps(); }
-    std::size_t getPostProcessSplitSkippedNoImportanceSteps() const { return this->impl_.getPostProcessSplitSkippedNoImportanceSteps(); }
+    // STORM's split counters and DDMC counters (DDMCDiagnostics: compression since the last step, among others)
+    const auto &getPostProcessSplitCounters() const { return this->impl_.getPostProcessSplitCounters(); }
+    const auto &getDDMCDiagnostics() const { return this->impl_.getDDMCDiagnostics(); }
     // Per-group window and packet provenance (STORM setPostProcessGroupWindow);
     // call after setPostProcessWeightSplit, which clears them.
     void setPostProcessGroupWindow(PostProcessGroupWindow window)
@@ -936,10 +920,8 @@ private:
         target.adaptiveScoreMax = source.adaptiveScoreMax;
         target.adaptiveScoreSpanLow = source.adaptiveScoreSpanLow;
         target.adaptiveScoreSpanHigh = source.adaptiveScoreSpanHigh;
-        target.learnedPhotonsAtLeast1000 =
-            source.learnedPhotonsAtLeast1000;
-        target.learnedPhotonsAtLeast2000 =
-            source.learnedPhotonsAtLeast2000;
+        target.learnedPhotonsAtLeast1000 = source.learnedPhotonsAtLeast1000;
+        target.learnedPhotonsAtLeast2000 = source.learnedPhotonsAtLeast2000;
         target.weightCappedCells = source.weightCappedCells;
         target.weightCapExtraPhotons = source.weightCapExtraPhotons;
         return target;
@@ -962,8 +944,7 @@ private:
         target.sampledEnergy = source.sampledEnergy;
         target.cappedEnergy = source.cappedEnergy;
         target.cappedEnergyFraction = source.cappedEnergyFraction;
-        target.estimatorPotentiallyBiased =
-            source.estimatorPotentiallyBiased;
+        target.estimatorPotentiallyBiased = source.estimatorPotentiallyBiased;
         static_assert(ImplGroupSamplingDiagnostics::kBirthKinds ==
                           GroupSamplingDiagnostics::kBirthKinds,
                       "birth diagnostics kinds differ between STORM and RICH");

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <math.h>
 #include "misc/utils.hpp"
+#include "VOLT/Macros.hpp"
 
 #ifdef RICH_MPI
 	#include <mpi_utils/serialize/Serializer.hpp>
@@ -55,14 +56,14 @@ public:
 	#if defined(__INTEL_COMPILER) || defined(__INTEL_LLVM_COMPILER)
 	#pragma omp declare simd
 	#endif
-	inline Vector3D(double ix, double iy, double iz): x(ix), y(iy), z(iz) {};
+	VOLT_INLINE_FUNCTION Vector3D(double ix, double iy, double iz): x(ix), y(iy), z(iz) {}; // GPU code makes points too (STORM)
 
 	/*! \brief Null constructor
 	\details Sets all components to 0
 	*/
-	explicit inline Vector3D(void): Vector3D(0, 0, 0){};
+	explicit VOLT_INLINE_FUNCTION Vector3D(void): Vector3D(0, 0, 0){};
 
-	explicit inline Vector3D(double value): Vector3D(value, value, value){};
+	explicit VOLT_INLINE_FUNCTION Vector3D(double value): Vector3D(value, value, value){};
 
 	/*! \brief Class copy constructor
 	\param other Other vector

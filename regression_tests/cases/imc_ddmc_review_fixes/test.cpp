@@ -431,7 +431,7 @@ ForceResult DDMCForceInvariant()
             std::abs(ext.energy - ext.internal_energy - kinetic) / std::abs(ext.energy));
         result.maxMomentum = std::max(result.maxMomentum, std::sqrt(ScalarProd(ext.momentum, ext.momentum)));
     }
-    result.feedbackCount = physics->implementation().getDDMCMomentumFeedbackCount();
+    result.feedbackCount = physics->implementation().getDDMCDiagnostics().momentumFeedbackCount;
     return result;
 }
 }

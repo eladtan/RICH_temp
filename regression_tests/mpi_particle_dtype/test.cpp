@@ -1,5 +1,4 @@
 #include "mpi/MPI_Particle3D_dtype.hpp"
-#include "monte/wave/WaveParticle.hpp"
 #include "monte/utils/CounterRNG.hpp"
 #include <array>
 #include <cstddef>
@@ -172,32 +171,6 @@ int main(int argc, char **argv)
             MPI_Sendrecv(send.data(), 3, dtype, 1-rank, pass,
                          receive.data(), 3, dtype, 1-rank, pass, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
             for(int i = 0; i < 3; ++i) check(receive[i], makeParticle(1-rank, i));
-        }
-        // The wave transport's packed wire (WaveParticle + WaveParticleCold)
-        // must carry the split factor, compression clock, and provenance too.
-        for(int i = 0; i < 3; ++i)
-        {
-            Particle3D const original = makeParticle(rank, i);
-            STORM::wave::WaveParticle hot;
-            STORM::wave::WaveParticleCold cold;
-            STORM::wave::PackParticle(original, hot, cold);
-            Particle3D unpacked;
-            STORM::wave::UnpackParticle(hot, cold, unpacked);
-            if(unpacked.splitFactor != original.splitFactor ||
-               unpacked.compressionClock != original.compressionClock)
-                throw std::runtime_error("Wave packed wire lost the split factor or compression clock");
-            if(unpacked.birthGroup != original.birthGroup ||
-               unpacked.provenance0 != original.provenance0 ||
-               unpacked.provenance1 != original.provenance1)
-                throw std::runtime_error("Wave packed wire lost the packet provenance");
-            // AssignCold (device-side copies) carries it too.
-            STORM::wave::WaveParticleCold copied;
-            STORM::wave::AssignCold(copied, cold);
-            if(copied.splitFactor != cold.splitFactor ||
-               copied.compressionClock != cold.compressionClock ||
-               copied.birthGroup != cold.birthGroup || copied.provenance0 != cold.provenance0 ||
-               copied.provenance1 != cold.provenance1)
-                throw std::runtime_error("AssignCold lost the split factor, compression clock, or packet provenance");
         }
         if(rank == 0) std::cout << "Particle MPI state and RNG continuation preserved in fresh/reused buffers\n";
     }

@@ -790,13 +790,13 @@ void PrintCompressionReport(
     if (!cfg.ddmc)
         return;
     double values[9] = {
-        static_cast<double>(physics.getDDMCCompressionCutoffCount()),
-        physics.getDDMCCompressionCutoffEnergy(),
-        static_cast<double>(physics.getDDMCCompressionLimitedStepCount()),
-        physics.getDDMCCompressionWorkGain(),
-        physics.getDDMCCompressionWorkLoss(),
+        static_cast<double>(physics.getDDMCDiagnostics().compressionCutoffCount),
+        physics.getDDMCDiagnostics().compressionCutoffEnergy,
+        static_cast<double>(physics.getDDMCDiagnostics().compressionLimitedStepCount),
+        physics.getDDMCDiagnostics().compressionWorkGain,
+        physics.getDDMCDiagnostics().compressionWorkLoss,
         static_cast<double>(physics.getDDMCStepCount()),
-        static_cast<double>(physics.getDDMCCompressionMovingStepCount()),
+        static_cast<double>(physics.getDDMCDiagnostics().compressionMovingStepCount),
         static_cast<double>(physics.getDDMCLeakCount()),
         static_cast<double>(physics.getDDMCCensusCount())};
 #ifdef RICH_MPI

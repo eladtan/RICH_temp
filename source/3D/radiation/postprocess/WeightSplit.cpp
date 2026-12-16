@@ -271,13 +271,13 @@ unsigned long long PrintWeightSplitReport(
     if(!(cfg.splitObserverFraction > 0.0))
         return 0;
     unsigned long long counts[7] = {
-        static_cast<unsigned long long>(physics.getPostProcessSplitEvents()),
-        static_cast<unsigned long long>(physics.getPostProcessSplitCopies()),
-        static_cast<unsigned long long>(physics.getPostProcessSplitCapped()),
-        static_cast<unsigned long long>(physics.getPostProcessSplitRefused()),
-        static_cast<unsigned long long>(physics.getPostProcessSplitSkippedResidentSteps()),
-        static_cast<unsigned long long>(physics.getPostProcessSplitSkippedNoImportanceSteps()),
-        static_cast<unsigned long long>(physics.getPostProcessSplitFactorLimited())};
+        static_cast<unsigned long long>(physics.getPostProcessSplitCounters().events),
+        static_cast<unsigned long long>(physics.getPostProcessSplitCounters().copies),
+        static_cast<unsigned long long>(physics.getPostProcessSplitCounters().capped),
+        static_cast<unsigned long long>(physics.getPostProcessSplitCounters().refused),
+        static_cast<unsigned long long>(physics.getPostProcessSplitCounters().skippedResident),
+        static_cast<unsigned long long>(physics.getPostProcessSplitCounters().skippedNoImportance),
+        static_cast<unsigned long long>(physics.getPostProcessSplitCounters().factorLimited)};
     // Rank maxima of the copies made and of the refusals, and the number of
     // ranks whose budget reduced or refused a split.
     unsigned long long rankExtremes[3] = {counts[1], counts[3], counts[3] > 0 ? 1ULL : 0ULL};
