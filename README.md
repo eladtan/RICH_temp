@@ -30,8 +30,9 @@ refinement, self-gravity, radiation transport, and multiple equations of state.
 - **Radiation diffusion:** grey and multigroup flux-limited diffusion with
   CMMC/MACE Compton scattering and Doppler coupling.
 - **Monte Carlo radiation transport (STORM):** unified CPU/GPU `WaveTransport`,
-  Implicit Monte Carlo (IMC), Discrete Diffusion Monte Carlo (DDMC), MACE
-  Compton scattering tables (`STORM_COMPTON_TABLE_DIR`), linear polarization
+  Implicit Monte Carlo (IMC), Discrete Diffusion Monte Carlo (DDMC), shipped
+  master HDF5 MACE Compton table collapse (`STORM_COMPTON_TABLE_MODE`,
+  `STORM_COMPTON_MASTER_TABLE`, `STORM_COMPTON_TABLE_DIR`), linear polarization
   (`--montecarlo-polarization`), moving-interface transport, spherical
   observers, and IMC post-processing (restart continuation, per-group band
   weight windows, cooling limit, per-rank generation batches, and sharded
@@ -247,9 +248,12 @@ storm.transport    gpu      0        1
 ```
 
 Without `VOLT_CONFIG`, VOLT defaults to OpenMP with `OMP_NUM_THREADS` threads
-(1 thread if unset). Set `VOLT_TRACE=1` to log host/device transfers. For
-precomputed MACE Compton scattering tables in STORM, set
-`STORM_COMPTON_TABLE_DIR`.
+(1 thread if unset). Set `VOLT_TRACE=1` to log host/device transfers. By
+default, MACE Compton tables collapse in milliseconds from the shipped master
+HDF5 table (`data/compton/mace_compton_master_128g_64T_12a.h5`); use
+`STORM_COMPTON_TABLE_MODE=auto|collapse|build`, `STORM_COMPTON_MASTER_TABLE`,
+and `STORM_COMPTON_TABLE_DIR` to select a custom master table or build/cache
+fresh MACE `.tbl` files.
 
 For checked SLURM job generation, NUMA/socket layout verification, VOLT feature
 configuration, and per-rank GPU binding, use either of the included tools:

@@ -190,7 +190,9 @@ Depending on the driver, runtime outputs include text profiles (e.g., `sedov_pro
 
 | Variable | Values / Default | Purpose |
 |----------|------------------|---------|
-| `STORM_COMPTON_TABLE_DIR` | Directory path (unset) | Cache/lookup directory for precomputed STORM MACE Compton scattering tables |
+| `STORM_COMPTON_TABLE_MODE` | `auto` (default) \| `collapse` \| `build` | Select whether MACE Compton tables collapse from the master HDF5 table (`auto` falls back to building if incompatible; `collapse` requires HDF5 collapse; `build` forces fresh/cached `.tbl` build) |
+| `STORM_COMPTON_MASTER_TABLE` | HDF5 file path | Override path to the master Compton HDF5 table (defaults to shipped `data/compton/mace_compton_master_128g_64T_12a.h5`) |
+| `STORM_COMPTON_TABLE_DIR` | Directory path (unset) | Cache/lookup directory for freshly built MACE `.tbl` Compton tables (used in `build` mode or `auto` fallback; defaults to working directory) |
 | `RICH_RADIATION_MOMENTUM_POSITIVITY` | `0` or `1` (default `0`) | Positivity-preserving, energy-conserving grey diffusion velocity coupling (collective across MPI ranks) |
 | `RICH_MG_INDIVIDUAL_PASSIVE_POLICY` | `dirichlet` \| `legacy` \| `shadow` (default `dirichlet`) | Active/passive diffusion boundary policy in individual-timestep mode (collective) |
 | `RICH_QUIET` | Set (unset) | Suppresses rank-0 CMMC initialization/progress messages |

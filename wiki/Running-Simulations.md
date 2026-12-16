@@ -153,7 +153,9 @@ Key runtime environment variables recognized by RICH and its submodules:
 | `RICH_RUNTIME_COLOR` | `auto` (default) \| `always` \| `never` | Terminal coloring for runtime logs (respects `NO_COLOR`) |
 | `RICH_SYMBOLIZE_STACK` | `0` to disable (default on) | Disable `addr2line` stack symbolization in `UniversalError` reports |
 | `MADVORO_LB_TIMING` / `MADVORO_GHOST_TIMING` / `MADVORO_CLIP_TIMING` | Set (unset) | Print MadVoro load-balance, ghost-exchange, or clipping-builder timings (`=2` for every clip update) |
-| `STORM_COMPTON_TABLE_DIR` | Directory path | Cache directory for MACE Compton scattering tables (defaults to working directory) |
+| `STORM_COMPTON_TABLE_MODE` | `auto` (default) \| `collapse` \| `build` | MACE Compton table strategy (`auto` collapses from shipped master HDF5 and falls back to build; `collapse` requires HDF5; `build` forces fresh/cached `.tbl`) |
+| `STORM_COMPTON_MASTER_TABLE` | HDF5 file path | Override path to master Compton HDF5 table (default: `data/compton/mace_compton_master_128g_64T_12a.h5`) |
+| `STORM_COMPTON_TABLE_DIR` | Directory path | Cache directory for freshly built MACE `.tbl` Compton tables (defaults to working directory) |
 | `RICH_INDIVIDUAL_*` | See [Individual Timesteps](Individual-Timesteps) | Adaptive mode, max bin spread, conserved/drift guards, partial-build verification, perf tracing |
 | `RICH_FMM_*` | See [FMM Gravity](FMM-Gravity) | FMM tracing, gravity resplit, structural rebuild interval, direct-error sampling |
 | `RICH_GRAVITY_STREAM_REMOTE_PAYLOAD` | Boolean | Stream remote payload in `DistributedGravityCalculator` |
