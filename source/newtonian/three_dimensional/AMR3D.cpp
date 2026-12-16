@@ -29,11 +29,39 @@ namespace
 {
 	const size_t removal_target_order = 2;
 	const double removal_volume_growth_limit = 3.0;
+	// Multiplies the face-weighted transfer estimate (restored from commit 169d6261). Larger is stricter.
+	const double removal_volume_claim_safety_factor = 1.5;
 	// Polyhedron reconstruction accumulates roundoff across many planes. The
 	// remap is rescaled to the exact source volume after this consistency check.
 	const double removal_source_geometry_consistency_limit = 1e-8;
 	// Default of AMR3D::SetRemovalPartitionLimit
 	const double removal_partition_correction_limit = 1e-5;
+
+	double RemovalFaceConductance(Tessellation3D const& tess, size_t face,
+		size_t first, size_t second)
+	{
+		const double area = tess.GetArea(face);
+		const double distance = fastabs(tess.GetMeshPoint(first) - tess.GetMeshPoint(second));
+		if (!(area > 0) || !(distance > std::numeric_limits<double>::min()) ||
+			!std::isfinite(area) || !std::isfinite(distance))
+			return 0;
+		return area / distance;
+	}
+
+	double WeightedRemovalClaim(double source_volume, double boundary_conductance,
+		double total_conductance)
+	{
+		if (!(source_volume > 0) || !(boundary_conductance > 0))
+			return 0;
+		if (!(total_conductance > 0) || !std::isfinite(total_conductance) ||
+			boundary_conductance >= total_conductance)
+			return source_volume;
+		const double weight = removal_volume_claim_safety_factor *
+			(boundary_conductance / total_conductance);
+		if (!std::isfinite(weight) || weight >= 1.0)
+			return source_volume;
+		return source_volume * weight;
+	}
 
 #ifdef RICH_MPI
 	// Records, on the full mesh an individual AMR pass rebuilt, the face neighbours of every owned cell by stable ID
@@ -593,242 +621,6 @@ namespace
 		size_t source_id;
 	};
 
-#ifdef RICH_MPI
-    // Two-hop target set of every source, as GetKOrderNeighbors(tess, Sources, 2, true) defines it but without
-    // distances: the source and, for every face neighbour n that is not a box mirror, n and the non-mirror face
-    // neighbours of n, each named by (owning rank, index on that rank).  A ghost is named the way GetKOrderNeighbors
-    // names it: its owner resolves the ghost's position in the owner's duplicated-point list through the input index
-    // to a local index, and a ghost duplicated from this rank itself is named by its position.  Each set is sorted
-    // by (rank, index), the order of NeighborsList.  One exchange names the ghosts and one request/reply exchange
-    // brings the neighbour lists of the ghost neighbours.  Collective; throws on every rank on a non-owned source or
-    // inconsistent ghost metadata, as GetKOrderNeighbors does.
-    void TwoHopTargets(Tessellation3D const& Tess, vector<size_t> const& Sources, vector<size_t>& Offsets,
-        vector<std::pair<int, size_t> >& Targets) {
-        size_t const None = std::numeric_limits<size_t>::max();
-        int Rank = 0;
-        int Size = 1;
-        MPI_Comm_rank(MPI_COMM_WORLD, &Rank);
-        MPI_Comm_size(MPI_COMM_WORLD, &Size);
-        size_t const Norg = Tess.GetPointNo();
-        int InvalidSource = 0;
-        for(size_t Source : Sources)
-            if(Source >= Norg)
-                InvalidSource = 1;
-        int Error = 0;
-        std::vector<int> const& DupProcs = Tess.GetDuplicatedProcs();
-        std::vector<std::vector<size_t> > const& GhostIndices = Tess.GetGhostIndeces();
-        std::vector<std::vector<size_t> > const& DupPoints = Tess.GetDuplicatedPoints();
-        if(DupProcs.size() != GhostIndices.size())
-            Error = 1;
-        std::unordered_map<size_t, std::pair<size_t, size_t> > GhostLookup;
-        {
-            size_t GhostCount = 0;
-            for(std::vector<size_t> const& PeerGhosts : GhostIndices)
-                GhostCount += PeerGhosts.size();
-            GhostLookup.reserve(GhostCount);
-        }
-        for(size_t Peer = 0; Peer < GhostIndices.size(); ++Peer)
-            for(size_t Position = 0; Position < GhostIndices[Peer].size(); ++Position)
-                if(!GhostLookup.emplace(GhostIndices[Peer][Position], std::make_pair(Peer, Position)).second)
-                    Error = 1;
-
-        // The local index each duplicated point resolves to on this rank (None when it does not resolve), sent to
-        // the peer it is duplicated to; the first list for a peer is used, as std::find does.
-        std::unordered_map<size_t, size_t> InputToLocal;
-        InputToLocal.reserve(Norg);
-        for(auto const& Mapping : Tess.GetIndicesInAllPoints())
-            if(Mapping.first < Norg)
-                InputToLocal.emplace(Mapping.second, Mapping.first);
-        size_t const AllPointCount = Tess.getAllPoints().size();
-        std::vector<std::vector<size_t> > OwnerLocalOut(static_cast<size_t>(Size));
-        std::vector<char> Assigned(static_cast<size_t>(Size), 0);
-        for(size_t Peer = 0; Peer < DupProcs.size() && Peer < DupPoints.size(); ++Peer) {
-            int const PeerRank = DupProcs[Peer];
-            if(PeerRank < 0 || PeerRank >= Size || PeerRank == Rank || Assigned[static_cast<size_t>(PeerRank)] != 0)
-                continue;
-            Assigned[static_cast<size_t>(PeerRank)] = 1;
-            std::vector<size_t>& Out = OwnerLocalOut[static_cast<size_t>(PeerRank)];
-            Out.reserve(DupPoints[Peer].size());
-            for(size_t Compact : DupPoints[Peer]) {
-                size_t Local = None;
-                if(Compact < AllPointCount) {
-                    auto const Found = InputToLocal.find(Tess.GetInputIndexForAllPoint(Compact));
-                    if(Found != InputToLocal.end())
-                        Local = Found->second;
-                }
-                Out.push_back(Local);
-            }
-        }
-        std::vector<std::vector<size_t> > const OwnerLocalIn = MPI_Exchange_all_to_all(OwnerLocalOut, MPI_COMM_WORLD);
-
-        // (rank, index) of a non-mirror point of the local mesh; false when the ghost metadata does not resolve it.
-        auto Name = [&](size_t Point, std::pair<int, size_t>& Result) -> bool {
-            if(Point < Norg) {
-                Result = std::make_pair(Rank, Point);
-                return true;
-            }
-            auto const Found = GhostLookup.find(Point);
-            if(Found == GhostLookup.end() || Found->second.first >= DupProcs.size())
-                return false;
-            int const Owner = DupProcs[Found->second.first];
-            size_t const Position = Found->second.second;
-            if(Owner < 0 || Owner >= Size)
-                return false;
-            if(Owner == Rank) {
-                if(Position >= Norg)
-                    return false;
-                Result = std::make_pair(Rank, Position);
-                return true;
-            }
-            std::vector<size_t> const& Resolved = OwnerLocalIn[static_cast<size_t>(Owner)];
-            if(Position >= Resolved.size() || Resolved[Position] == None)
-                return false;
-            Result = std::make_pair(Owner, Resolved[Position]);
-            return true;
-        };
-
-        // One-hop lists of local points ({point} and its named non-mirror neighbours), built on first use.
-        std::vector<size_t> HopStart(Norg, None);
-        std::vector<size_t> HopLength(Norg, 0);
-        std::vector<std::pair<int, size_t> > HopData;
-        std::vector<size_t> Neighbors;
-        auto LocalHop = [&](size_t Point) {
-            if(HopStart[Point] != None)
-                return;
-            HopStart[Point] = HopData.size();
-            HopData.push_back(std::make_pair(Rank, Point));
-            Tess.GetNeighbors(Point, Neighbors);
-            for(size_t Neighbor : Neighbors) {
-                if(Tess.IsPointOutsideBox(Neighbor))
-                    continue;
-                std::pair<int, size_t> Named;
-                if(Name(Neighbor, Named))
-                    HopData.push_back(Named);
-                else
-                    Error = 1;
-            }
-            HopLength[Point] = HopData.size() - HopStart[Point];
-        };
-
-        // Requests for the one-hop lists of the ghost neighbours of the sources, by owner.
-        std::vector<std::vector<size_t> > Requests(static_cast<size_t>(Size));
-        if(InvalidSource == 0) {
-            for(size_t Source : Sources) {
-                Tess.GetNeighbors(Source, Neighbors);
-                std::vector<size_t> const SourceNeighbors = Neighbors;
-                for(size_t Neighbor : SourceNeighbors) {
-                    if(Tess.IsPointOutsideBox(Neighbor))
-                        continue;
-                    std::pair<int, size_t> Named;
-                    if(!Name(Neighbor, Named)) {
-                        Error = 1;
-                        continue;
-                    }
-                    if(Named.first == Rank)
-                        LocalHop(Named.second);
-                    else
-                        Requests[static_cast<size_t>(Named.first)].push_back(Named.second);
-                }
-            }
-        }
-        for(std::vector<size_t>& ToRank : Requests) {
-            std::sort(ToRank.begin(), ToRank.end());
-            ToRank.erase(std::unique(ToRank.begin(), ToRank.end()), ToRank.end());
-        }
-        std::vector<std::vector<size_t> > const Incoming = MPI_Exchange_all_to_all(Requests, MPI_COMM_WORLD);
-        // Replies: per requested point, its list length and then (rank, index) pairs.
-        std::vector<std::vector<size_t> > Replies(static_cast<size_t>(Size));
-        for(size_t From = 0; From < Incoming.size(); ++From) {
-            for(size_t Point : Incoming[From]) {
-                if(Point >= Norg) {
-                    Error = 1;
-                    Replies[From].push_back(0);
-                    continue;
-                }
-                LocalHop(Point);
-                Replies[From].push_back(HopLength[Point]);
-                for(size_t Entry = HopStart[Point]; Entry < HopStart[Point] + HopLength[Point]; ++Entry) {
-                    Replies[From].push_back(static_cast<size_t>(HopData[Entry].first));
-                    Replies[From].push_back(HopData[Entry].second);
-                }
-            }
-        }
-        std::vector<std::vector<size_t> > const Answers = MPI_Exchange_all_to_all(Replies, MPI_COMM_WORLD);
-        // Start of each requested point's list in its owner's answer.
-        std::vector<std::vector<size_t> > AnswerStart(static_cast<size_t>(Size));
-        for(size_t Owner = 0; Owner < Requests.size(); ++Owner) {
-            size_t Position = 0;
-            AnswerStart[Owner].reserve(Requests[Owner].size());
-            for(size_t Request = 0; Request < Requests[Owner].size(); ++Request) {
-                if(Position >= Answers[Owner].size()) {
-                    Error = 1;
-                    AnswerStart[Owner].push_back(None);
-                    continue;
-                }
-                AnswerStart[Owner].push_back(Position);
-                Position += 1 + 2 * Answers[Owner][Position];
-            }
-            if(Position != Answers[Owner].size())
-                Error = 1;
-        }
-
-        // Assemble, sort and deduplicate each source's set.
-        Offsets.assign(1, 0);
-        Targets.clear();
-        std::vector<std::pair<int, size_t> > Gather;
-        if(InvalidSource == 0 && Error == 0) {
-            for(size_t Source : Sources) {
-                Gather.clear();
-                Gather.push_back(std::make_pair(Rank, Source));
-                Tess.GetNeighbors(Source, Neighbors);
-                std::vector<size_t> const SourceNeighbors = Neighbors;
-                for(size_t Neighbor : SourceNeighbors) {
-                    if(Tess.IsPointOutsideBox(Neighbor))
-                        continue;
-                    std::pair<int, size_t> Named;
-                    if(!Name(Neighbor, Named)) {
-                        Error = 1;
-                        continue;
-                    }
-                    if(Named.first == Rank) {
-                        LocalHop(Named.second);
-                        auto const HopBegin = HopData.begin() + static_cast<std::ptrdiff_t>(HopStart[Named.second]);
-                        Gather.insert(Gather.end(), HopBegin,
-                            HopBegin + static_cast<std::ptrdiff_t>(HopLength[Named.second]));
-                        continue;
-                    }
-                    size_t const Owner = static_cast<size_t>(Named.first);
-                    auto const Found = std::lower_bound(Requests[Owner].begin(), Requests[Owner].end(), Named.second);
-                    if(Found == Requests[Owner].end() || *Found != Named.second) {
-                        Error = 1;
-                        continue;
-                    }
-                    size_t const Start = AnswerStart[Owner][static_cast<size_t>(Found - Requests[Owner].begin())];
-                    if(Start == None || Start >= Answers[Owner].size()) {
-                        Error = 1;
-                        continue;
-                    }
-                    size_t const Length = Answers[Owner][Start];
-                    for(size_t Entry = 0; Entry < Length; ++Entry)
-                        Gather.push_back(std::make_pair(static_cast<int>(Answers[Owner][Start + 1 + 2 * Entry]),
-                            Answers[Owner][Start + 2 + 2 * Entry]));
-                }
-                std::sort(Gather.begin(), Gather.end());
-                Gather.erase(std::unique(Gather.begin(), Gather.end()), Gather.end());
-                Targets.insert(Targets.end(), Gather.begin(), Gather.end());
-                Offsets.push_back(Targets.size());
-            }
-        }
-        int Flags[2] = {InvalidSource, Error};
-        MPI_Allreduce(MPI_IN_PLACE, Flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(Flags[0] != 0)
-            throw std::runtime_error("GetKOrderNeighbors received a non-owned local point index");
-        if(Flags[1] != 0)
-            throw std::runtime_error(
-                "AMR3D::TwoHopTargets: inconsistent MPI ghost metadata in the two-hop sets");
-    }
-#endif
-
     std::pair<vector<size_t>, vector<double> > EnforceRemovalVolumeGrowthLimit(
         std::pair<vector<size_t>, vector<double> > const& Proposed, Tessellation3D const& tess,
         vector<ComputationalCell3D> const& cells, PointsToNeighborsMap& TargetMap) {
@@ -836,40 +628,78 @@ namespace
 #ifndef RICH_MPI
         if(Proposed.first.empty())
             return Proposed;
-        TargetMap = GetKOrderNeighbors(tess, Proposed.first, removal_target_order, true);
 
         std::unordered_map<size_t, double> merit_by_index;
         for(size_t i = 0; i < Proposed.first.size(); ++i)
             merit_by_index[Proposed.first[i]] = Proposed.second[i];
 
-        std::vector<char> selected(tess.GetPointNo(), 0);
+        const size_t norg_serial = tess.GetPointNo();
+        std::vector<char> selected(norg_serial, 0);
         for(size_t source : Proposed.first)
             selected[source] = 1;
 
+        std::vector<double> pair_ext_cond(norg_serial, 0.0);
         while(true) {
+            for(size_t source : Proposed.first) {
+                if(!selected[source])
+                    continue;
+                double ext_cond = 0.0;
+                const face_vec& faces = tess.GetCellFaces(source);
+                for(size_t face : faces) {
+                    const std::pair<size_t, size_t>& neighbors = tess.GetFaceNeighbors(face);
+                    const size_t other = neighbors.first == source ? neighbors.second : neighbors.first;
+                    if(other >= norg_serial || tess.IsPointOutsideBox(other))
+                        continue;
+                    if(!selected[other]) {
+                        const double g = RemovalFaceConductance(tess, face, source, other);
+                        if(g > 0.0)
+                            ext_cond += g;
+                    }
+                }
+                pair_ext_cond[source] = ext_cond;
+            }
+
             std::map<size_t, std::vector<RemovalVolumeClaim> > claims_by_target;
             for(size_t source : Proposed.first) {
                 if(!selected[source])
                     continue;
-                auto map_it = TargetMap.find(source);
-                if(map_it == TargetMap.end())
-                    continue;
-                for(const RemotePoint& target : map_it->second) {
+                double comp_vol = tess.GetVolume(source);
+                double comp_cond = pair_ext_cond[source];
+                const face_vec& faces = tess.GetCellFaces(source);
+                for(size_t face : faces) {
+                    const std::pair<size_t, size_t>& neighbors = tess.GetFaceNeighbors(face);
+                    const size_t other = neighbors.first == source ? neighbors.second : neighbors.first;
+                    if(other >= norg_serial || tess.IsPointOutsideBox(other))
+                        continue;
+                    if(selected[other]) {
+                        comp_vol += tess.GetVolume(other);
+                        comp_cond += pair_ext_cond[other];
+                    }
+                }
+                for(size_t face : faces) {
+                    const std::pair<size_t, size_t>& neighbors = tess.GetFaceNeighbors(face);
+                    const size_t other = neighbors.first == source ? neighbors.second : neighbors.first;
+                    if(other >= norg_serial || tess.IsPointOutsideBox(other) || selected[other])
+                        continue;
+                    const double g = RemovalFaceConductance(tess, face, source, other);
+                    const double claimed = WeightedRemovalClaim(comp_vol, g, comp_cond);
+                    if(!(claimed > 0.0))
+                        continue;
                     RemovalVolumeClaim claim;
-                    claim.target_index = target.index;
+                    claim.target_index = other;
                     claim.source_rank = 0;
                     claim.source_index = source;
                     claim.source_id = cells[source].ID;
-                    claim.source_volume = tess.GetVolume(source);
+                    claim.source_volume = claimed;
                     claim.source_merit = merit_by_index[source];
-                    claims_by_target[claim.target_index].push_back(claim);
+                    claims_by_target[other].push_back(claim);
                 }
             }
 
             std::vector<RemovalVolumeVeto> vetoes;
             for(auto& target_claims : claims_by_target) {
                 const size_t target = target_claims.first;
-                if(target >= tess.GetPointNo() || selected[target])
+                if(target >= norg_serial || selected[target])
                     continue;
                 double claimed_volume = 0.0;
                 for(const RemovalVolumeClaim& claim : target_claims.second)
@@ -914,14 +744,12 @@ namespace
                 result_merits.push_back(Proposed.second[i]);
             }
         }
-        PointsToNeighborsMap retained_targets;
-        for(size_t source : result_names) {
-            auto found = TargetMap.find(source);
-            if(found == TargetMap.end())
-                throw UniversalError("Missing retained removal target map");
-            retained_targets.emplace(source, found->second);
+        if(!result_names.empty()) {
+            TargetMap = GetKOrderNeighbors(tess, result_names, removal_target_order, true);
+            for(size_t source : result_names)
+                if(TargetMap.find(source) == TargetMap.end())
+                    throw UniversalError("Missing retained removal target map");
         }
-        TargetMap.swap(retained_targets);
         return std::make_pair(result_names, result_merits);
 #else
         int Rank = 0;
@@ -932,11 +760,83 @@ namespace
         MPI_Allreduce(MPI_IN_PLACE, &ProposedGlobal, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         if(ProposedGlobal == 0)
             return Proposed;
-        vector<size_t> Offsets;
-        vector<std::pair<int, size_t> > Targets;
-        TwoHopTargets(tess, Proposed.first, Offsets, Targets);
         size_t const Count = Proposed.first.size();
         size_t const Norg = tess.GetPointNo();
+        size_t const None = std::numeric_limits<size_t>::max();
+        int NameError = 0;
+        std::vector<int> const& DupProcs = tess.GetDuplicatedProcs();
+        std::vector<std::vector<size_t> > const& GhostIndices = tess.GetGhostIndeces();
+        std::vector<std::vector<size_t> > const& DupPoints = tess.GetDuplicatedPoints();
+        if(DupProcs.size() != GhostIndices.size())
+            NameError = 1;
+        std::unordered_map<size_t, std::pair<size_t, size_t> > GhostLookup;
+        {
+            size_t GhostCount = 0;
+            for(std::vector<size_t> const& PeerGhosts : GhostIndices)
+                GhostCount += PeerGhosts.size();
+            GhostLookup.reserve(GhostCount);
+        }
+        for(size_t Peer = 0; Peer < GhostIndices.size(); ++Peer)
+            for(size_t Position = 0; Position < GhostIndices[Peer].size(); ++Position)
+                if(!GhostLookup.emplace(GhostIndices[Peer][Position], std::make_pair(Peer, Position)).second)
+                    NameError = 1;
+        std::unordered_map<size_t, size_t> InputToLocal;
+        InputToLocal.reserve(Norg);
+        for(auto const& Mapping : tess.GetIndicesInAllPoints())
+            if(Mapping.first < Norg)
+                InputToLocal.emplace(Mapping.second, Mapping.first);
+        size_t const AllPointCount = tess.getAllPoints().size();
+        std::vector<std::vector<size_t> > OwnerLocalOut(static_cast<size_t>(WorldSize));
+        std::vector<char> Assigned(static_cast<size_t>(WorldSize), 0);
+        for(size_t Peer = 0; Peer < DupProcs.size() && Peer < DupPoints.size(); ++Peer) {
+            int const PeerRank = DupProcs[Peer];
+            if(PeerRank < 0 || PeerRank >= WorldSize || PeerRank == Rank || Assigned[static_cast<size_t>(PeerRank)] != 0)
+                continue;
+            Assigned[static_cast<size_t>(PeerRank)] = 1;
+            std::vector<size_t>& Out = OwnerLocalOut[static_cast<size_t>(PeerRank)];
+            Out.reserve(DupPoints[Peer].size());
+            for(size_t Compact : DupPoints[Peer]) {
+                size_t Local = None;
+                if(Compact < AllPointCount) {
+                    auto const Found = InputToLocal.find(tess.GetInputIndexForAllPoint(Compact));
+                    if(Found != InputToLocal.end())
+                        Local = Found->second;
+                }
+                Out.push_back(Local);
+            }
+        }
+        std::vector<std::vector<size_t> > const OwnerLocalIn = MPI_Exchange_all_to_all(OwnerLocalOut, MPI_COMM_WORLD);
+        auto Name = [&](size_t Point, std::pair<int, size_t>& Result) -> bool {
+            if(Point < Norg) {
+                Result = std::make_pair(Rank, Point);
+                return true;
+            }
+            auto const Found = GhostLookup.find(Point);
+            if(Found == GhostLookup.end() || Found->second.first >= DupProcs.size())
+                return false;
+            int const Owner = DupProcs[Found->second.first];
+            size_t const Position = Found->second.second;
+            if(Owner < 0 || Owner >= WorldSize)
+                return false;
+            if(Owner == Rank) {
+                if(Position >= Norg)
+                    return false;
+                Result = std::make_pair(Rank, Position);
+                return true;
+            }
+            std::vector<size_t> const& Resolved = OwnerLocalIn[static_cast<size_t>(Owner)];
+            if(Position >= Resolved.size() || Resolved[Position] == None)
+                return false;
+            Result = std::make_pair(Owner, Resolved[Position]);
+            return true;
+        };
+
+        vector<double> Volumes(Norg, 0.0);
+        for(size_t idx = 0; idx < Norg; ++idx)
+            Volumes[idx] = tess.GetVolume(idx);
+        double const ZeroDouble = 0.0;
+        MPI_exchange_data(tess, Volumes, true, 1, &ZeroDouble);
+
         vector<double> SourceMerit(Proposed.second.begin(), Proposed.second.begin() +
             static_cast<std::ptrdiff_t>(std::min(Count, Proposed.second.size())));
         SourceMerit.resize(Count, 0.0);
@@ -958,23 +858,85 @@ namespace
         std::vector<size_t> TargetCount(Norg + 1, 0);
         std::vector<RemovalVolumeClaim const*> ByTarget;
         std::vector<RemovalVolumeClaim> TargetClaims;
+        std::vector<char> SelectedSync;
+        std::vector<double> PairExtCond;
+        char const NotSelected = 0;
         while(true) {
+            SelectedSync.assign(Selected.begin(), Selected.end());
+            MPI_exchange_data(tess, SelectedSync, true, 1, &NotSelected);
+
+            PairExtCond.assign(Norg, 0.0);
+            for(size_t i = 0; i < Count; ++i) {
+                size_t const Source = Proposed.first[i];
+                if(!Selected[Source])
+                    continue;
+                double ExtCond = 0.0;
+                face_vec const& Faces = tess.GetCellFaces(Source);
+                for(size_t Face : Faces) {
+                    std::pair<size_t, size_t> const& Neighbors = tess.GetFaceNeighbors(Face);
+                    size_t const Other = Neighbors.first == Source ? Neighbors.second : Neighbors.first;
+                    if(Other >= SelectedSync.size() || tess.IsPointOutsideBox(Other))
+                        continue;
+                    if(!SelectedSync[Other]) {
+                        double const G = RemovalFaceConductance(tess, Face, Source, Other);
+                        if(G > 0.0)
+                            ExtCond += G;
+                    }
+                }
+                PairExtCond[Source] = ExtCond;
+            }
+            MPI_exchange_data(tess, PairExtCond, true, 1, &ZeroDouble);
+
+            // Emit face-conductance-weighted claims only to 1-hop surviving face neighbors
+            // (restoring commit 169d6261's WeightedRemovalClaim with O(ghosts) scaling).
             std::vector<std::vector<RemovalVolumeClaim> > Claims(static_cast<size_t>(WorldSize));
             for(size_t i = 0; i < Count; ++i) {
                 size_t const Source = Proposed.first[i];
                 if(!Selected[Source])
                     continue;
-                for(size_t Entry = Offsets[i]; Entry < Offsets[i + 1]; ++Entry) {
+                double CompVol = Volumes[Source];
+                double CompCond = PairExtCond[Source];
+                face_vec const& Faces = tess.GetCellFaces(Source);
+                for(size_t Face : Faces) {
+                    std::pair<size_t, size_t> const& Neighbors = tess.GetFaceNeighbors(Face);
+                    size_t const Other = Neighbors.first == Source ? Neighbors.second : Neighbors.first;
+                    if(Other >= SelectedSync.size() || Other >= Volumes.size() ||
+                       Other >= PairExtCond.size() || tess.IsPointOutsideBox(Other))
+                        continue;
+                    if(SelectedSync[Other]) {
+                        CompVol += Volumes[Other];
+                        CompCond += PairExtCond[Other];
+                    }
+                }
+                for(size_t Face : Faces) {
+                    std::pair<size_t, size_t> const& Neighbors = tess.GetFaceNeighbors(Face);
+                    size_t const Other = Neighbors.first == Source ? Neighbors.second : Neighbors.first;
+                    if(Other >= SelectedSync.size() || tess.IsPointOutsideBox(Other) || SelectedSync[Other])
+                        continue;
+                    double const G = RemovalFaceConductance(tess, Face, Source, Other);
+                    double const Claimed = WeightedRemovalClaim(CompVol, G, CompCond);
+                    if(!(Claimed > 0.0))
+                        continue;
+                    std::pair<int, size_t> Named;
+                    if(!Name(Other, Named)) {
+                        NameError = 1;
+                        continue;
+                    }
                     RemovalVolumeClaim Claim;
-                    Claim.target_index = Targets[Entry].second;
+                    Claim.target_index = Named.second;
                     Claim.source_rank = Rank;
                     Claim.source_index = Source;
                     Claim.source_id = cells[Source].ID;
-                    Claim.source_volume = tess.GetVolume(Source);
+                    Claim.source_volume = Claimed;
                     Claim.source_merit = SourceMerit[i];
-                    Claims[static_cast<size_t>(Targets[Entry].first)].push_back(Claim);
+                    Claims[static_cast<size_t>(Named.first)].push_back(Claim);
                 }
             }
+            int GlobalNameError = NameError;
+            MPI_Allreduce(MPI_IN_PLACE, &GlobalNameError, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            if(GlobalNameError != 0)
+                throw std::runtime_error(
+                    "AMR3D::EnforceRemovalVolumeGrowthLimit: inconsistent MPI ghost metadata");
             std::vector<RemovalVolumeClaim> OwnClaims;
             OwnClaims.swap(Claims[static_cast<size_t>(Rank)]);
             Claims = MPI_Exchange_all_to_all(Claims, MPI_COMM_WORLD);

@@ -200,6 +200,7 @@ if(DEFINED INTEL)
 
         list(APPEND CMAKE_CXX_FLAGS
                 "-fp-model precise"
+                "-fp-speculation=safe" # no speculative FP ops: drivers enable FP traps (feenableexcept)
                 "-diag-remark=13397,13401,15552,2196"
                 "-Wall"
                 "-qopenmp"

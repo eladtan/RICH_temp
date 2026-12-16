@@ -3875,7 +3875,7 @@ bool HDSim3D::CollectCellTimeStepLimits(vector<double>& limits) const
 	auto const* cfl = dynamic_cast<CourantFriedrichsLewy const*>(&tsc_);
 	if(cfl == nullptr || CellTimeStepLimitsStale())
 		return false;
-	cfl->CellTimeSteps(tess_, cells_, eos_, face_vel_scratch_, limits);
+	cfl->CellTimeSteps(tess_, cells_, eos_, face_vel_scratch_, limits, false);
 	return true;
 }
 
