@@ -82,6 +82,14 @@ void accumulateM2POrder3(const Vector3D& displacement,
                          Vector3D& acceleration,
                          double* positiveKernelPotential);
 
+// Closed-form order-four evaluation. This retains monopole through octupole
+// contributions to acceleration and all order-four contributions to the
+// optional potential.
+void accumulateM2POrder4(const Vector3D& displacement,
+                         const double* sourceCoefficients,
+                         Vector3D& acceleration,
+                         double* positiveKernelPotential);
+
 // Evaluate a general-order multipole directly at a zero-radius target.  Only
 // the constant and first-degree local coefficients can contribute at that
 // point, so avoid constructing the unused remainder of the local expansion.

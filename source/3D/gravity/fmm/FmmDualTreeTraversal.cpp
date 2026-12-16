@@ -10,6 +10,7 @@
 
 #include "3D/gravity/fmm/FmmKernels.hpp"
 #include "3D/gravity/fmm/FmmTargetGroups.hpp"
+#include "VOLT/Host.hpp"
 #include "misc/universal_error.hpp"
 
 namespace
@@ -469,6 +470,12 @@ void FmmDualTreeTraversal::runLocalPlan(
             derivativeScratch, uncachedOperator, resolvedOperators);
     }
 
+    std::uint64_t extraCacheHits = 0;
+    std::uint64_t extraCacheMisses = 0;
+    std::uint64_t extraCacheBypasses = 0;
+    std::uint64_t extraIntegerKeyHits = 0;
+    std::uint64_t extraIntegerKeyMisses = 0;
+
     stats.rejectedSameNode += plan.rejectedSameNode;
     stats.rejectedOverlap += plan.rejectedOverlap;
     stats.rejectedRatio += plan.rejectedRatio;
@@ -524,20 +531,112 @@ void FmmDualTreeTraversal::runLocalPlan(
         }
         else
         {
-            // The operator cache cannot hold them all: serially, through the cache
-            for(std::uint32_t pairIndex : activeM2LIndices)
+            // The operator cache cannot hold all active geometries. First,
+            // serially populate up to maxEntries() prioritizing the hottest
+            // active geometries; then freeze a direct pointer table and run
+            // all active M2L target groups in parallel with per-thread scratch.
+            std::vector<unsigned char> prePopulated(plan.geometries.size(), 0u);
+            if(operatorCache.entries() < operatorCache.maxEntries())
             {
-                const FmmM2LOperatorCache::Lookup translationOperator =
-                    operatorCache.getPrepared(plan.geometries[plan.m2lPairs[pairIndex].geometryIndex],
-                                              layout, derivativeScratch, uncachedOperator);
-                translate(pairIndex, translationOperator.coefficients,
-                          translationOperator.inverseScale);
-                if(progress != nullptr && --progressCountdown == 0)
+                std::vector<std::uint32_t> activeGeometries;
+                activeGeometries.reserve(plan.geometries.size());
+                for(std::size_t g = 0; g < plan.geometries.size(); ++g)
                 {
-                    progress(progressContext);
-                    progressCountdown = progressEvery;
+                    if(activeGeometryUseCounts[g] != 0)
+                        activeGeometries.push_back(static_cast<std::uint32_t>(g));
+                }
+                std::sort(activeGeometries.begin(), activeGeometries.end(),
+                    [&activeGeometryUseCounts](std::uint32_t first, std::uint32_t second)
+                    {
+                        if(activeGeometryUseCounts[first] != activeGeometryUseCounts[second])
+                            return activeGeometryUseCounts[first] > activeGeometryUseCounts[second];
+                        return first < second;
+                    });
+                for(std::uint32_t g : activeGeometries)
+                {
+                    if(operatorCache.entries() >= operatorCache.maxEntries())
+                        break;
+                    operatorCache.getPrepared(plan.geometries[g], layout,
+                                              derivativeScratch, uncachedOperator);
+                    prePopulated[g] = 1u;
+                    AdvanceProgress(1);
                 }
             }
+
+            resolvedOperators.assign(plan.geometries.size(), nullptr);
+            for(std::size_t g = 0; g < plan.geometries.size(); ++g)
+            {
+                const std::uint64_t useCount = activeGeometryUseCounts[g];
+                if(useCount == 0)
+                    continue;
+                const FmmM2LOperatorCache::PreparedGeometry& geometry = plan.geometries[g];
+                const std::vector<double>* cached = operatorCache.findPrepared(geometry);
+                resolvedOperators[g] = cached;
+                const std::uint64_t remaining =
+                    useCount - static_cast<std::uint64_t>(prePopulated[g]);
+                if(cached != nullptr)
+                {
+                    extraCacheHits += remaining;
+                    if(geometry.integerKey)
+                        extraIntegerKeyHits += remaining;
+                }
+                else
+                {
+                    extraCacheMisses += remaining;
+                    extraCacheBypasses += remaining;
+                    if(geometry.integerKey)
+                        extraIntegerKeyMisses += remaining;
+                }
+            }
+
+            struct alignas(64) OverflowScratch
+            {
+                std::vector<double> derivatives;
+                std::vector<double> computed;
+                const FmmM2LOperatorCache::PreparedGeometry* computedFor = nullptr;
+            };
+            const int numThreads = std::max(1, VOLT::Threads("rich.gravity.fmm"));
+            std::vector<OverflowScratch> threadScratch(static_cast<std::size_t>(numThreads));
+
+            FmmTargetGroups::ForEach(activeM2LIndices,
+                [&plan](std::uint32_t pairIndex) { return plan.m2lPairs[pairIndex].targetNode; },
+                [&](const std::uint32_t* pairIndex, const std::uint32_t* last)
+                {
+                    OverflowScratch localFallback;
+                    OverflowScratch& scratch = [&]() -> OverflowScratch& {
+                        if(numThreads == 1)
+                            return threadScratch[0];
+                        const int tid = VOLT::ThreadIndex();
+                        if(tid >= 0 && tid < numThreads)
+                            return threadScratch[static_cast<std::size_t>(tid)];
+                        return localFallback;
+                    }();
+                    for(; pairIndex != last; ++pairIndex)
+                    {
+                        const std::uint32_t geometryIndex =
+                            plan.m2lPairs[*pairIndex].geometryIndex;
+                        const FmmM2LOperatorCache::PreparedGeometry& geometry =
+                            plan.geometries[geometryIndex];
+                        const std::vector<double>* coefficients =
+                            resolvedOperators[geometryIndex];
+                        if(coefficients == nullptr)
+                        {
+                            if(scratch.computedFor == nullptr ||
+                               scratch.computedFor->keyX != geometry.keyX ||
+                               scratch.computedFor->keyY != geometry.keyY ||
+                               scratch.computedFor->keyZ != geometry.keyZ ||
+                               scratch.computedFor->keyKind != geometry.keyKind)
+                            {
+                                FmmKernels::computeM2LOperator(
+                                    geometry.direction, layout,
+                                    scratch.derivatives, scratch.computed);
+                                scratch.computedFor = &geometry;
+                            }
+                            coefficients = &scratch.computed;
+                        }
+                        translate(*pairIndex, coefficients, geometry.inverseScale);
+                    }
+                });
         }
     }
     stats.m2lCount += activeM2LIndices.size();
@@ -572,26 +671,158 @@ void FmmDualTreeTraversal::runLocalPlan(
             activeP2PIndices.push_back(static_cast<std::uint32_t>(pairIndex));
         }
     }
-    // The blocks of each target leaf run on one thread
+    // The blocks of each target leaf run on one thread. Hoist active target
+    // filtering once per target leaf, keep self-leaf (T, T) on accumulateP2P
+    // (which uses upper-triangle symmetry when unmasked), and batch cross-leaf
+    // sources (S != T, strictly disjoint particle sets) into L1-friendly SoA
+    // chunks so target positions and accumulators stay in SIMD registers.
+    constexpr std::size_t kCrossLeafChunkCapacity = 512;
+    struct alignas(64) P2PThreadScratch
+    {
+        std::vector<std::size_t> activeTargets;
+        std::vector<double> srcX;
+        std::vector<double> srcY;
+        std::vector<double> srcZ;
+        std::vector<double> srcM;
+    };
+    const int p2pNumThreads = std::max(1, VOLT::Threads("rich.gravity.fmm"));
+    std::vector<P2PThreadScratch> p2pThreadScratch(
+        static_cast<std::size_t>(p2pNumThreads));
+    const std::vector<std::size_t>& particleOrder = tree.particleOrder();
     std::atomic<std::uint64_t> p2pPairCount{0};
     FmmTargetGroups::ForEach(activeP2PIndices,
         [&plan](std::uint32_t pairIndex) { return plan.p2pPairs[pairIndex].targetNode; },
-        [&](const std::uint32_t* pairIndex, const std::uint32_t* last)
+        [&](const std::uint32_t* firstPair, const std::uint32_t* lastPair)
         {
-            std::uint64_t evaluatedPairs = 0;
-            for(; pairIndex != last; ++pairIndex)
+            if(firstPair == lastPair)
+                return;
+            P2PThreadScratch localFallback;
+            P2PThreadScratch& scratch = [&]() -> P2PThreadScratch& {
+                if(p2pNumThreads == 1)
+                    return p2pThreadScratch[0];
+                const int tid = VOLT::ThreadIndex();
+                if(tid >= 0 && tid < p2pNumThreads)
+                    return p2pThreadScratch[static_cast<std::size_t>(tid)];
+                return localFallback;
+            }();
+
+            const std::uint32_t targetNode = plan.p2pPairs[*firstPair].targetNode;
+            const FmmNode& target = nodes[targetNode];
+            const std::size_t* activePtr = nullptr;
+            std::size_t activeCount = 0;
+            if(particleTargetMask == nullptr)
             {
-                const FmmLocalInteractionPlan::P2PPair& pair = plan.p2pPairs[*pairIndex];
-                const FmmNode& target = nodes[pair.targetNode];
-                const FmmNode& source = nodes[pair.sourceNode];
-                FmmKernels::accumulateP2P(
-                    positions, positions, masses,
-                    tree.particleOrder(), tree.particleOrder(),
-                    target.particleBegin, target.particleEnd,
-                    source.particleBegin, source.particleEnd,
-                    true, acceleration, positiveKernelPotential, evaluatedPairs,
-                    particleTargetMask);
+                activeCount = target.particleCount();
+                if(activeCount == 0)
+                    return;
+                activePtr = particleOrder.data() + target.particleBegin;
             }
+            else
+            {
+                scratch.activeTargets.clear();
+                for(std::size_t ti = target.particleBegin; ti < target.particleEnd; ++ti)
+                {
+                    const std::size_t particle = particleOrder[ti];
+                    if((*particleTargetMask)[particle] != 0)
+                        scratch.activeTargets.push_back(particle);
+                }
+                activeCount = scratch.activeTargets.size();
+                if(activeCount == 0)
+                    return;
+                activePtr = scratch.activeTargets.data();
+            }
+
+            std::uint64_t evaluatedPairs = 0;
+            std::size_t srcCount = 0;
+            const std::uint32_t* batchBegin = firstPair;
+            const auto flushCrossLeafBatch = [&](const std::uint32_t* batchEnd)
+            {
+                if(srcCount == 0)
+                    return;
+                std::size_t coincidentTarget = 0;
+                std::size_t coincidentSourceOffset = 0;
+                if(!FmmKernels::accumulateP2PSimdSoA(
+                        positions, activePtr, activeCount,
+                        Vector3D(0.0, 0.0, 0.0),
+                        scratch.srcX.data(), scratch.srcY.data(),
+                        scratch.srcZ.data(), scratch.srcM.data(),
+                        nullptr, srcCount, false,
+                        acceleration, positiveKernelPotential,
+                        evaluatedPairs, coincidentTarget, coincidentSourceOffset))
+                {
+                    std::size_t resolvedSource = coincidentSourceOffset;
+                    std::size_t offset = 0;
+                    for(const std::uint32_t* p = batchBegin; p != batchEnd; ++p)
+                    {
+                        const FmmLocalInteractionPlan::P2PPair& cp = plan.p2pPairs[*p];
+                        if(cp.sourceNode == targetNode)
+                            continue;
+                        const FmmNode& src = nodes[cp.sourceNode];
+                        const std::size_t count = src.particleCount();
+                        if(coincidentSourceOffset < offset + count)
+                        {
+                            resolvedSource =
+                                particleOrder[src.particleBegin + (coincidentSourceOffset - offset)];
+                            break;
+                        }
+                        offset += count;
+                    }
+                    UniversalError eo(
+                        "FmmKernels::accumulateP2P: coincident source and target positions");
+                    eo.addEntry("target_index", coincidentTarget);
+                    eo.addEntry("source_index", resolvedSource);
+                    throw eo;
+                }
+                srcCount = 0;
+                batchBegin = batchEnd;
+            };
+
+            for(const std::uint32_t* pairPtr = firstPair; pairPtr != lastPair; ++pairPtr)
+            {
+                const FmmLocalInteractionPlan::P2PPair& pair = plan.p2pPairs[*pairPtr];
+                const FmmNode& source = nodes[pair.sourceNode];
+                if(pair.sourceNode == targetNode)
+                {
+                    flushCrossLeafBatch(pairPtr);
+                    FmmKernels::accumulateP2P(
+                        positions, positions, masses,
+                        particleOrder, particleOrder,
+                        target.particleBegin, target.particleEnd,
+                        source.particleBegin, source.particleEnd,
+                        true, acceleration, positiveKernelPotential, evaluatedPairs,
+                        particleTargetMask);
+                    batchBegin = pairPtr + 1;
+                    continue;
+                }
+                const std::size_t addCount = source.particleCount();
+                if(srcCount != 0 && srcCount + addCount > kCrossLeafChunkCapacity)
+                {
+                    flushCrossLeafBatch(pairPtr);
+                }
+                const std::size_t newSize = srcCount + addCount;
+                if(newSize > scratch.srcX.size())
+                {
+                    scratch.srcX.resize(newSize);
+                    scratch.srcY.resize(newSize);
+                    scratch.srcZ.resize(newSize);
+                    scratch.srcM.resize(newSize);
+                }
+                double* dstX = scratch.srcX.data() + srcCount;
+                double* dstY = scratch.srcY.data() + srcCount;
+                double* dstZ = scratch.srcZ.data() + srcCount;
+                double* dstM = scratch.srcM.data() + srcCount;
+                for(std::size_t k = 0; k < addCount; ++k)
+                {
+                    const std::size_t srcParticle = particleOrder[source.particleBegin + k];
+                    const Vector3D& pos = positions[srcParticle];
+                    dstX[k] = pos.x;
+                    dstY[k] = pos.y;
+                    dstZ[k] = pos.z;
+                    dstM[k] = masses[srcParticle];
+                }
+                srcCount = newSize;
+            }
+            flushCrossLeafBatch(lastPair);
             p2pPairCount.fetch_add(evaluatedPairs, std::memory_order_relaxed);
         });
     stats.p2pPairCount += p2pPairCount.load(std::memory_order_relaxed);
@@ -602,11 +833,13 @@ void FmmDualTreeTraversal::runLocalPlan(
     stats.localOperatorCacheBytes = operatorCache.bytesOwned();
     stats.localOperatorCacheEntries = operatorCache.entries();
     stats.localOperatorCacheMaxEntries = operatorCache.maxEntries();
-    stats.localOperatorCacheHits = operatorCache.hits();
-    stats.localOperatorCacheMisses = operatorCache.misses();
-    stats.localOperatorCacheBypasses = operatorCache.bypasses();
-    stats.localOperatorIntegerKeyHits = operatorCache.integerKeyHits();
-    stats.localOperatorIntegerKeyMisses = operatorCache.integerKeyMisses();
+    stats.localOperatorCacheHits = operatorCache.hits() + extraCacheHits;
+    stats.localOperatorCacheMisses = operatorCache.misses() + extraCacheMisses;
+    stats.localOperatorCacheBypasses = operatorCache.bypasses() + extraCacheBypasses;
+    stats.localOperatorIntegerKeyHits =
+        operatorCache.integerKeyHits() + extraIntegerKeyHits;
+    stats.localOperatorIntegerKeyMisses =
+        operatorCache.integerKeyMisses() + extraIntegerKeyMisses;
 }
 
 void FmmDualTreeTraversal::runDirectLocal(
@@ -718,8 +951,8 @@ void FmmDualTreeTraversal::runDirectLocal(
                 tree.particleOrder(), tree.particleOrder(),
                 target.particleBegin, target.particleEnd,
                 source.particleBegin, source.particleEnd,
-                true, acceleration, positiveKernelPotential, stats.p2pPairCount,
-                particleTargetMask);
+                pair.first == pair.second, acceleration, positiveKernelPotential,
+                stats.p2pPairCount, particleTargetMask);
             ++stats.p2pBlockCount;
             if(progress != nullptr && --progressCountdown == 0) {
                 progress(progressContext);
@@ -840,11 +1073,13 @@ void FmmDualTreeTraversal::run(const FmmTree& targetTree,
 
         if(target.isLeaf() && source.isLeaf())
         {
+            const bool pairMayShareParticles =
+                sameParticleSet && (&targetTree != &sourceTree || pair.first == pair.second);
             FmmKernels::accumulateP2P(targetPositions, sourcePositions, sourceMasses,
                                       targetTree.particleOrder(), sourceTree.particleOrder(),
                                       target.particleBegin, target.particleEnd,
                                       source.particleBegin, source.particleEnd,
-                                      sameParticleSet, acceleration,
+                                      pairMayShareParticles, acceleration,
                                       positiveKernelPotential, stats.p2pPairCount);
             ++stats.p2pBlockCount;
             continue;

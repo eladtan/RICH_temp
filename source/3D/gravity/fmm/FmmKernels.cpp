@@ -40,8 +40,6 @@ bool AccumulateP2PSimdImpl(const std::vector<Vector3D>& TargetPositions,
                            std::size_t& CoincidentTarget,
                            std::size_t& CoincidentSource)
 {
-    if constexpr (!SameParticleSet)
-        (void) SourceIds;
     if constexpr (!ComputePotential)
         (void) PositiveKernelPotential;
 
@@ -165,7 +163,7 @@ bool AccumulateP2PSimdImpl(const std::vector<Vector3D>& TargetPositions,
                         if constexpr (SameParticleSet)
                             CoincidentSource = SourceIds[Sj];
                         else
-                            CoincidentSource = Sj;
+                            CoincidentSource = (SourceIds != nullptr) ? SourceIds[Sj] : Sj;
                         return false;
                     }
                 }
@@ -286,7 +284,7 @@ bool AccumulateP2PSimdImpl(const std::vector<Vector3D>& TargetPositions,
                         if constexpr (SameParticleSet)
                             CoincidentSource = SourceIds[Sj];
                         else
-                            CoincidentSource = Sj;
+                            CoincidentSource = (SourceIds != nullptr) ? SourceIds[Sj] : Sj;
                         return false;
                     }
                 }
@@ -318,76 +316,402 @@ bool AccumulateP2PSimdImpl(const std::vector<Vector3D>& TargetPositions,
         }
     }
 #else
-    for(std::size_t Ti = 0; Ti < ActiveTargetCount; ++Ti) {
-        const std::size_t Target = ActiveTargets[Ti];
-        const double Tx = TargetPositions[Target].x - TargetOriginOffset.x;
-        const double Ty = TargetPositions[Target].y - TargetOriginOffset.y;
-        const double Tz = TargetPositions[Target].z - TargetOriginOffset.z;
-        double Ax = Acceleration[Target].x;
-        double Ay = Acceleration[Target].y;
-        double Az = Acceleration[Target].z;
-        double Pot = 0.0;
-        if constexpr (ComputePotential)
-            Pot = (*PositiveKernelPotential)[Target];
-        for(std::size_t Sj = 0; Sj < SourceCount; ++Sj) {
-            if constexpr (SameParticleSet) {
-                if(Target == SourceIds[Sj])
-                    continue;
-            }
-            const double Dx = Tx - SourceX[Sj];
-            const double Dy = Ty - SourceY[Sj];
-            const double Dz = Tz - SourceZ[Sj];
-            const double R2 = Dx * Dx + Dy * Dy + Dz * Dz;
-            if(!(R2 > 0.0)) {
-                CoincidentTarget = Target;
-                if constexpr (SameParticleSet)
-                    CoincidentSource = SourceIds[Sj];
-                else
-                    CoincidentSource = Sj;
-                return false;
-            }
-            const double InvR = 1.0 / FastHardwareSqrt(R2);
-            const double InvR3 = InvR * InvR * InvR;
-            const double Scale = SourceMass[Sj] * InvR3;
-            Ax -= Dx * Scale;
-            Ay -= Dy * Scale;
-            Az -= Dz * Scale;
+    // Portable 4-target SIMD tile (works on ARM/GH200 and non-VCL x86 without VCL).
+    // Pads 1..3 target tails with ActiveTargets[Ti] so every active target gets
+    // identical arithmetic regardless of ActiveTargetCount / mask.
+    // Hardware 1.0 / std::sqrt(r2) is empirically faster and bit-exact compared to
+    // FP64 Newton-Raphson rsqrt under GCC 14 -O2 -ffp-contract=off.
+    for(std::size_t Ti = 0; Ti < ActiveTargetCount; Ti += 4) {
+        const std::size_t Count = std::min<std::size_t>(4, ActiveTargetCount - Ti);
+        const std::size_t T[4] = {
+            ActiveTargets[Ti],
+            Count > 1 ? ActiveTargets[Ti + 1] : ActiveTargets[Ti],
+            Count > 2 ? ActiveTargets[Ti + 2] : ActiveTargets[Ti],
+            Count > 3 ? ActiveTargets[Ti + 3] : ActiveTargets[Ti]};
+        alignas(32) double Ltx[4];
+        alignas(32) double Lty[4];
+        alignas(32) double Ltz[4];
+        alignas(32) double Lax[4];
+        alignas(32) double Lay[4];
+        alignas(32) double Laz[4];
+        alignas(32) double Lpot[4] = {0.0, 0.0, 0.0, 0.0};
+        for(std::size_t Lane = 0; Lane < 4; ++Lane) {
+            const std::size_t Target = T[Lane];
+            Ltx[Lane] = TargetPositions[Target].x - TargetOriginOffset.x;
+            Lty[Lane] = TargetPositions[Target].y - TargetOriginOffset.y;
+            Ltz[Lane] = TargetPositions[Target].z - TargetOriginOffset.z;
+            Lax[Lane] = Acceleration[Target].x;
+            Lay[Lane] = Acceleration[Target].y;
+            Laz[Lane] = Acceleration[Target].z;
             if constexpr (ComputePotential)
-                Pot += SourceMass[Sj] * InvR;
-            ++EvaluatedPairs;
+                Lpot[Lane] = (*PositiveKernelPotential)[Target];
         }
-        Acceleration[Target].x = Ax;
-        Acceleration[Target].y = Ay;
-        Acceleration[Target].z = Az;
-        if constexpr (ComputePotential)
-            (*PositiveKernelPotential)[Target] = Pot;
+        for(std::size_t Sj = 0; Sj < SourceCount; ++Sj) {
+            const double Sx = SourceX[Sj];
+            const double Sy = SourceY[Sj];
+            const double Sz = SourceZ[Sj];
+            const double Sm = SourceMass[Sj];
+            alignas(32) double Dx[4];
+            alignas(32) double Dy[4];
+            alignas(32) double Dz[4];
+            alignas(32) double R2[4];
+            #pragma omp simd
+            for(int Lane = 0; Lane < 4; ++Lane) {
+                Dx[Lane] = Ltx[Lane] - Sx;
+                Dy[Lane] = Lty[Lane] - Sy;
+                Dz[Lane] = Ltz[Lane] - Sz;
+                R2[Lane] = Dx[Lane] * Dx[Lane] + Dy[Lane] * Dy[Lane] +
+                           Dz[Lane] * Dz[Lane];
+            }
+            if constexpr (SameParticleSet) {
+                const std::size_t Sid = SourceIds[Sj];
+                const bool S0 = T[0] == Sid;
+                const bool S1 = T[1] == Sid;
+                const bool S2 = T[2] == Sid;
+                const bool S3 = T[3] == Sid;
+                if(S0 || S1 || S2 || S3) {
+                    const bool SelfArr[4] = {S0, S1, S2, S3};
+                    for(std::size_t Lane = 0; Lane < Count; ++Lane) {
+                        if(SelfArr[Lane])
+                            continue;
+                        if(!(R2[Lane] > 0.0)) {
+                            CoincidentTarget = T[Lane];
+                            CoincidentSource = Sid;
+                            return false;
+                        }
+                        const double InvR = 1.0 / FastHardwareSqrt(R2[Lane]);
+                        const double InvR3 = InvR * InvR * InvR;
+                        const double Scale = Sm * InvR3;
+                        Lax[Lane] -= Dx[Lane] * Scale;
+                        Lay[Lane] -= Dy[Lane] * Scale;
+                        Laz[Lane] -= Dz[Lane] * Scale;
+                        if constexpr (ComputePotential)
+                            Lpot[Lane] += Sm * InvR;
+                        ++EvaluatedPairs;
+                    }
+                    continue;
+                }
+            }
+            if(__builtin_expect(
+                   !(R2[0] > 0.0 && R2[1] > 0.0 && R2[2] > 0.0 && R2[3] > 0.0), 0)) {
+                for(std::size_t Lane = 0; Lane < Count; ++Lane) {
+                    if(!(R2[Lane] > 0.0)) {
+                        CoincidentTarget = T[Lane];
+                        if constexpr (SameParticleSet)
+                            CoincidentSource = SourceIds[Sj];
+                        else
+                            CoincidentSource = (SourceIds != nullptr) ? SourceIds[Sj] : Sj;
+                        return false;
+                    }
+                }
+            }
+            #pragma omp simd
+            for(int Lane = 0; Lane < 4; ++Lane) {
+                const double InvR = 1.0 / std::sqrt(R2[Lane]);
+                const double InvR3 = InvR * InvR * InvR;
+                const double Scale = Sm * InvR3;
+                Lax[Lane] -= Dx[Lane] * Scale;
+                Lay[Lane] -= Dy[Lane] * Scale;
+                Laz[Lane] -= Dz[Lane] * Scale;
+                if constexpr (ComputePotential)
+                    Lpot[Lane] += Sm * InvR;
+            }
+            EvaluatedPairs += static_cast<std::uint64_t>(Count);
+        }
+        for(std::size_t Lane = 0; Lane < Count; ++Lane) {
+            const std::size_t Target = T[Lane];
+            Acceleration[Target].x = Lax[Lane];
+            Acceleration[Target].y = Lay[Lane];
+            Acceleration[Target].z = Laz[Lane];
+            if constexpr (ComputePotential)
+                (*PositiveKernelPotential)[Target] = Lpot[Lane];
+        }
     }
 #endif
     return true;
 }
-void fillPowers(double value, int order, std::vector<double>& powers)
+
+template<bool ComputePotential>
+inline bool AccumulateP2PSelfPairScalar(
+    double xi, double yi, double zi, double mi,
+    double& sfx, double& sfy, double& sfz, double& spot,
+    const double* __restrict px, const double* __restrict py,
+    const double* __restrict pz, const double* __restrict pm,
+    double* __restrict ax, double* __restrict ay,
+    double* __restrict az, double* __restrict pot,
+    std::size_t j)
 {
-    powers.resize(static_cast<std::size_t>(order + 1));
+    const double dx = xi - px[j];
+    const double dy = yi - py[j];
+    const double dz = zi - pz[j];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    if(__builtin_expect(!(r2 > 0.0), 0))
+        return false;
+    const double invR = 1.0 / FastHardwareSqrt(r2);
+    const double invR3 = invR * invR * invR;
+    const double sj = pm[j] * invR3;
+    const double si = mi * invR3;
+    sfx -= dx * sj;
+    sfy -= dy * sj;
+    sfz -= dz * sj;
+    ax[j] += dx * si;
+    ay[j] += dy * si;
+    az[j] += dz * si;
+    if constexpr (ComputePotential) {
+        spot += pm[j] * invR;
+        pot[j] += mi * invR;
+    } else {
+        (void) spot;
+        (void) pot;
+    }
+    return true;
+}
+
+#if defined(USE_VCL_VECTORIZATION)
+template<typename VecType, bool ComputePotential>
+bool AccumulateP2PSelfLeafVcl(
+    const double* __restrict px, const double* __restrict py,
+    const double* __restrict pz, const double* __restrict pm,
+    const std::size_t* ids, std::size_t count,
+    double* __restrict ax, double* __restrict ay,
+    double* __restrict az, double* __restrict pot,
+    std::size_t& coincidentTarget, std::size_t& coincidentSource)
+{
+    constexpr std::size_t kWidth = static_cast<std::size_t>(VecType::size());
+    for(std::size_t i = 0; i + 1 < count; ++i) {
+        const double xi = px[i];
+        const double yi = py[i];
+        const double zi = pz[i];
+        const double mi = pm[i];
+        double sfx = ax[i];
+        double sfy = ay[i];
+        double sfz = az[i];
+        double spot = 0.0;
+        if constexpr (ComputePotential)
+            spot = pot[i];
+        std::size_t j = i + 1;
+        // Align vector RMW accesses on ax/ay/az/pot across outer iterations
+        // to avoid partial-overlap store-to-load forwarding stalls.
+        const std::size_t jAligned =
+            std::min(count, (j + kWidth - 1) & ~(kWidth - 1));
+        for(; j < jAligned; ++j) {
+            if(!AccumulateP2PSelfPairScalar<ComputePotential>(
+                   xi, yi, zi, mi, sfx, sfy, sfz, spot,
+                   px, py, pz, pm, ax, ay, az, pot, j)) {
+                coincidentTarget = ids[i];
+                coincidentSource = ids[j];
+                return false;
+            }
+        }
+        const VecType vxi(xi), vyi(yi), vzi(zi), vmi(mi);
+        VecType vfxi(0.0), vfyi(0.0), vfzi(0.0), vpoti(0.0);
+        for(; j + kWidth <= count; j += kWidth) {
+            const VecType dx = vxi - VecType().load(px + j);
+            const VecType dy = vyi - VecType().load(py + j);
+            const VecType dz = vzi - VecType().load(pz + j);
+            const VecType r2 = dx * dx + dy * dy + dz * dz;
+            if(__builtin_expect(horizontal_or(!(r2 > 0.0)), 0)) {
+                double r2Arr[kWidth];
+                r2.store(r2Arr);
+                for(std::size_t lane = 0; lane < kWidth; ++lane) {
+                    if(!(r2Arr[lane] > 0.0)) {
+                        coincidentTarget = ids[i];
+                        coincidentSource = ids[j + lane];
+                        return false;
+                    }
+                }
+            }
+            const VecType invR = 1.0 / sqrt(r2);
+            const VecType invR3 = invR * invR * invR;
+            const VecType vmj = VecType().load(pm + j);
+            const VecType sj = vmj * invR3;
+            const VecType si = vmi * invR3;
+            vfxi -= dx * sj;
+            vfyi -= dy * sj;
+            vfzi -= dz * sj;
+            (VecType().load(ax + j) + dx * si).store(ax + j);
+            (VecType().load(ay + j) + dy * si).store(ay + j);
+            (VecType().load(az + j) + dz * si).store(az + j);
+            if constexpr (ComputePotential) {
+                vpoti += vmj * invR;
+                (VecType().load(pot + j) + vmi * invR).store(pot + j);
+            }
+        }
+        sfx += horizontal_add(vfxi);
+        sfy += horizontal_add(vfyi);
+        sfz += horizontal_add(vfzi);
+        if constexpr (ComputePotential)
+            spot += horizontal_add(vpoti);
+        for(; j < count; ++j) {
+            if(!AccumulateP2PSelfPairScalar<ComputePotential>(
+                   xi, yi, zi, mi, sfx, sfy, sfz, spot,
+                   px, py, pz, pm, ax, ay, az, pot, j)) {
+                coincidentTarget = ids[i];
+                coincidentSource = ids[j];
+                return false;
+            }
+        }
+        ax[i] = sfx;
+        ay[i] = sfy;
+        az[i] = sfz;
+        if constexpr (ComputePotential)
+            pot[i] = spot;
+    }
+    return true;
+}
+#endif
+
+template<bool ComputePotential>
+bool AccumulateP2PSelfLeafSymImpl(
+    const double* __restrict px, const double* __restrict py,
+    const double* __restrict pz, const double* __restrict pm,
+    const std::size_t* ids, std::size_t count,
+    double* __restrict ax, double* __restrict ay,
+    double* __restrict az, double* __restrict pot,
+    std::size_t& coincidentTarget, std::size_t& coincidentSource)
+{
+#if defined(USE_VCL_VECTORIZATION) && defined(__AVX512F__) && (INSTRSET >= 9) && (MAX_VECTOR_SIZE >= 512)
+    return AccumulateP2PSelfLeafVcl<Vec8d, ComputePotential>(
+        px, py, pz, pm, ids, count, ax, ay, az, pot,
+        coincidentTarget, coincidentSource);
+#elif defined(USE_VCL_VECTORIZATION) && (INSTRSET >= 7)
+    return AccumulateP2PSelfLeafVcl<Vec4d, ComputePotential>(
+        px, py, pz, pm, ids, count, ax, ay, az, pot,
+        coincidentTarget, coincidentSource);
+#elif defined(USE_VCL_VECTORIZATION)
+    return AccumulateP2PSelfLeafVcl<Vec2d, ComputePotential>(
+        px, py, pz, pm, ids, count, ax, ay, az, pot,
+        coincidentTarget, coincidentSource);
+#else
+    constexpr std::size_t kChunk = 64;
+    alignas(64) double dxBuf[kChunk];
+    alignas(64) double dyBuf[kChunk];
+    alignas(64) double dzBuf[kChunk];
+    alignas(64) double r2Buf[kChunk];
+    for(std::size_t i = 0; i + 1 < count; ++i) {
+        const double xi = px[i];
+        const double yi = py[i];
+        const double zi = pz[i];
+        const double mi = pm[i];
+        double sfx = ax[i];
+        double sfy = ay[i];
+        double sfz = az[i];
+        double spot = 0.0;
+        if constexpr (ComputePotential)
+            spot = pot[i];
+        std::size_t j = i + 1;
+        const std::size_t jAligned =
+            std::min(count, (j + 3) & ~std::size_t(3));
+        for(; j < jAligned; ++j) {
+            if(!AccumulateP2PSelfPairScalar<ComputePotential>(
+                   xi, yi, zi, mi, sfx, sfy, sfz, spot,
+                   px, py, pz, pm, ax, ay, az, pot, j)) {
+                coincidentTarget = ids[i];
+                coincidentSource = ids[j];
+                return false;
+            }
+        }
+        for(std::size_t base = j; base < count; base += kChunk) {
+            const std::size_t len = std::min(kChunk, count - base);
+            const double* __restrict cpx = px + base;
+            const double* __restrict cpy = py + base;
+            const double* __restrict cpz = pz + base;
+            const double* __restrict cpm = pm + base;
+            double* __restrict cax = ax + base;
+            double* __restrict cay = ay + base;
+            double* __restrict caz = az + base;
+            #pragma omp simd
+            for(std::size_t k = 0; k < len; ++k) {
+                const double dx = xi - cpx[k];
+                const double dy = yi - cpy[k];
+                const double dz = zi - cpz[k];
+                dxBuf[k] = dx;
+                dyBuf[k] = dy;
+                dzBuf[k] = dz;
+                r2Buf[k] = dx * dx + dy * dy + dz * dz;
+            }
+            for(std::size_t k = 0; k < len; ++k) {
+                if(__builtin_expect(!(r2Buf[k] > 0.0), 0)) {
+                    coincidentTarget = ids[i];
+                    coincidentSource = ids[base + k];
+                    return false;
+                }
+            }
+            double* __restrict cpot = pot != nullptr ? pot + base : nullptr;
+            #pragma omp simd reduction(+:sfx,sfy,sfz,spot)
+            for(std::size_t k = 0; k < len; ++k) {
+                const double invR = 1.0 / std::sqrt(r2Buf[k]);
+                const double invR3 = invR * invR * invR;
+                const double mj = cpm[k];
+                const double sj = mj * invR3;
+                const double si = mi * invR3;
+                sfx -= dxBuf[k] * sj;
+                sfy -= dyBuf[k] * sj;
+                sfz -= dzBuf[k] * sj;
+                cax[k] += dxBuf[k] * si;
+                cay[k] += dyBuf[k] * si;
+                caz[k] += dzBuf[k] * si;
+                if constexpr (ComputePotential) {
+                    spot += mj * invR;
+                    cpot[k] += mi * invR;
+                }
+            }
+        }
+        ax[i] = sfx;
+        ay[i] = sfy;
+        az[i] = sfz;
+        if constexpr (ComputePotential)
+            pot[i] = spot;
+    }
+    return true;
+#endif
+}
+
+constexpr int kStackOrder = 16;
+
+inline void fillPowersRaw(double value, int order, double* powers)
+{
     powers[0] = 1.0;
     for(int i = 1; i <= order; ++i)
         powers[static_cast<std::size_t>(i)] =
             powers[static_cast<std::size_t>(i - 1)] * value;
 }
 
-double monomial(const FmmMultiIndex& index,
-                const std::vector<double>& x,
-                const std::vector<double>& y,
-                const std::vector<double>& z)
+inline double monomialRaw(const FmmMultiIndex& index,
+                          const double* x,
+                          const double* y,
+                          const double* z)
 {
     return x[static_cast<std::size_t>(index.x)] *
            y[static_cast<std::size_t>(index.y)] *
            z[static_cast<std::size_t>(index.z)];
 }
 
-double binomial(int n, int k)
+constexpr std::array<std::array<double, kStackOrder + 1>, kStackOrder + 1>
+makeBinomialTable()
+{
+    std::array<std::array<double, kStackOrder + 1>, kStackOrder + 1> table{};
+    for(int n = 0; n <= kStackOrder; ++n)
+    {
+        table[static_cast<std::size_t>(n)][0] = 1.0;
+        for(int k = 1; k <= n; ++k)
+        {
+            table[static_cast<std::size_t>(n)][static_cast<std::size_t>(k)] =
+                table[static_cast<std::size_t>(n - 1)][static_cast<std::size_t>(k - 1)] +
+                table[static_cast<std::size_t>(n - 1)][static_cast<std::size_t>(k)];
+        }
+    }
+    return table;
+}
+
+constexpr auto kBinomialTable = makeBinomialTable();
+
+inline double binomial(int n, int k)
 {
     if(k < 0 || k > n)
         return 0.0;
+    if(n <= kStackOrder)
+        return kBinomialTable[static_cast<std::size_t>(n)][static_cast<std::size_t>(k)];
     k = std::min(k, n - k);
     double result = 1.0;
     for(int i = 1; i <= k; ++i)
@@ -463,19 +787,32 @@ void FmmKernels::accumulateP2M(const FmmNode& leaf,
                                const FmmTaylorExpansion& layout,
                                std::vector<double>& multipoles)
 {
-    std::vector<double> x;
-    std::vector<double> y;
-    std::vector<double> z;
+    const int order = layout.order();
+    const std::size_t coeffCount = layout.coefficientCount();
+    double stackBuf[3 * (kStackOrder + 1)];
+    std::vector<double> heapBuf;
+    const std::size_t stride = static_cast<std::size_t>(order + 1);
+    double* base = stackBuf;
+    if(order > kStackOrder)
+    {
+        heapBuf.resize(3 * stride);
+        base = heapBuf.data();
+    }
+    double* const x = base;
+    double* const y = base + stride;
+    double* const z = base + 2 * stride;
+    double* const leafMultipoles = multipoles.data() + leaf.multipoleOffset;
     for(std::size_t k = leaf.particleBegin; k < leaf.particleEnd; ++k)
     {
         const std::size_t particle = particleOrder[k];
         const Vector3D displacement = positions[particle] - leaf.center;
-        fillPowers(displacement.x, layout.order(), x);
-        fillPowers(displacement.y, layout.order(), y);
-        fillPowers(displacement.z, layout.order(), z);
-        for(std::size_t i = 0; i < layout.coefficientCount(); ++i)
-            multipoles[leaf.multipoleOffset + i] += masses[particle] *
-                monomial(layout.multiIndex(i), x, y, z) * layout.inverseFactorial(i);
+        const double mass = masses[particle];
+        fillPowersRaw(displacement.x, order, x);
+        fillPowersRaw(displacement.y, order, y);
+        fillPowersRaw(displacement.z, order, z);
+        for(std::size_t i = 0; i < coeffCount; ++i)
+            leafMultipoles[i] += mass *
+                monomialRaw(layout.multiIndex(i), x, y, z) * layout.inverseFactorial(i);
     }
 }
 
@@ -485,18 +822,44 @@ void FmmKernels::translateM2M(const FmmNode& child,
                               std::vector<double>& multipoles)
 {
     const Vector3D displacement = child.center - parent.center;
-    std::vector<double> x;
-    std::vector<double> y;
-    std::vector<double> z;
-    fillPowers(displacement.x, layout.order(), x);
-    fillPowers(displacement.y, layout.order(), y);
-    fillPowers(displacement.z, layout.order(), z);
+    const int order = layout.order();
+    const std::size_t coeffCount = layout.coefficientCount();
+    double stackBuf[3 * (kStackOrder + 1)];
+    std::vector<double> heapBuf;
+    const std::size_t stride = static_cast<std::size_t>(order + 1);
+    double* base = stackBuf;
+    if(order > kStackOrder)
+    {
+        heapBuf.resize(3 * stride);
+        base = heapBuf.data();
+    }
+    double* const x = base;
+    double* const y = base + stride;
+    double* const z = base + 2 * stride;
+    fillPowersRaw(displacement.x, order, x);
+    fillPowersRaw(displacement.y, order, y);
+    fillPowersRaw(displacement.z, order, z);
 
-    for(std::size_t ai = 0; ai < layout.coefficientCount(); ++ai)
+    constexpr std::size_t kStackCoeff = 165; // fmmTaylorCoefficientCount(FMM_MAX_ORDER = 8)
+    double monoStack[kStackCoeff];
+    std::vector<double> monoHeap;
+    double* shiftedMonomial = monoStack;
+    if(coeffCount > kStackCoeff)
+    {
+        monoHeap.resize(coeffCount);
+        shiftedMonomial = monoHeap.data();
+    }
+    for(std::size_t d = 0; d < coeffCount; ++d)
+        shiftedMonomial[d] = monomialRaw(layout.multiIndex(d), x, y, z) *
+            layout.inverseFactorial(d);
+
+    const double* const childMultipoles = multipoles.data() + child.multipoleOffset;
+    double* const parentMultipoles = multipoles.data() + parent.multipoleOffset;
+    for(std::size_t ai = 0; ai < coeffCount; ++ai)
     {
         const FmmMultiIndex alpha = layout.multiIndex(ai);
         double translated = 0.0;
-        for(std::size_t bi = 0; bi < layout.coefficientCount(); ++bi)
+        for(std::size_t bi = 0; bi <= ai; ++bi)
         {
             const FmmMultiIndex beta = layout.multiIndex(bi);
             if(beta.x > alpha.x || beta.y > alpha.y || beta.z > alpha.z)
@@ -504,11 +867,9 @@ void FmmKernels::translateM2M(const FmmNode& child,
             const std::size_t difference = layout.index(alpha.x - beta.x,
                                                         alpha.y - beta.y,
                                                         alpha.z - beta.z);
-            translated += multipoles[child.multipoleOffset + bi] *
-                monomial(layout.multiIndex(difference), x, y, z) *
-                layout.inverseFactorial(difference);
+            translated += childMultipoles[bi] * shiftedMonomial[difference];
         }
-        multipoles[parent.multipoleOffset + ai] += translated;
+        parentMultipoles[ai] += translated;
     }
 }
 
@@ -549,43 +910,156 @@ void FmmKernels::translateM2LRaw(
             inversePowers[static_cast<std::size_t>(degree - 1)] *
             inverseDistanceScale;
 
+    if(layout.order() == 4)
+    {
+        // Order four has 35 coefficients grouped by total degree as
+        // 1, 3, 6, 10, 15 (210 M2L terms). Factor the distance scale by source
+        // and target degree and split by target degree for constant-trip-count
+        // contiguous SIMD dot products with zero FmmM2LTerm indirect loads.
+        const double s1 = inversePowers[1];
+        const double s2 = inversePowers[2];
+        const double s3 = inversePowers[3];
+        const double s4 = inversePowers[4];
+        const double s5 = inversePowers[5];
+
+        alignas(64) double scaledSource[35];
+        scaledSource[0] = sourceCoefficients[0];
+        for(std::size_t i = 1; i <= 3; ++i)
+            scaledSource[i] = sourceCoefficients[i] * s1;
+        for(std::size_t i = 4; i <= 9; ++i)
+            scaledSource[i] = sourceCoefficients[i] * s2;
+        for(std::size_t i = 10; i <= 19; ++i)
+            scaledSource[i] = sourceCoefficients[i] * s3;
+        for(std::size_t i = 20; i <= 34; ++i)
+            scaledSource[i] = sourceCoefficients[i] * s4;
+
+        static constexpr double kInvFactOrder4[35] = {
+            1.0,
+            1.0, 1.0, 1.0,
+            0.5, 1.0, 0.5, 1.0, 1.0, 0.5,
+            1.0 / 6.0, 0.5, 0.5, 1.0 / 6.0, 0.5, 1.0, 0.5, 0.5, 0.5, 1.0 / 6.0,
+            1.0 / 24.0, 1.0 / 6.0, 0.25, 1.0 / 6.0, 1.0 / 24.0,
+            1.0 / 6.0, 0.5, 0.5, 1.0 / 6.0,
+            0.25, 0.5, 0.25,
+            1.0 / 6.0, 1.0 / 6.0,
+            1.0 / 24.0
+        };
+
+        const double* __restrict op = translationOperator.data();
+        double* __restrict targetLocals = locals.data() + target.localOffset;
+        std::size_t termIndex = 0;
+
+        // Target degree 0 (1 target x 35 sources)
+        {
+            double translated = 0.0;
+            #pragma omp simd reduction(+:translated)
+            for(std::size_t s = 0; s < 35; ++s)
+                translated += op[s] * scaledSource[s];
+            termIndex = 35;
+            targetLocals[0] += s1 * translated;
+        }
+        // Target degree 1 (3 targets x 20 sources)
+        for(std::size_t t = 1; t <= 3; ++t)
+        {
+            const double* __restrict row = op + termIndex;
+            double translated = 0.0;
+            #pragma omp simd reduction(+:translated)
+            for(std::size_t s = 0; s < 20; ++s)
+                translated += row[s] * scaledSource[s];
+            termIndex += 20;
+            targetLocals[t] += s2 * translated;
+        }
+        // Target degree 2 (6 targets x 10 sources)
+        for(std::size_t t = 4; t <= 9; ++t)
+        {
+            const double* __restrict row = op + termIndex;
+            double translated = 0.0;
+            #pragma omp simd reduction(+:translated)
+            for(std::size_t s = 0; s < 10; ++s)
+                translated += row[s] * scaledSource[s];
+            termIndex += 10;
+            targetLocals[t] += (kInvFactOrder4[t] * s3) * translated;
+        }
+        // Target degree 3 (10 targets x 4 sources)
+        for(std::size_t t = 10; t <= 19; ++t)
+        {
+            const double* __restrict row = op + termIndex;
+            const double translated =
+                (row[0] * scaledSource[0] + row[1] * scaledSource[1]) +
+                (row[2] * scaledSource[2] + row[3] * scaledSource[3]);
+            termIndex += 4;
+            targetLocals[t] += (kInvFactOrder4[t] * s4) * translated;
+        }
+        // Target degree 4 (15 targets x 1 source; termIndex == 195)
+        const double s5m0 = s5 * scaledSource[0];
+        #pragma omp simd
+        for(std::size_t t = 20; t <= 34; ++t)
+            targetLocals[t] += (kInvFactOrder4[t] * s5m0) * op[175 + t];
+        return;
+    }
+
     if(layout.order() == 3)
     {
         // Order three has 20 coefficients grouped by total degree as
-        // 1, 3, 6, 10. M2L terms retain source-index order within each
-        // target coefficient, so factor the distance scale by source and
-        // target degree instead of loading and multiplying it for all 84
-        // terms independently.
-        std::array<double, 20> scaledSource{};
-        for(std::size_t sourceIndex = 0; sourceIndex < scaledSource.size();
-            ++sourceIndex)
-        {
-            const int sourceDegree = sourceIndex == 0 ? 0 :
-                (sourceIndex <= 3 ? 1 : (sourceIndex <= 9 ? 2 : 3));
-            scaledSource[sourceIndex] = sourceCoefficients[sourceIndex] *
-                inversePowers[static_cast<std::size_t>(sourceDegree)];
-        }
+        // 1, 3, 6, 10 (84 M2L terms). Factor the distance scale by source
+        // and target degree for contiguous SIMD dot products.
+        const double s1 = inversePowers[1];
+        const double s2 = inversePowers[2];
+        const double s3 = inversePowers[3];
+        const double s4 = inversePowers[4];
 
+        alignas(64) double scaledSource[20];
+        scaledSource[0] = sourceCoefficients[0];
+        for(std::size_t i = 1; i <= 3; ++i)
+            scaledSource[i] = sourceCoefficients[i] * s1;
+        for(std::size_t i = 4; i <= 9; ++i)
+            scaledSource[i] = sourceCoefficients[i] * s2;
+        for(std::size_t i = 10; i <= 19; ++i)
+            scaledSource[i] = sourceCoefficients[i] * s3;
+
+        static constexpr double kInvFactOrder3[20] = {
+            1.0,
+            1.0, 1.0, 1.0,
+            0.5, 1.0, 0.5, 1.0, 1.0, 0.5,
+            1.0 / 6.0, 0.5, 0.5, 1.0 / 6.0, 0.5, 1.0, 0.5, 0.5, 0.5, 1.0 / 6.0
+        };
+
+        const double* __restrict op = translationOperator.data();
+        double* __restrict targetLocals = locals.data() + target.localOffset;
         std::size_t termIndex = 0;
-        for(std::size_t targetIndex = 0; targetIndex < scaledSource.size();
-            ++targetIndex)
+
         {
-            const int targetDegree = targetIndex == 0 ? 0 :
-                (targetIndex <= 3 ? 1 : (targetIndex <= 9 ? 2 : 3));
-            const std::size_t sourceCount = targetDegree == 0 ? 20 :
-                (targetDegree == 1 ? 10 : (targetDegree == 2 ? 4 : 1));
             double translated = 0.0;
-            for(std::size_t sourceIndex = 0; sourceIndex < sourceCount;
-                ++sourceIndex, ++termIndex)
-            {
-                translated += translationOperator[termIndex] *
-                    scaledSource[sourceIndex];
-            }
-            locals[target.localOffset + targetIndex] +=
-                layout.inverseFactorial(targetIndex) *
-                inversePowers[static_cast<std::size_t>(targetDegree + 1)] *
-                translated;
+            #pragma omp simd reduction(+:translated)
+            for(std::size_t s = 0; s < 20; ++s)
+                translated += op[s] * scaledSource[s];
+            termIndex = 20;
+            targetLocals[0] += s1 * translated;
         }
+        for(std::size_t t = 1; t <= 3; ++t)
+        {
+            const double* __restrict row = op + termIndex;
+            double translated = 0.0;
+            #pragma omp simd reduction(+:translated)
+            for(std::size_t s = 0; s < 10; ++s)
+                translated += row[s] * scaledSource[s];
+            termIndex += 10;
+            targetLocals[t] += s2 * translated;
+        }
+        for(std::size_t t = 4; t <= 9; ++t)
+        {
+            const double* __restrict row = op + termIndex;
+            const double translated =
+                (row[0] * scaledSource[0] + row[1] * scaledSource[1]) +
+                (row[2] * scaledSource[2] + row[3] * scaledSource[3]);
+            termIndex += 4;
+            targetLocals[t] += (kInvFactOrder3[t] * s3) * translated;
+        }
+        // Target degree 3 (10 targets x 1 source; termIndex == 74)
+        const double s4m0 = s4 * scaledSource[0];
+        #pragma omp simd
+        for(std::size_t t = 10; t <= 19; ++t)
+            targetLocals[t] += (kInvFactOrder3[t] * s4m0) * op[64 + t];
         return;
     }
 
@@ -672,32 +1146,45 @@ void FmmKernels::translateL2L(const FmmNode& parent,
                               std::vector<double>& locals)
 {
     const Vector3D displacement = child.center - parent.center;
-    std::vector<double> x;
-    std::vector<double> y;
-    std::vector<double> z;
-    fillPowers(displacement.x, layout.order(), x);
-    fillPowers(displacement.y, layout.order(), y);
-    fillPowers(displacement.z, layout.order(), z);
+    const int order = layout.order();
+    const std::size_t coeffCount = layout.coefficientCount();
+    double stackBuf[3 * (kStackOrder + 1)];
+    std::vector<double> heapBuf;
+    const std::size_t stride = static_cast<std::size_t>(order + 1);
+    double* base = stackBuf;
+    if(order > kStackOrder)
+    {
+        heapBuf.resize(3 * stride);
+        base = heapBuf.data();
+    }
+    double* const x = base;
+    double* const y = base + stride;
+    double* const z = base + 2 * stride;
+    fillPowersRaw(displacement.x, order, x);
+    fillPowersRaw(displacement.y, order, y);
+    fillPowersRaw(displacement.z, order, z);
 
-    for(std::size_t bi = 0; bi < layout.coefficientCount(); ++bi)
+    const double* const parentLocals = locals.data() + parent.localOffset;
+    double* const childLocals = locals.data() + child.localOffset;
+    for(std::size_t bi = 0; bi < coeffCount; ++bi)
     {
         const FmmMultiIndex beta = layout.multiIndex(bi);
         double translated = 0.0;
-        for(std::size_t ai = 0; ai < layout.coefficientCount(); ++ai)
+        for(std::size_t ai = bi; ai < coeffCount; ++ai)
         {
             const FmmMultiIndex alpha = layout.multiIndex(ai);
             if(alpha.x < beta.x || alpha.y < beta.y || alpha.z < beta.z)
                 continue;
             const FmmMultiIndex difference = {
                 alpha.x - beta.x, alpha.y - beta.y, alpha.z - beta.z};
-            translated += locals[parent.localOffset + ai] *
+            translated += parentLocals[ai] *
                 binomial(alpha.x, beta.x) * binomial(alpha.y, beta.y) *
                 binomial(alpha.z, beta.z) *
                 x[static_cast<std::size_t>(difference.x)] *
                 y[static_cast<std::size_t>(difference.y)] *
                 z[static_cast<std::size_t>(difference.z)];
         }
-        locals[child.localOffset + bi] += translated;
+        childLocals[bi] += translated;
     }
 }
 
@@ -710,40 +1197,58 @@ void FmmKernels::evaluateL2P(const FmmNode& leaf,
                              std::vector<double>* positiveKernelPotential,
                              const std::vector<unsigned char>* particleTargetMask)
 {
-    std::vector<double> x;
-    std::vector<double> y;
-    std::vector<double> z;
+    const int order = layout.order();
+    const std::size_t coeffCount = layout.coefficientCount();
+    double stackBuf[3 * (kStackOrder + 1)];
+    std::vector<double> heapBuf;
+    const std::size_t stride = static_cast<std::size_t>(order + 1);
+    double* base = stackBuf;
+    if(order > kStackOrder)
+    {
+        heapBuf.resize(3 * stride);
+        base = heapBuf.data();
+    }
+    double* const x = base;
+    double* const y = base + stride;
+    double* const z = base + 2 * stride;
+    const double* const leafLocals = locals.data() + leaf.localOffset;
     for(std::size_t k = leaf.particleBegin; k < leaf.particleEnd; ++k)
     {
         const std::size_t particle = particleOrder[k];
         if(particleTargetMask != nullptr && (*particleTargetMask)[particle] == 0)
             continue;
         const Vector3D displacement = positions[particle] - leaf.center;
-        fillPowers(displacement.x, layout.order(), x);
-        fillPowers(displacement.y, layout.order(), y);
-        fillPowers(displacement.z, layout.order(), z);
-        for(std::size_t i = 0; i < layout.coefficientCount(); ++i)
+        fillPowersRaw(displacement.x, order, x);
+        fillPowersRaw(displacement.y, order, y);
+        fillPowersRaw(displacement.z, order, z);
+        double ax = acceleration[particle].x;
+        double ay = acceleration[particle].y;
+        double az = acceleration[particle].z;
+        double pot = positiveKernelPotential != nullptr ? (*positiveKernelPotential)[particle] : 0.0;
+        for(std::size_t i = 0; i < coeffCount; ++i)
         {
             const FmmMultiIndex alpha = layout.multiIndex(i);
-            const double coefficient = locals[leaf.localOffset + i];
+            const double coefficient = leafLocals[i];
+            const double xPow = x[static_cast<std::size_t>(alpha.x)];
+            const double yPow = y[static_cast<std::size_t>(alpha.y)];
+            const double zPow = z[static_cast<std::size_t>(alpha.z)];
             if(positiveKernelPotential != nullptr)
-                (*positiveKernelPotential)[particle] += coefficient * monomial(alpha, x, y, z);
+                pot += coefficient * xPow * yPow * zPow;
             if(alpha.x > 0)
-                acceleration[particle].x += static_cast<double>(alpha.x) * coefficient *
-                    x[static_cast<std::size_t>(alpha.x - 1)] *
-                    y[static_cast<std::size_t>(alpha.y)] *
-                    z[static_cast<std::size_t>(alpha.z)];
+                ax += static_cast<double>(alpha.x) * coefficient *
+                    x[static_cast<std::size_t>(alpha.x - 1)] * yPow * zPow;
             if(alpha.y > 0)
-                acceleration[particle].y += static_cast<double>(alpha.y) * coefficient *
-                    x[static_cast<std::size_t>(alpha.x)] *
-                    y[static_cast<std::size_t>(alpha.y - 1)] *
-                    z[static_cast<std::size_t>(alpha.z)];
+                ay += static_cast<double>(alpha.y) * coefficient *
+                    xPow * y[static_cast<std::size_t>(alpha.y - 1)] * zPow;
             if(alpha.z > 0)
-                acceleration[particle].z += static_cast<double>(alpha.z) * coefficient *
-                    x[static_cast<std::size_t>(alpha.x)] *
-                    y[static_cast<std::size_t>(alpha.y)] *
-                    z[static_cast<std::size_t>(alpha.z - 1)];
+                az += static_cast<double>(alpha.z) * coefficient *
+                    xPow * yPow * z[static_cast<std::size_t>(alpha.z - 1)];
         }
+        acceleration[particle].x = ax;
+        acceleration[particle].y = ay;
+        acceleration[particle].z = az;
+        if(positiveKernelPotential != nullptr)
+            (*positiveKernelPotential)[particle] = pot;
     }
 }
 
@@ -891,6 +1396,169 @@ void FmmKernels::accumulateM2POrder3(
     }
 }
 
+void FmmKernels::accumulateM2POrder4(
+    const Vector3D& displacement,
+    const double* sourceCoefficients,
+    Vector3D& acceleration,
+    double* positiveKernelPotential)
+{
+    const double x = displacement.x;
+    const double y = displacement.y;
+    const double z = displacement.z;
+    const double r2 = x * x + y * y + z * z;
+    if(!(r2 > 0.0) || !std::isfinite(r2))
+        throw UniversalError(
+            "FmmKernels::accumulateM2POrder4: invalid center separation");
+
+    // Normalized unit-vector polynomials P_gamma(n) with D^gamma(1/r) = P_gamma(n) * r^{-(|gamma|+1)}
+    // avoid underflow/overflow at astrophysical length scales and factor out invR^k per degree.
+    const double invR = 1.0 / FastHardwareSqrt(r2);
+    const double invR2 = invR * invR;
+    const double invR3 = invR * invR2;
+    const double invR4 = invR2 * invR2;
+    const double invR5 = invR4 * invR;
+
+    const double nx = x * invR;
+    const double ny = y * invR;
+    const double nz = z * invR;
+    const double nx2 = nx * nx;
+    const double ny2 = ny * ny;
+    const double nz2 = nz * nz;
+    const double nxy = nx * ny;
+    const double nxz = nx * nz;
+    const double nyz = ny * nz;
+
+    const double px = -nx;
+    const double py = -ny;
+    const double pz = -nz;
+
+    const double pxx = 3.0 * nx2 - 1.0;
+    const double pyy = 3.0 * ny2 - 1.0;
+    const double pzz = 3.0 * nz2 - 1.0;
+    const double pxy = 3.0 * nxy;
+    const double pxz = 3.0 * nxz;
+    const double pyz = 3.0 * nyz;
+
+    const double fifteenNx2 = 15.0 * nx2;
+    const double fifteenNy2 = 15.0 * ny2;
+    const double fifteenNz2 = 15.0 * nz2;
+    const double pxxx = nx * (9.0 - fifteenNx2);
+    const double pxxy = ny * (3.0 - fifteenNx2);
+    const double pxxz = nz * (3.0 - fifteenNx2);
+    const double pxyy = nx * (3.0 - fifteenNy2);
+    const double pxyz = -15.0 * nxy * nz;
+    const double pxzz = nx * (3.0 - fifteenNz2);
+    const double pyyy = ny * (9.0 - fifteenNy2);
+    const double pyyz = nz * (3.0 - fifteenNy2);
+    const double pyzz = ny * (3.0 - fifteenNz2);
+    const double pzzz = nz * (9.0 - fifteenNz2);
+
+    const double aNx2 = 105.0 * nx2;
+    const double aNy2 = 105.0 * ny2;
+    const double aNz2 = 105.0 * nz2;
+    const double pxxxx = nx2 * (aNx2 - 90.0) + 9.0;
+    const double pyyyy = ny2 * (aNy2 - 90.0) + 9.0;
+    const double pzzzz = nz2 * (aNz2 - 90.0) + 9.0;
+    const double pxxxy = nxy * (aNx2 - 45.0);
+    const double pxxxz = nxz * (aNx2 - 45.0);
+    const double pxyyy = nxy * (aNy2 - 45.0);
+    const double pyyyz = nyz * (aNy2 - 45.0);
+    const double pxzzz = nxz * (aNz2 - 45.0);
+    const double pyzzz = nyz * (aNz2 - 45.0);
+    const double pxxyy = aNx2 * ny2 - 15.0 * (nx2 + ny2) + 3.0;
+    const double pxxzz = aNx2 * nz2 - 15.0 * (nx2 + nz2) + 3.0;
+    const double pyyzz = aNy2 * nz2 - 15.0 * (ny2 + nz2) + 3.0;
+    const double pxxyz = nyz * (aNx2 - 15.0);
+    const double pxyyz = nxz * (aNy2 - 15.0);
+    const double pxyzz = nxy * (aNz2 - 15.0);
+
+    // Canonical FmmTaylorExpansion(4) order (degrees 0..3):
+    const double m0 = sourceCoefficients[0];
+    const double mz = sourceCoefficients[1];
+    const double my = sourceCoefficients[2];
+    const double mx = sourceCoefficients[3];
+    const double mzz = sourceCoefficients[4];
+    const double myz = sourceCoefficients[5];
+    const double myy = sourceCoefficients[6];
+    const double mxz = sourceCoefficients[7];
+    const double mxy = sourceCoefficients[8];
+    const double mxx = sourceCoefficients[9];
+    const double mzzz = sourceCoefficients[10];
+    const double myzz = sourceCoefficients[11];
+    const double myyz = sourceCoefficients[12];
+    const double myyy = sourceCoefficients[13];
+    const double mxzz = sourceCoefficients[14];
+    const double mxyz = sourceCoefficients[15];
+    const double mxyy = sourceCoefficients[16];
+    const double mxxz = sourceCoefficients[17];
+    const double mxxy = sourceCoefficients[18];
+    const double mxxx = sourceCoefficients[19];
+
+    acceleration.x +=
+        (m0 * px) * invR2 -
+        (mx * pxx + my * pxy + mz * pxz) * invR3 +
+        (mxx * pxxx + mxy * pxxy + mxz * pxxz +
+         myy * pxyy + myz * pxyz + mzz * pxzz) * invR4 -
+        (mxxx * pxxxx + mxxy * pxxxy + mxxz * pxxxz +
+         mxyy * pxxyy + mxyz * pxxyz + mxzz * pxxzz +
+         myyy * pxyyy + myyz * pxyyz + myzz * pxyzz +
+         mzzz * pxzzz) * invR5;
+
+    acceleration.y +=
+        (m0 * py) * invR2 -
+        (mx * pxy + my * pyy + mz * pyz) * invR3 +
+        (mxx * pxxy + mxy * pxyy + mxz * pxyz +
+         myy * pyyy + myz * pyyz + mzz * pyzz) * invR4 -
+        (mxxx * pxxxy + mxxy * pxxyy + mxxz * pxxyz +
+         mxyy * pxyyy + mxyz * pxyyz + mxzz * pxyzz +
+         myyy * pyyyy + myyz * pyyyz + myzz * pyyzz +
+         mzzz * pyzzz) * invR5;
+
+    acceleration.z +=
+        (m0 * pz) * invR2 -
+        (mx * pxz + my * pyz + mz * pzz) * invR3 +
+        (mxx * pxxz + mxy * pxyz + mxz * pxzz +
+         myy * pyyz + myz * pyzz + mzz * pzzz) * invR4 -
+        (mxxx * pxxxz + mxxy * pxxyz + mxxz * pxxzz +
+         mxyy * pxyyz + mxyz * pxyzz + mxzz * pxzzz +
+         myyy * pyyyz + myyz * pyyzz + myzz * pyzzz +
+         mzzz * pzzzz) * invR5;
+
+    if(positiveKernelPotential != nullptr)
+    {
+        const double mzzzz = sourceCoefficients[20];
+        const double myzzz = sourceCoefficients[21];
+        const double myyzz = sourceCoefficients[22];
+        const double myyyz = sourceCoefficients[23];
+        const double myyyy = sourceCoefficients[24];
+        const double mxzzz = sourceCoefficients[25];
+        const double mxyzz = sourceCoefficients[26];
+        const double mxyyz = sourceCoefficients[27];
+        const double mxyyy = sourceCoefficients[28];
+        const double mxxzz = sourceCoefficients[29];
+        const double mxxyz = sourceCoefficients[30];
+        const double mxxyy = sourceCoefficients[31];
+        const double mxxxz = sourceCoefficients[32];
+        const double mxxxy = sourceCoefficients[33];
+        const double mxxxx = sourceCoefficients[34];
+
+        *positiveKernelPotential +=
+            m0 * invR -
+            (mx * px + my * py + mz * pz) * invR2 +
+            (mxx * pxx + mxy * pxy + mxz * pxz +
+             myy * pyy + myz * pyz + mzz * pzz) * invR3 -
+            (mxxx * pxxx + mxxy * pxxy + mxxz * pxxz +
+             mxyy * pxyy + mxyz * pxyz + mxzz * pxzz +
+             myyy * pyyy + myyz * pyyz + myzz * pyzz +
+             mzzz * pzzz) * invR4 +
+            (mxxxx * pxxxx + mxxxy * pxxxy + mxxxz * pxxxz +
+             mxxyy * pxxyy + mxxyz * pxxyz + mxxzz * pxxzz +
+             mxyyy * pxyyy + mxyyz * pxyyz + mxyzz * pxyzz +
+             mxzzz * pxzzz + myyyy * pyyyy + myyyz * pyyyz +
+             myyzz * pyyzz + myzzz * pyzzz + mzzzz * pzzzz) * invR5;
+    }
+}
+
 void FmmKernels::accumulateM2P(
     const Vector3D& displacement,
     const FmmTaylorExpansion& layout,
@@ -899,6 +1567,24 @@ void FmmKernels::accumulateM2P(
     double* positiveKernelPotential,
     std::vector<double>& derivativeScratch)
 {
+    if(layout.order() == 4)
+    {
+        accumulateM2POrder4(displacement, sourceCoefficients, acceleration,
+                            positiveKernelPotential);
+        return;
+    }
+    if(layout.order() == 3)
+    {
+        accumulateM2POrder3(displacement, sourceCoefficients, acceleration,
+                            positiveKernelPotential);
+        return;
+    }
+    if(layout.order() == 2)
+    {
+        accumulateM2POrder2(displacement, sourceCoefficients, acceleration,
+                            positiveKernelPotential);
+        return;
+    }
     computeKernelDerivativesImpl(displacement, layout, derivativeScratch);
     const std::vector<std::size_t>& offsets = layout.m2lOffsets();
     const std::vector<FmmM2LTerm>& terms = layout.m2lTerms();
@@ -1007,6 +1693,73 @@ void FmmKernels::accumulateP2P(const std::vector<Vector3D>& targetPositions,
     if(ActiveCount == 0)
         return;
 
+    const bool isSelfLeaf = sameParticleSet &&
+        &targetPositions == &sourcePositions &&
+        &targetOrder == &sourceOrder &&
+        targetBegin == sourceBegin &&
+        targetEnd == sourceEnd &&
+        ActiveCount == TargetCount;
+
+    if(isSelfLeaf) {
+        if(TargetCount <= 1)
+            return;
+        const std::size_t numArrays = positiveKernelPotential != nullptr ? 8 : 7;
+        alignas(64) double SelfStack[8 * StackCap];
+        std::vector<double> SelfHeap;
+        double* SelfBuf = SelfStack;
+        if(TargetCount > StackCap) {
+            SelfHeap.resize(numArrays * TargetCount);
+            SelfBuf = SelfHeap.data();
+        }
+        double* const Px = SelfBuf;
+        double* const Py = SelfBuf + TargetCount;
+        double* const Pz = SelfBuf + 2 * TargetCount;
+        double* const Pm = SelfBuf + 3 * TargetCount;
+        double* const Ax = SelfBuf + 4 * TargetCount;
+        double* const Ay = SelfBuf + 5 * TargetCount;
+        double* const Az = SelfBuf + 6 * TargetCount;
+        double* const Pot = positiveKernelPotential != nullptr
+            ? (SelfBuf + 7 * TargetCount) : nullptr;
+        for(std::size_t k = 0; k < TargetCount; ++k) {
+            const std::size_t id = ActivePtr[k];
+            Px[k] = targetPositions[id].x;
+            Py[k] = targetPositions[id].y;
+            Pz[k] = targetPositions[id].z;
+            Pm[k] = sourceMasses[id];
+            Ax[k] = 0.0;
+            Ay[k] = 0.0;
+            Az[k] = 0.0;
+            if(Pot != nullptr)
+                Pot[k] = 0.0;
+        }
+        std::size_t CoincidentTarget = 0;
+        std::size_t CoincidentSource = 0;
+        const bool ok = Pot != nullptr
+            ? AccumulateP2PSelfLeafSymImpl<true>(
+                  Px, Py, Pz, Pm, ActivePtr, TargetCount,
+                  Ax, Ay, Az, Pot, CoincidentTarget, CoincidentSource)
+            : AccumulateP2PSelfLeafSymImpl<false>(
+                  Px, Py, Pz, Pm, ActivePtr, TargetCount,
+                  Ax, Ay, Az, nullptr, CoincidentTarget, CoincidentSource);
+        if(!ok) {
+            UniversalError eo("FmmKernels::accumulateP2P: coincident source and target positions");
+            eo.addEntry("target_index", CoincidentTarget);
+            eo.addEntry("source_index", CoincidentSource);
+            throw eo;
+        }
+        for(std::size_t k = 0; k < TargetCount; ++k) {
+            const std::size_t id = ActivePtr[k];
+            acceleration[id].x += Ax[k];
+            acceleration[id].y += Ay[k];
+            acceleration[id].z += Az[k];
+            if(Pot != nullptr)
+                (*positiveKernelPotential)[id] += Pot[k];
+        }
+        evaluatedPairs += static_cast<std::uint64_t>(TargetCount) *
+                          static_cast<std::uint64_t>(TargetCount - 1);
+        return;
+    }
+
     double SrcXStack[StackCap];
     double SrcYStack[StackCap];
     double SrcZStack[StackCap];
@@ -1042,11 +1795,16 @@ void FmmKernels::accumulateP2P(const std::vector<Vector3D>& targetPositions,
         SrcM[k] = sourceMasses[source];
         SrcId[k] = source;
     }
+    // Distinct leaves in the same tree have disjoint particle ranges, so they
+    // cannot contain self-pairs; SrcId is still passed for exact coincident reporting.
+    const bool disjointSameOrder = (&targetOrder == &sourceOrder) &&
+        (targetEnd <= sourceBegin || sourceEnd <= targetBegin);
+    const bool effectiveSameParticleSet = sameParticleSet && !disjointSameOrder;
     std::size_t CoincidentTarget = 0;
     std::size_t CoincidentSource = 0;
     if(!accumulateP2PSimdSoA(targetPositions, ActivePtr, ActiveCount,
                              Vector3D(0.0, 0.0, 0.0), SrcX, SrcY, SrcZ, SrcM,
-                             SrcId, SourceCount, sameParticleSet,
+                             SrcId, SourceCount, effectiveSameParticleSet,
                              acceleration, positiveKernelPotential,
                              evaluatedPairs, CoincidentTarget,
                              CoincidentSource)) {
