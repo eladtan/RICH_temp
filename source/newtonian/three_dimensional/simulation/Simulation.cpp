@@ -1128,7 +1128,7 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
 
 constexpr std::uint32_t WakeBvhLeafCapacity = 32;
 constexpr std::uint32_t WakeBvhMaxSpatialDepth = 48;
-constexpr std::uint64_t WakeBvhRebuildInterval = 16;
+constexpr std::uint64_t WakeBvhRebuildInterval = 32;
 
 struct WakeSourceBox
 {
@@ -1992,7 +1992,7 @@ double WakeNodeSplitGain(Simulation::IndividualWakeFastCache::BvhNode const& Par
     {
         double const SMax = std::max(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
         double const SMin = std::min(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
-        if(SMax > 1.25 * SMin && SMax > 0.0)
+        if(SMax > 0.0 && SMin < 0.8 * SMax)
             SleepFactor = 0.5 * (SMax - SMin) / SMax;
     }
     double const GeomFactor = EmptyFrac > 1e-6 ? EmptyFrac : (1e-6 * NormPerimGain);
@@ -2297,13 +2297,26 @@ void RefitRemoteRouteBvhFull(std::vector<WakeRemoteRouteEntry> const& Entries,
     }
 }
 
-struct WakeDistributedRouteCache
+std::uint8_t WakeEventTierKey(std::uint64_t const EventTick)
 {
-    Simulation::IndividualWakeFastCache const* Owner = nullptr;
-    int RankCount = 0;
-    int LocalRank = -1;
-    std::uint64_t OwnershipEpoch = std::numeric_limits<std::uint64_t>::max();
+    if(EventTick == 0)
+        return 64;
+    std::uint8_t Bit = 0;
+    std::uint64_t Value = EventTick;
+    while((Value & 1ULL) == 0ULL)
+    {
+        Value >>= 1;
+        ++Bit;
+    }
+    return Bit;
+}
+
+struct WakeDistributedRouteSlot
+{
+    std::uint8_t TierKey = 255;
+    std::uint64_t LastUsedOrder = 0;
     std::uint64_t CachedBvhNodeCount = 0;
+    std::uint64_t CachedBvhTopologyGen = 0;
     std::uint64_t EventsSinceFullRefresh = 0;
     std::vector<std::uint32_t> LocalFrontierNodes;
     std::vector<std::uint32_t> LocalSkippedActiveNodes;
@@ -2313,13 +2326,96 @@ struct WakeDistributedRouteCache
     bool RemoteBvhValid = false;
     bool Valid = false;
 
-    void Invalidate(void)
+    void Invalidate(bool const ReleaseMemory = false)
     {
         Valid = false;
         RemoteBvhValid = false;
+        TierKey = 255;
+        CachedBvhNodeCount = 0;
+        CachedBvhTopologyGen = 0;
         EventsSinceFullRefresh = 0;
         LocalFrontierNodes.clear();
         LocalSkippedActiveNodes.clear();
+        if(ReleaseMemory)
+        {
+            std::vector<std::uint32_t>().swap(LocalFrontierNodes);
+            std::vector<std::uint32_t>().swap(LocalSkippedActiveNodes);
+            std::vector<WakeRankRouteSummary>().swap(AllSummaries);
+            std::vector<WakeRemoteRouteEntry>().swap(RemoteEntries);
+            std::vector<WakeRemoteBvhNode>().swap(RemoteBvhNodes);
+        }
+    }
+};
+
+// Multi-tier LRU route cache (file-local; 0 B persistent class/struct growth):
+// ITS cycles deterministically through 2-5 binary event tiers (b30, b31, b32,
+// b33, b34), each with its own passive shell set.  Keeping one slot per active
+// tier eliminates 1-slot ping-pong thrashing (81/81 full 1.8 MB Allgathers ->
+// ~4 cold Allgathers per AMR super-cycle) with 100% bit-exact deadlines.
+struct WakeDistributedRouteCache
+{
+    static constexpr std::size_t MaxTierSlots = 5;
+    Simulation::IndividualWakeFastCache const* Owner = nullptr;
+    int RankCount = 0;
+    int LocalRank = -1;
+    std::uint64_t OwnershipEpoch = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t LocalBvhTopologyGen = 1;
+    std::uint64_t UseCounter = 0;
+    std::array<WakeDistributedRouteSlot, MaxTierSlots> Slots;
+
+    void Invalidate(void)
+    {
+        Owner = nullptr;
+        RankCount = 0;
+        LocalRank = -1;
+        OwnershipEpoch = std::numeric_limits<std::uint64_t>::max();
+        ++LocalBvhTopologyGen;
+        UseCounter = 0;
+        for(WakeDistributedRouteSlot& Slot : Slots)
+            Slot.Invalidate(true);
+    }
+
+    void EnsureEpoch(Simulation::IndividualWakeFastCache const* const InOwner,
+                     int const InRankCount, int const InLocalRank,
+                     std::uint64_t const InOwnershipEpoch)
+    {
+        if(Owner != InOwner || RankCount != InRankCount ||
+           LocalRank != InLocalRank || OwnershipEpoch != InOwnershipEpoch)
+        {
+            Invalidate();
+            Owner = InOwner;
+            RankCount = InRankCount;
+            LocalRank = InLocalRank;
+            OwnershipEpoch = InOwnershipEpoch;
+        }
+    }
+
+    WakeDistributedRouteSlot& SelectSlot(std::uint8_t const TierKey)
+    {
+        ++UseCounter;
+        for(WakeDistributedRouteSlot& Slot : Slots)
+        {
+            if(Slot.Valid && Slot.TierKey == TierKey)
+            {
+                Slot.LastUsedOrder = UseCounter;
+                return Slot;
+            }
+        }
+        std::size_t Victim = 0;
+        for(std::size_t i = 0; i < MaxTierSlots; ++i)
+        {
+            if(!Slots[i].Valid)
+            {
+                Victim = i;
+                break;
+            }
+            if(Slots[i].LastUsedOrder < Slots[Victim].LastUsedOrder)
+                Victim = i;
+        }
+        Slots[Victim].Invalidate(false);
+        Slots[Victim].TierKey = TierKey;
+        Slots[Victim].LastUsedOrder = UseCounter;
+        return Slots[Victim];
     }
 };
 
@@ -2793,35 +2889,37 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
 
     auto const distributed_start = std::chrono::steady_clock::now();
     WakeDistributedRouteCache& RouteCache = WakeDistributedCacheInstance();
+    RouteCache.EnsureEpoch(&Cache, rank_count, local_rank, OwnershipEpoch);
+    if(!ReusedWakeBvhTopology)
+        ++RouteCache.LocalBvhTopologyGen;
+    std::uint8_t const EventTierKey = WakeEventTierKey(context.event_tick);
+    WakeDistributedRouteSlot& Slot = RouteCache.SelectSlot(EventTierKey);
     bool const LocalHasPassive = local_failure.empty() &&
         !Cache.BvhNodes.empty() && Cache.BvhNodes[0].HasPassive != 0;
     bool const TableMatches =
-        RouteCache.Valid &&
-        RouteCache.Owner == &Cache &&
-        RouteCache.RankCount == rank_count &&
-        RouteCache.LocalRank == local_rank &&
-        RouteCache.OwnershipEpoch == OwnershipEpoch &&
-        RouteCache.AllSummaries.size() == static_cast<std::size_t>(rank_count) &&
-        RouteCache.EventsSinceFullRefresh < 32;
+        Slot.Valid &&
+        Slot.TierKey == EventTierKey &&
+        Slot.AllSummaries.size() == static_cast<std::size_t>(rank_count) &&
+        Slot.EventsSinceFullRefresh < 32;
 
     WakeSleepDelta LocalDelta;
     LocalDelta.LocalSourceCount = static_cast<std::uint64_t>(local_wake_sources.size());
     bool OwnSummaryClean = false;
     if(local_failure.empty() && TableMatches)
     {
-        WakeRankRouteSummary const& CachedOwn = RouteCache.AllSummaries[static_cast<std::size_t>(local_rank)];
+        WakeRankRouteSummary const& CachedOwn = Slot.AllSummaries[static_cast<std::size_t>(local_rank)];
         if(Cache.BvhNodes.empty() || !LocalHasPassive)
         {
             OwnSummaryClean = (CachedOwn.SubBoxCount == 0);
             LocalDelta.RootMaxRemainingSleep = 0.0f;
         }
-        else if(ReusedWakeBvhTopology &&
-                RouteCache.CachedBvhNodeCount == Cache.BvhNodes.size() &&
-                !RouteCache.LocalFrontierNodes.empty() &&
-                RouteCache.LocalFrontierNodes.size() == CachedOwn.SubBoxCount)
+        else if(Slot.CachedBvhTopologyGen == RouteCache.LocalBvhTopologyGen &&
+                Slot.CachedBvhNodeCount == Cache.BvhNodes.size() &&
+                !Slot.LocalFrontierNodes.empty() &&
+                Slot.LocalFrontierNodes.size() == CachedOwn.SubBoxCount)
         {
             OwnSummaryClean = true;
-            for(std::uint32_t const SkippedIdx : RouteCache.LocalSkippedActiveNodes)
+            for(std::uint32_t const SkippedIdx : Slot.LocalSkippedActiveNodes)
             {
                 if(SkippedIdx >= Cache.BvhNodes.size() ||
                    Cache.BvhNodes[SkippedIdx].HasPassive != 0)
@@ -2844,9 +2942,9 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
                 if(!WakeBoxTightEnough(Root, CachedOwn.Root, RootSpan))
                     OwnSummaryClean = false;
             }
-            for(std::size_t k = 0; OwnSummaryClean && k < RouteCache.LocalFrontierNodes.size(); ++k)
+            for(std::size_t k = 0; OwnSummaryClean && k < Slot.LocalFrontierNodes.size(); ++k)
             {
-                std::uint32_t const NodeIdx = RouteCache.LocalFrontierNodes[k];
+                std::uint32_t const NodeIdx = Slot.LocalFrontierNodes[k];
                 if(NodeIdx >= Cache.BvhNodes.size())
                 {
                     OwnSummaryClean = false;
@@ -2875,7 +2973,8 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         (LocalHasPassive ? 4u : 0u) |
         (!TableMatches ? 8u : 0u);
 
-    std::vector<WakeSleepDelta> AllDeltas(static_cast<std::size_t>(rank_count));
+    thread_local std::vector<WakeSleepDelta> AllDeltas;
+    AllDeltas.resize(static_cast<std::size_t>(rank_count));
     MPI_Allgather(&LocalDelta, static_cast<int>(sizeof(WakeSleepDelta)), MPI_BYTE,
                   AllDeltas.data(), static_cast<int>(sizeof(WakeSleepDelta)), MPI_BYTE,
                   MPI_COMM_WORLD);
@@ -2909,7 +3008,7 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     if(rank_count <= 1 || !AnyRankHasPassive || global_signal_sources == 0)
     {
         if(NeedFullAllgather || DirtyCount > 0)
-            RouteCache.Invalidate();
+            Slot.Invalidate(false);
         report.tree_distributed_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - distributed_start).count();
         report.tree_seconds = report.tree_local_seconds + report.tree_distributed_seconds;
@@ -2925,19 +3024,17 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     {
         WakeRankRouteSummary LocalSummary = ExtractWakeRankRouteSummary(
             Cache, static_cast<std::uint64_t>(local_wake_sources.size()),
-            RouteCache.LocalFrontierNodes, RouteCache.LocalSkippedActiveNodes, true);
-        RouteCache.AllSummaries.resize(static_cast<std::size_t>(rank_count));
+            Slot.LocalFrontierNodes, Slot.LocalSkippedActiveNodes, true);
+        Slot.AllSummaries.resize(static_cast<std::size_t>(rank_count));
         MPI_Allgather(&LocalSummary, SummaryBytes, MPI_BYTE,
-                      RouteCache.AllSummaries.data(), SummaryBytes, MPI_BYTE,
+                      Slot.AllSummaries.data(), SummaryBytes, MPI_BYTE,
                       MPI_COMM_WORLD);
-        RouteCache.Owner = &Cache;
-        RouteCache.RankCount = rank_count;
-        RouteCache.LocalRank = local_rank;
-        RouteCache.OwnershipEpoch = OwnershipEpoch;
-        RouteCache.CachedBvhNodeCount = Cache.BvhNodes.size();
-        RouteCache.EventsSinceFullRefresh = 0;
-        RouteCache.Valid = true;
-        RouteCache.RemoteBvhValid = false;
+        Slot.TierKey = EventTierKey;
+        Slot.CachedBvhNodeCount = Cache.BvhNodes.size();
+        Slot.CachedBvhTopologyGen = RouteCache.LocalBvhTopologyGen;
+        Slot.EventsSinceFullRefresh = 0;
+        Slot.Valid = true;
+        Slot.RemoteBvhValid = false;
     }
     else if(DirtyCount > 0)
     {
@@ -2947,8 +3044,9 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         {
             LocalSummary = ExtractWakeRankRouteSummary(
                 Cache, static_cast<std::uint64_t>(local_wake_sources.size()),
-                RouteCache.LocalFrontierNodes, RouteCache.LocalSkippedActiveNodes, true);
-            RouteCache.CachedBvhNodeCount = Cache.BvhNodes.size();
+                Slot.LocalFrontierNodes, Slot.LocalSkippedActiveNodes, true);
+            Slot.CachedBvhNodeCount = Cache.BvhNodes.size();
+            Slot.CachedBvhTopologyGen = RouteCache.LocalBvhTopologyGen;
         }
         std::vector<int> RecvCounts(static_cast<std::size_t>(rank_count), 0);
         std::vector<int> RecvDispls(static_cast<std::size_t>(rank_count), 0);
@@ -2966,7 +3064,7 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         MPI_Allgatherv(&LocalSummary, LocalDirty ? SummaryBytes : 0, MPI_BYTE,
                        DirtySummaries.data(), RecvCounts.data(), RecvDispls.data(), MPI_BYTE,
                        MPI_COMM_WORLD);
-        bool SameRemoteLayout = RouteCache.RemoteBvhValid;
+        bool SameRemoteLayout = Slot.RemoteBvhValid;
         std::size_t DirtyOrdinal = 0;
         for(int r = 0; r < rank_count; ++r)
         {
@@ -2974,7 +3072,7 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
             if((D.Flags & 2u) != 0u)
             {
                 WakeRankRouteSummary const& Updated = DirtySummaries[DirtyOrdinal++];
-                WakeRankRouteSummary const& Prev = RouteCache.AllSummaries[static_cast<std::size_t>(r)];
+                WakeRankRouteSummary const& Prev = Slot.AllSummaries[static_cast<std::size_t>(r)];
                 if(r != local_rank && SameRemoteLayout)
                 {
                     if(Updated.SubBoxCount != Prev.SubBoxCount)
@@ -2988,19 +3086,19 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
                                 break;
                             }
                 }
-                RouteCache.AllSummaries[static_cast<std::size_t>(r)] = Updated;
+                Slot.AllSummaries[static_cast<std::size_t>(r)] = Updated;
             }
             else
             {
-                WakeRankRouteSummary& S = RouteCache.AllSummaries[static_cast<std::size_t>(r)];
+                WakeRankRouteSummary& S = Slot.AllSummaries[static_cast<std::size_t>(r)];
                 S.LocalSourceCount = D.LocalSourceCount;
                 S.Root.MaxRemainingSleep = D.RootMaxRemainingSleep;
                 for(std::uint64_t k = 0; k < S.SubBoxCount; ++k)
                     S.SubBoxes[k].MaxRemainingSleep = D.SubBoxMaxRemainingSleep[k];
             }
         }
-        ++RouteCache.EventsSinceFullRefresh;
-        RouteCache.RemoteBvhValid = SameRemoteLayout;
+        ++Slot.EventsSinceFullRefresh;
+        Slot.RemoteBvhValid = SameRemoteLayout;
         FullRemoteRefitNeeded = SameRemoteLayout;
     }
     else
@@ -3008,58 +3106,58 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         for(int r = 0; r < rank_count; ++r)
         {
             WakeSleepDelta const& D = AllDeltas[static_cast<std::size_t>(r)];
-            WakeRankRouteSummary& S = RouteCache.AllSummaries[static_cast<std::size_t>(r)];
+            WakeRankRouteSummary& S = Slot.AllSummaries[static_cast<std::size_t>(r)];
             S.LocalSourceCount = D.LocalSourceCount;
             S.Root.MaxRemainingSleep = D.RootMaxRemainingSleep;
             for(std::uint64_t k = 0; k < S.SubBoxCount; ++k)
                 S.SubBoxes[k].MaxRemainingSleep = D.SubBoxMaxRemainingSleep[k];
         }
-        ++RouteCache.EventsSinceFullRefresh;
+        ++Slot.EventsSinceFullRefresh;
     }
 
-    if(RouteCache.RemoteBvhValid)
+    if(Slot.RemoteBvhValid)
     {
         if(FullRemoteRefitNeeded)
         {
-            for(WakeRemoteRouteEntry& Entry : RouteCache.RemoteEntries)
-                Entry.Box = RouteCache.AllSummaries[static_cast<std::size_t>(Entry.Rank)].SubBoxes[Entry.SubBoxIdx];
-            RefitRemoteRouteBvhFull(RouteCache.RemoteEntries, RouteCache.RemoteBvhNodes);
+            for(WakeRemoteRouteEntry& Entry : Slot.RemoteEntries)
+                Entry.Box = Slot.AllSummaries[static_cast<std::size_t>(Entry.Rank)].SubBoxes[Entry.SubBoxIdx];
+            RefitRemoteRouteBvhFull(Slot.RemoteEntries, Slot.RemoteBvhNodes);
         }
         else
         {
-            for(WakeRemoteRouteEntry& Entry : RouteCache.RemoteEntries)
+            for(WakeRemoteRouteEntry& Entry : Slot.RemoteEntries)
                 Entry.Box.MaxRemainingSleep =
-                    RouteCache.AllSummaries[static_cast<std::size_t>(Entry.Rank)].SubBoxes[Entry.SubBoxIdx].MaxRemainingSleep;
-            RefitRemoteRouteBvhSleep(RouteCache.RemoteEntries, RouteCache.RemoteBvhNodes);
+                    Slot.AllSummaries[static_cast<std::size_t>(Entry.Rank)].SubBoxes[Entry.SubBoxIdx].MaxRemainingSleep;
+            RefitRemoteRouteBvhSleep(Slot.RemoteEntries, Slot.RemoteBvhNodes);
         }
     }
     else
     {
-        RouteCache.RemoteEntries.clear();
-        RouteCache.RemoteEntries.reserve(static_cast<std::size_t>(rank_count) * 8);
+        Slot.RemoteEntries.clear();
+        Slot.RemoteEntries.reserve(static_cast<std::size_t>(rank_count) * WakeRouteMaxSubBoxes);
         for(int r = 0; r < rank_count; ++r)
         {
             if(r == local_rank)
                 continue;
-            WakeRankRouteSummary const& Remote = RouteCache.AllSummaries[static_cast<std::size_t>(r)];
+            WakeRankRouteSummary const& Remote = Slot.AllSummaries[static_cast<std::size_t>(r)];
             for(std::uint64_t BoxIdx = 0; BoxIdx < Remote.SubBoxCount; ++BoxIdx)
             {
                 WakeRouteBox const& B = Remote.SubBoxes[BoxIdx];
                 if(B.MinPos[0] <= B.MaxPos[0])
-                    RouteCache.RemoteEntries.push_back(WakeRemoteRouteEntry{B, r, static_cast<std::uint8_t>(BoxIdx)});
+                    Slot.RemoteEntries.push_back(WakeRemoteRouteEntry{B, r, static_cast<std::uint8_t>(BoxIdx)});
             }
         }
-        RouteCache.RemoteBvhNodes.clear();
-        if(!RouteCache.RemoteEntries.empty())
+        Slot.RemoteBvhNodes.clear();
+        if(!Slot.RemoteEntries.empty())
         {
-            RouteCache.RemoteBvhNodes.reserve((2 * RouteCache.RemoteEntries.size()) / WakeRemoteBvhLeafCapacity + 16);
-            BuildRemoteRouteBvhRecursive(0, static_cast<std::uint32_t>(RouteCache.RemoteEntries.size()),
-                                         RouteCache.RemoteEntries, RouteCache.RemoteBvhNodes, 0);
+            Slot.RemoteBvhNodes.reserve((2 * Slot.RemoteEntries.size()) / WakeRemoteBvhLeafCapacity + 16);
+            BuildRemoteRouteBvhRecursive(0, static_cast<std::uint32_t>(Slot.RemoteEntries.size()),
+                                         Slot.RemoteEntries, Slot.RemoteBvhNodes, 0);
         }
-        RouteCache.RemoteBvhValid = true;
+        Slot.RemoteBvhValid = true;
     }
-    std::vector<WakeRemoteRouteEntry> const& RemoteEntries = RouteCache.RemoteEntries;
-    std::vector<WakeRemoteBvhNode> const& RemoteBvhNodes = RouteCache.RemoteBvhNodes;
+    std::vector<WakeRemoteRouteEntry> const& RemoteEntries = Slot.RemoteEntries;
+    std::vector<WakeRemoteBvhNode> const& RemoteBvhNodes = Slot.RemoteBvhNodes;
     report.tree_distributed_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - distributed_start).count();
     report.tree_seconds = report.tree_local_seconds + report.tree_distributed_seconds;
@@ -3078,18 +3176,40 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         int DestRank;
         std::uint32_t SourceOrdinal;
     };
-    std::vector<RoutedPair> RoutedPairs;
-    std::vector<std::uint32_t> CandidateEntries;
-    std::vector<std::uint32_t> RankStamp(static_cast<std::size_t>(rank_count), 0);
+    thread_local std::vector<RoutedPair> RoutedPairs;
+    thread_local std::vector<std::uint32_t> CandidateEntries;
+    thread_local std::vector<std::uint32_t> RankStamp;
+    RankStamp.assign(static_cast<std::size_t>(rank_count), 0);
     std::uint32_t Stamp = 0;
-    std::vector<int> sendCounts(static_cast<std::size_t>(rank_count), 0);
-    std::vector<int> recvCounts(static_cast<std::size_t>(rank_count), 0);
-    std::vector<std::size_t> sendDispls(static_cast<std::size_t>(rank_count), 0);
-    std::vector<std::size_t> recvDispls(static_cast<std::size_t>(rank_count), 0);
-    std::vector<std::size_t> writePos(static_cast<std::size_t>(rank_count), 0);
-    std::vector<IndividualWakeSource> SendBuffer;
-    std::vector<IndividualWakeSource> RecvBuffer;
-    std::vector<MPI_Request> Requests;
+    thread_local std::vector<int> sendCounts;
+    thread_local std::vector<int> recvCounts;
+    thread_local std::vector<std::size_t> sendDispls;
+    thread_local std::vector<std::size_t> recvDispls;
+    thread_local std::vector<std::size_t> writePos;
+    sendCounts.assign(static_cast<std::size_t>(rank_count), 0);
+    recvCounts.assign(static_cast<std::size_t>(rank_count), 0);
+    sendDispls.assign(static_cast<std::size_t>(rank_count), 0);
+    recvDispls.assign(static_cast<std::size_t>(rank_count), 0);
+    writePos.assign(static_cast<std::size_t>(rank_count), 0);
+    thread_local std::vector<IndividualWakeSource> SendBuffer;
+    thread_local std::vector<IndividualWakeSource> RecvBuffer;
+    thread_local std::vector<MPI_Request> Requests;
+    struct WakeExchangeScratchCapGuard
+    {
+        std::vector<RoutedPair>& pairs;
+        std::vector<IndividualWakeSource>& send_buf;
+        std::vector<IndividualWakeSource>& recv_buf;
+        ~WakeExchangeScratchCapGuard(void)
+        {
+            constexpr std::size_t SoftCap = 65536;
+            if(pairs.capacity() > SoftCap)
+                std::vector<RoutedPair>().swap(pairs);
+            if(send_buf.capacity() > SoftCap)
+                std::vector<IndividualWakeSource>().swap(send_buf);
+            if(recv_buf.capacity() > SoftCap)
+                std::vector<IndividualWakeSource>().swap(recv_buf);
+        }
+    } const scratch_cap_guard{RoutedPairs, SendBuffer, RecvBuffer};
     constexpr int WakeExchangeTag = 1047;
 
     std::uint64_t NextSourceOrdinal = 0;
@@ -3698,9 +3818,22 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
     std::vector<int> constrained_index(64, -1);
     std::vector<int> constrained_bins;
     std::vector<int> inner_slots;
+    std::vector<int> deep_slots;
     unsigned long long global_cells = 0;
-    for(unsigned long long const count : occupancy.total)
+    int top_bin = 0;
+    unsigned long long top_bin_count = 0;
+    for(int bin = 0; bin < 64; ++bin)
+    {
+        unsigned long long const count = occupancy.total[static_cast<std::size_t>(bin)];
         global_cells += count;
+        if(count > 0 && count >= top_bin_count)
+        {
+            top_bin_count = count;
+            top_bin = bin;
+        }
+    }
+    unsigned long long const min_small_bin_cells =
+        static_cast<unsigned long long>(std::min(ranks, 128));
     for(int bin = 0; bin < 64; ++bin)
     {
         unsigned long long const count = occupancy.total[static_cast<std::size_t>(bin)];
@@ -3710,15 +3843,22 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
             (count + static_cast<unsigned long long>(ranks) - 1) /
             static_cast<unsigned long long>(ranks);
         bool const highly_skewed_small_bin =
-            count >= static_cast<unsigned long long>(ranks) &&
-            occupancy.maximum[static_cast<std::size_t>(bin)] > 2 * per_rank;
+            count >= min_small_bin_cells &&
+            occupancy.maximum[static_cast<std::size_t>(bin)] > 4 * per_rank;
         if(occupancy.constrained(bin, ranks, threshold) || highly_skewed_small_bin)
         {
             int const slot = static_cast<int>(constrained_bins.size());
             constrained_index[static_cast<std::size_t>(bin)] = slot;
             constrained_bins.push_back(bin);
-            if(2 * count < global_cells)
+            // Only bins strictly finer than the dominant outer bin (top_bin) are
+            // treated as inner bins; top_bin and any stray coarser halo bins
+            // (bin >= top_bin) remain together in contiguous Phase B.
+            if(bin < top_bin && 2 * count < global_cells)
+            {
                 inner_slots.push_back(slot);
+                if(bin + 1 < top_bin)
+                    deep_slots.push_back(slot);
+            }
         }
     }
     std::size_t const bins = constrained_bins.size();
@@ -3729,10 +3869,13 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
     unsigned long long const outer_total_cells =
         global_cells > inner_total_cells ? (global_cells - inner_total_cells) : 0;
 
-    // Two-zone contiguous-outer mode: when a dominant background (e.g. b34 >= 50%
-    // of cells) coexists with finer inner active bins (b30..b33), balance inner bins
-    // greedily across fine pieces while assigning the background as ONE contiguous
-    // Hilbert chunk per rank sized to equalize total owned cells (owned_skew <= 1.06).
+    // Two-zone contiguous-outer mode (K=2, K=4, K=5): when a dominant outer bin
+    // (>= 50% of cells, e.g. b34 in K=4, b32 in K=2, b35 in K=5) coexists with
+    // finer inner bins, cut ~1.25*ranks inner pieces (weighted ~count^0.12 so
+    // heavier shells like b33 avoid active-fraction spikes) + up to 12*ranks
+    // outer micro-pieces.  Keep top_bin-dominated pieces (>75% top_bin, 0 cells
+    // in bins < top_bin - 1) in contiguous Phase B so top_bin forms 1 compact
+    // block/rank (~2.1 segments/rank total, owned_skew <= 1.07).
     int const base_pieces_per_rank = std::max(1, piecesPerRank);
     bool const use_two_zone =
         !inner_slots.empty() &&
@@ -3745,27 +3888,39 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
     std::vector<double> weights(points.size(), 1.0);
     if(use_two_zone)
     {
-        int const inner_per_rank = std::max(1, base_pieces_per_rank > 1 ?
-            (base_pieces_per_rank - 1) : 1);
+        double const inner_mult = base_pieces_per_rank <= 2 ? 1.0 :
+            (base_pieces_per_rank <= 4 ? 1.25 :
+             std::min(3.0, 0.5 * static_cast<double>(base_pieces_per_rank - 1)));
+        int const inner_pieces_budget = std::max(
+            ranks, static_cast<int>(std::llround(inner_mult * static_cast<double>(ranks))));
         int const outer_micro_cap = static_cast<int>(std::min<unsigned long long>(
             12ULL, outer_total_cells / std::max<unsigned long long>(1ULL, static_cast<unsigned long long>(ranks) * 4ULL)));
         int const outer_micro_per_rank = std::max(2, outer_micro_cap);
-        int const inner_pieces_budget = inner_per_rank * ranks;
         int const outer_pieces_budget = outer_micro_per_rank * ranks;
         cut_pieces = inner_pieces_budget + outer_pieces_budget;
         double const w_outer = static_cast<double>(outer_pieces_budget) /
             static_cast<double>(outer_total_cells);
-        double const per_inner_bin_budget = static_cast<double>(inner_pieces_budget) /
-            static_cast<double>(inner_slots.size());
+        double share_sum = 0.0;
+        for(int const slot : inner_slots)
+        {
+            unsigned long long const c =
+                occupancy.total[static_cast<std::size_t>(constrained_bins[static_cast<std::size_t>(slot)])];
+            if(c > 0)
+                share_sum += std::pow(static_cast<double>(c), 0.12);
+        }
         std::array<double, 64> bin_weight{};
         bin_weight.fill(w_outer);
         for(int const slot : inner_slots)
         {
             int const bin = constrained_bins[static_cast<std::size_t>(slot)];
             unsigned long long const bin_count = occupancy.total[static_cast<std::size_t>(bin)];
-            if(bin_count > 0)
+            if(bin_count > 0 && share_sum > 0.0)
+            {
+                double const bin_budget = static_cast<double>(inner_pieces_budget) *
+                    (std::pow(static_cast<double>(bin_count), 0.12) / share_sum);
                 bin_weight[static_cast<std::size_t>(bin)] =
-                    per_inner_bin_budget / static_cast<double>(bin_count);
+                    bin_budget / static_cast<double>(bin_count);
+            }
         }
         for(std::size_t i = 0; i < points.size(); ++i)
         {
@@ -3827,10 +3982,16 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
             unsigned long long const tot = histogram[piece * width];
             if(tot == 0)
                 continue;
+            unsigned long long deep_sum = 0;
+            for(int const slot : deep_slots)
+                deep_sum += histogram[piece * width + 1 + static_cast<std::size_t>(slot)];
             unsigned long long inner_sum = 0;
             for(int const slot : inner_slots)
                 inner_sum += histogram[piece * width + 1 + static_cast<std::size_t>(slot)];
-            if(inner_sum > 0)
+            // Classify as inner only if the piece holds deeper bins (< top_bin - 1)
+            // OR >= 25% inner cells; top_bin-dominated outer pieces (>75% top_bin
+            // with only a few top_bin - 1 boundary stragglers) stay in contiguous Phase B.
+            if(deep_sum > 0 || inner_sum * 4 >= tot)
                 inner_pieces.push_back(piece);
             else
             {
@@ -3856,14 +4017,16 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
                 return histogram[a * width] > histogram[b * width];
             });
 
-        // Phase A: assign inner pieces greedily to balance inner bins while keeping
-        // total cells well below 1 rank quota so Phase B can fill the exact remainder.
+        // Phase A: assign inner pieces greedily to balance inner bins actually
+        // present in each piece, with a real contiguity discount (0.85x) for
+        // adjacent owners when total load stays <= 0.85 * mean[0] so adjacent
+        // inner shells merge cleanly onto one rank.
         std::vector<double> inner_pos_sum(static_cast<std::size_t>(ranks), 0.0);
         std::vector<double> inner_pos_weight(static_cast<std::size_t>(ranks), 0.0);
         for(std::size_t const piece : inner_pieces)
         {
             int best_rank = 0;
-            double best_cost = std::numeric_limits<double>::infinity();
+            double best_score = std::numeric_limits<double>::infinity();
             double best_owned = std::numeric_limits<double>::infinity();
             int const prev_owner = piece > 0 ? owners[piece - 1] : -1;
             int const next_owner = piece + 1 < static_cast<std::size_t>(cut_pieces) ? owners[piece + 1] : -1;
@@ -3873,22 +4036,23 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
                 for(int const slot : inner_slots)
                 {
                     std::size_t const col = 1 + static_cast<std::size_t>(slot);
-                    if(mean[col] > 0)
+                    unsigned long long const piece_bin = histogram[piece * width + col];
+                    if(piece_bin > 0 && mean[col] > 0)
                         cost = std::max(cost, (load[static_cast<std::size_t>(rank) * width + col] +
-                            static_cast<double>(histogram[piece * width + col])) / mean[col]);
+                            static_cast<double>(piece_bin)) / mean[col]);
                 }
                 double const owned_ratio = mean[0] > 0 ?
                     (load[static_cast<std::size_t>(rank) * width] +
                      static_cast<double>(histogram[piece * width])) / mean[0] : 0.0;
-                if(owned_ratio > 0.95)
+                if(owned_ratio > 0.90)
                     cost = std::max(cost, 2.0 * owned_ratio);
                 bool const adjacent = (rank == prev_owner || rank == next_owner);
-                double const adj_tie = adjacent ? owned_ratio * 0.995 : owned_ratio;
-                if(cost < best_cost ||
-                   (cost == best_cost && adj_tie < best_owned))
+                double const score = (adjacent && owned_ratio <= 0.85) ? (cost * 0.85) : cost;
+                if(score < best_score ||
+                   (score == best_score && owned_ratio < best_owned))
                 {
-                    best_cost = cost;
-                    best_owned = adj_tie;
+                    best_score = score;
+                    best_owned = owned_ratio;
                     best_rank = rank;
                 }
             }
@@ -5432,6 +5596,9 @@ void Simulation::adaptiveEnterGlobal(std::string const& reason)
         physicsStep->beforeIndividualRebalance();
     this->individualScheduler.reset();
     this->IndividualWakeCache.Clear();
+#ifdef RICH_MPI
+    WakeDistributedCacheInstance().Invalidate();
+#endif
     this->timeIntegrationMode = TimeIntegrationMode::Global;
     this->individualSynchronizedEventRequested = false;
     this->adaptiveMode.switchToGlobalRequested = false;
@@ -5493,6 +5660,9 @@ void Simulation::adaptiveEnterIndividual(std::string const& reason)
     this->individualScheduler = std::make_unique<IndividualTimeStepScheduler>(
         this->adaptiveMode.individualOptions);
     this->IndividualWakeCache.Clear();
+#ifdef RICH_MPI
+    WakeDistributedCacheInstance().Invalidate();
+#endif
     this->timeIntegrationMode = TimeIntegrationMode::Individual;
     this->individualSynchronizedEventRequested = false;
     ++this->adaptiveMode.switches;

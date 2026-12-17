@@ -641,6 +641,25 @@ namespace
 			return inserted.first->second;
 		}
 
+		// Bit-identical to CreatePolyFaces(tess, cell_index, poly) while
+		// reusing per-face vertex vector capacities across repeated calls.
+		void FillPolyFacesReuse(Tessellation3D const& tess, size_t cell_index, std::vector<Face> &poly)
+		{
+			auto const& face_indices = tess.GetCellFaces(cell_index);
+			size_t const n_faces = face_indices.size();
+			poly.resize(n_faces);
+			auto const& face_points = tess.GetFacePoints();
+			for (size_t i = 0; i < n_faces; ++i)
+			{
+				point_vec const& points = tess.GetPointsInFace(face_indices[i]);
+				size_t const n_pts = points.size();
+				auto &verts = poly[i].vertices;
+				verts.resize(n_pts);
+				for (size_t j = 0; j < n_pts; ++j)
+					verts[j] = face_points[points[j]];
+			}
+		}
+
 		// Compact flat snapshot of pre-AMR cell geometry. Replaces tess.clone()
 		// (~1.5 GB and ~300k allocations, plus holding a shared_ptr reference to
 		// DistributedOctTree during BuildParallel) with a stencil-compact flat
@@ -815,16 +834,16 @@ namespace
 				size_t const begin = cell_face_offsets_[slot];
 				size_t const end = cell_face_offsets_[slot + 1];
 				size_t const n_faces = end - begin;
-				poly.clear();
 				poly.resize(n_faces);
 				for (size_t k = 0; k < n_faces; ++k)
 				{
 					size_t const f = cell_faces_[begin + k];
 					size_t const pbegin = face_pt_offsets_[f];
 					size_t const pend = face_pt_offsets_[f + 1];
-					poly[k].vertices.reserve(pend - pbegin);
+					auto &verts = poly[k].vertices;
+					verts.resize(pend - pbegin);
 					for (size_t p = pbegin; p < pend; ++p)
-						poly[k].vertices.push_back(face_points_[face_pts_[p]]);
+						verts[p - pbegin] = face_points_[face_pts_[p]];
 				}
 			}
 
@@ -2245,9 +2264,8 @@ namespace
 	}
 
 #ifdef RICH_MPI
-	void PackPolyhedron(const std::vector<Face> &poly, std::vector<double> &out)
+	void AppendPackedPolyhedron(const std::vector<Face> &poly, std::vector<double> &out)
 	{
-		out.clear();
 		out.push_back(static_cast<double>(poly.size()));
 		for (const Face &f : poly)
 		{
@@ -2259,6 +2277,12 @@ namespace
 				out.push_back(v.z);
 			}
 		}
+	}
+
+	void PackPolyhedron(const std::vector<Face> &poly, std::vector<double> &out)
+	{
+		out.clear();
+		AppendPackedPolyhedron(poly, out);
 	}
 
 	void UnpackPolyhedron(const double *data, size_t &offset, std::vector<Face> &poly)
@@ -2278,9 +2302,37 @@ namespace
 		}
 	}
 
-	void PackPlanes(const std::vector<Plane> &planes, std::vector<double> &out)
+	ClipBounds ComputeBoundsFromPackedPolyhedron(const double *data, size_t data_size)
 	{
-		out.clear();
+		ClipBounds bounds;
+		if (data_size == 0)
+			return bounds;
+		size_t offset = 0;
+		size_t const nfaces = static_cast<size_t>(data[offset++]);
+		for (size_t i = 0; i < nfaces && offset < data_size; ++i)
+		{
+			size_t const nverts = static_cast<size_t>(data[offset++]);
+			if (nverts > (data_size - offset) / 3)
+				break;
+			for (size_t j = 0; j < nverts; ++j)
+			{
+				double const x = data[offset++];
+				double const y = data[offset++];
+				double const z = data[offset++];
+				bounds.lower.x = std::min(bounds.lower.x, x);
+				bounds.lower.y = std::min(bounds.lower.y, y);
+				bounds.lower.z = std::min(bounds.lower.z, z);
+				bounds.upper.x = std::max(bounds.upper.x, x);
+				bounds.upper.y = std::max(bounds.upper.y, y);
+				bounds.upper.z = std::max(bounds.upper.z, z);
+				bounds.valid = true;
+			}
+		}
+		return bounds;
+	}
+
+	void AppendPackedPlanes(const std::vector<Plane> &planes, std::vector<double> &out)
+	{
 		out.push_back(static_cast<double>(planes.size()));
 		for (const Plane &p : planes)
 		{
@@ -2291,6 +2343,12 @@ namespace
 			out.push_back(p.point.y);
 			out.push_back(p.point.z);
 		}
+	}
+
+	void PackPlanes(const std::vector<Plane> &planes, std::vector<double> &out)
+	{
+		out.clear();
+		AppendPackedPlanes(planes, out);
 	}
 
 	void UnpackPlanes(const double *data, size_t &offset, std::vector<Plane> &planes)
@@ -2329,88 +2387,76 @@ namespace
 		Vector3D clip_CM;
 	};
 
-	void DistributeAndComputeClips(
-		const std::vector<double> &packed_tasks,
+	// Zero-pack local / on-demand remote clip distributor.
+	// Preserves exact fair_share offloading (> fair_share) and bit-identical
+	// ClipResultEntry ordering ([0, sent_start), [sent_end, local_task_count),
+	// then result_recv by rank), while skipping all pack/unpack for tasks that
+	// stay local and overlapping local+remote clip execution in a single wave
+	// before the result return exchange.
+	template <typename PackTaskFn, typename ComputeLocalFn>
+	void DistributeAndComputeClipsDirect(
 		size_t local_task_count,
 		const std::vector<double> &org_volumes,
+		PackTaskFn &&pack_task_fn,
+		ComputeLocalFn &&compute_local_fn,
 		std::vector<ClipResultEntry> &results,
 		MPI_Comm comm)
 	{
 		int myrank = 0, world_size = 1;
 		MPI_Comm_rank(comm, &myrank);
 		MPI_Comm_size(comm, &world_size);
-		size_t ws = static_cast<size_t>(world_size);
+		size_t const ws = static_cast<size_t>(world_size);
 
-		std::vector<int> task_counts(ws);
-		int my_count = static_cast<int>(local_task_count);
-		MPI_Allgather(&my_count, 1, MPI_INT, task_counts.data(), 1, MPI_INT, comm);
+		std::vector<unsigned long long> task_counts(ws, 0);
+		unsigned long long my_count = static_cast<unsigned long long>(local_task_count);
+		MPI_Allgather(&my_count, 1, MPI_UNSIGNED_LONG_LONG, task_counts.data(), 1, MPI_UNSIGNED_LONG_LONG, comm);
 
-		size_t total_tasks = 0;
+		unsigned long long total_tasks = 0;
 		for (size_t i = 0; i < ws; ++i)
-			total_tasks += static_cast<size_t>(task_counts[i]);
+			total_tasks += task_counts[i];
 
 		results.clear();
 		if (total_tasks == 0)
 			return;
 
-		int fair_share = static_cast<int>((total_tasks + ws - 1) / ws);
+		size_t const fair_share = static_cast<size_t>((total_tasks + ws - 1) / ws);
 
-		struct RankExcess { int rank; int excess; };
-		struct RankDeficit { int rank; int deficit; };
+		struct RankExcess { int rank; size_t excess; };
+		struct RankDeficit { int rank; size_t deficit; };
 		std::vector<RankExcess> overloaded;
 		std::vector<RankDeficit> underloaded;
 		for (int i = 0; i < world_size; ++i)
 		{
-			if (task_counts[i] > fair_share)
-				overloaded.push_back({i, task_counts[i] - fair_share});
-			else if (task_counts[i] < fair_share)
-				underloaded.push_back({i, fair_share - task_counts[i]});
+			size_t const cnt = static_cast<size_t>(task_counts[static_cast<size_t>(i)]);
+			if (cnt > fair_share)
+				overloaded.push_back({i, cnt - fair_share});
+			else if (cnt < fair_share)
+				underloaded.push_back({i, fair_share - cnt});
 		}
 
 		ClipWorkspace clip_workspace;
-		std::vector<Face> poly;
-		std::vector<Plane> planes;
 
 		if (overloaded.empty() || underloaded.empty())
 		{
-			size_t offset = 0;
 			for (size_t t = 0; t < local_task_count; ++t)
-			{
-				UnpackPolyhedron(packed_tasks.data(), offset, poly);
-				UnpackPlanes(packed_tasks.data(), offset, planes);
-				ClipBounds source_bounds, target_bounds;
-				UnpackBounds(packed_tasks.data(), offset, source_bounds);
-				UnpackBounds(packed_tasks.data(), offset, target_bounds);
-				auto [dv, clip_vol, clip_CM] = clipCells(poly, planes, clip_workspace, &source_bounds, &target_bounds);
-				if (dv > org_volumes[t] * 1e-10)
-				{
-					ClipResultEntry e;
-					e.task_id = t;
-					e.dv = dv;
-					e.clip_CM = clip_CM;
-					results.push_back(e);
-				}
-			}
+				compute_local_fn(t, clip_workspace, results);
 			return;
 		}
 
-		std::vector<std::vector<double>> send_data(ws);
-		std::vector<size_t> task_offsets;
-		int my_send_count = 0;
+		struct Assignment { int target_rank; size_t count; };
+		std::vector<Assignment> my_assignments;
+		size_t my_send_count = 0;
 		{
 			size_t u_idx = 0;
-			int u_remaining = underloaded[0].deficit;
-
-			struct Assignment { int target_rank; int count; };
-			std::vector<Assignment> my_assignments;
+			size_t u_remaining = underloaded[0].deficit;
 
 			for (size_t o = 0; o < overloaded.size(); ++o)
 			{
-				int to_distribute = overloaded[o].excess;
-				int distributed_so_far = 0;
+				size_t to_distribute = overloaded[o].excess;
+				size_t distributed_so_far = 0;
 				while (to_distribute > 0 && u_idx < underloaded.size())
 				{
-					int chunk = std::min(to_distribute, u_remaining);
+					size_t const chunk = std::min(to_distribute, u_remaining);
 					if (overloaded[o].rank == myrank)
 						my_assignments.push_back({underloaded[u_idx].rank, chunk});
 					to_distribute -= chunk;
@@ -2418,7 +2464,7 @@ namespace
 					u_remaining -= chunk;
 					if (u_remaining == 0)
 					{
-						u_idx++;
+						++u_idx;
 						if (u_idx < underloaded.size())
 							u_remaining = underloaded[u_idx].deficit;
 					}
@@ -2426,65 +2472,41 @@ namespace
 				if (overloaded[o].rank == myrank)
 					my_send_count = distributed_so_far;
 			}
+		}
 
-			if (!my_assignments.empty())
+		size_t const sent_start = my_send_count > 0 ? fair_share : local_task_count;
+		size_t const sent_end = sent_start + my_send_count;
+
+		std::vector<std::vector<double>> send_data(ws);
+		if (!my_assignments.empty())
+		{
+			size_t sent = 0;
+			for (const Assignment &a : my_assignments)
 			{
-				size_t task_offset = 0;
-				task_offsets.resize(local_task_count);
-				for (size_t t = 0; t < local_task_count; ++t)
+				size_t const tr = static_cast<size_t>(a.target_rank);
+				send_data[tr].reserve(send_data[tr].size() + a.count * 384);
+				for (size_t k = 0; k < a.count; ++k)
 				{
-					task_offsets[t] = task_offset;
-					size_t nfaces = static_cast<size_t>(packed_tasks[task_offset]);
-					task_offset++;
-					for (size_t f = 0; f < nfaces; ++f)
-					{
-						size_t nverts = static_cast<size_t>(packed_tasks[task_offset]);
-						task_offset++;
-						task_offset += nverts * 3;
-					}
-					size_t nplanes = static_cast<size_t>(packed_tasks[task_offset]);
-					task_offset++;
-					task_offset += nplanes * 6;
-					task_offset += 7; // source bounds
-					task_offset += 7; // target bounds
-				}
-
-				size_t excess_start = static_cast<size_t>(fair_share);
-				size_t sent = 0;
-				for (const Assignment &a : my_assignments)
-				{
-					size_t tr = static_cast<size_t>(a.target_rank);
-					size_t first_idx = excess_start + sent;
-					size_t last_idx = first_idx + static_cast<size_t>(a.count);
-					size_t span_begin = task_offsets[first_idx];
-					size_t span_end = (last_idx < local_task_count) ? task_offsets[last_idx] : packed_tasks.size();
-					send_data[tr].reserve(send_data[tr].size() + (span_end - span_begin) +
-						static_cast<size_t>(a.count) * 2);
-					for (int t = 0; t < a.count; ++t)
-					{
-						size_t task_idx = excess_start + sent;
-						size_t start = task_offsets[task_idx];
-						size_t end = (task_idx + 1 < local_task_count) ? task_offsets[task_idx + 1] : packed_tasks.size();
-						send_data[tr].push_back(static_cast<double>(task_idx));
-						send_data[tr].push_back(org_volumes[task_idx]);
-						send_data[tr].insert(send_data[tr].end(), packed_tasks.begin() + start, packed_tasks.begin() + end);
-						sent++;
-					}
+					size_t const task_idx = sent_start + sent;
+					send_data[tr].push_back(static_cast<double>(task_idx));
+					send_data[tr].push_back(org_volumes[task_idx]);
+					pack_task_fn(task_idx, send_data[tr]);
+					++sent;
 				}
 			}
 		}
 
 		std::vector<std::vector<double>> recv_data = MPI_Exchange_all_to_all_sparse(send_data, comm);
-
-		struct RemoteResult
 		{
-			int source_rank;
-			size_t remote_task_id;
-			double dv;
-			Vector3D clip_CM;
-		};
-		std::vector<RemoteResult> remote_results;
+			std::vector<std::vector<double>>().swap(send_data);
+		}
 
+		// Compute received remote clips AND retained local clips in the same
+		// parallel wave before the return exchange so overloaded and underloaded
+		// ranks each perform <= fair_share clips concurrently.
+		std::vector<std::vector<double>> result_send(ws);
+		std::vector<Face> poly;
+		std::vector<Plane> planes;
 		for (size_t r = 0; r < ws; ++r)
 		{
 			if (recv_data[r].empty())
@@ -2492,8 +2514,8 @@ namespace
 			size_t offset = 0;
 			while (offset < recv_data[r].size())
 			{
-				size_t remote_task_id = static_cast<size_t>(recv_data[r][offset++]);
-				double ov = recv_data[r][offset++];
+				size_t const remote_task_id = static_cast<size_t>(recv_data[r][offset++]);
+				double const ov = recv_data[r][offset++];
 				UnpackPolyhedron(recv_data[r].data(), offset, poly);
 				UnpackPlanes(recv_data[r].data(), offset, planes);
 				ClipBounds source_bounds, target_bounds;
@@ -2503,53 +2525,24 @@ namespace
 				auto [dv, clip_vol, clip_CM] = clipCells(poly, planes, clip_workspace, &source_bounds, &target_bounds);
 				if (dv > ov * 1e-10)
 				{
-					RemoteResult rr;
-					rr.source_rank = static_cast<int>(r);
-					rr.remote_task_id = remote_task_id;
-					rr.dv = dv;
-					rr.clip_CM = clip_CM;
-					remote_results.push_back(rr);
+					result_send[r].push_back(static_cast<double>(remote_task_id));
+					result_send[r].push_back(dv);
+					result_send[r].push_back(clip_CM.x);
+					result_send[r].push_back(clip_CM.y);
+					result_send[r].push_back(clip_CM.z);
 				}
 			}
 		}
-
-		std::vector<std::vector<double>> result_send(ws);
-		for (const RemoteResult &rr : remote_results)
 		{
-			result_send[rr.source_rank].push_back(static_cast<double>(rr.remote_task_id));
-			result_send[rr.source_rank].push_back(rr.dv);
-			result_send[rr.source_rank].push_back(rr.clip_CM.x);
-			result_send[rr.source_rank].push_back(rr.clip_CM.y);
-			result_send[rr.source_rank].push_back(rr.clip_CM.z);
+			std::vector<std::vector<double>>().swap(recv_data);
 		}
+
+		for (size_t t = 0; t < sent_start; ++t)
+			compute_local_fn(t, clip_workspace, results);
+		for (size_t t = sent_end; t < local_task_count; ++t)
+			compute_local_fn(t, clip_workspace, results);
+
 		std::vector<std::vector<double>> result_recv = MPI_Exchange_all_to_all_sparse(result_send, comm);
-
-		size_t sent_start = my_send_count > 0 ? static_cast<size_t>(fair_share) : local_task_count;
-		size_t sent_end = sent_start + static_cast<size_t>(my_send_count);
-
-		auto run_local_range = [&](size_t begin_task, size_t end_task, size_t offset)
-		{
-			for (size_t t = begin_task; t < end_task; ++t)
-			{
-				UnpackPolyhedron(packed_tasks.data(), offset, poly);
-				UnpackPlanes(packed_tasks.data(), offset, planes);
-				ClipBounds source_bounds, target_bounds;
-				UnpackBounds(packed_tasks.data(), offset, source_bounds);
-				UnpackBounds(packed_tasks.data(), offset, target_bounds);
-				auto [dv, clip_vol, clip_CM] = clipCells(poly, planes, clip_workspace, &source_bounds, &target_bounds);
-				if (dv > org_volumes[t] * 1e-10)
-				{
-					ClipResultEntry e;
-					e.task_id = t;
-					e.dv = dv;
-					e.clip_CM = clip_CM;
-					results.push_back(e);
-				}
-			}
-		};
-		run_local_range(0, sent_start, 0);
-		if (sent_end < local_task_count)
-			run_local_range(sent_end, local_task_count, task_offsets[sent_end]);
 
 		for (size_t r = 0; r < ws; ++r)
 		{
@@ -2565,6 +2558,59 @@ namespace
 				results.push_back(e);
 			}
 		}
+	}
+
+	void DistributeAndComputeClips(
+		const std::vector<double> &packed_tasks,
+		size_t local_task_count,
+		const std::vector<double> &org_volumes,
+		std::vector<ClipResultEntry> &results,
+		MPI_Comm comm)
+	{
+		std::vector<size_t> task_offsets(local_task_count);
+		size_t task_offset = 0;
+		for (size_t t = 0; t < local_task_count; ++t)
+		{
+			task_offsets[t] = task_offset;
+			size_t const nfaces = static_cast<size_t>(packed_tasks[task_offset++]);
+			for (size_t f = 0; f < nfaces; ++f)
+			{
+				size_t const nverts = static_cast<size_t>(packed_tasks[task_offset++]);
+				task_offset += nverts * 3;
+			}
+			size_t const nplanes = static_cast<size_t>(packed_tasks[task_offset++]);
+			task_offset += nplanes * 6;
+			task_offset += 14; // source bounds + target bounds
+		}
+
+		std::vector<Face> poly;
+		std::vector<Plane> planes;
+		auto pack_task = [&](size_t t, std::vector<double> &out)
+		{
+			size_t const start = task_offsets[t];
+			size_t const end = (t + 1 < local_task_count) ? task_offsets[t + 1] : packed_tasks.size();
+			out.insert(out.end(), packed_tasks.begin() + static_cast<std::ptrdiff_t>(start),
+				packed_tasks.begin() + static_cast<std::ptrdiff_t>(end));
+		};
+		auto compute_local = [&](size_t t, ClipWorkspace &clip_workspace, std::vector<ClipResultEntry> &out)
+		{
+			size_t offset = task_offsets[t];
+			UnpackPolyhedron(packed_tasks.data(), offset, poly);
+			UnpackPlanes(packed_tasks.data(), offset, planes);
+			ClipBounds source_bounds, target_bounds;
+			UnpackBounds(packed_tasks.data(), offset, source_bounds);
+			UnpackBounds(packed_tasks.data(), offset, target_bounds);
+			auto [dv, clip_vol, clip_CM] = clipCells(poly, planes, clip_workspace, &source_bounds, &target_bounds);
+			if (dv > org_volumes[t] * 1e-10)
+			{
+				ClipResultEntry e;
+				e.task_id = t;
+				e.dv = dv;
+				e.clip_CM = clip_CM;
+				out.push_back(e);
+			}
+		};
+		DistributeAndComputeClipsDirect(local_task_count, org_volumes, pack_task, compute_local, results, comm);
 	}
 #endif // RICH_MPI
 
@@ -3323,27 +3369,38 @@ namespace
 		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 		MPI_Comm_size(MPI_COMM_WORLD, &world_size);
 		std::vector<std::vector<RemovalSourcePacket> > packets(static_cast<size_t>(world_size));
+		std::vector<std::vector<Face> > own_source_polys;
+		std::vector<ClipBounds> own_source_bounds;
+		own_source_polys.reserve(ToRemove.size());
+		own_source_bounds.reserve(ToRemove.size());
 		std::unordered_map<size_t, double> source_geometry_volumes;
 		source_geometry_volumes.reserve(ToRemove.size());
 
+		boost::container::flat_map<int, std::vector<size_t> > targets_by_rank;
+		std::vector<Face> SourcePolyhedron;
+		std::vector<double> PackedSourcePolyhedron;
 		for (size_t source : ToRemove)
 		{
 			auto map_it = target_map.find(source);
 			if (map_it == target_map.end())
 				throw UniversalError("Missing MPI two-hop removal target map");
-			std::map<int, std::vector<size_t> > targets_by_rank;
+			targets_by_rank.clear();
+			bool has_remote_target = false;
 			for (const RemotePoint &target : map_it->second)
+			{
+				if (target.rank != rank)
+					has_remote_target = true;
 				targets_by_rank[target.rank].push_back(target.indexOnRank);
+			}
 
-			std::vector<Face> SourcePolyhedron;
-			std::vector<double> PackedSourcePolyhedron;
 			const Vector3D SourceCenter = oldtess.GetCellCM(source);
 			oldtess.CreatePolyFaces(source, SourcePolyhedron);
 			WeldSourcePolyhedron(SourcePolyhedron);
 			ShiftPolyhedron(SourcePolyhedron, -1.0 * SourceCenter);
 			CanonicalizePolyhedron(SourcePolyhedron);
 			source_geometry_volumes[source] = computeVolume(SourcePolyhedron);
-			PackPolyhedron(SourcePolyhedron, PackedSourcePolyhedron);
+			if (has_remote_target)
+				PackPolyhedron(SourcePolyhedron, PackedSourcePolyhedron);
 			for (auto &rank_targets : targets_by_rank)
 			{
 				std::sort(rank_targets.second.begin(), rank_targets.second.end());
@@ -3356,8 +3413,16 @@ namespace
 				packet.cell = cells[source];
 				packet.slope = slopes[source];
 				packet.source_cm = SourceCenter;
-				packet.SourcePolyhedron = PackedSourcePolyhedron;
-				packet.target_old_indices = rank_targets.second;
+				if (rank_targets.first == rank)
+				{
+					own_source_bounds.push_back(computeBounds(SourcePolyhedron));
+					own_source_polys.push_back(std::move(SourcePolyhedron));
+				}
+				else
+				{
+					packet.SourcePolyhedron = PackedSourcePolyhedron;
+				}
+				packet.target_old_indices = std::move(rank_targets.second);
 				packets[static_cast<size_t>(rank_targets.first)].push_back(std::move(packet));
 			}
 		}
@@ -3389,78 +3454,149 @@ namespace
 		};
 		std::vector<PendingRemovalContribution> pending_contributions;
 		std::unordered_map<size_t, ClipBounds> target_bounds_cache;
+		if (!ToRemove.empty())
+			target_bounds_cache.reserve(std::min(tess.GetPointNo(), ToRemove.size() * 24 + 16));
+		size_t const n_old_points = oldtess.GetPointNo();
 
 		if (distribute_clips)
 		{
-			struct RemovalClipTask
+			struct RemovalPacketMeta
 			{
 				int source_rank;
 				size_t packet_index;
+				ClipBounds source_bounds;
+			};
+			struct RemovalClipTask
+			{
+				size_t packet_meta_idx;
 				size_t target_index;
 				size_t recipient_cell_id;
+				ClipBounds target_bounds;
 			};
+			std::vector<RemovalPacketMeta> packet_meta;
 			std::vector<RemovalClipTask> task_info;
-			std::vector<double> packed_tasks;
 			std::vector<double> source_volumes;
-			std::vector<Face> SourcePolyhedron;
-			std::vector<Plane> TargetPlanes;
-			std::vector<double> PackedTargetPlanes;
+			constexpr size_t kInvalidMeta = std::numeric_limits<size_t>::max();
 			for (int source_rank = 0; source_rank < world_size; ++source_rank)
 			{
 				const auto &rank_packets = packets[static_cast<size_t>(source_rank)];
 				for (size_t packet_index = 0; packet_index < rank_packets.size(); ++packet_index)
 				{
 					const RemovalSourcePacket &packet = rank_packets[packet_index];
-					size_t SourceOffset = 0;
-					UnpackPolyhedron(packet.SourcePolyhedron.data(), SourceOffset, SourcePolyhedron);
-					const ClipBounds SourceBounds = computeBounds(SourcePolyhedron);
+					const ClipBounds SourceBounds = (source_rank == rank)
+						? own_source_bounds[packet_index]
+						: ComputeBoundsFromPackedPolyhedron(
+							packet.SourcePolyhedron.data(), packet.SourcePolyhedron.size());
 					const Vector3D ToLocal = -1.0 * packet.source_cm;
+					size_t meta_idx = kInvalidMeta;
 					for (size_t old_target : packet.target_old_indices)
 					{
-						if (old_target >= oldtess.GetPointNo() ||
-							std::binary_search(ToRemove.begin(), ToRemove.end(), old_target))
+						if (old_target >= n_old_points)
 							continue;
-						const size_t removed_before = static_cast<size_t>(
-							std::lower_bound(ToRemove.begin(), ToRemove.end(), old_target) - ToRemove.begin());
+						auto const lb = std::lower_bound(ToRemove.begin(), ToRemove.end(), old_target);
+						if (lb != ToRemove.end() && *lb == old_target)
+							continue;
+						const size_t removed_before = static_cast<size_t>(lb - ToRemove.begin());
 						const size_t target = old_target - removed_before;
 						ClipBounds TargetBounds = CachedPolyBounds(tess, target, target_bounds_cache);
 						ShiftBounds(TargetBounds, ToLocal);
 						if (ClipBoundsDisjoint(SourceBounds, TargetBounds))
 							continue;
-						CreateSourceLocalVoronoiPlanes(tess, target, packet.source_cm, TargetPlanes);
-						PackPlanes(TargetPlanes, PackedTargetPlanes);
-						packed_tasks.insert(packed_tasks.end(), packet.SourcePolyhedron.begin(),
-							packet.SourcePolyhedron.end());
-						packed_tasks.insert(packed_tasks.end(), PackedTargetPlanes.begin(),
-							PackedTargetPlanes.end());
-						PackBounds(SourceBounds, packed_tasks);
-						PackBounds(TargetBounds, packed_tasks);
+						if (meta_idx == kInvalidMeta)
+						{
+							meta_idx = packet_meta.size();
+							packet_meta.push_back({source_rank, packet_index, SourceBounds});
+						}
 						source_volumes.push_back(packet.source_volume);
 						task_info.push_back({
-							source_rank, packet_index, target,
-							cells[old_target].ID});
+							meta_idx, target, cells[old_target].ID, TargetBounds});
 					}
 				}
 			}
 
+			std::vector<Plane> TargetPlanes;
+			size_t pack_cached_own_meta = kInvalidMeta;
+			std::vector<double> pack_own_poly_buf;
+			auto pack_task = [&](size_t t, std::vector<double> &out)
+			{
+				const RemovalClipTask &task = task_info[t];
+				const RemovalPacketMeta &meta = packet_meta[task.packet_meta_idx];
+				const RemovalSourcePacket &packet =
+					packets[static_cast<size_t>(meta.source_rank)][meta.packet_index];
+				if (meta.source_rank == rank)
+				{
+					if (task.packet_meta_idx != pack_cached_own_meta)
+					{
+						PackPolyhedron(own_source_polys[meta.packet_index], pack_own_poly_buf);
+						pack_cached_own_meta = task.packet_meta_idx;
+					}
+					out.insert(out.end(), pack_own_poly_buf.begin(), pack_own_poly_buf.end());
+				}
+				else
+				{
+					out.insert(out.end(), packet.SourcePolyhedron.begin(), packet.SourcePolyhedron.end());
+				}
+				CreateSourceLocalVoronoiPlanes(tess, task.target_index, packet.source_cm, TargetPlanes);
+				AppendPackedPlanes(TargetPlanes, out);
+				PackBounds(meta.source_bounds, out);
+				PackBounds(task.target_bounds, out);
+			};
+
+			size_t local_cached_remote_meta = kInvalidMeta;
+			std::vector<Face> local_remote_poly;
+			auto compute_local = [&](size_t t, ClipWorkspace &clip_workspace, std::vector<ClipResultEntry> &out)
+			{
+				const RemovalClipTask &task = task_info[t];
+				const RemovalPacketMeta &meta = packet_meta[task.packet_meta_idx];
+				const RemovalSourcePacket &packet =
+					packets[static_cast<size_t>(meta.source_rank)][meta.packet_index];
+				const std::vector<Face> *source_poly_ptr = nullptr;
+				if (meta.source_rank == rank)
+				{
+					source_poly_ptr = &own_source_polys[meta.packet_index];
+				}
+				else
+				{
+					if (task.packet_meta_idx != local_cached_remote_meta)
+					{
+						size_t source_offset = 0;
+						UnpackPolyhedron(packet.SourcePolyhedron.data(), source_offset, local_remote_poly);
+						local_cached_remote_meta = task.packet_meta_idx;
+					}
+					source_poly_ptr = &local_remote_poly;
+				}
+				CreateSourceLocalVoronoiPlanes(tess, task.target_index, packet.source_cm, TargetPlanes);
+				auto [dv, clip_vol, clip_CM] = clipCells(
+					*source_poly_ptr, TargetPlanes, clip_workspace, &meta.source_bounds, &task.target_bounds);
+				if (dv > source_volumes[t] * 1e-10)
+				{
+					ClipResultEntry e;
+					e.task_id = t;
+					e.dv = dv;
+					e.clip_CM = clip_CM;
+					out.push_back(e);
+				}
+			};
+
 			std::vector<ClipResultEntry> results;
-			DistributeAndComputeClips(packed_tasks, task_info.size(), source_volumes,
-				results, MPI_COMM_WORLD);
+			DistributeAndComputeClipsDirect(task_info.size(), source_volumes,
+				pack_task, compute_local, results, MPI_COMM_WORLD);
 			for (const ClipResultEntry &entry : results)
 			{
 				const RemovalClipTask &task = task_info[entry.task_id];
+				const RemovalPacketMeta &meta = packet_meta[task.packet_meta_idx];
 				if (entry.dv <= 0)
 					continue;
-				overlap_sums[static_cast<size_t>(task.source_rank)][task.packet_index] += entry.dv;
-				overlap_moments[static_cast<size_t>(task.source_rank)][task.packet_index] +=
+				overlap_sums[static_cast<size_t>(meta.source_rank)][meta.packet_index] += entry.dv;
+				overlap_moments[static_cast<size_t>(meta.source_rank)][meta.packet_index] +=
 					entry.dv * entry.clip_CM;
 				pending_contributions.push_back(
-					{task.source_rank, task.packet_index, task.target_index, task.recipient_cell_id, entry.dv, entry.clip_CM});
+					{meta.source_rank, meta.packet_index, task.target_index, task.recipient_cell_id, entry.dv, entry.clip_CM});
 			}
 		}
 		else
 		{
-			std::vector<Face> SourcePolyhedron;
+			std::vector<Face> RemoteSourcePolyhedron;
 			std::vector<Plane> TargetPlanes;
 			ClipWorkspace Workspace;
 			for (int source_rank = 0; source_rank < world_size; ++source_rank)
@@ -3469,17 +3605,29 @@ namespace
 				for (size_t packet_index = 0; packet_index < rank_packets.size(); ++packet_index)
 				{
 					const RemovalSourcePacket &packet = rank_packets[packet_index];
-					size_t SourceOffset = 0;
-					UnpackPolyhedron(packet.SourcePolyhedron.data(), SourceOffset, SourcePolyhedron);
-					const ClipBounds SourceBounds = computeBounds(SourcePolyhedron);
+					const std::vector<Face> *SourcePolyPtr = nullptr;
+					ClipBounds SourceBounds;
+					if (source_rank == rank)
+					{
+						SourcePolyPtr = &own_source_polys[packet_index];
+						SourceBounds = own_source_bounds[packet_index];
+					}
+					else
+					{
+						size_t SourceOffset = 0;
+						UnpackPolyhedron(packet.SourcePolyhedron.data(), SourceOffset, RemoteSourcePolyhedron);
+						SourcePolyPtr = &RemoteSourcePolyhedron;
+						SourceBounds = computeBounds(RemoteSourcePolyhedron);
+					}
 					const Vector3D ToLocal = -1.0 * packet.source_cm;
 					for (size_t old_target : packet.target_old_indices)
 					{
-						if (old_target >= oldtess.GetPointNo() ||
-							std::binary_search(ToRemove.begin(), ToRemove.end(), old_target))
+						if (old_target >= n_old_points)
 							continue;
-						const size_t removed_before = static_cast<size_t>(
-							std::lower_bound(ToRemove.begin(), ToRemove.end(), old_target) - ToRemove.begin());
+						auto const lb = std::lower_bound(ToRemove.begin(), ToRemove.end(), old_target);
+						if (lb != ToRemove.end() && *lb == old_target)
+							continue;
+						const size_t removed_before = static_cast<size_t>(lb - ToRemove.begin());
 						const size_t target = old_target - removed_before;
 						ClipBounds TargetBounds = CachedPolyBounds(tess, target, target_bounds_cache);
 						ShiftBounds(TargetBounds, ToLocal);
@@ -3487,7 +3635,7 @@ namespace
 							continue;
 						CreateSourceLocalVoronoiPlanes(tess, target, packet.source_cm, TargetPlanes);
 						auto [dv, clip_volume, clip_cm] = clipCells(
-							SourcePolyhedron, TargetPlanes, Workspace, &SourceBounds, &TargetBounds);
+							*SourcePolyPtr, TargetPlanes, Workspace, &SourceBounds, &TargetBounds);
 						if (dv <= 0)
 							continue;
 						overlap_sums[static_cast<size_t>(source_rank)][packet_index] += dv;
@@ -3662,7 +3810,7 @@ namespace
 			{
 			checked.clear();
 				// Get new cell poly
-				CreatePolyFaces(tess, Norg + i, polyhedron);
+				FillPolyFacesReuse(tess, Norg + i, polyhedron);
 				ClipBounds source_bounds = computeBounds(polyhedron);
 				double org_volume = tess.GetVolume(Norg + i);
 			bool print = false;
@@ -3763,23 +3911,29 @@ namespace
 			size_t old_cell;
 		};
 		std::vector<TaskInfo> task_info;
-		std::vector<double> packed_tasks;
 		std::vector<double> org_volumes;
+		std::vector<ClipBounds> source_bounds_list(Nrefine);
+		// Per refined cell: track which old cells were already checked (the 1-ring)
+		std::vector<boost::container::flat_set<size_t> > checked(Nrefine);
 
 		std::vector<Face> polyhedron;
 		std::vector<size_t> neigh;
-		std::vector<double> poly_packed, planes_packed;
 		std::unordered_map<size_t, std::vector<Plane> > plane_cache;
 		std::unordered_map<size_t, ClipBounds> bounds_cache;
+		if (Nrefine > 0)
+		{
+			size_t const cache_reserve = std::min(Norg2, Nrefine * 16 + 16);
+			plane_cache.reserve(cache_reserve);
+			bounds_cache.reserve(cache_reserve);
+		}
 
 		for (size_t i = 0; i < Nrefine; ++i)
 		{
-			CreatePolyFaces(tess, Norg + i, polyhedron);
-			ClipBounds source_bounds = computeBounds(polyhedron);
-			double org_volume = tess.GetVolume(Norg + i);
-			bool poly_is_packed = false;
+			const ClipBounds source_bounds = CreatePolyBounds(tess, Norg + i);
+			source_bounds_list[i] = source_bounds;
+			double const org_volume = tess.GetVolume(Norg + i);
 
-			boost::container::flat_set<size_t> ring;
+			auto &ring = checked[i];
 			ring.insert(ToRefine[i]);
 			oldtess.GetNeighbors(ToRefine[i], neigh);
 			for (size_t j = 0; j < neigh.size(); ++j)
@@ -3791,42 +3945,64 @@ namespace
 				const ClipBounds &target_bounds = CachedOldPolyBounds(oldtess, old_cell, bounds_cache);
 				if (ClipBoundsDisjoint(source_bounds, target_bounds))
 					continue;
-				if (!poly_is_packed)
-				{
-					PackPolyhedron(polyhedron, poly_packed);
-					poly_is_packed = true;
-				}
-				const std::vector<Plane> &target_planes = CachedOldPolyPlanes(oldtess, old_cell, plane_cache);
-				PackPlanes(target_planes, planes_packed);
-
-				packed_tasks.insert(packed_tasks.end(), poly_packed.begin(), poly_packed.end());
-				packed_tasks.insert(packed_tasks.end(), planes_packed.begin(), planes_packed.end());
-				PackBounds(source_bounds, packed_tasks);
-				PackBounds(target_bounds, packed_tasks);
-
 				org_volumes.push_back(org_volume);
-				TaskInfo ti;
-				ti.refine_idx = i;
-				ti.old_cell = old_cell;
-				task_info.push_back(ti);
+				task_info.push_back({i, old_cell});
 			}
 		}
 
+		constexpr size_t kInvalidRefine = std::numeric_limits<size_t>::max();
+		size_t cached_poly_ri = kInvalidRefine;
+		size_t pack_cached_ri = kInvalidRefine;
+		std::vector<double> pack_poly_buf;
+		auto pack_task = [&](size_t t, std::vector<double> &out)
+		{
+			const TaskInfo &ti = task_info[t];
+			if (ti.refine_idx != pack_cached_ri)
+			{
+				if (ti.refine_idx != cached_poly_ri)
+				{
+					FillPolyFacesReuse(tess, Norg + ti.refine_idx, polyhedron);
+					cached_poly_ri = ti.refine_idx;
+				}
+				PackPolyhedron(polyhedron, pack_poly_buf);
+				pack_cached_ri = ti.refine_idx;
+			}
+			const ClipBounds &source_bounds = source_bounds_list[ti.refine_idx];
+			const ClipBounds &target_bounds = CachedOldPolyBounds(oldtess, ti.old_cell, bounds_cache);
+			const std::vector<Plane> &target_planes = CachedOldPolyPlanes(oldtess, ti.old_cell, plane_cache);
+			out.insert(out.end(), pack_poly_buf.begin(), pack_poly_buf.end());
+			AppendPackedPlanes(target_planes, out);
+			PackBounds(source_bounds, out);
+			PackBounds(target_bounds, out);
+		};
+		auto compute_local = [&](size_t t, ClipWorkspace &clip_workspace, std::vector<ClipResultEntry> &out)
+		{
+			const TaskInfo &ti = task_info[t];
+			if (ti.refine_idx != cached_poly_ri)
+			{
+				FillPolyFacesReuse(tess, Norg + ti.refine_idx, polyhedron);
+				cached_poly_ri = ti.refine_idx;
+			}
+			const ClipBounds &source_bounds = source_bounds_list[ti.refine_idx];
+			const ClipBounds &target_bounds = CachedOldPolyBounds(oldtess, ti.old_cell, bounds_cache);
+			const std::vector<Plane> &target_planes = CachedOldPolyPlanes(oldtess, ti.old_cell, plane_cache);
+			auto [dv, clip_vol, clip_CM] = clipCells(
+				polyhedron, target_planes, clip_workspace, &source_bounds, &target_bounds);
+			if (dv > org_volumes[t] * 1e-10)
+			{
+				ClipResultEntry e;
+				e.task_id = t;
+				e.dv = dv;
+				e.clip_CM = clip_CM;
+				out.push_back(e);
+			}
+		};
+
 		std::vector<ClipResultEntry> results;
-		DistributeAndComputeClips(packed_tasks, task_info.size(), org_volumes, results, MPI_COMM_WORLD);
+		DistributeAndComputeClipsDirect(task_info.size(), org_volumes, pack_task, compute_local, results, MPI_COMM_WORLD);
 
 		std::vector<double> total_dv(Nrefine, 0.0);
-		// Per refined cell: track which old cells were already checked (the 1-ring)
-		std::vector<boost::container::flat_set<size_t> > checked(Nrefine);
 		std::vector<std::stack<size_t> > tocheck(Nrefine);
-		for (size_t i = 0; i < Nrefine; ++i)
-		{
-			checked[i].insert(ToRefine[i]);
-			oldtess.GetNeighbors(ToRefine[i], neigh);
-			for (size_t j = 0; j < neigh.size(); ++j)
-				if (neigh[j] < Norg2)
-					checked[i].insert(neigh[j]);
-		}
 
 		for (const ClipResultEntry &e : results)
 		{
@@ -3852,8 +4028,8 @@ namespace
 			if (tocheck[i].empty())
 				continue;
 			double org_volume = tess.GetVolume(Norg + i);
-			CreatePolyFaces(tess, Norg + i, polyhedron);
-			ClipBounds source_bounds = computeBounds(polyhedron);
+			FillPolyFacesReuse(tess, Norg + i, polyhedron);
+			const ClipBounds &source_bounds = source_bounds_list[i];
 
 			while (!tocheck[i].empty())
 			{
@@ -3941,21 +4117,24 @@ namespace
 		SendRecvMPIRefine(tess, refined_points, ToRefine_for_send, k2_neighbors,
 			neigh_index, planes_flat, n_planes, changed_byouter);
 
-		struct MpiRefineTaskInfo
+		struct MpiRefineEntryMeta
 		{
 			size_t rank_idx;
 			size_t entry_idx;
+			size_t plane_data_offset;
+			ClipBounds target_bounds;
+		};
+		struct MpiRefineTaskInfo
+		{
+			size_t meta_idx;
 			size_t local_cell;
 		};
+		std::vector<MpiRefineEntryMeta> entry_meta;
 		std::vector<MpiRefineTaskInfo> task_info;
-		std::vector<double> packed_tasks;
 		std::vector<double> org_volumes;
 		std::vector<std::vector<Conserved3D> > extensive_tosend(ws);
-
-		std::vector<Plane> r_planes;
-		std::vector<Face> polyhedron;
-		std::vector<double> poly_packed, planes_packed;
 		std::unordered_map<size_t, ClipBounds> bounds_cache;
+		constexpr size_t kInvalidMeta = std::numeric_limits<size_t>::max();
 
 		for (size_t i = 0; i < ws; ++i)
 		{
@@ -3967,7 +4146,7 @@ namespace
 				UnpackBounds(planes_flat[i].data(), counter, target_bounds);
 				const size_t plane_data_offset = counter;
 				counter += 4 * n_planes[i][j];
-				bool planes_is_packed = false;
+				size_t meta_idx = kInvalidMeta;
 
 				for (size_t ki = 0; ki < neigh_index[i][j].size(); ++ki)
 				{
@@ -3976,53 +4155,99 @@ namespace
 					const ClipBounds &source_bounds = CachedOldPolyBounds(oldtess, local_cell, bounds_cache);
 					if (ClipBoundsDisjoint(source_bounds, target_bounds))
 						continue;
-					if (!planes_is_packed)
+					if (meta_idx == kInvalidMeta)
 					{
-						r_planes.resize(n_planes[i][j]);
-						size_t p_off = plane_data_offset;
-						for (size_t k = 0; k < n_planes[i][j]; ++k)
-						{
-							r_planes[k].normal.x = planes_flat[i][p_off + 1];
-							r_planes[k].normal.y = planes_flat[i][p_off + 2];
-							r_planes[k].normal.z = planes_flat[i].at(p_off + 3);
-							if (std::abs(r_planes[k].normal.x) > 0.1)
-								r_planes[k].point = Vector3D(planes_flat[i][p_off] / r_planes[k].normal.x, 0.0, 0.0);
-							else if (std::abs(r_planes[k].normal.y) > 0.1)
-								r_planes[k].point = Vector3D(0.0, planes_flat[i][p_off] / r_planes[k].normal.y, 0.0);
-							else
-								r_planes[k].point = Vector3D(0.0, 0.0, planes_flat[i][p_off] / r_planes[k].normal.z);
-							p_off += 4;
-						}
-						PackPlanes(r_planes, planes_packed);
-						planes_is_packed = true;
+						meta_idx = entry_meta.size();
+						entry_meta.push_back({i, j, plane_data_offset, target_bounds});
 					}
-					oldtess.CreatePolyFaces(local_cell, polyhedron);
-					double org_volume = oldtess.GetVolume(local_cell);
-					PackPolyhedron(polyhedron, poly_packed);
-
-					packed_tasks.insert(packed_tasks.end(), poly_packed.begin(), poly_packed.end());
-					packed_tasks.insert(packed_tasks.end(), planes_packed.begin(), planes_packed.end());
-					PackBounds(source_bounds, packed_tasks);
-					PackBounds(target_bounds, packed_tasks);
-
-					org_volumes.push_back(org_volume);
-					MpiRefineTaskInfo ti;
-					ti.rank_idx = i;
-					ti.entry_idx = j;
-					ti.local_cell = local_cell;
-					task_info.push_back(ti);
+					org_volumes.push_back(oldtess.GetVolume(local_cell));
+					task_info.push_back({meta_idx, local_cell});
 				}
 			}
 		}
 
+		auto decode_entry_planes = [&](size_t meta_idx, std::vector<Plane> &r_planes)
+		{
+			const MpiRefineEntryMeta &meta = entry_meta[meta_idx];
+			size_t const ri = meta.rank_idx;
+			size_t const ej = meta.entry_idx;
+			size_t const np = n_planes[ri][ej];
+			r_planes.resize(np);
+			size_t p_off = meta.plane_data_offset;
+			for (size_t k = 0; k < np; ++k)
+			{
+				r_planes[k].normal.x = planes_flat[ri][p_off + 1];
+				r_planes[k].normal.y = planes_flat[ri][p_off + 2];
+				r_planes[k].normal.z = planes_flat[ri].at(p_off + 3);
+				if (std::abs(r_planes[k].normal.x) > 0.1)
+					r_planes[k].point = Vector3D(planes_flat[ri][p_off] / r_planes[k].normal.x, 0.0, 0.0);
+				else if (std::abs(r_planes[k].normal.y) > 0.1)
+					r_planes[k].point = Vector3D(0.0, planes_flat[ri][p_off] / r_planes[k].normal.y, 0.0);
+				else
+					r_planes[k].point = Vector3D(0.0, 0.0, planes_flat[ri][p_off] / r_planes[k].normal.z);
+				p_off += 4;
+			}
+		};
+
+		std::vector<Face> polyhedron;
+		std::vector<Plane> cached_planes;
+		size_t cached_planes_meta = kInvalidMeta;
+		size_t pack_cached_meta = kInvalidMeta;
+		std::vector<double> pack_planes_buf;
+		auto pack_task = [&](size_t t, std::vector<double> &out)
+		{
+			const MpiRefineTaskInfo &ti = task_info[t];
+			const MpiRefineEntryMeta &meta = entry_meta[ti.meta_idx];
+			if (ti.meta_idx != pack_cached_meta)
+			{
+				if (ti.meta_idx != cached_planes_meta)
+				{
+					decode_entry_planes(ti.meta_idx, cached_planes);
+					cached_planes_meta = ti.meta_idx;
+				}
+				PackPlanes(cached_planes, pack_planes_buf);
+				pack_cached_meta = ti.meta_idx;
+			}
+			const ClipBounds &source_bounds = CachedOldPolyBounds(oldtess, ti.local_cell, bounds_cache);
+			oldtess.CreatePolyFaces(ti.local_cell, polyhedron);
+			AppendPackedPolyhedron(polyhedron, out);
+			out.insert(out.end(), pack_planes_buf.begin(), pack_planes_buf.end());
+			PackBounds(source_bounds, out);
+			PackBounds(meta.target_bounds, out);
+		};
+		auto compute_local = [&](size_t t, ClipWorkspace &clip_workspace, std::vector<ClipResultEntry> &out)
+		{
+			const MpiRefineTaskInfo &ti = task_info[t];
+			const MpiRefineEntryMeta &meta = entry_meta[ti.meta_idx];
+			if (ti.meta_idx != cached_planes_meta)
+			{
+				decode_entry_planes(ti.meta_idx, cached_planes);
+				cached_planes_meta = ti.meta_idx;
+			}
+			const ClipBounds &source_bounds = CachedOldPolyBounds(oldtess, ti.local_cell, bounds_cache);
+			oldtess.CreatePolyFaces(ti.local_cell, polyhedron);
+			auto [dv, clip_vol, clip_CM] = clipCells(
+				polyhedron, cached_planes, clip_workspace, &source_bounds, &meta.target_bounds);
+			if (dv > org_volumes[t] * 1e-10)
+			{
+				ClipResultEntry e;
+				e.task_id = t;
+				e.dv = dv;
+				e.clip_CM = clip_CM;
+				out.push_back(e);
+			}
+		};
+
 		std::vector<ClipResultEntry> results;
-		DistributeAndComputeClips(packed_tasks, task_info.size(), org_volumes, results, MPI_COMM_WORLD);
+		DistributeAndComputeClipsDirect(task_info.size(), org_volumes, pack_task, compute_local, results, MPI_COMM_WORLD);
 
 		for (const ClipResultEntry &e : results)
 		{
-			size_t ri = task_info[e.task_id].rank_idx;
-			size_t ej = task_info[e.task_id].entry_idx;
-			size_t local_cell = task_info[e.task_id].local_cell;
+			const MpiRefineTaskInfo &ti = task_info[e.task_id];
+			const MpiRefineEntryMeta &meta = entry_meta[ti.meta_idx];
+			size_t ri = meta.rank_idx;
+			size_t ej = meta.entry_idx;
+			size_t local_cell = ti.local_cell;
 			Conserved3D toadd = eu.ConvertPrimitveToExtensive3D(cells[local_cell], eos, e.dv,
 				slopes[local_cell], oldtess.GetCellCM(local_cell), e.clip_CM);
 			extensives[local_cell] -= toadd;

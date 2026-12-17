@@ -78,12 +78,40 @@ public:
     std::size_t m2lSourceCount() const { return m2lSources_.size(); }
     std::size_t p2pSourceCount() const { return p2pSources_.size(); }
 
-    // True when any empty leaf whose remote descent was deferred during build()
-    // now holds at least one active target particle and therefore requires a
-    // LET rebuild before execution.
-    bool hasOccupiedDeferredTarget(
+    // Collects all deferred empty target leaves that are currently occupied and
+    // active on this rank, along with their total particle count. Sets
+    // outInvalid if any deferred node index is out of range or no longer a leaf.
+    void collectOccupiedDeferredTargets(
         const FmmTree& localTree,
-        const std::vector<unsigned char>* nodeTargets = nullptr) const;
+        const std::vector<unsigned char>* nodeTargets,
+        std::vector<std::uint32_t>& outNodes,
+        std::size_t& outParticles,
+        bool& outInvalid) const;
+
+    // Collective one-shot micro-LET for a small set of deferred empty target
+    // leaves that became occupied on a warm solve. Uses the exact partition of
+    // unity against retained ancestor M2L interactions in this plan, pulls live
+    // remote descriptors and payloads via sparse point-to-point MPI, executes
+    // micro-M2L/M2P/P2P, and frees all scratch before returning (zero persistent
+    // memory growth).
+    void executeDeferredTargets(
+        const FmmTree& localTree,
+        const std::vector<Vector3D>& positions,
+        const std::vector<double>& masses,
+        const std::vector<std::uint64_t>& cellIds,
+        const std::vector<FmmPatchRootDescriptor>& rootDescriptors,
+        const FmmProcessPairPlan& processPlan,
+        const FmmTaylorExpansion& layout,
+        const std::vector<double>& localMultipoles,
+        std::vector<double>& localLocals,
+        std::vector<Vector3D>& acceleration,
+        std::vector<double>* positiveKernelPotential,
+        const FmmM2LOperatorCache& operatorCache,
+        const std::vector<std::uint32_t>& occupiedDeferredNodes,
+        bool enableLeafM2P,
+        std::size_t maxRemoteBytes,
+        std::size_t maxLetWaveBytes,
+        FmmSolveStats& stats) const;
 
 
     void beginExecute(std::size_t wave,

@@ -3154,11 +3154,39 @@ void DistributedFmmGravityCalculator::solveOwned(
     double globalMassTerms[2] = {0.0, 0.0};
     MPI_Allreduce(localMassTerms, globalMassTerms, 2, MPI_DOUBLE, MPI_SUM, comm_);
 
-    const bool deferredTargetOccupied =
-        !localChange.rootGeometryChanged && !localChange.leafTopologyChanged &&
-        !forceFreshLocalTree_ &&
-        letPlan_.hasOccupiedDeferredTarget(localTree_, nodeTargets);
-    const unsigned long long localTopologyTerms[10] = {
+    // On-demand micro-LET safety cap per rank: if a few deferred empty leaves
+    // receive particles on a warm solve, satisfy them via a sparse micro-LET
+    // instead of triggering a full 960-rank LET topology rebuild. If any rank
+    // exceeds these caps, has an invalid deferred index, disables leaf M2P
+    // (where a coarse deferred leaf would descend dense remote cores to P2P),
+    // or configures a tight wave budget (< 16 MiB), fall back cleanly to
+    // multi-wave rebuildTopology().
+    constexpr std::size_t kMicroLetMaxDeferredLeavesPerRank = 32;
+    constexpr std::size_t kMicroLetMaxDeferredParticlesPerRank = 256;
+    constexpr std::size_t kMicroLetMinWaveBudgetBytes =
+        static_cast<std::size_t>(16) * 1024 * 1024;
+    std::vector<std::uint32_t> localDeferredNodes;
+    std::size_t localDeferredParticles = 0;
+    bool localDeferredInvalid = false;
+    if(!localChange.rootGeometryChanged && !localChange.leafTopologyChanged &&
+       !forceFreshLocalTree_)
+    {
+        letPlan_.collectOccupiedDeferredTargets(
+            localTree_, nodeTargets, localDeferredNodes,
+            localDeferredParticles, localDeferredInvalid);
+    }
+    const bool microLetDisabledByOptions =
+        !distributedOptions_.enableLeafM2P ||
+        (distributedOptions_.maxLetWaveBytes > 0 &&
+         distributedOptions_.maxLetWaveBytes < kMicroLetMinWaveBudgetBytes);
+    const bool localDeferredOverflow =
+        localDeferredInvalid ||
+        (!localDeferredNodes.empty() && microLetDisabledByOptions) ||
+        localDeferredNodes.size() > kMicroLetMaxDeferredLeavesPerRank ||
+        localDeferredParticles > kMicroLetMaxDeferredParticlesPerRank;
+    const bool localHasMicroDeferred =
+        !localDeferredOverflow && !localDeferredNodes.empty();
+    const unsigned long long localTopologyTerms[11] = {
         static_cast<unsigned long long>(positions.size()),
         localChange.rootGeometryChanged ? 1ull : 0ull,
         localChange.leafTopologyChanged ? 1ull : 0ull,
@@ -3168,9 +3196,10 @@ void DistributedFmmGravityCalculator::solveOwned(
         static_cast<unsigned long long>(localChange.persistentLeafSplits),
         static_cast<unsigned long long>(localChange.persistentSubtreeMerges),
         static_cast<unsigned long long>(localChange.persistentEmptyLeaves),
-        deferredTargetOccupied ? 1ull : 0ull};
-    unsigned long long globalTopologyTerms[10] = {};
-    MPI_Allreduce(localTopologyTerms, globalTopologyTerms, 10,
+        localDeferredOverflow ? 1ull : 0ull,
+        localHasMicroDeferred ? 1ull : 0ull};
+    unsigned long long globalTopologyTerms[11] = {};
+    MPI_Allreduce(localTopologyTerms, globalTopologyTerms, 11,
                   MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
 
     stats_.totalMass = globalMassTerms[0];
@@ -3210,10 +3239,13 @@ void DistributedFmmGravityCalculator::solveOwned(
     const bool letTopologyChanged =
         processTopologyChanged || globalTopologyTerms[2] != 0ull ||
         globalOccupancyRequiresRebuild || globalTopologyTerms[9] != 0ull;
+    const bool runMicroDeferredLet =
+        !letTopologyChanged && globalTopologyTerms[10] != 0ull;
     stats_.countOnlyTopologyReused =
         globalTopologyTerms[4] != 0ull && !letTopologyChanged;
     if(letTopologyChanged)
     {
+        localDeferredNodes.clear();
         rebuildTopology(positions, processTopologyChanged);
         // Only a rebuild on a solve where capacity-driven changes were
         // allowed restarts the structural window.  Rebuilds forced while it
@@ -3648,6 +3680,16 @@ void DistributedFmmGravityCalculator::solveOwned(
                                positiveKernelPotential, operatorCache_,
                                distributedOptions_.maxRemoteBytes,
                                options_.maxOperatorCacheBytes, stats_);
+    }
+    if(runMicroDeferredLet)
+    {
+        letPlan_.executeDeferredTargets(
+            localTree_, positions, masses, cellIds, rootDescriptors_,
+            processPlan_, layout, localMultipoles_, localLocals_,
+            acceleration, positiveKernelPotential, operatorCache_,
+            localDeferredNodes, distributedOptions_.enableLeafM2P,
+            distributedOptions_.maxRemoteBytes,
+            distributedOptions_.maxLetWaveBytes, stats_);
     }
     stats_.letExecuteSeconds = letBeginSeconds + elapsed(letFinishStart);
     stats_.diagLetP2PPairCount = stats_.p2pPairCount -

@@ -16,6 +16,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "3D/gravity/fmm/FmmKernels.hpp"
 #include "3D/gravity/fmm/FmmTargetGroups.hpp"
@@ -460,19 +461,180 @@ bool isEmptyLeafFarFromLocalParticles(const FmmTree& localTree,
     return true;
 }
 
+constexpr int kMicroLetTagDescRequest = 2047;
+constexpr int kMicroLetTagDescReply = 2048;
+constexpr int kMicroLetTagPayloadRequest = 2049;
+constexpr int kMicroLetTagPayloadReply = 2050;
+
+struct MicroLetPayloadRequest
+{
+    std::uint64_t patchId = 0;
+    std::uint64_t spatialKey = 0;
+    std::uint32_t kind = 0;
+    std::uint32_t reserved = 0;
+};
+
+struct MicroLetPayloadHeader
+{
+    std::uint64_t patchId = 0;
+    std::uint64_t spatialKey = 0;
+    std::uint64_t count = 0;
+    std::uint32_t kind = 0;
+    std::uint32_t reserved = 0;
+};
+
+static_assert(sizeof(MicroLetPayloadRequest) == 24,
+              "Micro-LET payload request must stay 8-byte aligned");
+static_assert(sizeof(MicroLetPayloadHeader) == 32,
+              "Micro-LET payload header must stay 8-byte aligned");
+
+std::pair<std::size_t, std::size_t> exchangeSparseBytes(
+    const MPI_Comm& comm,
+    int rank,
+    const std::unordered_map<int, std::vector<char>>& sendBuffers,
+    std::size_t maxSendBytes,
+    std::size_t maxReceiveBytes,
+    int tag,
+    std::uint64_t* bytesSent,
+    std::uint64_t* bytesReceived,
+    std::vector<std::pair<int, std::vector<char>>>& receivedMessages)
+{
+    receivedMessages.clear();
+    int commSize = 0;
+    MPI_Comm_size(comm, &commSize);
+    if(commSize <= 1)
+        return std::make_pair(std::size_t(0), std::size_t(0));
+
+    std::vector<unsigned long long> sendCounts(
+        static_cast<std::size_t>(commSize), 0ull);
+    std::size_t totalSendBytes = 0;
+    for(const auto& entry : sendBuffers)
+    {
+        if(entry.second.empty())
+            continue;
+        if(entry.first < 0 || entry.first >= commSize || entry.first == rank)
+            abortLetInvariant(comm,
+                "FmmLetPlan::executeDeferredTargets: invalid sparse peer rank");
+        const std::size_t size = entry.second.size();
+        sendCounts[static_cast<std::size_t>(entry.first)] =
+            static_cast<unsigned long long>(size);
+        totalSendBytes = saturatingAdd(totalSendBytes, size);
+    }
+    if(totalSendBytes > maxSendBytes)
+    {
+        char detail[256];
+        std::snprintf(detail, sizeof(detail),
+            "totalSendBytes=%zu maxSendBytes=%zu tag=%d",
+            totalSendBytes, maxSendBytes, tag);
+        abortLetInvariant(comm,
+            "FmmLetPlan::executeDeferredTargets: sparse send exceeds memory budget",
+            detail);
+    }
+
+    std::vector<unsigned long long> recvCounts(
+        static_cast<std::size_t>(commSize), 0ull);
+    MPI_Alltoall(sendCounts.data(), 1, MPI_UNSIGNED_LONG_LONG,
+                 recvCounts.data(), 1, MPI_UNSIGNED_LONG_LONG, comm);
+
+    constexpr std::size_t kMaxChunk =
+        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    std::size_t totalRecvBytes = 0;
+    std::size_t recvPeerCount = 0;
+    std::size_t totalRequests = 0;
+    for(int peer = 0; peer < commSize; ++peer)
+    {
+        const unsigned long long rCount =
+            recvCounts[static_cast<std::size_t>(peer)];
+        const unsigned long long sCount =
+            sendCounts[static_cast<std::size_t>(peer)];
+        if(rCount != 0ull)
+        {
+            if(rCount > static_cast<unsigned long long>(
+                   std::numeric_limits<std::size_t>::max()))
+                abortLetInvariant(comm,
+                    "FmmLetPlan::executeDeferredTargets: receive size overflow");
+            const std::size_t rBytes = static_cast<std::size_t>(rCount);
+            totalRecvBytes = saturatingAdd(totalRecvBytes, rBytes);
+            ++recvPeerCount;
+            totalRequests = saturatingAdd(
+                totalRequests, (rBytes - 1u) / kMaxChunk + 1u);
+        }
+        if(sCount != 0ull)
+        {
+            const std::size_t sBytes = static_cast<std::size_t>(sCount);
+            totalRequests = saturatingAdd(
+                totalRequests, (sBytes - 1u) / kMaxChunk + 1u);
+        }
+    }
+    if(totalRecvBytes > maxReceiveBytes)
+    {
+        char detail[256];
+        std::snprintf(detail, sizeof(detail),
+            "totalRecvBytes=%zu maxReceiveBytes=%zu tag=%d",
+            totalRecvBytes, maxReceiveBytes, tag);
+        abortLetInvariant(comm,
+            "FmmLetPlan::executeDeferredTargets: sparse receive exceeds memory budget",
+            detail);
+    }
+    if(totalRequests > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        abortLetInvariant(comm,
+            "FmmLetPlan::executeDeferredTargets: sparse MPI request count overflow");
+
+    if(totalRequests == 0)
+        return std::make_pair(std::size_t(0), std::size_t(0));
+
+    receivedMessages.reserve(recvPeerCount);
+    for(int peer = 0; peer < commSize; ++peer)
+    {
+        const std::size_t rBytes =
+            static_cast<std::size_t>(recvCounts[static_cast<std::size_t>(peer)]);
+        if(rBytes == 0)
+            continue;
+        receivedMessages.emplace_back(peer, std::vector<char>(rBytes));
+    }
+
+    std::vector<MPI_Request> requests;
+    requests.reserve(totalRequests);
+    for(auto& message : receivedMessages)
+    {
+        const std::size_t total = message.second.size();
+        for(std::size_t offset = 0; offset < total; offset += kMaxChunk)
+        {
+            const int chunk = static_cast<int>(
+                std::min(kMaxChunk, total - offset));
+            requests.push_back(MPI_REQUEST_NULL);
+            MPI_Irecv(message.second.data() + offset, chunk, MPI_BYTE,
+                      message.first, tag, comm, &requests.back());
+        }
+    }
+    for(int peer = 0; peer < commSize; ++peer)
+    {
+        const std::size_t sBytes =
+            static_cast<std::size_t>(sendCounts[static_cast<std::size_t>(peer)]);
+        if(sBytes == 0)
+            continue;
+        const std::vector<char>& buffer = sendBuffers.at(peer);
+        for(std::size_t offset = 0; offset < sBytes; offset += kMaxChunk)
+        {
+            const int chunk = static_cast<int>(
+                std::min(kMaxChunk, sBytes - offset));
+            requests.push_back(MPI_REQUEST_NULL);
+            MPI_Isend(buffer.data() + offset, chunk, MPI_BYTE,
+                      peer, tag, comm, &requests.back());
+        }
+    }
+    if(!requests.empty())
+        MPI_Waitall(static_cast<int>(requests.size()), requests.data(),
+                    MPI_STATUSES_IGNORE);
+
+    if(bytesSent != nullptr)
+        *bytesSent += static_cast<std::uint64_t>(totalSendBytes);
+    if(bytesReceived != nullptr)
+        *bytesReceived += static_cast<std::uint64_t>(totalRecvBytes);
+    return std::make_pair(totalSendBytes, totalRecvBytes);
 }
 
-FmmLetPlan::FmmLetPlan():
-    waveCount_(1),
-    executePending_(false), pendingMaxRemoteBytes_(0),
-    pendingExchangePreparationSeconds_(0.0), pendingProgressCallCount_(0),
-    pendingProgressIncompleteCount_(0), pendingCompletionProgressCall_(0),
-    comm_(MPI_COMM_NULL), rank_(0), topologyEpoch_(0),
-    compactParticlePayload_(false), quantizedParticlePayload_(false),
-    compactMultipolePayload_(false), thetaCritical_(0.0),
-    stalenessDiagnostics_(false) {}
-
-FmmRemoteNodeDescriptor FmmLetPlan::descriptorForNode(
+FmmRemoteNodeDescriptor makeNodeDescriptor(
     const FmmNode& node,
     const FmmPatchKey& patch,
     std::uint64_t topologyEpoch)
@@ -491,6 +653,543 @@ FmmRemoteNodeDescriptor FmmLetPlan::descriptorForNode(
     result.isLeaf = node.isLeaf() ? 1 : 0;
     result.childMask = static_cast<int>(node.childMask);
     return result;
+}
+
+void appendDescriptorRepliesForView(
+    FmmByteView view,
+    const FmmTree& localTree,
+    const std::unordered_map<std::uint64_t, std::size_t>& localNodeByKey,
+    const FmmPatchKey& localPatch,
+    std::uint64_t topologyEpoch,
+    const char* context,
+    std::vector<char>& replyBuf)
+{
+    const std::vector<FmmNode>& nodes = localTree.nodes();
+    std::size_t offset = 0;
+    while(offset < view.size)
+    {
+        const FmmDescriptorRequest request =
+            FmmPacketIO::readPod<FmmDescriptorRequest>(view, offset);
+        validateFmmPacketStamp(request.stamp,
+            FmmPacketKind::DescriptorRequest, topologyEpoch, context);
+        if(request.patchId == 0 || request.patchId != FMM_COMPAT_PATCH_ID)
+            throw UniversalError(
+                std::string(context) + ": invalid patch ID in descriptor request");
+        const auto localIt = localNodeByKey.find(request.spatialKey);
+        if(localIt == localNodeByKey.end() || localIt->second >= nodes.size())
+            throw UniversalError(
+                std::string(context) + ": requested local node does not exist");
+        const FmmNode& node = nodes[localIt->second];
+        if(node.isLeaf())
+            throw UniversalError(
+                std::string(context) + ": received child request for a leaf");
+        int childCount = 0;
+        for(int octant = 0; octant < 8; ++octant)
+            if(localTree.childIndex(node, octant) !=
+               std::numeric_limits<std::size_t>::max())
+                ++childCount;
+        int ordinal = 0;
+        for(int octant = 0; octant < 8; ++octant)
+        {
+            const std::size_t child = localTree.childIndex(node, octant);
+            if(child == std::numeric_limits<std::size_t>::max())
+                continue;
+            FmmDescriptorReply reply;
+            reply.stamp = fmmPacketStamp(
+                FmmPacketKind::DescriptorReply, topologyEpoch);
+            reply.requestedParentKey = request.spatialKey;
+            reply.child = makeNodeDescriptor(
+                nodes[child], localPatch, topologyEpoch);
+            reply.childCount = childCount;
+            reply.childOrdinal = ordinal++;
+            FmmPacketIO::appendPod(replyBuf, reply);
+        }
+    }
+}
+
+void processDescriptorReplyView(
+    FmmByteView view,
+    int sourceRank,
+    std::uint64_t topologyEpoch,
+    bool allowEmptyInternalNodes,
+    bool checkDuplicateConsistency,
+    const char* context,
+    const std::unordered_map<int, std::set<std::pair<std::uint64_t, std::uint64_t>>>& requestSets,
+    std::unordered_map<FmmPatchKey,
+        std::unordered_map<std::uint64_t, FmmRemoteNodeDescriptor>,
+        FmmPatchKeyHash>& descriptorCache,
+    std::unordered_map<DescriptorRequestKey, std::pair<int, unsigned int>,
+        DescriptorRequestKeyHash>& replyCoverage)
+{
+    std::size_t offset = 0;
+    while(offset < view.size)
+    {
+        const FmmDescriptorReply reply =
+            FmmPacketIO::readPod<FmmDescriptorReply>(view, offset);
+        validateFmmPacketStamp(reply.stamp,
+            FmmPacketKind::DescriptorReply, topologyEpoch, context);
+        if(reply.childCount <= 0 || reply.childCount > 8 ||
+           reply.childOrdinal < 0 || reply.childOrdinal >= reply.childCount ||
+           reply.child.sourceRank != sourceRank ||
+           reply.child.patchId == 0 ||
+           reply.child.topologyEpoch != topologyEpoch ||
+           !validRemoteDescriptor(reply.child, allowEmptyInternalNodes) ||
+           (reply.child.spatialKey >> 3u) != reply.requestedParentKey)
+            throw UniversalError(
+                std::string(context) + ": malformed descriptor reply");
+        const auto requestRank = requestSets.find(sourceRank);
+        if(requestRank == requestSets.end())
+            throw UniversalError(
+                std::string(context) + ": unsolicited descriptor reply");
+        const FmmPatchKey sourcePatch{sourceRank, reply.child.patchId};
+        if(requestRank->second.count(
+               std::make_pair(reply.child.patchId,
+                              reply.requestedParentKey)) == 0)
+            throw UniversalError(
+                std::string(context) + ": unsolicited descriptor reply");
+        auto& patchMap = descriptorCache[sourcePatch];
+        const auto parentIt = patchMap.find(reply.requestedParentKey);
+        const unsigned int childBit = 1u <<
+            static_cast<unsigned int>(reply.child.spatialKey & 7u);
+        if(parentIt == patchMap.end() ||
+           parentIt->second.isLeaf != 0 ||
+           (static_cast<unsigned int>(parentIt->second.childMask) & childBit) == 0 ||
+           bitCount(static_cast<unsigned int>(parentIt->second.childMask)) !=
+               reply.childCount)
+            throw UniversalError(
+                std::string(context) + ": reply contradicts parent descriptor");
+        auto& coverage = replyCoverage[std::make_tuple(
+            sourceRank, reply.child.patchId, reply.requestedParentKey)];
+        if(coverage.first == 0)
+            coverage.first = reply.childCount;
+        const unsigned int ordinalBit =
+            1u << static_cast<unsigned int>(reply.childOrdinal);
+        if(coverage.first != reply.childCount ||
+           (coverage.second & ordinalBit) != 0)
+            throw UniversalError(
+                std::string(context) + ": inconsistent descriptor reply set");
+        coverage.second |= ordinalBit;
+        const auto inserted = patchMap.emplace(
+            reply.child.spatialKey, reply.child);
+        if(!inserted.second && checkDuplicateConsistency)
+        {
+            const FmmRemoteNodeDescriptor& old = inserted.first->second;
+            if(old.childMask != reply.child.childMask ||
+               old.isLeaf != reply.child.isLeaf ||
+               old.particleCount != reply.child.particleCount ||
+               old.sourceRank != reply.child.sourceRank ||
+               old.patchId != reply.child.patchId ||
+               old.topologyEpoch != reply.child.topologyEpoch ||
+               old.halfSize != reply.child.halfSize ||
+               old.center[0] != reply.child.center[0] ||
+               old.center[1] != reply.child.center[1] ||
+               old.center[2] != reply.child.center[2])
+                throw UniversalError(
+                    std::string(context) + ": inconsistent duplicate descriptor");
+        }
+        else if(!inserted.second)
+        {
+            inserted.first->second = reply.child;
+        }
+    }
+}
+
+void verifyDescriptorReplyCoverage(
+    const std::unordered_map<int, std::set<std::pair<std::uint64_t, std::uint64_t>>>& requestSets,
+    const std::unordered_map<DescriptorRequestKey, std::pair<int, unsigned int>,
+        DescriptorRequestKeyHash>& replyCoverage,
+    const char* context)
+{
+    for(const auto& requestEntry : requestSets)
+    {
+        for(const auto& requestKey : requestEntry.second)
+        {
+            const auto coverage = replyCoverage.find(std::make_tuple(
+                requestEntry.first, requestKey.first, requestKey.second));
+            if(coverage == replyCoverage.end() ||
+               coverage->second.first != bitCount(coverage->second.second))
+                throw UniversalError(
+                    std::string(context) + ": incomplete descriptor reply set");
+        }
+    }
+}
+
+void packLeafParticlesPayload(
+    const FmmTree& localTree,
+    const FmmNode& node,
+    const std::vector<Vector3D>& positions,
+    const std::vector<double>& masses,
+    const std::vector<std::uint64_t>& cellIds,
+    int rank,
+    bool compactParticlePayload,
+    bool quantizedParticlePayload,
+    const char* context,
+    std::vector<char>& buffer)
+{
+    if(quantizedParticlePayload)
+    {
+        if(!(node.halfSize > 0.0) || !std::isfinite(node.halfSize))
+            throw UniversalError(
+                std::string(context) + ": invalid quantized source half size");
+        double massScale = 0.0;
+        for(std::size_t k = node.particleBegin; k < node.particleEnd; ++k)
+        {
+            const std::size_t body = localTree.particleOrder()[k];
+            if(!std::isfinite(masses[body]))
+                throw UniversalError(
+                    std::string(context) + ": non-finite quantized source mass");
+            massScale = std::max(massScale, std::abs(masses[body]));
+        }
+        FmmPacketIO::appendPod(buffer, massScale);
+        const double inverseHalfSize = 1.0 / node.halfSize;
+        const double inverseMassScale = massScale > 0.0 ?
+            1.0 / massScale : 0.0;
+        for(std::size_t k = node.particleBegin; k < node.particleEnd; ++k)
+        {
+            const std::size_t body = localTree.particleOrder()[k];
+            FmmQuantizedPatchWireParticle packet;
+            packet.offset[0] = quantizeSignedUnit(
+                (positions[body].x - node.center.x) * inverseHalfSize);
+            packet.offset[1] = quantizeSignedUnit(
+                (positions[body].y - node.center.y) * inverseHalfSize);
+            packet.offset[2] = quantizeSignedUnit(
+                (positions[body].z - node.center.z) * inverseHalfSize);
+            packet.mass = quantizeSignedUnit(masses[body] * inverseMassScale);
+            FmmPacketIO::appendPod(buffer, packet);
+        }
+    }
+    else if(compactParticlePayload)
+    {
+        for(std::size_t k = node.particleBegin; k < node.particleEnd; ++k)
+        {
+            const std::size_t body = localTree.particleOrder()[k];
+            FmmCompactPatchWireParticle packet;
+            packet.offset[0] = static_cast<float>(positions[body].x - node.center.x);
+            packet.offset[1] = static_cast<float>(positions[body].y - node.center.y);
+            packet.offset[2] = static_cast<float>(positions[body].z - node.center.z);
+            packet.mass = static_cast<float>(masses[body]);
+            if(!std::isfinite(packet.offset[0]) ||
+               !std::isfinite(packet.offset[1]) ||
+               !std::isfinite(packet.offset[2]) ||
+               !std::isfinite(packet.mass))
+                throw UniversalError(
+                    std::string(context) + ": compact particle conversion overflow");
+            FmmPacketIO::appendPod(buffer, packet);
+        }
+    }
+    else
+    {
+        for(std::size_t k = node.particleBegin; k < node.particleEnd; ++k)
+        {
+            const std::size_t body = localTree.particleOrder()[k];
+            FmmWireParticle packet;
+            packet.position[0] = positions[body].x;
+            packet.position[1] = positions[body].y;
+            packet.position[2] = positions[body].z;
+            packet.mass = masses[body];
+            packet.cellId = cellIds[body];
+            packet.ownerLocalIndex = static_cast<std::uint64_t>(body);
+            packet.ownerRank = rank;
+            FmmPacketIO::appendPod(buffer, packet);
+        }
+    }
+}
+
+RemoteParticlePayload decodeLeafParticlesPayload(
+    FmmByteView view,
+    std::size_t& offset,
+    int sourceRank,
+    const FmmPatchKey& patch,
+    std::uint64_t spatialKey,
+    std::uint32_t receiverSourceIndex,
+    std::uint64_t rawCount,
+    const FmmRemoteNodeDescriptor& descriptor,
+    bool compactParticlePayload,
+    bool quantizedParticlePayload,
+    const char* context)
+{
+    if(rawCount > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        throw UniversalError(
+            std::string(context) + ": particle count overflow");
+    const std::size_t count = static_cast<std::size_t>(rawCount);
+    double massScale = 0.0;
+    if(quantizedParticlePayload)
+    {
+        massScale = FmmPacketIO::readPod<double>(view, offset);
+        if(!(massScale >= 0.0) || !std::isfinite(massScale))
+            throw UniversalError(
+                std::string(context) + ": malformed quantized mass scale");
+    }
+    const std::size_t wireBytes = particleWireBytes(
+        compactParticlePayload, quantizedParticlePayload);
+    if(count > FmmPacketIO::remaining(view, offset) / wireBytes)
+        throw UniversalError(
+            std::string(context) + ": truncated particle payload");
+    if(descriptor.isLeaf == 0)
+        throw UniversalError(
+            std::string(context) + ": particle payload references non-leaf descriptor");
+
+    RemoteParticlePayload payload;
+    payload.sourcePatch = patch;
+    payload.spatialKey = spatialKey;
+    payload.sourceIndex = receiverSourceIndex;
+    payload.sourceCenter = descriptor.centerVector();
+    payload.sourceHalfSize = descriptor.halfSize;
+    payload.massScale = massScale;
+    payload.particleCount = count;
+    if(quantizedParticlePayload)
+    {
+        payload.quantizedParticles =
+            packetArray<FmmQuantizedPatchWireParticle>(view, offset, count);
+    }
+    else if(compactParticlePayload)
+    {
+        payload.compactParticles =
+            packetArray<FmmCompactPatchWireParticle>(view, offset, count);
+        for(std::size_t i = 0; i < count; ++i)
+        {
+            const FmmCompactPatchWireParticle& p = payload.compactParticles[i];
+            if(!std::isfinite(p.offset[0]) || !std::isfinite(p.offset[1]) ||
+               !std::isfinite(p.offset[2]) || !std::isfinite(p.mass))
+                throw UniversalError(
+                    std::string(context) + ": malformed compact remote particle");
+        }
+    }
+    else
+    {
+        payload.particles =
+            packetArray<FmmWireParticle>(view, offset, count);
+        for(std::size_t i = 0; i < count; ++i)
+        {
+            const FmmWireParticle& p = payload.particles[i];
+            if(p.ownerRank != sourceRank ||
+               !finiteVector(p.positionVector()) || !std::isfinite(p.mass))
+                throw UniversalError(
+                    std::string(context) + ": malformed remote particle");
+        }
+    }
+    offset += count * wireBytes;
+    return payload;
+}
+
+std::uint64_t evaluateLeafM2P(
+    const FmmTree& localTree,
+    const FmmNode& targetNode,
+    const std::vector<Vector3D>& positions,
+    const Vector3D& sourceCenter,
+    const FmmTaylorExpansion& layout,
+    const double* multipoleCoefficients,
+    const std::vector<unsigned char>* particleTargetMask,
+    std::vector<Vector3D>& acceleration,
+    std::vector<double>* positiveKernelPotential,
+    std::vector<double>& scratch)
+{
+    const bool directOrder2M2P = layout.order() == 2;
+    const bool directOrder3M2P = layout.order() == 3;
+    std::uint64_t evaluated = 0;
+    for(std::size_t k = targetNode.particleBegin;
+        k < targetNode.particleEnd; ++k)
+    {
+        const std::size_t body = localTree.particleOrder()[k];
+        if(particleTargetMask != nullptr && (*particleTargetMask)[body] == 0)
+            continue;
+        const Vector3D displacement = positions[body] - sourceCenter;
+        double* bodyPotential = positiveKernelPotential == nullptr ?
+            nullptr : &(*positiveKernelPotential)[body];
+        if(directOrder2M2P)
+            FmmKernels::accumulateM2POrder2(
+                displacement, multipoleCoefficients,
+                acceleration[body], bodyPotential);
+        else if(directOrder3M2P)
+            FmmKernels::accumulateM2POrder3(
+                displacement, multipoleCoefficients,
+                acceleration[body], bodyPotential);
+        else
+            FmmKernels::accumulateM2P(
+                displacement, layout, multipoleCoefficients,
+                acceleration[body], bodyPotential, scratch);
+        ++evaluated;
+    }
+    return evaluated;
+}
+
+struct RemoteP2PBlockScratch
+{
+    static constexpr std::size_t StackCap = 128;
+    std::size_t activeStack[StackCap];
+    std::vector<std::size_t> activeHeap;
+    double srcXStack[StackCap];
+    double srcYStack[StackCap];
+    double srcZStack[StackCap];
+    double srcMStack[StackCap];
+    std::vector<double> srcXHeap;
+    std::vector<double> srcYHeap;
+    std::vector<double> srcZHeap;
+    std::vector<double> srcMHeap;
+};
+
+std::uint64_t executeRemoteP2PBlock(
+    const FmmTree& localTree,
+    const FmmNode& targetNode,
+    const std::vector<Vector3D>& positions,
+    const RemoteParticlePayload& particlePayload,
+    const std::vector<unsigned char>* particleTargetMask,
+    int rank,
+    bool allowSelfRankFallback,
+    RemoteP2PBlockScratch& scratch,
+    std::vector<Vector3D>& acceleration,
+    std::vector<double>* positiveKernelPotential,
+    bool& coincidentDistinctBodies)
+{
+    const std::size_t targetSpan =
+        targetNode.particleEnd - targetNode.particleBegin;
+    std::size_t* activePtr = scratch.activeStack;
+    if(targetSpan > RemoteP2PBlockScratch::StackCap)
+    {
+        scratch.activeHeap.resize(targetSpan);
+        activePtr = scratch.activeHeap.data();
+    }
+    std::size_t activeCount = 0;
+    for(std::size_t ti = targetNode.particleBegin;
+        ti < targetNode.particleEnd; ++ti)
+    {
+        const std::size_t target = localTree.particleOrder()[ti];
+        if(particleTargetMask != nullptr && (*particleTargetMask)[target] == 0)
+            continue;
+        activePtr[activeCount++] = target;
+    }
+    if(activeCount == 0)
+        return 0;
+
+    const std::size_t sourceCount = particlePayload.particleCount;
+    double* srcX = scratch.srcXStack;
+    double* srcY = scratch.srcYStack;
+    double* srcZ = scratch.srcZStack;
+    double* srcM = scratch.srcMStack;
+    if(sourceCount > RemoteP2PBlockScratch::StackCap)
+    {
+        scratch.srcXHeap.resize(sourceCount);
+        scratch.srcYHeap.resize(sourceCount);
+        scratch.srcZHeap.resize(sourceCount);
+        scratch.srcMHeap.resize(sourceCount);
+        srcX = scratch.srcXHeap.data();
+        srcY = scratch.srcYHeap.data();
+        srcZ = scratch.srcZHeap.data();
+        srcM = scratch.srcMHeap.data();
+    }
+
+    bool runScalarFallback = false;
+    Vector3D originOffset(0.0, 0.0, 0.0);
+    if(particlePayload.quantizedParticles != nullptr)
+    {
+        const double positionScale = particlePayload.sourceHalfSize / 32767.0;
+        const double massScale = particlePayload.massScale / 32767.0;
+        originOffset = particlePayload.sourceCenter;
+        for(std::size_t s = 0; s < sourceCount; ++s)
+        {
+            const FmmQuantizedPatchWireParticle& src =
+                particlePayload.quantizedParticles[s];
+            srcX[s] = static_cast<double>(src.offset[0]) * positionScale;
+            srcY[s] = static_cast<double>(src.offset[1]) * positionScale;
+            srcZ[s] = static_cast<double>(src.offset[2]) * positionScale;
+            srcM[s] = static_cast<double>(src.mass) * massScale;
+        }
+    }
+    else if(particlePayload.compactParticles != nullptr)
+    {
+        originOffset = particlePayload.sourceCenter;
+        for(std::size_t s = 0; s < sourceCount; ++s)
+        {
+            const FmmCompactPatchWireParticle& src =
+                particlePayload.compactParticles[s];
+            srcX[s] = static_cast<double>(src.offset[0]);
+            srcY[s] = static_cast<double>(src.offset[1]);
+            srcZ[s] = static_cast<double>(src.offset[2]);
+            srcM[s] = static_cast<double>(src.mass);
+        }
+    }
+    else
+    {
+        for(std::size_t s = 0; s < sourceCount; ++s)
+        {
+            const FmmWireParticle& src = particlePayload.particles[s];
+            if(allowSelfRankFallback && src.ownerRank == rank)
+            {
+                runScalarFallback = true;
+                break;
+            }
+            srcX[s] = src.position[0];
+            srcY[s] = src.position[1];
+            srcZ[s] = src.position[2];
+            srcM[s] = src.mass;
+        }
+    }
+
+    std::uint64_t evaluatedPairs = 0;
+    if(!runScalarFallback)
+    {
+        std::size_t coincTarget = 0;
+        std::size_t coincSource = 0;
+        if(!FmmKernels::accumulateP2PSimdSoA(
+               positions, activePtr, activeCount, originOffset,
+               srcX, srcY, srcZ, srcM, nullptr, sourceCount,
+               false, acceleration, positiveKernelPotential,
+               evaluatedPairs, coincTarget, coincSource))
+            coincidentDistinctBodies = true;
+    }
+    else
+    {
+        for(std::size_t ai = 0; ai < activeCount; ++ai)
+        {
+            const std::size_t target = activePtr[ai];
+            for(std::size_t s = 0; s < sourceCount; ++s)
+            {
+                const FmmWireParticle& source = particlePayload.particles[s];
+                if(source.ownerRank == rank &&
+                   source.ownerLocalIndex == static_cast<std::uint64_t>(target))
+                    continue;
+                if(source.ownerRank == rank)
+                    throw UniversalError(
+                        "FmmLetPlan::execute: remote payload carries local body token");
+                const Vector3D delta =
+                    positions[target] - source.positionVector();
+                const double r2 = delta.x * delta.x +
+                    delta.y * delta.y + delta.z * delta.z;
+                if(!(r2 > 0.0))
+                {
+                    coincidentDistinctBodies = true;
+                    continue;
+                }
+                const double invR = 1.0 / std::sqrt(r2);
+                const double invR3 = invR * invR * invR;
+                acceleration[target] -= source.mass * delta * invR3;
+                if(positiveKernelPotential != nullptr)
+                    (*positiveKernelPotential)[target] += source.mass * invR;
+                ++evaluatedPairs;
+            }
+        }
+    }
+    return evaluatedPairs;
+}
+
+}
+
+FmmLetPlan::FmmLetPlan():
+    waveCount_(1),
+    executePending_(false), pendingMaxRemoteBytes_(0),
+    pendingExchangePreparationSeconds_(0.0), pendingProgressCallCount_(0),
+    pendingProgressIncompleteCount_(0), pendingCompletionProgressCall_(0),
+    comm_(MPI_COMM_NULL), rank_(0), topologyEpoch_(0),
+    compactParticlePayload_(false), quantizedParticlePayload_(false),
+    compactMultipolePayload_(false), thetaCritical_(0.0),
+    stalenessDiagnostics_(false) {}
+
+FmmRemoteNodeDescriptor FmmLetPlan::descriptorForNode(
+    const FmmNode& node,
+    const FmmPatchKey& patch,
+    std::uint64_t topologyEpoch)
+{
+    return makeNodeDescriptor(node, patch, topologyEpoch);
 }
 
 bool FmmLetPlan::admissible(const FmmNode& target,
@@ -927,51 +1626,13 @@ void FmmLetPlan::build(const FmmTree& localTree,
         FmmPeerExchangeResult receivedRequests = exchange_.exchangeBytes(
             requestBuffers, &stats.bytesSent, &stats.bytesReceived);
         std::unordered_map<int, std::vector<char>> replyBuffers;
+        const FmmPatchKey localPatch = fmmCompatPatchKey(rank_);
         for(const FmmReceivedMessage& message : receivedRequests.messages())
         {
-            const FmmByteView view = receivedRequests.view(message);
-            std::size_t offset = 0;
-            while(offset < view.size)
-            {
-                const FmmDescriptorRequest request =
-                    FmmPacketIO::readPod<FmmDescriptorRequest>(view, offset);
-                validateFmmPacketStamp(request.stamp,
-                    FmmPacketKind::DescriptorRequest, topologyEpoch_,
-                    "FmmLetPlan::build descriptor request");
-                if(request.patchId == 0)
-                    throw UniversalError("FmmLetPlan::build: descriptor request missing patch ID");
-                if(request.patchId != FMM_COMPAT_PATCH_ID)
-                    throw UniversalError(
-                        "FmmLetPlan::build: non-compat patch ID in descriptor request");
-                const auto localIt = localNodeByKey_.find(request.spatialKey);
-                if(localIt == localNodeByKey_.end())
-                    throw UniversalError("FmmLetPlan::build: requested local node does not exist");
-                const FmmNode& node = localTree.nodes()[localIt->second];
-                if(node.isLeaf())
-                    throw UniversalError("FmmLetPlan::build: received child request for a leaf");
-                int childCount = 0;
-                for(int octant = 0; octant < 8; ++octant)
-                    if(localTree.childIndex(node, octant) !=
-                       std::numeric_limits<std::size_t>::max())
-                        ++childCount;
-                const FmmPatchKey localPatch = fmmCompatPatchKey(rank_);
-                int ordinal = 0;
-                for(int octant = 0; octant < 8; ++octant)
-                {
-                    const std::size_t child = localTree.childIndex(node, octant);
-                    if(child == std::numeric_limits<std::size_t>::max())
-                        continue;
-                    FmmDescriptorReply reply;
-                    reply.stamp = fmmPacketStamp(FmmPacketKind::DescriptorReply,
-                                                 topologyEpoch_);
-                    reply.requestedParentKey = request.spatialKey;
-                    reply.child = descriptorForNode(localTree.nodes()[child],
-                                                    localPatch, topologyEpoch_);
-                    reply.childCount = childCount;
-                    reply.childOrdinal = ordinal++;
-                    FmmPacketIO::appendPod(replyBuffers[message.source], reply);
-                }
-            }
+            appendDescriptorRepliesForView(
+                receivedRequests.view(message), localTree, localNodeByKey_,
+                localPatch, topologyEpoch_, "FmmLetPlan::build",
+                replyBuffers[message.source]);
         }
 
         FmmPeerExchangeResult receivedReplies = exchange_.exchangeBytes(
@@ -982,83 +1643,13 @@ void FmmLetPlan::build(const FmmTree& localTree,
                            DescriptorRequestKeyHash> replyCoverage;
         for(const FmmReceivedMessage& message : receivedReplies.messages())
         {
-            const FmmByteView view = receivedReplies.view(message);
-            std::size_t offset = 0;
-            while(offset < view.size)
-            {
-                const FmmDescriptorReply reply =
-                    FmmPacketIO::readPod<FmmDescriptorReply>(view, offset);
-                validateFmmPacketStamp(reply.stamp,
-                    FmmPacketKind::DescriptorReply, topologyEpoch_,
-                    "FmmLetPlan::build descriptor reply");
-                if(reply.childCount <= 0 || reply.childCount > 8 ||
-                   reply.childOrdinal < 0 || reply.childOrdinal >= reply.childCount ||
-                   reply.child.sourceRank != message.source ||
-                   reply.child.patchId == 0 ||
-                   reply.child.topologyEpoch != topologyEpoch_ ||
-                   !validRemoteDescriptor(reply.child, allowEmptyInternalNodes) ||
-                   (reply.child.spatialKey >> 3u) != reply.requestedParentKey)
-                    throw UniversalError("FmmLetPlan::build: malformed descriptor reply");
-                const auto requestRank = requestSets.find(message.source);
-                if(requestRank == requestSets.end())
-                    throw UniversalError("FmmLetPlan::build: unsolicited descriptor reply");
-                const FmmPatchKey sourcePatch{message.source, reply.child.patchId};
-                if(requestRank->second.count(
-                       std::make_pair(reply.child.patchId,
-                                      reply.requestedParentKey)) == 0)
-                    throw UniversalError("FmmLetPlan::build: unsolicited descriptor reply");
-                const auto parentIt = remoteDescriptors_[sourcePatch].find(
-                    reply.requestedParentKey);
-                const unsigned int childBit = 1u <<
-                    static_cast<unsigned int>(reply.child.spatialKey & 7u);
-                if(parentIt == remoteDescriptors_[sourcePatch].end() ||
-                   parentIt->second.isLeaf != 0 ||
-                   (static_cast<unsigned int>(parentIt->second.childMask) & childBit) == 0 ||
-                   bitCount(static_cast<unsigned int>(parentIt->second.childMask)) !=
-                       reply.childCount)
-                    throw UniversalError("FmmLetPlan::build: reply contradicts parent descriptor");
-                auto& coverage = replyCoverage[std::make_tuple(
-                    message.source, reply.child.patchId, reply.requestedParentKey)];
-                if(coverage.first == 0)
-                    coverage.first = reply.childCount;
-                const unsigned int ordinalBit =
-                    1u << static_cast<unsigned int>(reply.childOrdinal);
-                if(coverage.first != reply.childCount ||
-                   (coverage.second & ordinalBit) != 0)
-                    throw UniversalError("FmmLetPlan::build: inconsistent descriptor reply set");
-                coverage.second |= ordinalBit;
-                const auto inserted = remoteDescriptors_[sourcePatch].emplace(
-                    reply.child.spatialKey, reply.child);
-                if(!inserted.second)
-                {
-                    const FmmRemoteNodeDescriptor& old = inserted.first->second;
-                    if(old.childMask != reply.child.childMask ||
-                       old.isLeaf != reply.child.isLeaf ||
-                       old.particleCount != reply.child.particleCount ||
-                       old.sourceRank != reply.child.sourceRank ||
-                       old.patchId != reply.child.patchId ||
-                       old.topologyEpoch != reply.child.topologyEpoch ||
-                       old.halfSize != reply.child.halfSize ||
-                       old.center[0] != reply.child.center[0] ||
-                       old.center[1] != reply.child.center[1] ||
-                       old.center[2] != reply.child.center[2])
-                        throw UniversalError("FmmLetPlan::build: inconsistent duplicate descriptor");
-                }
-            }
+            processDescriptorReplyView(
+                receivedReplies.view(message), message.source, topologyEpoch_,
+                allowEmptyInternalNodes, true, "FmmLetPlan::build",
+                requestSets, remoteDescriptors_, replyCoverage);
         }
-        for(const auto& requestEntry : requestSets)
-        {
-            for(const auto& requestKey : requestEntry.second)
-            {
-                const auto coverage = replyCoverage.find(std::make_tuple(
-                    requestEntry.first, requestKey.first, requestKey.second));
-                if(coverage == replyCoverage.end() ||
-                   coverage->second.first !=
-                       bitCount(coverage->second.second))
-                    throw UniversalError(
-                        "FmmLetPlan::build: incomplete descriptor reply set");
-            }
-        }
+        verifyDescriptorReplyCoverage(
+            requestSets, replyCoverage, "FmmLetPlan::build");
         pending.swap(blocked);
     }
 
@@ -1990,28 +2581,945 @@ std::size_t FmmLetPlan::bytesOwned() const
     return result;
 }
 
-bool FmmLetPlan::hasOccupiedDeferredTarget(
+void FmmLetPlan::collectOccupiedDeferredTargets(
     const FmmTree& localTree,
-    const std::vector<unsigned char>* nodeTargets) const
+    const std::vector<unsigned char>* nodeTargets,
+    std::vector<std::uint32_t>& outNodes,
+    std::size_t& outParticles,
+    bool& outInvalid) const
 {
+    outNodes.clear();
+    outParticles = 0;
+    outInvalid = false;
     const std::size_t deferredBegin = p2pTargetWaveRanges_.empty() ?
         0 : p2pTargetWaveRanges_.back().second;
     if(deferredBegin >= p2pTargetRanges_.size())
-        return false;
+        return;
     const std::vector<FmmNode>& nodes = localTree.nodes();
     for(std::size_t i = deferredBegin; i < p2pTargetRanges_.size(); ++i)
     {
         const std::uint32_t targetNode = p2pTargetRanges_[i].targetNode;
-        if(targetNode >= nodes.size())
-            return true;
-        if(nodes[targetNode].particleCount() == 0)
+        if(targetNode >= nodes.size() || !nodes[targetNode].isLeaf())
+        {
+            outInvalid = true;
+            return;
+        }
+        const std::size_t count = nodes[targetNode].particleCount();
+        if(count == 0)
             continue;
         if(nodeTargets != nullptr && targetNode < nodeTargets->size() &&
            (*nodeTargets)[targetNode] == 0)
             continue;
-        return true;
+        outNodes.push_back(targetNode);
+        outParticles = saturatingAdd(outParticles, count);
     }
-    return false;
+}
+
+void FmmLetPlan::executeDeferredTargets(
+    const FmmTree& localTree,
+    const std::vector<Vector3D>& positions,
+    const std::vector<double>& masses,
+    const std::vector<std::uint64_t>& cellIds,
+    const std::vector<FmmPatchRootDescriptor>& rootDescriptors,
+    const FmmProcessPairPlan& processPlan,
+    const FmmTaylorExpansion& layout,
+    const std::vector<double>& localMultipoles,
+    std::vector<double>& localLocals,
+    std::vector<Vector3D>& acceleration,
+    std::vector<double>* positiveKernelPotential,
+    const FmmM2LOperatorCache& operatorCache,
+    const std::vector<std::uint32_t>& occupiedDeferredNodes,
+    bool enableLeafM2P,
+    std::size_t maxRemoteBytes,
+    std::size_t maxLetWaveBytes,
+    FmmSolveStats& stats) const
+{
+    const Clock::time_point exchangeStart = Clock::now();
+    if(executePending_ || pendingExchange_.active())
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: active LET exchange in progress");
+    if(comm_ == MPI_COMM_NULL || topologyEpoch_ == 0)
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: LET plan is not initialized");
+    if(positions.size() != masses.size() || positions.size() != cellIds.size() ||
+       acceleration.size() != positions.size() ||
+       localTree.particleOrder().size() != positions.size() ||
+       (positiveKernelPotential != nullptr &&
+        positiveKernelPotential->size() != positions.size()))
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: inconsistent particle or output storage");
+    if(layout.coefficientCount() == 0 ||
+       localTree.nodes().size() > std::numeric_limits<std::size_t>::max() /
+                                  layout.coefficientCount())
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: expansion storage overflow");
+    const std::size_t expectedExpansionSize =
+        localTree.nodes().size() * layout.coefficientCount();
+    if(localMultipoles.size() != expectedExpansionSize ||
+       localLocals.size() != expectedExpansionSize)
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: inconsistent expansion storage");
+    if(maxRemoteBytes < 2)
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: remote memory budget is too small");
+    if(targetNodeMask_ != nullptr &&
+       targetNodeMask_->size() != localTree.nodes().size())
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: target mask does not match the tree");
+    if(particleTargetMask_ != nullptr &&
+       particleTargetMask_->size() != positions.size())
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: particle target mask does not match the particles");
+
+    const std::vector<FmmNode>& nodes = localTree.nodes();
+    for(std::uint32_t targetNode : occupiedDeferredNodes)
+    {
+        if(targetNode >= nodes.size() || !nodes[targetNode].isLeaf() ||
+           nodes[targetNode].particleCount() == 0 ||
+           (targetNodeMask_ != nullptr && (*targetNodeMask_)[targetNode] == 0))
+            throw UniversalError(
+                "FmmLetPlan::executeDeferredTargets: invalid occupied deferred target");
+    }
+
+    // Build exact ancestor-coverage sets from the retained plan's M2L tables
+    // so micro-LET never re-evaluates ancestor admissibility on warm radii and
+    // forms an exact partition of unity over every remote particle.
+    std::vector<std::unordered_set<FmmRemoteNodeKey, FmmRemoteNodeKeyHash>>
+        coveredExact(occupiedDeferredNodes.size());
+    std::vector<std::unordered_set<FmmRemoteNodeKey, FmmRemoteNodeKeyHash>>
+        coveredAncestor(occupiedDeferredNodes.size());
+    for(std::size_t d = 0; d < occupiedDeferredNodes.size(); ++d)
+    {
+        std::size_t ancestor = nodes[occupiedDeferredNodes[d]].parent;
+        while(ancestor != std::numeric_limits<std::size_t>::max())
+        {
+            if(ancestor >= nodes.size())
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: invalid ancestor index");
+            const std::uint32_t ancestorU32 =
+                static_cast<std::uint32_t>(ancestor);
+            for(std::size_t wave = 0; wave < m2lTargetWaveRanges_.size(); ++wave)
+            {
+                const auto rangeBegin =
+                    m2lTargetRanges_.begin() +
+                    static_cast<std::ptrdiff_t>(m2lTargetWaveRanges_[wave].first);
+                const auto rangeEnd =
+                    m2lTargetRanges_.begin() +
+                    static_cast<std::ptrdiff_t>(m2lTargetWaveRanges_[wave].second);
+                const auto found = std::lower_bound(
+                    rangeBegin, rangeEnd, ancestorU32,
+                    [](const InteractionTargetRange& r, std::uint32_t target)
+                    {
+                        return r.targetNode < target;
+                    });
+                if(found != rangeEnd && found->targetNode == ancestorU32)
+                {
+                    for(std::uint32_t idx = found->begin; idx < found->end; ++idx)
+                    {
+                        const M2LSource& src =
+                            m2lSources_[m2lInteractions_[idx].sourceIndex];
+                        coveredExact[d].insert(
+                            FmmRemoteNodeKey{src.sourcePatch, src.spatialKey});
+                        std::uint64_t ancKey = src.spatialKey >> 3u;
+                        while(ancKey >= 1u)
+                        {
+                            coveredAncestor[d].insert(
+                                FmmRemoteNodeKey{src.sourcePatch, ancKey});
+                            ancKey >>= 3u;
+                        }
+                    }
+                }
+            }
+            ancestor = nodes[ancestor].parent;
+        }
+    }
+
+    struct MicroPair
+    {
+        std::size_t deferredIndex = 0;
+        FmmPatchKey sourcePatch;
+        std::uint64_t sourceKey = 0;
+    };
+
+    std::unordered_map<FmmPatchKey,
+        std::unordered_map<std::uint64_t, FmmRemoteNodeDescriptor>,
+        FmmPatchKeyHash> microDescriptors;
+    std::vector<MicroPair> pending;
+    if(!occupiedDeferredNodes.empty())
+    {
+        pending.reserve(occupiedDeferredNodes.size() *
+                        processPlan.letSourceRanks.size());
+        for(int sourceRank : processPlan.letSourceRanks)
+        {
+            if(sourceRank < 0 ||
+               static_cast<std::size_t>(sourceRank) >= rootDescriptors.size())
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: invalid source rank");
+            const FmmPatchRootDescriptor& root =
+                rootDescriptors[static_cast<std::size_t>(sourceRank)];
+            if(root.active == 0 || root.epoch != topologyEpoch_ ||
+               root.magic != FMM_MPI_PACKET_MAGIC ||
+               root.version != FMM_MPI_PACKET_VERSION ||
+               root.patchId == 0 || root.ownerRank != sourceRank)
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: stale LET source root");
+            const FmmPatchKey sourcePatch{root.ownerRank, root.patchId};
+            FmmRemoteNodeDescriptor descriptor;
+            descriptor.center[0] = root.center[0];
+            descriptor.center[1] = root.center[1];
+            descriptor.center[2] = root.center[2];
+            descriptor.halfSize = root.halfSize;
+            // rootDescriptors_ holds the build-time root radius; use the
+            // conservative cube radius so root-level admissibility is immune
+            // to warm particle drift. Child descriptors (spatialKey >= 8) are
+            // pulled live from the owner's current localTree.
+            descriptor.radius = std::max(
+                root.radius, std::sqrt(3.0) * root.halfSize);
+            descriptor.spatialKey = 1u;
+            descriptor.patchId = sourcePatch.patchId;
+            descriptor.particleCount = root.particleCount;
+            descriptor.topologyEpoch = topologyEpoch_;
+            descriptor.sourceRank = sourcePatch.ownerRank;
+            descriptor.isLeaf = root.rootLeaf;
+            descriptor.childMask = root.childMask;
+            microDescriptors[sourcePatch][1u] = descriptor;
+            for(std::size_t d = 0; d < occupiedDeferredNodes.size(); ++d)
+            {
+                if(coveredExact[d].count(
+                       FmmRemoteNodeKey{sourcePatch, 1u}) == 0)
+                    pending.push_back(MicroPair{d, sourcePatch, 1u});
+            }
+        }
+    }
+
+    std::vector<PendingInteraction> microM2L;
+    std::vector<PendingInteraction> microM2P;
+    std::vector<PendingInteraction> microP2P;
+    std::vector<MicroPair> work;
+    std::vector<MicroPair> blocked;
+    int descriptorRound = 0;
+    while(true)
+    {
+        if(++descriptorRound > FMM_MAX_TREE_DEPTH + 2)
+            throw UniversalError(
+                "FmmLetPlan::executeDeferredTargets: descriptor pull exceeded tree depth");
+        std::unordered_map<int, std::set<std::pair<std::uint64_t, std::uint64_t>>>
+            requestSets;
+        blocked.clear();
+        work.clear();
+        work.swap(pending);
+
+        auto lastPatchIt = microDescriptors.end();
+        while(!work.empty())
+        {
+            const MicroPair pair = work.back();
+            work.pop_back();
+            const std::uint32_t targetNodeIndex =
+                occupiedDeferredNodes[pair.deferredIndex];
+            const FmmNode& target = nodes[targetNodeIndex];
+            const FmmRemoteNodeKey sourceNodeKey{
+                pair.sourcePatch, pair.sourceKey};
+
+            if(coveredExact[pair.deferredIndex].count(sourceNodeKey) != 0)
+                continue;
+
+            if(lastPatchIt == microDescriptors.end() ||
+               !(lastPatchIt->first == pair.sourcePatch))
+            {
+                lastPatchIt = microDescriptors.find(pair.sourcePatch);
+                if(lastPatchIt == microDescriptors.end())
+                    throw UniversalError(
+                        "FmmLetPlan::executeDeferredTargets: missing remote patch cache");
+            }
+            const auto patchIt = lastPatchIt;
+            const auto nodeIt = patchIt->second.find(pair.sourceKey);
+            if(nodeIt == patchIt->second.end())
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: missing remote node descriptor");
+            const FmmRemoteNodeDescriptor& source = nodeIt->second;
+
+            // Live empty remote subtree (children fetched live in this solve).
+            if(pair.sourceKey != 1u && source.particleCount == 0)
+                continue;
+
+            const bool mustSplitForCoverage =
+                coveredAncestor[pair.deferredIndex].count(sourceNodeKey) != 0;
+            if(!mustSplitForCoverage)
+            {
+                if(admissible(target, source, thetaCritical_))
+                {
+                    microM2L.push_back(PendingInteraction{
+                        targetNodeIndex, pair.sourcePatch, pair.sourceKey});
+                    continue;
+                }
+                if(enableLeafM2P &&
+                   m2pAdmissible(target, source, localTree.particleOrder(),
+                                 positions, thetaCritical_))
+                {
+                    microM2P.push_back(PendingInteraction{
+                        targetNodeIndex, pair.sourcePatch, pair.sourceKey});
+                    continue;
+                }
+                if(source.isLeaf != 0)
+                {
+                    microP2P.push_back(PendingInteraction{
+                        targetNodeIndex, pair.sourcePatch, pair.sourceKey});
+                    continue;
+                }
+            }
+
+            if(source.isLeaf != 0 || source.childMask == 0)
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: cannot split malformed remote source");
+            bool haveAllChildren = true;
+            for(int octant = 0; octant < 8; ++octant)
+            {
+                if((source.childMask & (1 << octant)) == 0)
+                    continue;
+                const std::uint64_t childKey =
+                    (source.spatialKey << 3u) | static_cast<std::uint64_t>(octant);
+                if(patchIt->second.find(childKey) == patchIt->second.end())
+                {
+                    haveAllChildren = false;
+                    break;
+                }
+            }
+            if(!haveAllChildren)
+            {
+                requestSets[pair.sourcePatch.ownerRank].insert(
+                    std::make_pair(pair.sourcePatch.patchId, pair.sourceKey));
+                blocked.push_back(pair);
+                continue;
+            }
+            for(int octant = 7; octant >= 0; --octant)
+            {
+                if((source.childMask & (1 << octant)) == 0)
+                    continue;
+                const std::uint64_t childKey =
+                    (source.spatialKey << 3u) | static_cast<std::uint64_t>(octant);
+                work.push_back(MicroPair{
+                    pair.deferredIndex, pair.sourcePatch, childKey});
+            }
+        }
+
+        std::unordered_map<int, std::vector<char>> requestBuffers;
+        unsigned long long localRequestCount = 0;
+        for(const auto& entry : requestSets)
+        {
+            std::vector<char>& buffer = requestBuffers[entry.first];
+            buffer.reserve(entry.second.size() * sizeof(FmmDescriptorRequest));
+            for(const auto& key : entry.second)
+            {
+                FmmDescriptorRequest request;
+                request.stamp = fmmPacketStamp(
+                    FmmPacketKind::DescriptorRequest, topologyEpoch_);
+                request.patchId = key.first;
+                request.spatialKey = key.second;
+                FmmPacketIO::appendPod(buffer, request);
+                ++localRequestCount;
+            }
+        }
+
+        unsigned long long globalRequestCount = 0;
+        MPI_Allreduce(&localRequestCount, &globalRequestCount, 1,
+                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
+        if(globalRequestCount == 0ull)
+        {
+            if(!blocked.empty())
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: unresolved pairs without requests");
+            break;
+        }
+
+        std::vector<std::pair<int, std::vector<char>>> receivedRequests;
+        const std::pair<std::size_t, std::size_t> reqBytes =
+            exchangeSparseBytes(
+                comm_, rank_, requestBuffers, maxRemoteBytes / 2,
+                maxRemoteBytes / 2, kMicroLetTagDescRequest,
+                &stats.bytesSent, &stats.bytesReceived, receivedRequests);
+        stats.peakRemoteBytes = std::max(
+            stats.peakRemoteBytes,
+            saturatingAdd(reqBytes.first, reqBytes.second));
+        std::unordered_map<int, std::vector<char>>().swap(requestBuffers);
+
+        std::unordered_map<int, std::vector<char>> replyBuffers;
+        const FmmPatchKey localPatch = fmmCompatPatchKey(rank_);
+        for(const auto& message : receivedRequests)
+        {
+            appendDescriptorRepliesForView(
+                FmmByteView{message.second.data(), message.second.size()},
+                localTree, localNodeByKey_, localPatch, topologyEpoch_,
+                "FmmLetPlan::executeDeferredTargets",
+                replyBuffers[message.first]);
+        }
+        std::vector<std::pair<int, std::vector<char>>>().swap(receivedRequests);
+
+        std::vector<std::pair<int, std::vector<char>>> receivedReplies;
+        const std::pair<std::size_t, std::size_t> repBytes =
+            exchangeSparseBytes(
+                comm_, rank_, replyBuffers, maxRemoteBytes / 2,
+                maxRemoteBytes / 2, kMicroLetTagDescReply,
+                &stats.bytesSent, &stats.bytesReceived, receivedReplies);
+        stats.peakRemoteBytes = std::max(
+            stats.peakRemoteBytes,
+            saturatingAdd(repBytes.first, repBytes.second));
+        std::unordered_map<int, std::vector<char>>().swap(replyBuffers);
+
+        std::unordered_map<DescriptorRequestKey, std::pair<int, unsigned int>,
+                           DescriptorRequestKeyHash> replyCoverage;
+        for(const auto& message : receivedReplies)
+        {
+            processDescriptorReplyView(
+                FmmByteView{message.second.data(), message.second.size()},
+                message.first, topologyEpoch_, true, false,
+                "FmmLetPlan::executeDeferredTargets",
+                requestSets, microDescriptors, replyCoverage);
+        }
+        verifyDescriptorReplyCoverage(
+            requestSets, replyCoverage,
+            "FmmLetPlan::executeDeferredTargets");
+        pending.swap(blocked);
+    }
+
+    // Release traversal scratch before payload exchange.
+    std::vector<std::unordered_set<FmmRemoteNodeKey, FmmRemoteNodeKeyHash>>().swap(
+        coveredExact);
+    std::vector<std::unordered_set<FmmRemoteNodeKey, FmmRemoteNodeKeyHash>>().swap(
+        coveredAncestor);
+    std::vector<MicroPair>().swap(pending);
+    std::vector<MicroPair>().swap(work);
+    std::vector<MicroPair>().swap(blocked);
+
+    const auto interactionLess = [](const PendingInteraction& a,
+                                    const PendingInteraction& b)
+    {
+        return std::tie(a.targetNode, a.sourcePatch, a.sourceKey) <
+               std::tie(b.targetNode, b.sourcePatch, b.sourceKey);
+    };
+    const auto interactionEqual = [](const PendingInteraction& a,
+                                     const PendingInteraction& b)
+    {
+        return a.targetNode == b.targetNode && a.sourcePatch == b.sourcePatch &&
+               a.sourceKey == b.sourceKey;
+    };
+    std::sort(microM2L.begin(), microM2L.end(), interactionLess);
+    if(std::adjacent_find(microM2L.begin(), microM2L.end(), interactionEqual) !=
+       microM2L.end())
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: duplicate micro-M2L interaction");
+    std::sort(microM2P.begin(), microM2P.end(), interactionLess);
+    if(std::adjacent_find(microM2P.begin(), microM2P.end(), interactionEqual) !=
+       microM2P.end())
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: duplicate micro-M2P interaction");
+    std::sort(microP2P.begin(), microP2P.end(), interactionLess);
+    if(std::adjacent_find(microP2P.begin(), microP2P.end(), interactionEqual) !=
+       microP2P.end())
+        throw UniversalError(
+            "FmmLetPlan::executeDeferredTargets: duplicate micro-P2P interaction");
+
+    // Deduplicate remote multipole and particle payload requests.
+    std::unordered_set<FmmRemoteNodeKey, FmmRemoteNodeKeyHash>
+        requestedMultipoleKeys;
+    for(const PendingInteraction& inter : microM2L)
+        requestedMultipoleKeys.insert(
+            FmmRemoteNodeKey{inter.sourcePatch, inter.sourceKey});
+    for(const PendingInteraction& inter : microM2P)
+        requestedMultipoleKeys.insert(
+            FmmRemoteNodeKey{inter.sourcePatch, inter.sourceKey});
+    std::unordered_set<FmmRemoteNodeKey, FmmRemoteNodeKeyHash>
+        requestedParticleKeys;
+    for(const PendingInteraction& inter : microP2P)
+        requestedParticleKeys.insert(
+            FmmRemoteNodeKey{inter.sourcePatch, inter.sourceKey});
+
+    std::unordered_map<int, std::vector<char>> payloadRequestBuffers;
+    for(const FmmRemoteNodeKey& key : requestedMultipoleKeys)
+    {
+        MicroLetPayloadRequest req;
+        req.patchId = key.patch.patchId;
+        req.spatialKey = key.spatialKey;
+        req.kind = static_cast<std::uint32_t>(FmmSubscriptionKind::Multipole);
+        FmmPacketIO::appendPod(
+            payloadRequestBuffers[key.patch.ownerRank], req);
+    }
+    for(const FmmRemoteNodeKey& key : requestedParticleKeys)
+    {
+        MicroLetPayloadRequest req;
+        req.patchId = key.patch.patchId;
+        req.spatialKey = key.spatialKey;
+        req.kind = static_cast<std::uint32_t>(FmmSubscriptionKind::Particles);
+        FmmPacketIO::appendPod(
+            payloadRequestBuffers[key.patch.ownerRank], req);
+    }
+
+    std::vector<std::pair<int, std::vector<char>>> receivedPayloadRequests;
+    const std::pair<std::size_t, std::size_t> payReqBytes =
+        exchangeSparseBytes(
+            comm_, rank_, payloadRequestBuffers, maxRemoteBytes / 2,
+            maxRemoteBytes / 2, kMicroLetTagPayloadRequest,
+            &stats.bytesSent, &stats.bytesReceived, receivedPayloadRequests);
+    stats.peakRemoteBytes = std::max(
+        stats.peakRemoteBytes,
+        saturatingAdd(payReqBytes.first, payReqBytes.second));
+    std::unordered_map<int, std::vector<char>>().swap(payloadRequestBuffers);
+
+    // Size and budget-check live outgoing payloads before reserving buffers.
+    std::vector<std::size_t> plannedPeerBytes(receivedPayloadRequests.size(), 0);
+    std::size_t outgoingBytes = 0;
+    const std::size_t multipoleElemBytes =
+        multipoleWireElementBytes(compactMultipolePayload_);
+    const std::size_t multipolePadBytes =
+        (compactMultipolePayload_ && ((layout.coefficientCount() & 1u) != 0u)) ?
+        sizeof(float) : 0u;
+    const std::size_t pWireBytes = particleWireBytes(
+        compactParticlePayload_, quantizedParticlePayload_);
+    const std::size_t pScaleBytes = particleRecordScaleBytes(
+        quantizedParticlePayload_);
+    for(std::size_t msgIdx = 0; msgIdx < receivedPayloadRequests.size(); ++msgIdx)
+    {
+        const auto& message = receivedPayloadRequests[msgIdx];
+        const FmmByteView view{message.second.data(), message.second.size()};
+        if(view.size % sizeof(MicroLetPayloadRequest) != 0)
+            throw UniversalError(
+                "FmmLetPlan::executeDeferredTargets: malformed payload request");
+        std::size_t peerBytes = 0;
+        std::size_t offset = 0;
+        while(offset < view.size)
+        {
+            const MicroLetPayloadRequest req =
+                FmmPacketIO::readPod<MicroLetPayloadRequest>(view, offset);
+            if(req.patchId != FMM_COMPAT_PATCH_ID)
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: invalid patch ID in payload request");
+            const auto localIt = localNodeByKey_.find(req.spatialKey);
+            if(localIt == localNodeByKey_.end() ||
+               localIt->second >= nodes.size())
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: requested local source vanished");
+            const FmmNode& node = nodes[localIt->second];
+            if(req.kind == static_cast<std::uint32_t>(FmmSubscriptionKind::Multipole))
+            {
+                if(node.particleCount() == 0)
+                    continue;
+                const std::size_t recBytes = saturatingAdd(
+                    sizeof(MicroLetPayloadHeader),
+                    saturatingAdd(
+                        saturatingMultiply(layout.coefficientCount(),
+                                           multipoleElemBytes),
+                        multipolePadBytes));
+                peerBytes = saturatingAdd(peerBytes, recBytes);
+            }
+            else if(req.kind == static_cast<std::uint32_t>(FmmSubscriptionKind::Particles))
+            {
+                if(!node.isLeaf())
+                    throw UniversalError(
+                        "FmmLetPlan::executeDeferredTargets: particle request targets non-leaf");
+                if(node.particleCount() == 0)
+                    continue;
+                const std::size_t recBytes = saturatingAdd(
+                    sizeof(MicroLetPayloadHeader),
+                    saturatingAdd(
+                        pScaleBytes,
+                        saturatingMultiply(node.particleCount(), pWireBytes)));
+                peerBytes = saturatingAdd(peerBytes, recBytes);
+            }
+            else
+            {
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: unknown payload request kind");
+            }
+        }
+        plannedPeerBytes[msgIdx] = peerBytes;
+        outgoingBytes = saturatingAdd(outgoingBytes, peerBytes);
+    }
+    if(outgoingBytes > maxRemoteBytes / 2)
+    {
+        char detail[256];
+        std::snprintf(detail, sizeof(detail),
+            "outgoingBytes=%zu maxRemoteBytes=%zu outgoingLimit=%zu",
+            outgoingBytes, maxRemoteBytes, maxRemoteBytes / 2);
+        abortLetInvariant(comm_,
+            "FmmLetPlan::executeDeferredTargets: outgoing payload exceeds memory budget",
+            detail);
+    }
+    stats.letMaxOutgoingBytes = std::max(
+        stats.letMaxOutgoingBytes, outgoingBytes);
+
+    std::unordered_map<int, std::vector<char>> payloadReplyBuffers;
+    for(std::size_t msgIdx = 0; msgIdx < receivedPayloadRequests.size(); ++msgIdx)
+    {
+        if(plannedPeerBytes[msgIdx] != 0)
+            payloadReplyBuffers[receivedPayloadRequests[msgIdx].first].reserve(
+                plannedPeerBytes[msgIdx]);
+    }
+    for(std::size_t msgIdx = 0; msgIdx < receivedPayloadRequests.size(); ++msgIdx)
+    {
+        const auto& message = receivedPayloadRequests[msgIdx];
+        const FmmByteView view{message.second.data(), message.second.size()};
+        std::size_t offset = 0;
+        std::vector<char>* bufferPtr = nullptr;
+        while(offset < view.size)
+        {
+            const MicroLetPayloadRequest req =
+                FmmPacketIO::readPod<MicroLetPayloadRequest>(view, offset);
+            const FmmNode& node = nodes[localNodeByKey_.at(req.spatialKey)];
+            if(req.kind == static_cast<std::uint32_t>(FmmSubscriptionKind::Multipole))
+            {
+                if(node.particleCount() == 0)
+                {
+                    ++stats.letOmittedMultipolePayloadCount;
+                    continue;
+                }
+                if(bufferPtr == nullptr)
+                    bufferPtr = &payloadReplyBuffers[message.first];
+                MicroLetPayloadHeader header;
+                header.patchId = req.patchId;
+                header.spatialKey = req.spatialKey;
+                header.count = static_cast<std::uint64_t>(
+                    layout.coefficientCount());
+                header.kind = req.kind;
+                FmmPacketIO::appendPod(*bufferPtr, header);
+                if(compactMultipolePayload_)
+                {
+                    appendFloatMultipoles(*bufferPtr,
+                        localMultipoles.data() + node.multipoleOffset,
+                        layout.coefficientCount());
+                    if(multipolePadBytes != 0)
+                    {
+                        const std::uint32_t zeroPad = 0u;
+                        FmmPacketIO::appendPod(*bufferPtr, zeroPad);
+                    }
+                }
+                else
+                {
+                    FmmPacketIO::appendDoubles(*bufferPtr,
+                        localMultipoles.data() + node.multipoleOffset,
+                        layout.coefficientCount());
+                }
+            }
+            else
+            {
+                if(node.particleCount() == 0)
+                {
+                    ++stats.letOmittedParticlePayloadCount;
+                    continue;
+                }
+                if(bufferPtr == nullptr)
+                    bufferPtr = &payloadReplyBuffers[message.first];
+                MicroLetPayloadHeader header;
+                header.patchId = req.patchId;
+                header.spatialKey = req.spatialKey;
+                header.count = static_cast<std::uint64_t>(node.particleCount());
+                header.kind = req.kind;
+                FmmPacketIO::appendPod(*bufferPtr, header);
+                packLeafParticlesPayload(
+                    localTree, node, positions, masses, cellIds, rank_,
+                    compactParticlePayload_, quantizedParticlePayload_,
+                    "FmmLetPlan::executeDeferredTargets", *bufferPtr);
+            }
+        }
+        const std::size_t actualBytes =
+            bufferPtr == nullptr ? std::size_t(0) : bufferPtr->size();
+        if(actualBytes != plannedPeerBytes[msgIdx])
+            throw UniversalError(
+                "FmmLetPlan::executeDeferredTargets: payload planning mismatch");
+    }
+    std::vector<std::pair<int, std::vector<char>>>().swap(
+        receivedPayloadRequests);
+
+    std::size_t receiveLimit = std::min(
+        maxRemoteBytes - outgoingBytes, maxRemoteBytes / 2);
+    if(maxLetWaveBytes > 0)
+        receiveLimit = std::min(receiveLimit, maxLetWaveBytes);
+    std::vector<std::pair<int, std::vector<char>>> receivedPayloads;
+    const std::pair<std::size_t, std::size_t> payBytes = exchangeSparseBytes(
+        comm_, rank_, payloadReplyBuffers, maxRemoteBytes / 2, receiveLimit,
+        kMicroLetTagPayloadReply, &stats.bytesSent, &stats.bytesReceived,
+        receivedPayloads);
+    const std::size_t payRecvBytes = payBytes.second;
+    stats.letMaxIncomingBytes = std::max(stats.letMaxIncomingBytes, payRecvBytes);
+    stats.peakRemoteBytes = std::max(
+        stats.peakRemoteBytes, saturatingAdd(payBytes.first, payRecvBytes));
+    std::unordered_map<int, std::vector<char>>().swap(payloadReplyBuffers);
+
+    // Decode received payloads into lookup maps keyed by (sourcePatch, spatialKey).
+    std::vector<double> decodedMultipoleCoefficients;
+    if(compactMultipolePayload_)
+    {
+        const std::size_t coeffSlots = saturatingMultiply(
+            requestedMultipoleKeys.size(), layout.coefficientCount());
+        const std::size_t neededDecodedBytes = saturatingMultiply(
+            coeffSlots, sizeof(double));
+        if(coeffSlots == std::numeric_limits<std::size_t>::max() ||
+           neededDecodedBytes == std::numeric_limits<std::size_t>::max() ||
+           neededDecodedBytes > maxRemoteBytes - payRecvBytes)
+        {
+            char detail[256];
+            std::snprintf(detail, sizeof(detail),
+                "neededDecodedBytes=%zu payRecvBytes=%zu maxRemoteBytes=%zu",
+                neededDecodedBytes, payRecvBytes, maxRemoteBytes);
+            abortLetInvariant(comm_,
+                "FmmLetPlan::executeDeferredTargets: decoded multipole exceeds memory budget",
+                detail);
+        }
+        decodedMultipoleCoefficients.reserve(coeffSlots);
+        const std::size_t allocatedDecodedBytes = saturatingMultiply(
+            decodedMultipoleCoefficients.capacity(), sizeof(double));
+        if(allocatedDecodedBytes == std::numeric_limits<std::size_t>::max() ||
+           allocatedDecodedBytes > maxRemoteBytes - payRecvBytes)
+        {
+            char detail[256];
+            std::snprintf(detail, sizeof(detail),
+                "allocatedDecodedBytes=%zu payRecvBytes=%zu maxRemoteBytes=%zu",
+                allocatedDecodedBytes, payRecvBytes, maxRemoteBytes);
+            abortLetInvariant(comm_,
+                "FmmLetPlan::executeDeferredTargets: allocated multipole exceeds memory budget",
+                detail);
+        }
+    }
+    std::unordered_map<FmmRemoteNodeKey, const double*, FmmRemoteNodeKeyHash>
+        remoteMultipoleMap;
+    std::unordered_map<FmmRemoteNodeKey, RemoteParticlePayload, FmmRemoteNodeKeyHash>
+        remoteParticleMap;
+    remoteMultipoleMap.reserve(requestedMultipoleKeys.size());
+    remoteParticleMap.reserve(requestedParticleKeys.size());
+
+    for(const auto& message : receivedPayloads)
+    {
+        const FmmByteView view{message.second.data(), message.second.size()};
+        std::size_t offset = 0;
+        while(offset < view.size)
+        {
+            const MicroLetPayloadHeader header =
+                FmmPacketIO::readPod<MicroLetPayloadHeader>(view, offset);
+            if(header.patchId != FMM_COMPAT_PATCH_ID)
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: invalid patch ID in payload");
+            const FmmPatchKey sourcePatch{message.first, header.patchId};
+            const FmmRemoteNodeKey key{sourcePatch, header.spatialKey};
+            const auto patchIt = microDescriptors.find(sourcePatch);
+            if(patchIt == microDescriptors.end())
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: decoded payload patch vanished");
+            const auto descIt = patchIt->second.find(header.spatialKey);
+            if(descIt == patchIt->second.end())
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: decoded payload descriptor vanished");
+            if(header.kind == static_cast<std::uint32_t>(FmmSubscriptionKind::Multipole))
+            {
+                if(requestedMultipoleKeys.count(key) == 0)
+                    throw UniversalError(
+                        "FmmLetPlan::executeDeferredTargets: unsolicited multipole payload");
+                if(header.count != static_cast<std::uint64_t>(
+                       layout.coefficientCount()))
+                    throw UniversalError(
+                        "FmmLetPlan::executeDeferredTargets: multipole order mismatch");
+                const std::size_t count = static_cast<std::size_t>(header.count);
+                const double* coefficients = nullptr;
+                if(compactMultipolePayload_)
+                {
+                    if(count > FmmPacketIO::remaining(view, offset) / sizeof(float))
+                        throw UniversalError(
+                            "FmmLetPlan::executeDeferredTargets: truncated compact multipole");
+                    const float* compactCoeffs =
+                        packetArray<float>(view, offset, count);
+                    const std::size_t coeffOffset =
+                        decodedMultipoleCoefficients.size();
+                    if(count > decodedMultipoleCoefficients.capacity() - coeffOffset)
+                        throw UniversalError(
+                            "FmmLetPlan::executeDeferredTargets: excess decoded multipole payload");
+                    decodedMultipoleCoefficients.resize(coeffOffset + count);
+                    for(std::size_t i = 0; i < count; ++i)
+                    {
+                        const double converted = compactCoeffs[i];
+                        if(!std::isfinite(converted))
+                            throw UniversalError(
+                                "FmmLetPlan::executeDeferredTargets: malformed compact multipole");
+                        decodedMultipoleCoefficients[coeffOffset + i] = converted;
+                    }
+                    coefficients =
+                        decodedMultipoleCoefficients.data() + coeffOffset;
+                    offset += count * sizeof(float);
+                    if(multipolePadBytes != 0)
+                    {
+                        if(FmmPacketIO::remaining(view, offset) < multipolePadBytes)
+                            throw UniversalError(
+                                "FmmLetPlan::executeDeferredTargets: truncated multipole padding");
+                        offset += multipolePadBytes;
+                    }
+                }
+                else
+                {
+                    if(count > FmmPacketIO::remaining(view, offset) / sizeof(double))
+                        throw UniversalError(
+                            "FmmLetPlan::executeDeferredTargets: truncated multipole payload");
+                    coefficients = packetArray<double>(view, offset, count);
+                    offset += count * sizeof(double);
+                }
+                if(!remoteMultipoleMap.emplace(key, coefficients).second)
+                    throw UniversalError(
+                        "FmmLetPlan::executeDeferredTargets: duplicate multipole payload");
+            }
+            else if(header.kind == static_cast<std::uint32_t>(FmmSubscriptionKind::Particles))
+            {
+                if(requestedParticleKeys.count(key) == 0)
+                    throw UniversalError(
+                        "FmmLetPlan::executeDeferredTargets: unsolicited particle payload");
+                const RemoteParticlePayload payload = decodeLeafParticlesPayload(
+                    view, offset, message.first, sourcePatch, header.spatialKey,
+                    std::numeric_limits<std::uint32_t>::max(), header.count,
+                    descIt->second, compactParticlePayload_,
+                    quantizedParticlePayload_,
+                    "FmmLetPlan::executeDeferredTargets");
+                if(!remoteParticleMap.emplace(key, payload).second)
+                    throw UniversalError(
+                        "FmmLetPlan::executeDeferredTargets: duplicate particle payload");
+            }
+            else
+            {
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: unknown payload kind");
+            }
+        }
+    }
+    const std::size_t decodedCoeffBytes = saturatingMultiply(
+        decodedMultipoleCoefficients.capacity(), sizeof(double));
+    stats.peakRemoteBytes = std::max(
+        stats.peakRemoteBytes, saturatingAdd(payRecvBytes, decodedCoeffBytes));
+    stats.letExchangeSeconds += elapsed(exchangeStart);
+
+    // Execute micro-M2L directly into localLocals_ (before FmmPasses::downward).
+    const Clock::time_point m2lStart = Clock::now();
+    const bool useDirectOrder2M2L = layout.order() == 2;
+    std::vector<double> derivativeScratch;
+    std::vector<double> uncachedOperator;
+    if(!useDirectOrder2M2L && !microM2L.empty())
+    {
+        derivativeScratch.reserve(layout.coefficientCount());
+        uncachedOperator.reserve(layout.m2lTerms().size());
+    }
+    std::uint64_t executedM2L = 0;
+    std::uint64_t inactiveM2L = 0;
+    for(const PendingInteraction& inter : microM2L)
+    {
+        const FmmRemoteNodeKey key{inter.sourcePatch, inter.sourceKey};
+        const auto coeffIt = remoteMultipoleMap.find(key);
+        if(coeffIt == remoteMultipoleMap.end() || coeffIt->second == nullptr)
+        {
+            ++inactiveM2L;
+            continue;
+        }
+        const FmmRemoteNodeDescriptor& sourceDesc =
+            microDescriptors.at(inter.sourcePatch).at(inter.sourceKey);
+        const FmmNode& targetNode = nodes[inter.targetNode];
+        if(useDirectOrder2M2L)
+        {
+            const Vector3D displacement =
+                targetNode.center - sourceDesc.centerVector();
+            FmmKernels::translateM2LOrder2Direct(
+                displacement, coeffIt->second,
+                localLocals.data() + targetNode.localOffset);
+        }
+        else
+        {
+            FmmNode sourceNode;
+            sourceNode.center = sourceDesc.centerVector();
+            sourceNode.halfSize = sourceDesc.halfSize;
+            sourceNode.radius = sourceDesc.geometricRadius();
+            if(inter.sourcePatch.ownerRank < 0 ||
+               static_cast<std::size_t>(inter.sourcePatch.ownerRank) >=
+                   remoteLatticeRoots_.size())
+                throw UniversalError(
+                    "FmmLetPlan::executeDeferredTargets: missing remote lattice root");
+            const RemoteLatticeRoot& latticeRoot =
+                remoteLatticeRoots_[static_cast<std::size_t>(
+                    inter.sourcePatch.ownerRank)];
+            applyRemoteLatticeMetadata(latticeRoot.latticeId,
+                                       latticeRoot.center,
+                                       latticeRoot.halfUnits,
+                                       inter.sourceKey, sourceNode);
+            const FmmM2LOperatorCache::PreparedGeometry geometry =
+                FmmM2LOperatorCache::prepare(sourceNode, targetNode);
+            const std::vector<double>* coefficients =
+                operatorCache.findPrepared(geometry);
+            if(coefficients == nullptr ||
+               coefficients->size() != layout.m2lTerms().size())
+            {
+                FmmKernels::computeM2LOperator(
+                    geometry.direction, layout, derivativeScratch,
+                    uncachedOperator);
+                coefficients = &uncachedOperator;
+            }
+            FmmKernels::translateM2LRaw(
+                sourceNode, targetNode, layout, coeffIt->second,
+                localLocals, *coefficients, geometry.inverseScale);
+        }
+        ++executedM2L;
+    }
+    stats.m2lCount += executedM2L;
+    stats.letM2LCount += executedM2L;
+    stats.letInactiveM2LCount += inactiveM2L;
+    stats.letM2LSeconds += elapsed(m2lStart);
+
+    // Execute micro-M2P directly into acceleration and positiveKernelPotential.
+    const Clock::time_point m2pStart = Clock::now();
+    std::vector<double> m2pScratch;
+    if(layout.order() != 2 && layout.order() != 3 && !microM2P.empty())
+        m2pScratch.reserve(layout.coefficientCount());
+    std::uint64_t evaluatedM2P = 0;
+    std::uint64_t inactiveM2P = 0;
+    for(const PendingInteraction& inter : microM2P)
+    {
+        const FmmRemoteNodeKey key{inter.sourcePatch, inter.sourceKey};
+        const auto coeffIt = remoteMultipoleMap.find(key);
+        if(coeffIt == remoteMultipoleMap.end() || coeffIt->second == nullptr)
+        {
+            ++inactiveM2P;
+            continue;
+        }
+        const Vector3D sourceCenter =
+            microDescriptors.at(inter.sourcePatch).at(inter.sourceKey).centerVector();
+        evaluatedM2P += evaluateLeafM2P(
+            localTree, nodes[inter.targetNode], positions, sourceCenter,
+            layout, coeffIt->second, particleTargetMask_, acceleration,
+            positiveKernelPotential, m2pScratch);
+    }
+    stats.letM2PCount += evaluatedM2P;
+    stats.letInactiveM2PCount += inactiveM2P;
+    stats.letM2PSeconds += elapsed(m2pStart);
+
+    // Execute micro-P2P directly into acceleration and positiveKernelPotential.
+    const Clock::time_point p2pStart = Clock::now();
+    bool coincidentDistinctBodies = false;
+    std::uint64_t executedP2PBlocks = 0;
+    std::uint64_t inactiveP2PBlocks = 0;
+    std::uint64_t executedP2PPairs = 0;
+    RemoteP2PBlockScratch p2pScratch;
+    for(const PendingInteraction& inter : microP2P)
+    {
+        const FmmRemoteNodeKey key{inter.sourcePatch, inter.sourceKey};
+        const auto partIt = remoteParticleMap.find(key);
+        if(partIt == remoteParticleMap.end() || partIt->second.particleCount == 0)
+        {
+            ++inactiveP2PBlocks;
+            continue;
+        }
+        executedP2PPairs += executeRemoteP2PBlock(
+            localTree, nodes[inter.targetNode], positions, partIt->second,
+            particleTargetMask_, rank_, false, p2pScratch,
+            acceleration, positiveKernelPotential, coincidentDistinctBodies);
+        ++executedP2PBlocks;
+    }
+    if(coincidentDistinctBodies)
+        abortLetInvariant(comm_,
+            "FmmLetPlan::executeDeferredTargets: coincident distinct MPI bodies");
+    stats.p2pBlockCount += executedP2PBlocks;
+    stats.letP2PBlockCount += executedP2PBlocks;
+    stats.letInactiveP2PBlockCount += inactiveP2PBlocks;
+    stats.p2pPairCount += executedP2PPairs;
+    stats.letP2PPairCount += executedP2PPairs;
+    stats.letP2PSeconds += elapsed(p2pStart);
 }
 
 void FmmLetPlan::beginExecute(
@@ -2420,86 +3928,10 @@ void FmmLetPlan::beginExecute(
             else
             {
                 appendHeader(node.particleCount());
-                if(quantizedParticlePayload_)
-                {
-                    if(!(node.halfSize > 0.0) ||
-                       !std::isfinite(node.halfSize))
-                        throw UniversalError(
-                            "FmmLetPlan::execute: invalid quantized source half size");
-                    double massScale = 0.0;
-                    for(std::size_t k = node.particleBegin;
-                        k < node.particleEnd; ++k)
-                    {
-                        const std::size_t body = localTree.particleOrder()[k];
-                        if(!std::isfinite(masses[body]))
-                            throw UniversalError(
-                                "FmmLetPlan::execute: non-finite quantized source mass");
-                        massScale = std::max(massScale,
-                                             std::abs(masses[body]));
-                    }
-                    FmmPacketIO::appendPod(buffer, massScale);
-                    const double inverseHalfSize = 1.0 / node.halfSize;
-                    const double inverseMassScale = massScale > 0.0 ?
-                        1.0 / massScale : 0.0;
-                    for(std::size_t k = node.particleBegin;
-                        k < node.particleEnd; ++k)
-                    {
-                        const std::size_t body = localTree.particleOrder()[k];
-                        FmmQuantizedPatchWireParticle packet;
-                        packet.offset[0] = quantizeSignedUnit(
-                            (positions[body].x - node.center.x) *
-                            inverseHalfSize);
-                        packet.offset[1] = quantizeSignedUnit(
-                            (positions[body].y - node.center.y) *
-                            inverseHalfSize);
-                        packet.offset[2] = quantizeSignedUnit(
-                            (positions[body].z - node.center.z) *
-                            inverseHalfSize);
-                        packet.mass = quantizeSignedUnit(
-                            masses[body] * inverseMassScale);
-                        FmmPacketIO::appendPod(buffer, packet);
-                    }
-                }
-                else if(compactParticlePayload_)
-                {
-                    for(std::size_t k = node.particleBegin;
-                        k < node.particleEnd; ++k)
-                    {
-                        const std::size_t body = localTree.particleOrder()[k];
-                        FmmCompactPatchWireParticle packet;
-                        packet.offset[0] = static_cast<float>(
-                            positions[body].x - node.center.x);
-                        packet.offset[1] = static_cast<float>(
-                            positions[body].y - node.center.y);
-                        packet.offset[2] = static_cast<float>(
-                            positions[body].z - node.center.z);
-                        packet.mass = static_cast<float>(masses[body]);
-                        if(!std::isfinite(packet.offset[0]) ||
-                           !std::isfinite(packet.offset[1]) ||
-                           !std::isfinite(packet.offset[2]) ||
-                           !std::isfinite(packet.mass))
-                            throw UniversalError(
-                                "FmmLetPlan::execute: compact particle conversion overflow");
-                        FmmPacketIO::appendPod(buffer, packet);
-                    }
-                }
-                else
-                {
-                    for(std::size_t k = node.particleBegin;
-                        k < node.particleEnd; ++k)
-                    {
-                        const std::size_t body = localTree.particleOrder()[k];
-                        FmmWireParticle packet;
-                        packet.position[0] = positions[body].x;
-                        packet.position[1] = positions[body].y;
-                        packet.position[2] = positions[body].z;
-                        packet.mass = masses[body];
-                        packet.cellId = cellIds[body];
-                        packet.ownerLocalIndex = static_cast<std::uint64_t>(body);
-                        packet.ownerRank = rank_;
-                        FmmPacketIO::appendPod(buffer, packet);
-                    }
-                }
+                packLeafParticlesPayload(
+                    localTree, node, positions, masses, cellIds, rank_,
+                    compactParticlePayload_, quantizedParticlePayload_,
+                    "FmmLetPlan::execute", buffer);
             }
         }
         if(buffer.size() != plannedBytesByRank[entry.first])
@@ -2855,81 +4287,12 @@ void FmmLetPlan::finishExecute(
                 if(remoteParticles.size() >= expectedParticleRecords)
                     throw UniversalError(
                         "FmmLetPlan::execute: excess particle payload");
-                if(header.count > static_cast<std::uint64_t>(
-                    std::numeric_limits<std::size_t>::max()))
-                    throw UniversalError(
-                        "FmmLetPlan::execute: particle count overflow");
-                const std::size_t count = static_cast<std::size_t>(header.count);
-                double massScale = 0.0;
-                if(quantizedParticlePayload_)
-                {
-                    massScale = FmmPacketIO::readPod<double>(view, offset);
-                    if(!(massScale >= 0.0) || !std::isfinite(massScale))
-                        throw UniversalError(
-                            "FmmLetPlan::execute: malformed quantized mass scale");
-                }
-                const std::size_t wireBytes = particleWireBytes(
-                    compactParticlePayload_, quantizedParticlePayload_);
-                if(count > FmmPacketIO::remaining(view, offset) / wireBytes)
-                    throw UniversalError(
-                        "FmmLetPlan::execute: truncated particle payload");
-                if(descriptorIt->second.isLeaf == 0)
-                    throw UniversalError(
-                        "FmmLetPlan::execute: particle payload references non-leaf descriptor");
+                remoteParticles.push_back(decodeLeafParticlesPayload(
+                    view, offset, message.source, patch, header.spatialKey,
+                    receiverSourceIndex, header.count, descriptorIt->second,
+                    compactParticlePayload_, quantizedParticlePayload_,
+                    "FmmLetPlan::execute"));
                 descriptorIt->second.particleCount = header.count;
-                if(quantizedParticlePayload_)
-                {
-                    const FmmQuantizedPatchWireParticle* particles =
-                        packetArray<FmmQuantizedPatchWireParticle>(
-                            view, offset, count);
-                    remoteParticles.push_back(RemoteParticlePayload{
-                        patch, header.spatialKey, receiverSourceIndex,
-                        nullptr, nullptr, particles,
-                        descriptorIt->second.centerVector(),
-                        descriptorIt->second.halfSize, massScale, count});
-                }
-                else if(compactParticlePayload_)
-                {
-                    const FmmCompactPatchWireParticle* particles =
-                        packetArray<FmmCompactPatchWireParticle>(
-                            view, offset, count);
-                    remoteParticles.push_back(RemoteParticlePayload{
-                        patch, header.spatialKey, receiverSourceIndex,
-                        nullptr, particles, nullptr,
-                        descriptorIt->second.centerVector(),
-                        descriptorIt->second.halfSize, 0.0, count});
-                    for(std::size_t i = 0; i < count; ++i)
-                    {
-                        const FmmCompactPatchWireParticle& particle =
-                            particles[i];
-                        if(!std::isfinite(particle.offset[0]) ||
-                           !std::isfinite(particle.offset[1]) ||
-                           !std::isfinite(particle.offset[2]) ||
-                           !std::isfinite(particle.mass))
-                            throw UniversalError(
-                                "FmmLetPlan::execute: malformed compact remote particle");
-                    }
-                }
-                else
-                {
-                    const FmmWireParticle* particles =
-                        packetArray<FmmWireParticle>(view, offset, count);
-                    remoteParticles.push_back(RemoteParticlePayload{
-                        patch, header.spatialKey, receiverSourceIndex,
-                        particles, nullptr, nullptr,
-                        descriptorIt->second.centerVector(),
-                        descriptorIt->second.halfSize, 0.0, count});
-                    for(std::size_t i = 0; i < count; ++i)
-                    {
-                        const FmmWireParticle& particle = particles[i];
-                        if(particle.ownerRank != message.source ||
-                           !finiteVector(particle.positionVector()) ||
-                           !std::isfinite(particle.mass))
-                            throw UniversalError(
-                                "FmmLetPlan::execute: malformed remote particle");
-                    }
-                }
-                offset += count * wireBytes;
             }
             else
                 throw UniversalError(
@@ -3340,30 +4703,11 @@ void FmmLetPlan::finishExecute(
                         ++boundStale;
                     }
                 }
-                for(std::size_t k = targetNode.particleBegin;
-                    k < targetNode.particleEnd; ++k)
-                {
-                    const std::size_t body = localTree.particleOrder()[k];
-                    if(particleTargetMask_ != nullptr && (*particleTargetMask_)[body] == 0)
-                        continue;
-                    const Vector3D displacement = positions[body] - source.center;
-                    double* bodyPotential = positiveKernelPotential == nullptr ?
-                        nullptr : &(*positiveKernelPotential)[body];
-                    if(directOrder2M2P)
-                        FmmKernels::accumulateM2POrder2(
-                            displacement, remoteMultipoleCoefficients[sourceIndex],
-                            acceleration[body], bodyPotential);
-                    else if(directOrder3M2P)
-                        FmmKernels::accumulateM2POrder3(
-                            displacement, remoteMultipoleCoefficients[sourceIndex],
-                            acceleration[body], bodyPotential);
-                    else
-                        FmmKernels::accumulateM2P(
-                            displacement, layout,
-                            remoteMultipoleCoefficients[sourceIndex], acceleration[body],
-                            bodyPotential, scratch);
-                    ++evaluated;
-                }
+                evaluated += evaluateLeafM2P(
+                    localTree, targetNode, positions, source.center, layout,
+                    remoteMultipoleCoefficients[sourceIndex],
+                    particleTargetMask_, acceleration, positiveKernelPotential,
+                    scratch);
             }
             inactiveM2PCount.fetch_add(inactive, std::memory_order_relaxed);
             m2pCount.fetch_add(evaluated, std::memory_order_relaxed);
@@ -3396,17 +4740,8 @@ void FmmLetPlan::finishExecute(
         [this](std::uint32_t index) { return p2pInteractions_[index].targetNode; },
         [&](const std::uint32_t* index, const std::uint32_t* last)
         {
-            constexpr std::size_t StackCap = 128;
-            std::size_t ActiveStack[StackCap];
-            std::vector<std::size_t> ActiveHeap;
-            double SrcXStack[StackCap];
-            double SrcYStack[StackCap];
-            double SrcZStack[StackCap];
-            double SrcMStack[StackCap];
-            std::vector<double> SrcXHeap;
-            std::vector<double> SrcYHeap;
-            std::vector<double> SrcZHeap;
-            std::vector<double> SrcMHeap;
+            RemoteP2PBlockScratch scratch;
+            bool localCoincident = false;
             std::uint64_t blocks = 0;
             std::uint64_t inactive = 0;
             std::uint64_t pairs = 0;
@@ -3429,123 +4764,14 @@ void FmmLetPlan::finishExecute(
                     ++inactive;
                     continue;
                 }
-                std::uint64_t EvaluatedPairs = 0;
-                const std::size_t TargetSpan =
-                    targetNode.particleEnd - targetNode.particleBegin;
-                std::size_t* ActivePtr = ActiveStack;
-                if(TargetSpan > StackCap) {
-                    ActiveHeap.resize(TargetSpan);
-                    ActivePtr = ActiveHeap.data();
-                }
-                std::size_t ActiveCount = 0;
-                for(std::size_t ti = targetNode.particleBegin;
-                    ti < targetNode.particleEnd; ++ti) {
-                    const std::size_t target = localTree.particleOrder()[ti];
-                    if(particleTargetMask_ != nullptr && (*particleTargetMask_)[target] == 0)
-                        continue;
-                    ActivePtr[ActiveCount++] = target;
-                }
-                if(ActiveCount > 0) {
-                    const std::size_t SourceCount = particlePayload->particleCount;
-                    double* SrcX = SrcXStack;
-                    double* SrcY = SrcYStack;
-                    double* SrcZ = SrcZStack;
-                    double* SrcM = SrcMStack;
-                    if(SourceCount > StackCap) {
-                        SrcXHeap.resize(SourceCount);
-                        SrcYHeap.resize(SourceCount);
-                        SrcZHeap.resize(SourceCount);
-                        SrcMHeap.resize(SourceCount);
-                        SrcX = SrcXHeap.data();
-                        SrcY = SrcYHeap.data();
-                        SrcZ = SrcZHeap.data();
-                        SrcM = SrcMHeap.data();
-                    }
-                    bool RunScalarFallback = false;
-                    Vector3D OriginOffset(0.0, 0.0, 0.0);
-                    if(particlePayload->quantizedParticles != nullptr) {
-                        const double positionScale =
-                            particlePayload->sourceHalfSize / 32767.0;
-                        const double massScale = particlePayload->massScale / 32767.0;
-                        OriginOffset = particlePayload->sourceCenter;
-                        for(std::size_t s = 0; s < SourceCount; ++s) {
-                            const FmmQuantizedPatchWireParticle& src =
-                                particlePayload->quantizedParticles[s];
-                            SrcX[s] = static_cast<double>(src.offset[0]) * positionScale;
-                            SrcY[s] = static_cast<double>(src.offset[1]) * positionScale;
-                            SrcZ[s] = static_cast<double>(src.offset[2]) * positionScale;
-                            SrcM[s] = static_cast<double>(src.mass) * massScale;
-                        }
-                    } else if(particlePayload->compactParticles != nullptr) {
-                        OriginOffset = particlePayload->sourceCenter;
-                        for(std::size_t s = 0; s < SourceCount; ++s) {
-                            const FmmCompactPatchWireParticle& src =
-                                particlePayload->compactParticles[s];
-                            SrcX[s] = static_cast<double>(src.offset[0]);
-                            SrcY[s] = static_cast<double>(src.offset[1]);
-                            SrcZ[s] = static_cast<double>(src.offset[2]);
-                            SrcM[s] = static_cast<double>(src.mass);
-                        }
-                    } else {
-                        for(std::size_t s = 0; s < SourceCount; ++s) {
-                            const FmmWireParticle& src = particlePayload->particles[s];
-                            if(src.ownerRank == rank_) {
-                                RunScalarFallback = true;
-                                break;
-                            }
-                            SrcX[s] = src.position[0];
-                            SrcY[s] = src.position[1];
-                            SrcZ[s] = src.position[2];
-                            SrcM[s] = src.mass;
-                        }
-                    }
-                    if(!RunScalarFallback) {
-                        std::size_t CoincTarget = 0;
-                        std::size_t CoincSource = 0;
-                        if(!FmmKernels::accumulateP2PSimdSoA(
-                               positions, ActivePtr, ActiveCount, OriginOffset,
-                               SrcX, SrcY, SrcZ, SrcM, nullptr, SourceCount,
-                               false, acceleration, positiveKernelPotential,
-                               EvaluatedPairs, CoincTarget, CoincSource)) {
-                            coincidentDistinctBodies.store(
-                                true, std::memory_order_relaxed);
-                        }
-                    } else {
-                        for(std::size_t ai = 0; ai < ActiveCount; ++ai) {
-                            const std::size_t target = ActivePtr[ai];
-                            for(std::size_t sourceIndex = 0;
-                                sourceIndex < SourceCount; ++sourceIndex) {
-                                const FmmWireParticle& source =
-                                    particlePayload->particles[sourceIndex];
-                                if(source.ownerRank == rank_ &&
-                                   source.ownerLocalIndex ==
-                                       static_cast<std::uint64_t>(target))
-                                    continue;
-                                if(source.ownerRank == rank_)
-                                    throw UniversalError(
-                                        "FmmLetPlan::execute: remote payload carries local body token");
-                                const Vector3D delta =
-                                    positions[target] - source.positionVector();
-                                const double r2 = delta.x * delta.x +
-                                    delta.y * delta.y + delta.z * delta.z;
-                                if(!(r2 > 0.0)) {
-                                    coincidentDistinctBodies.store(
-                                        true, std::memory_order_relaxed);
-                                    continue;
-                                }
-                                const double invR = 1.0 / std::sqrt(r2);
-                                const double invR3 = invR * invR * invR;
-                                acceleration[target] -= source.mass * delta * invR3;
-                                if(positiveKernelPotential != nullptr)
-                                    (*positiveKernelPotential)[target] += source.mass * invR;
-                                ++EvaluatedPairs;
-                            }
-                        }
-                    }
-                }
-                pairs += EvaluatedPairs;
+                pairs += executeRemoteP2PBlock(
+                    localTree, targetNode, positions, *particlePayload,
+                    particleTargetMask_, rank_, true, scratch,
+                    acceleration, positiveKernelPotential, localCoincident);
                 ++blocks;
             }
+            if(localCoincident)
+                coincidentDistinctBodies.store(true, std::memory_order_relaxed);
             p2pBlockCount.fetch_add(blocks, std::memory_order_relaxed);
             inactiveP2PBlockCount.fetch_add(inactive, std::memory_order_relaxed);
             p2pPairCount.fetch_add(pairs, std::memory_order_relaxed);
