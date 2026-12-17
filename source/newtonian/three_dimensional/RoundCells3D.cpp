@@ -280,9 +280,9 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 	if (cap_dt > 0.0 && std::isfinite(cap_dt))
 	{
 		// Bound centroid-rounding displacement over this cell's individual
-		// interval: |dw| * cap_dt <= 0.55 * d < d (monotone contraction without
+		// interval: |dw| * cap_dt <= 0.75 * d < d (monotone contraction without
 		// multi-bin overshoot), applied before SlowDownAll & CorrectPointOverShoot.
-		double const max_disp = 0.55 * d;
+		double const max_disp = 0.75 * d;
 		if (cap_dt >= 1.0 || max_disp < std::numeric_limits<double>::max() * cap_dt)
 			effective_max_velocity = std::min(effective_max_velocity, max_disp / cap_dt);
 	}
@@ -378,7 +378,7 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 	double effective_max_velocity = max_velocity_;
 	if (cap_dw_by_dt && dt > 0.0 && std::isfinite(dt))
 	{
-		double const max_disp = 0.55 * d;
+		double const max_disp = 0.75 * d;
 		if (dt >= 1.0 || max_disp < std::numeric_limits<double>::max() * dt)
 			effective_max_velocity = std::min(effective_max_velocity, max_disp / dt);
 	}

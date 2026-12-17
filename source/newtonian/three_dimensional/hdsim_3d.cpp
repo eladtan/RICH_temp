@@ -2178,27 +2178,17 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		receive(MPI_Exchange_all_to_all(remote_requests, MPI_COMM_WORLD),
 			depth_two_seeded, seed_depth_two);
 #endif
-		// Speculative third shell under segmented Hilbert ownership, two otherwise:
-		// closure only requires two shells (depth 0/1/2). Compute the 2-shell target
-		// size first and skip shell 3 whenever 2-shell occupancy is already moderate
-		// (> 25%) or adding shell 3 would push any rank over full_threshold.
-		int seed_shells = 2;
-#ifdef RICH_MPI
-		std::shared_ptr<HilbertLoadBalancer<Vector3D>> const hilbert =
-			std::dynamic_pointer_cast<HilbertLoadBalancer<Vector3D>>(
-				tess_.GetLoadBalancer());
-		if(hilbert && !hilbert->positionalOwnership())
-			seed_shells = 3;
-#endif
-		if(seed_shells >= 3)
+		// Speculative third shell (both segmented and positional ownership):
+		// closure only requires two shells (depth 0/1/2), and seeding the thin
+		// outer third shell proactively avoids 2x-3x partial mesh rebuilds on
+		// b31/b32/b33 events.  Gate only on the post-shell-3 target staying
+		// below the partial-vs-full threshold (never skipping solely because
+		// active cells push two-shell occupancy above 25%).
 		{
 			size_t const two_shell_count = seed.size() + seed_depth_two.size();
-			double const two_shell_fraction = partial_threshold_base > 0
-				? static_cast<double>(two_shell_count) / static_cast<double>(partial_threshold_base)
-				: 0.0;
 			bool const try_shell_three =
 				!exceeds_partial_threshold(two_shell_count) &&
-				!any_rank(two_shell_fraction > 0.25);
+				any_rank(!seed_depth_two.empty());
 			if(try_shell_three)
 			{
 				vector<size_t> depth_three;
@@ -2706,14 +2696,24 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 						if(individual_closure_probe_ != nullptr)
 							++individual_closure_probe_->remote_promotions;
 						depth[global] = new_depth;
-						closure_changed = true;
-						remote_depth_frontier.push_back(global);
+						if(new_depth < 2)
+						{
+							closure_changed = true;
+							if(view.containsGlobal(global))
+								remote_depth_frontier.push_back(global);
+							else
+								add_cached_supports(global);
+						}
 					}
 				}
 			}
 			if(!all_ranks(remote_request_valid))
 				return full_build("remote closure request invariant");
-			bool const ReexpandOnThisMesh = closure_reexpand && !any_rank(!additions.empty()) &&
+			// Always finish expanding already-built remote promotions on this
+			// mesh before rebuilding (even when `additions` is non-empty), so
+			// newly discovered depth-2 neighbours merge into a single Attempt 2
+			// rebuild instead of cascading into Attempt 3.
+			bool const ReexpandOnThisMesh = closure_reexpand &&
 				any_rank(!remote_depth_frontier.empty());
 			if(ReexpandOnThisMesh)
 			{
@@ -3121,10 +3121,39 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	context.gravity_source_points = individual_centroids_;
 	finish_phase(5);
 	IndividualStepContext local_context = event_view.RemapContextPacked(context);
-	event_view.gatherOwnedInto(cells_, local_cells);
-	event_view.gatherOwnedInto(extensive_, local_extensives);
+	std::vector<size_t> const& EventLocalToGlobal = event_view.localToGlobalMapping();
+	bool local_event_identity = event_view.localSize() == canonical_count;
+	for(size_t Local = 0; local_event_identity && Local < EventLocalToGlobal.size(); ++Local)
+		local_event_identity = EventLocalToGlobal[Local] == Local;
+	if(local_event_identity)
+	{
+		local_cells.assign(cells_.begin(), cells_.end());
+		local_extensives.assign(extensive_.begin(), extensive_.end());
+	}
+	else
+	{
+		event_view.gatherOwnedInto(cells_, local_cells);
+		event_view.gatherOwnedInto(extensive_, local_extensives);
+	}
 	tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
-	tess_.SyncPartialBuildDataReadOnly(local_extensives, extensive_);
+	// Conserved-change accounting & pre-flux extensive ghost sync check:
+	// ConditionActionFlux1, DefaultExtensiveUpdater, empty-condition
+	// ConditionExtensiveUpdater3D, and deferred FirstHalfOnEventMesh sources
+	// never read ghost local_extensives before cu_.UpdateIndividual (which
+	// runs its own SyncPartialBuildData when entropy_fix_enabled).
+	// ForwardsCanonicalWrites may be collective on its first call.
+	IndividualCanonicalWriteLog const* const WriteLog =
+		dynamic_cast<IndividualCanonicalWriteLog const*>(&eu_);
+	bool const LogForwardable = WriteLog != nullptr && WriteLog->ForwardsCanonicalWrites();
+	bool const UseActiveIncidentFaceVel =
+		dynamic_cast<ConditionActionFlux1 const*>(&GetFullStateFluxCalculator()) != nullptr;
+#ifdef RICH_MPI
+	bool const need_pre_flux_extensives_sync = !(UseActiveIncidentFaceVel && LogForwardable);
+#else
+	bool const need_pre_flux_extensives_sync = true;
+#endif
+	if(need_pre_flux_extensives_sync)
+		tess_.SyncPartialBuildDataReadOnly(local_extensives, extensive_);
 	{
 		// Record the face neighbours of every owned cell in this event mesh
 		// by stable ID.  Local supports map through the view; remote ghosts
@@ -3136,6 +3165,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		if(individual_adjacency_.size() != canonical_count)
 			individual_adjacency_.assign(canonical_count,
 				IndividualAdjacencyRecord());
+		size_t const owned_count = event_view.localSize();
 		size_t const mesh_size = tess_.getMeshPoints().size();
 		vector<int> ghost_owner(mesh_size, -1);
 		int rank = 0;
@@ -3152,9 +3182,10 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		}
 #endif
 		vector<size_t> neighbors;
-		for(size_t local = 0; local < event_view.localSize(); ++local)
+		neighbors.reserve(32);
+		for(size_t local = 0; local < owned_count; ++local)
 		{
-			size_t const global = event_view.localToGlobal(local);
+			size_t const global = local_event_identity ? local : EventLocalToGlobal[local];
 			if(global >= canonical_count)
 				continue;
 			IndividualAdjacencyRecord& record = individual_adjacency_[global];
@@ -3162,8 +3193,23 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			record.neighbor_ids.clear();
 			record.neighbor_owners.clear();
 			tess_.GetNeighbors(local, neighbors);
+			if(record.neighbor_ids.capacity() < neighbors.size())
+				record.neighbor_ids.reserve(neighbors.size());
+			if(record.neighbor_owners.capacity() < neighbors.size())
+				record.neighbor_owners.reserve(neighbors.size());
 			for(size_t neighbor : neighbors)
 			{
+				if(neighbor < owned_count)
+				{
+					size_t const neighbor_global =
+						local_event_identity ? neighbor : EventLocalToGlobal[neighbor];
+					if(neighbor_global < canonical_count)
+					{
+						record.neighbor_ids.push_back(cells_[neighbor_global].ID);
+						record.neighbor_owners.push_back(rank);
+					}
+					continue;
+				}
 				if(neighbor >= mesh_size || tess_.IsPointOutsideBox(neighbor))
 					continue;
 				size_t const neighbor_global =
@@ -3198,8 +3244,6 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			extensive_[event_view.localToGlobal(local)] = local_extensives[local];
 		finish_phase(3);
 	}
-	bool const UseActiveIncidentFaceVel =
-		dynamic_cast<ConditionActionFlux1 const*>(&GetFullStateFluxCalculator()) != nullptr;
 	if(UseActiveIncidentFaceVel &&
 	   local_context.active_indices.size() < event_view.localSize())
 		CalcActiveIncidentFaceVelocities(tess_, point_vel, local_context.active_mask, face_vel);
@@ -3213,13 +3257,6 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	GetFullStateFluxCalculator().CalculateIndividual(fluxes, tess_, face_vel,
 		local_cells, local_extensives, eos_, local_context, face_values);
 	finish_phase(8);
-	// Conserved-change accounting: use the updater's forwarded canonical write log when
-	// available (DefaultExtensiveUpdater or empty-condition ConditionExtensiveUpdater3D),
-	// falling back to a pre-flux snapshot otherwise.  ForwardsCanonicalWrites may be
-	// collective on its first call, so every rank calls it.
-    IndividualCanonicalWriteLog const* const WriteLog =
-        dynamic_cast<IndividualCanonicalWriteLog const*>(&eu_);
-    bool const LogForwardable = WriteLog != nullptr && WriteLog->ForwardsCanonicalWrites();
     bool const ChangeAccountingSized = individual_conserved_change_.size() == canonical_count;
     IndividualCanonicalWriteLog const* const ForwardedLog =
         LogForwardable && ChangeAccountingSized ? WriteLog : nullptr;
@@ -3235,11 +3272,8 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
     // the canonical cells in order, use direct canonical indexing and peer-only exchanges.
     IndividualCanonicalWriteLog const* IdentityUpdater = nullptr;
     {
-        std::vector<size_t> const& LocalToGlobal = event_view.localToGlobalMapping();
-        bool LocalIdentity = event_view.localSize() == canonical_count &&
+        bool const LocalIdentity = local_event_identity &&
             local_context.active_indices.size() == canonical_count;
-        for(size_t Local = 0; LocalIdentity && Local < LocalToGlobal.size(); ++Local)
-            LocalIdentity = LocalToGlobal[Local] == Local;
         if(all_ranks(LocalIdentity)) {
             IdentityUpdater = dynamic_cast<IndividualCanonicalWriteLog const*>(&eu_);
             if(IdentityUpdater != nullptr && !IdentityUpdater->SetAllActiveIdentity(false))
@@ -3320,12 +3354,46 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #endif
 	cu_.UpdateIndividual(local_cells, eos_, tess_, local_extensives, local_context);
 	finish_phase(9);
-	// The elapsed intervals are closed.  Choose the velocities that move the
-	// generators of the cells activated here through their coming interval,
-	// from the recovered primitives and the event-mesh geometry.  The same
-	// velocities close that interval's fluxes at its end.
+	// Close the elapsed interval with SecondHalf sources (using the closing
+	// interval's point_vel) and recover true end-of-step primitives BEFORE
+	// choosing next-interval mesh point velocities (eliminates 0.5*g*dt
+	// pre-SecondHalf velocity lag in RoundCells3D, HLLC advection, and CFL).
+	double const second_source_start = StepDiagnosticWallTime();
+	source_.ApplyIndividual(tess_, local_cells, fluxes, point_vel,
+		context.event_time, local_context, IndividualSourcePhase::SecondHalf,
+		local_extensives);
+	last_source_step_timing_.second_seconds +=
+		StepDiagnosticWallTime() - second_source_start;
+	++last_source_step_timing_.calls;
+	for(size_t local = 0; local < event_view.localSize(); ++local)
+	{
+		size_t const global = local_event_identity ? local : EventLocalToGlobal[local];
+		context.cached_accelerations[global] = local_context.cached_accelerations[local];
+		context.gravity_half_kick_pending[global] =
+			local_context.gravity_half_kick_pending[local];
+	}
+	finish_phase(11);
+#ifdef RICH_MPI
+	if(entropy_fix_enabled)
+		tess_.SyncPartialBuildData(local_extensives, extensive_);
+#endif
+	cu_.UpdateIndividual(local_cells, eos_, tess_, local_extensives, local_context);
+	if(local_event_identity)
+	{
+		std::copy_n(local_cells.begin(), canonical_count, cells_.begin());
+		std::copy_n(local_extensives.begin(), canonical_count, extensive_.begin());
+	}
+	else
 	{
 		event_view.scatterOwned(local_cells, cells_);
+		event_view.scatterOwned(local_extensives, extensive_);
+	}
+	finish_phase(12);
+	// The elapsed intervals are closed.  Choose the velocities that move the
+	// generators of the cells activated here through their coming interval,
+	// from the post-SecondHalf recovered primitives and the event-mesh geometry.
+	// The same velocities close that interval's fluxes at its end.
+	{
 		vector<Vector3D> next_point_velocities;
 		pm_(tess_, local_cells, context.event_time, next_point_velocities);
 		bool const event_mesh_is_partial = any_rank(
@@ -3385,10 +3453,14 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			if(local >= next_point_velocities.size())
 				throw std::logic_error(
 					"Individual point-velocity update is outside the event mesh");
-			context.point_velocities.at(event_view.localToGlobal(local)) =
+			context.point_velocities.at(
+				local_event_identity ? local : EventLocalToGlobal[local]) =
 				next_point_velocities[local];
 		}
-		event_view.gatherOwnedInto(context.point_velocities, point_vel);
+		if(local_event_identity)
+			point_vel.assign(context.point_velocities.begin(), context.point_velocities.end());
+		else
+			event_view.gatherOwnedInto(context.point_velocities, point_vel);
 		tess_.SyncPartialBuildDataReadOnly(point_vel, context.point_velocities);
 		// Timestep limits are evaluated from these face velocities.
 		if(local_context.active_indices.size() < event_view.localSize())
@@ -3398,31 +3470,8 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			CalcFaceVelocities(tess_, point_vel, face_vel);
 	}
 	finish_phase(10);
-	double const second_source_start = StepDiagnosticWallTime();
-	source_.ApplyIndividual(tess_, local_cells, fluxes, point_vel,
-		context.event_time, local_context, IndividualSourcePhase::SecondHalf,
-		local_extensives);
-	last_source_step_timing_.second_seconds +=
-		StepDiagnosticWallTime() - second_source_start;
-	++last_source_step_timing_.calls;
-	for(size_t local = 0; local < event_view.localSize(); ++local)
-	{
-		size_t const global = event_view.localToGlobal(local);
-		context.cached_accelerations[global] = local_context.cached_accelerations[local];
-		context.gravity_half_kick_pending[global] =
-			local_context.gravity_half_kick_pending[local];
-	}
-	finish_phase(11);
-#ifdef RICH_MPI
-	if(entropy_fix_enabled)
-		tess_.SyncPartialBuildData(local_extensives, extensive_);
-#endif
-	cu_.UpdateIndividual(local_cells, eos_, tess_, local_extensives, local_context);
-	event_view.scatterOwned(local_cells, cells_);
-	event_view.scatterOwned(local_extensives, extensive_);
 	// all_points is not used after this point.
 	individual_points_.swap(all_points);
-	finish_phase(12);
 	if(phase_trace)
 	{
 		phase_record[individual_hydro_total_index] = std::accumulate(
@@ -3700,9 +3749,9 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 	vector<double> local_limits(tess_.GetPointNo(),
 		std::numeric_limits<double>::infinity());
 	{
-		vector<ComputationalCell3D> local_cells(view.localSize());
-		for(size_t const local : local_context.active_indices)
-			local_cells[local] = cells_.at(view.localToGlobal(local));
+		vector<ComputationalCell3D> local_cells;
+		view.gatherOwnedInto(cells_, local_cells);
+		tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
 		tsc_.SuggestIndividualTimeSteps(tess_, local_cells, eos_, face_vel_scratch_,
 			context.event_time, local_context, local_limits);
 	}
@@ -3757,8 +3806,9 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 		for(size_t const local : local_context.active_indices)
 		{
 			double const hydro_limit = local_limits.at(local);
-			if(std::isfinite(hydro_limit) && hydro_limit > 0)
-				IndividualHydroLimitValues_[view.localToGlobal(local)] = hydro_limit;
+			IndividualHydroLimitValues_[view.localToGlobal(local)] =
+				(std::isfinite(hydro_limit) && hydro_limit > 0) ? hydro_limit :
+				std::numeric_limits<double>::infinity();
 		}
 		for(double const Value : IndividualHydroLimitValues_)
 		{
@@ -4083,6 +4133,7 @@ bool HDSim3D::SynchronizedTimeStepLimits(
 	// floor's cache.
 	double const drift_fraction = IndividualMeshDriftFraction();
 	FlushIndividualHydroLimitCache();
+	individual_hydro_limit_by_id_.clear();
 	for(size_t local = 0; local < N; ++local)
 		if(std::isfinite(limits[local]) && limits[local] > 0)
 			individual_hydro_limit_by_id_[cells_[local].ID] = limits[local];

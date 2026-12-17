@@ -1335,7 +1335,6 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
         for(size_t j = 0; j < Nneigh; ++j)
         {
             size_t const neighbor_j = neighbors[j];
-            double const dt_face = individualFaceTimeStep(i, neighbor_j, dt);
             if(tess.IsPointOutsideBox(neighbor_j))
                 row_has_boundary = true;
             if(!tess.IsPointOutsideBox(neighbor_j))
@@ -1360,7 +1359,9 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
                 // cells_cgs[neighbor_j].temperature = T2;
                 // double mid_D = 2 * D1 * D2 / (D1 + D2);
                 double const mid_D = Dcell;
-                double const momentum_relativity_term = -0.5 * dt_face * flux_limiter * tess.GetArea(faces[j]) * (v_ratio * fleck_factor[i] * 2 * 3 * sigma_planck[i] * mid_D / CG::speed_of_light - 1) * length_scale_ * length_scale_ * time_scale_
+                // Cell-local Gauss-divergence velocity/relativity term uses uniform dt_cell across
+                // all faces of cell i so sum_j A_j r_ij = 0 cancels identically across bin boundaries.
+                double const momentum_relativity_term = -0.5 * dt_cell * flux_limiter * tess.GetArea(faces[j]) * (v_ratio * fleck_factor[i] * 2 * 3 * sigma_planck[i] * mid_D / CG::speed_of_light - 1) * length_scale_ * length_scale_ * time_scale_
                     * ScalarProd(cells_cgs[i].velocity, r_ij) / 3;
                 A[i][0] += momentum_relativity_term;
                 if(momentum_positivity)
@@ -1374,7 +1375,7 @@ void Diffusion::BuildMatrixReference(Tessellation3D const& tess, mat& A, size_t_
                 A[i][neigh_counter] += momentum_relativity_term;
             }
             else
-                boundary_calc_.SetMomentumTermBoundary(tess, i, neighbor_j, dt_face * time_scale_, cells_cgs[i],
+                boundary_calc_.SetMomentumTermBoundary(tess, i, neighbor_j, dt_cell * time_scale_, cells_cgs[i],
                     tess.GetArea(faces[j]) * length_scale_ * length_scale_, A[i][0], b[i], faces[j], fleck_factor[i],
                     flux_limiter, Dcell, sigma_planck[i]);
         }
@@ -2200,10 +2201,9 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
         }
         for(size_t j = 0; j < Nneigh; ++j) {
             size_t const neighbor_j = neighbors[j];
-            double const dt_face = individualFaceTimeStep(i, neighbor_j, dt);
             if(tess.IsPointOutsideBox(neighbor_j)) {
                 row_has_boundary = true;
-                boundary_calc_.SetMomentumTermBoundary(tess, i, neighbor_j, dt_face * time_scale_,
+                boundary_calc_.SetMomentumTermBoundary(tess, i, neighbor_j, dt_cell * time_scale_,
                     FillCellCgs(i, ScratchCell), tess.GetArea(faces[j]) * length_scale_ * length_scale_, A[i][0], b[i],
                     faces[j], fleck_factor[i], flux_limiter, Dcell, sigma_planck[i]);
             }
@@ -2212,7 +2212,9 @@ void Diffusion::BuildMatrixFast(Tessellation3D const& tess, mat& A, size_t_mat& 
                 double const r_ij_size = abs(r_ij);
                 r_ij *= 1.0 / r_ij_size;
                 double const mid_D = Dcell;
-                double const momentum_relativity_term = -0.5 * dt_face * flux_limiter * tess.GetArea(faces[j]) *
+                // Cell-local Gauss-divergence velocity/relativity term uses uniform dt_cell across
+                // all faces of cell i so sum_j A_j r_ij = 0 cancels identically across bin boundaries.
+                double const momentum_relativity_term = -0.5 * dt_cell * flux_limiter * tess.GetArea(faces[j]) *
                     (v_ratio * fleck_factor[i] * 2 * 3 * sigma_planck[i] * mid_D / CG::speed_of_light - 1) *
                     length_scale_ * length_scale_ * time_scale_ * ScalarProd(VelCgs, r_ij) / 3;
                 A[i][0] += momentum_relativity_term;
@@ -2683,9 +2685,11 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
         double etherm_mid = extensives[i].internal_energy;
         double const v_ratio = std::min(1.0, 0.05 * CG::speed_of_light / (fastabs(cells[i].velocity) * length_scale_ / time_scale_ + 1e-2));
         // RICH_RADIATION_MOMENTUM_POSITIVITY (design section 3): interior faces
-        // use the lumped face value E'_f and the assembled face timestep for
-        // both the relativity exchange and the radiation-force impulse; their
-        // pressure work W'_i is returned to the radiation explicitly below.
+        // use the lumped face value E'_f and the cell timestep dt_cell (matching
+        // BuildMatrix's cell-local Gauss divergence so sum_j A_j r_ij = 0 cancels
+        // identically across time-bin boundaries) for both the relativity exchange
+        // and the radiation-force impulse; their pressure work W'_i is returned to
+        // the radiation explicitly below.
         // Boundary faces keep today's form (gradE_boundary, dt_cell).
         bool const momentum_exchange = momentum_positivity_post && i < momentum_face_weight_.size();
         std::vector<double> const* const face_weights = momentum_exchange ? &momentum_face_weight_[i] : nullptr;
@@ -2730,15 +2734,14 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
             {
                 double const w = face_weights != nullptr && j < face_weights->size() ? (*face_weights)[j] : 0.0;
                 double const E_face = 0.5 * ((1 + w) * full_CG_result[i] + (1 - w) * Er_j);
-                double const dt_face = individualFaceTimeStep(i, neighbor_j, dt);
-                double const momentum_term = (dt_face * cell_flux_limiter[i] * tess.GetArea(faces[j]) * ScalarProd(cells[i].velocity, r_ij) * E_face / 3) * (time_scale_ * time_scale_ * length_scale_ / mass_scale_);
-                double const central_term = (dt_face * cell_flux_limiter[i] * tess.GetArea(faces[j]) * ScalarProd(cells[i].velocity, r_ij) * 0.5 * (Er_j + full_CG_result[i]) / 3) * (time_scale_ * time_scale_ * length_scale_ / mass_scale_);
+                double const momentum_term = (dt_cell * cell_flux_limiter[i] * tess.GetArea(faces[j]) * ScalarProd(cells[i].velocity, r_ij) * E_face / 3) * (time_scale_ * time_scale_ * length_scale_ / mass_scale_);
+                double const central_term = (dt_cell * cell_flux_limiter[i] * tess.GetArea(faces[j]) * ScalarProd(cells[i].velocity, r_ij) * 0.5 * (Er_j + full_CG_result[i]) / 3) * (time_scale_ * time_scale_ * length_scale_ / mass_scale_);
                 double const relativity_term = -matrix_v_ratio * momentum_term * 2 * 3 * sigma_planck[i] * Dcell / CG::speed_of_light;
                 extensives[i].energy += fleck_factor[i] * relativity_term;
                 extensives[i].internal_energy += fleck_factor[i] * relativity_term;
                 total_relativity += fleck_factor[i] * relativity_term;
                 work_interior += momentum_term;
-                dP_interior += ((cell_flux_limiter[i] * dt_face * time_scale_ / 3) * tess.GetArea(faces[j]) * E_face * length_scale_ * length_scale_) * r_ij * (time_scale_ / (length_scale_ * mass_scale_));
+                dP_interior += ((cell_flux_limiter[i] * dt_cell * time_scale_ / 3) * tess.GetArea(faces[j]) * E_face * length_scale_ * length_scale_) * r_ij * (time_scale_ / (length_scale_ * mass_scale_));
                 // delta Q = (1 - alpha) (W' - W): the radiation energy the lumping moved.
                 double const lumping_energy = (1 - matrix_alpha) * (momentum_term - central_term);
                 double const T_face = face_terms != nullptr && j < face_terms->size() ? (*face_terms)[j] : 0.0;

@@ -761,6 +761,29 @@ std::size_t persistentSplitCapacity(std::size_t leafCapacity,
                     scaledPersistentCapacity(leafCapacity, factor, true));
 }
 
+// Splitting even one persistent leaf on one rank forces every rank in the
+// communicator to rebuild the LET plan, which takes seconds on large runs
+// while keeping an overfull leaf adds only O(n^2) exact direct P2P work on
+// that single rank.  Scale the split hysteresis smoothly with communicator
+// size above 16 ranks (1.0x for <=16 ranks, up to 2.0x at >=256 ranks) so
+// small communicators and regression tests honor persistentLeafSplitFactor
+// verbatim while large runs avoid multi-second global rebuilds from a single
+// leaf marginally crossing 4x leafCapacity.
+std::size_t effectivePersistentSplitCapacity(std::size_t leafCapacity,
+                                             double factor,
+                                             int commSize)
+{
+    double effectiveFactor = factor;
+    if(commSize > 16)
+    {
+        const double scale = std::min(
+            2.0,
+            1.0 + 0.25 * std::log2(static_cast<double>(commSize) / 16.0));
+        effectiveFactor *= scale;
+    }
+    return persistentSplitCapacity(leafCapacity, effectiveFactor);
+}
+
 std::size_t persistentMergeCapacity(std::size_t leafCapacity,
                                     double factor)
 {
@@ -1371,8 +1394,8 @@ DistributedFmmGravityCalculator::DistributedFmmGravityCalculator(
     {
         try
         {
-            (void) persistentSplitCapacity(options_.leafCapacity,
-                distributedOptions_.persistentLeafSplitFactor);
+            (void) effectivePersistentSplitCapacity(options_.leafCapacity,
+                distributedOptions_.persistentLeafSplitFactor, size_);
             (void) persistentMergeCapacity(options_.leafCapacity,
                 distributedOptions_.persistentLeafMergeFactor);
         }
@@ -1725,8 +1748,8 @@ DistributedFmmGravityCalculator::prepareLocalTree(
         const bool structuralChangeAllowed = initializeFromScratch ||
             structuralWindowOpen();
         const std::size_t splitCapacity = structuralChangeAllowed ?
-            persistentSplitCapacity(options_.leafCapacity,
-                distributedOptions_.persistentLeafSplitFactor) :
+            effectivePersistentSplitCapacity(options_.leafCapacity,
+                distributedOptions_.persistentLeafSplitFactor, size_) :
             std::numeric_limits<std::size_t>::max();
         const std::size_t mergeCapacity = structuralChangeAllowed ?
             persistentMergeCapacity(options_.leafCapacity,
@@ -3699,8 +3722,8 @@ void DistributedFmmGravityCalculator::solveOwned(
         stats_.diagDomainUpper[2] = domainUpper.z;
         const std::size_t diagSplitCapacity =
             distributedOptions_.persistentLocalTreeTopology ?
-            persistentSplitCapacity(options_.leafCapacity,
-                distributedOptions_.persistentLeafSplitFactor) :
+            effectivePersistentSplitCapacity(options_.leafCapacity,
+                distributedOptions_.persistentLeafSplitFactor, size_) :
             options_.leafCapacity;
         const std::size_t diagDepthCap =
             static_cast<std::size_t>(options_.maxDepth);

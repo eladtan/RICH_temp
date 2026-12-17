@@ -517,9 +517,6 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		context.active_mask.size() < norg ||
 		context.cell_time_steps.size() < norg)
 		throw std::invalid_argument("Individual extensive update has inconsistent cell counts");
-	std::vector<PendingIndividualHydroDelta> local_deltas;
-	std::unordered_map<std::size_t, std::size_t> owned_index_by_id;
-	unsigned local_mapping_issues = 0;
 	if((canonical_cells == nullptr) != (canonical_extensives == nullptr))
 		throw std::invalid_argument(
 			"Individual hydro canonical cell and extent arrays must be supplied together");
@@ -529,6 +526,789 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		canonical_extensives->size() != canonical_count)
 		throw std::invalid_argument(
 			"Individual hydro canonical cell and extent counts differ");
+
+	// All-active identity full-mesh fast path: when every rank agrees via
+	// SetAllActiveIdentity(true) and passes pre-mutation validation, accumulate
+	// face fluxes directly in place with zero MPI boundary-delta exchange, zero
+	// ActiveFaceDelta / PendingIndividualHydroDelta buffers, zero unordered_map
+	// lookups, and zero CSR build.  Falls through untouched to the general
+	// transactional engine if any rank fails a precondition or has an invalid
+	// pre-flux input / mixed-direction radiation flux.
+	if(AllActiveIdentity_)
+	{
+		constexpr std::size_t radiation_group_count = ENERGY_GROUPS_NUM;
+		static_assert(radiation_group_count > 0,
+			"Individual hydro radiation limiting requires at least one group");
+		const std::size_t nfluxes = fluxes.size();
+		const std::size_t point_count = tess.getMeshPoints().size();
+		bool local_fast_ok = canonical_cells != nullptr &&
+			canonical_extensives != nullptr &&
+			canonical_count == norg &&
+			!tess.HasPeriodic() &&
+			norg == tess.GetAllPointsNo() &&
+			nfluxes <= tess.GetTotalFacesNumber() &&
+			norg <= std::numeric_limits<std::size_t>::max() / radiation_group_count;
+
+		if(local_fast_ok)
+		{
+			Tessellation3D::AllPointsMap const& local_to_global =
+				tess.GetIndicesInAllPoints();
+			if(local_to_global.size() < norg)
+				local_fast_ok = false;
+			else
+			{
+				auto it = local_to_global.begin();
+				for(std::size_t i = 0; i < norg; ++i, ++it)
+				{
+					if(it == local_to_global.end() || it->first != i || it->second != i ||
+						tess.GetInputIndexForAllPoint(i) != i)
+					{
+						local_fast_ok = false;
+						break;
+					}
+				}
+			}
+		}
+
+		if(local_fast_ok)
+		{
+			CanonicalIdIndex& CanonicalIds = SharedCanonicalIdIndex();
+			CanonicalIds.Refresh(*canonical_cells, canonical_count);
+			if(!CanonicalIds.Unique())
+				local_fast_ok = false;
+		}
+
+		for(std::size_t i = 0; local_fast_ok && i < norg; ++i)
+		{
+			if(!context.isActive(i) ||
+				cells[i].ID != (*canonical_cells)[i].ID ||
+				IndividualHydroInvalidComponentMask(extensives[i]) != 0)
+			{
+				local_fast_ok = false;
+				break;
+			}
+		}
+
+		int fast_rank = 0;
+#ifdef RICH_MPI
+		int fast_rank_count = 1;
+		MPI_Comm_rank(MPI_COMM_WORLD, &fast_rank);
+		MPI_Comm_size(MPI_COMM_WORLD, &fast_rank_count);
+		const std::vector<int> fast_dup_procs = tess.GetDuplicatedProcs();
+		const std::vector<std::vector<std::size_t> >& fast_dup_all =
+			tess.GetDuplicatedAllPointIndices();
+		const std::vector<std::vector<std::size_t> >& fast_ghost_indices =
+			tess.GetGhostIndeces();
+		std::vector<std::uint8_t> has_owner;
+		if(local_fast_ok)
+		{
+			if(fast_dup_procs.size() != fast_ghost_indices.size() ||
+				fast_dup_procs.size() != fast_dup_all.size())
+				local_fast_ok = false;
+			else
+			{
+				std::vector<int> sorted_peers(fast_dup_procs);
+				std::sort(sorted_peers.begin(), sorted_peers.end());
+				if(std::adjacent_find(sorted_peers.begin(), sorted_peers.end()) != sorted_peers.end() ||
+					std::binary_search(sorted_peers.begin(), sorted_peers.end(), fast_rank))
+					local_fast_ok = false;
+				for(int peer : fast_dup_procs)
+				{
+					if(peer < 0 || peer >= fast_rank_count)
+					{
+						local_fast_ok = false;
+						break;
+					}
+				}
+			}
+		}
+		if(local_fast_ok)
+		{
+			has_owner.assign(point_count, 0);
+			for(std::size_t i = 0; i < norg && i < point_count; ++i)
+				has_owner[i] = 1;
+			if(norg > point_count)
+				local_fast_ok = false;
+			for(std::size_t p = 0; local_fast_ok && p < fast_dup_all.size(); ++p)
+			{
+				for(std::size_t idx : fast_dup_all[p])
+				{
+					if(idx >= norg)
+					{
+						local_fast_ok = false;
+						break;
+					}
+				}
+				for(std::size_t g : fast_ghost_indices[p])
+				{
+					if(g >= point_count)
+					{
+						local_fast_ok = false;
+						break;
+					}
+					has_owner[g] = 1;
+				}
+			}
+		}
+#endif
+
+		// Pass 1 (read-only): validate face endpoints and accumulate conservative
+		// upward-rounded radiation outflow losses before mutating any state.
+		std::vector<double> erad_loss;
+		std::vector<double> group_loss;
+		std::vector<std::uint8_t> has_rad_outflow;
+		if(local_fast_ok && norg > 0)
+		{
+			erad_loss.assign(norg, 0.0);
+			group_loss.assign(norg * radiation_group_count, 0.0);
+			has_rad_outflow.assign(norg, 0);
+			for(std::size_t face = 0; face < nfluxes; ++face)
+			{
+				const auto neighbors = tess.GetFaceNeighbors(face);
+				const bool first_owned = neighbors.first < norg;
+				const bool second_owned = neighbors.second < norg;
+				if(!first_owned && !second_owned)
+					continue;
+				if(neighbors.first >= point_count || neighbors.second >= point_count)
+				{
+					local_fast_ok = false;
+					break;
+				}
+				const bool first_outside = tess.IsPointOutsideBox(neighbors.first);
+				const bool second_outside = tess.IsPointOutsideBox(neighbors.second);
+				const bool first_physical = !first_outside;
+				const bool second_physical = !second_outside;
+				if((first_physical && (neighbors.first >= cells.size() ||
+					neighbors.first >= context.active_mask.size() ||
+					neighbors.first >= context.cell_time_steps.size()
+#ifdef RICH_MPI
+					|| has_owner[neighbors.first] == 0
+#endif
+					)) ||
+					(second_physical && (neighbors.second >= cells.size() ||
+					neighbors.second >= context.active_mask.size() ||
+					neighbors.second >= context.cell_time_steps.size()
+#ifdef RICH_MPI
+					|| has_owner[neighbors.second] == 0
+#endif
+					)))
+				{
+					local_fast_ok = false;
+					break;
+				}
+				if(!first_physical && !second_physical)
+					continue;
+
+				double face_dt = 0.0;
+				if(first_physical && second_physical)
+					face_dt = context.hydroFaceTimeStep(neighbors.first, neighbors.second);
+				else if(first_physical)
+					face_dt = context.cellTimeStep(neighbors.first);
+				else
+					face_dt = context.cellTimeStep(neighbors.second);
+				const double dt_area = face_dt * tess.GetArea(face);
+				if(!std::isfinite(dt_area))
+				{
+					local_fast_ok = false;
+					break;
+				}
+
+				const Conserved3D& fl = fluxes[face];
+				if(!std::isfinite(fl.Erad) || !std::isfinite(fl.Erad_dt) ||
+					!std::isfinite(fl.Erad_dt_dt))
+				{
+					local_fast_ok = false;
+					break;
+				}
+				bool any_rad_nonzero = (fl.Erad != 0.0) ||
+					(fl.Erad_dt != 0.0) || (fl.Erad_dt_dt != 0.0);
+				for(std::size_t g = 0; g < radiation_group_count; ++g)
+				{
+					if(!std::isfinite(fl.Eg[g]))
+					{
+						local_fast_ok = false;
+						break;
+					}
+					if(fl.Eg[g] != 0.0)
+						any_rad_nonzero = true;
+				}
+				if(!local_fast_ok)
+					break;
+				if(!any_rad_nonzero)
+					continue;
+
+				const double d_erad = fl.Erad * dt_area;
+				const double d_erad_dt = fl.Erad_dt * dt_area;
+				const double d_erad_dt_dt = fl.Erad_dt_dt * dt_area;
+				if(!std::isfinite(d_erad) || !std::isfinite(d_erad_dt) ||
+					!std::isfinite(d_erad_dt_dt))
+				{
+					local_fast_ok = false;
+					break;
+				}
+				bool has_pos = d_erad > 0.0;
+				bool has_neg = d_erad < 0.0;
+				std::array<double, radiation_group_count> d_eg;
+				for(std::size_t g = 0; g < radiation_group_count; ++g)
+				{
+					d_eg[g] = fl.Eg[g] * dt_area;
+					if(!std::isfinite(d_eg[g]))
+					{
+						local_fast_ok = false;
+						break;
+					}
+					if(d_eg[g] > 0.0)
+						has_pos = true;
+					if(d_eg[g] < 0.0)
+						has_neg = true;
+				}
+				if(!local_fast_ok || (has_pos && has_neg))
+				{
+					local_fast_ok = false;
+					break;
+				}
+				if(first_owned && first_physical && has_pos)
+				{
+					if(d_erad > 0.0)
+					{
+						erad_loss[neighbors.first] = std::nextafter(
+							erad_loss[neighbors.first] + d_erad,
+							std::numeric_limits<double>::infinity());
+						if(!std::isfinite(erad_loss[neighbors.first]))
+						{
+							local_fast_ok = false;
+							break;
+						}
+					}
+					for(std::size_t g = 0; g < radiation_group_count; ++g)
+					{
+						if(d_eg[g] > 0.0)
+						{
+							const std::size_t key =
+								neighbors.first * radiation_group_count + g;
+							group_loss[key] = std::nextafter(
+								group_loss[key] + d_eg[g],
+								std::numeric_limits<double>::infinity());
+							if(!std::isfinite(group_loss[key]))
+							{
+								local_fast_ok = false;
+								break;
+							}
+						}
+					}
+					if(!local_fast_ok)
+						break;
+					has_rad_outflow[neighbors.first] = 1;
+				}
+				if(second_owned && second_physical && has_neg)
+				{
+					if(d_erad < 0.0)
+					{
+						erad_loss[neighbors.second] = std::nextafter(
+							erad_loss[neighbors.second] - d_erad,
+							std::numeric_limits<double>::infinity());
+						if(!std::isfinite(erad_loss[neighbors.second]))
+						{
+							local_fast_ok = false;
+							break;
+						}
+					}
+					for(std::size_t g = 0; g < radiation_group_count; ++g)
+					{
+						if(d_eg[g] < 0.0)
+						{
+							const std::size_t key =
+								neighbors.second * radiation_group_count + g;
+							group_loss[key] = std::nextafter(
+								group_loss[key] - d_eg[g],
+								std::numeric_limits<double>::infinity());
+							if(!std::isfinite(group_loss[key]))
+							{
+								local_fast_ok = false;
+								break;
+							}
+						}
+					}
+					if(!local_fast_ok)
+						break;
+					has_rad_outflow[neighbors.second] = 1;
+				}
+			}
+		}
+
+		std::vector<double> radiation_scale;
+		int local_any_rad_limited = 0;
+		if(local_fast_ok && norg > 0)
+		{
+			radiation_scale.assign(norg, 1.0);
+			constexpr double radiation_reserve_fraction = 1e-12;
+			std::vector<std::size_t> cell_faces;
+			auto donor_application_is_safe = [&](std::size_t cell, double scale) -> bool
+			{
+				double predicted_erad = extensives[cell].Erad;
+				std::array<double, radiation_group_count> predicted_groups;
+				for(std::size_t g = 0; g < radiation_group_count; ++g)
+					predicted_groups[g] = extensives[cell].Eg[g];
+				face_vec const& raw_faces = tess.GetCellFaces(cell);
+				cell_faces.clear();
+				cell_faces.reserve(raw_faces.size());
+				for(std::size_t f : raw_faces)
+					if(f < nfluxes)
+						cell_faces.push_back(f);
+				std::sort(cell_faces.begin(), cell_faces.end());
+				for(std::size_t f : cell_faces)
+				{
+					const auto nb = tess.GetFaceNeighbors(f);
+					const bool is_first = nb.first == cell;
+					const bool is_second = nb.second == cell;
+					if(!is_first && !is_second)
+						continue;
+					const bool fp = !tess.IsPointOutsideBox(nb.first);
+					const bool sp = !tess.IsPointOutsideBox(nb.second);
+					if((is_first && !fp) || (is_second && !sp))
+						continue;
+					double fdt = 0.0;
+					if(fp && sp)
+						fdt = context.hydroFaceTimeStep(nb.first, nb.second);
+					else if(fp)
+						fdt = context.cellTimeStep(nb.first);
+					else
+						fdt = context.cellTimeStep(nb.second);
+					const double dta = fdt * tess.GetArea(f);
+					const double sign = is_first ? -1.0 : 1.0;
+					const double de = fluxes[f].Erad * dta * sign;
+					bool has_neg = de < 0.0;
+					std::array<double, radiation_group_count> dg;
+					for(std::size_t g = 0; g < radiation_group_count; ++g)
+					{
+						dg[g] = fluxes[f].Eg[g] * dta * sign;
+						if(dg[g] < 0.0)
+							has_neg = true;
+					}
+					if(!has_neg)
+						continue;
+					predicted_erad += de * scale;
+					for(std::size_t g = 0; g < radiation_group_count; ++g)
+						predicted_groups[g] += dg[g] * scale;
+				}
+				if(predicted_erad < 0.0 || !std::isfinite(predicted_erad))
+					return false;
+				for(std::size_t g = 0; g < radiation_group_count; ++g)
+					if(predicted_groups[g] < 0.0 || !std::isfinite(predicted_groups[g]))
+						return false;
+				return true;
+			};
+
+			for(std::size_t i = 0; i < norg; ++i)
+			{
+				if(has_rad_outflow[i] == 0)
+					continue;
+				bool need_replay_check = false;
+				const double safe_erad = std::nextafter(
+					extensives[i].Erad * (1.0 - radiation_reserve_fraction), 0.0);
+				if(erad_loss[i] > safe_erad)
+				{
+					const double ratio = safe_erad > 0.0 ? safe_erad / erad_loss[i] : 0.0;
+					radiation_scale[i] = ratio > 0.0 ?
+						std::nextafter(std::min(1.0, ratio), 0.0) : 0.0;
+					need_replay_check = true;
+				}
+				else if(erad_loss[i] > 0.99 * extensives[i].Erad)
+					need_replay_check = true;
+				for(std::size_t g = 0; g < radiation_group_count; ++g)
+				{
+					const std::size_t key = i * radiation_group_count + g;
+					const double safe_group = std::nextafter(
+						extensives[i].Eg[g] * (1.0 - radiation_reserve_fraction), 0.0);
+					if(group_loss[key] > safe_group)
+					{
+						const double ratio =
+							safe_group > 0.0 ? safe_group / group_loss[key] : 0.0;
+						const double group_scale = ratio > 0.0 ?
+							std::nextafter(std::min(1.0, ratio), 0.0) : 0.0;
+						radiation_scale[i] =
+							std::min(radiation_scale[i], group_scale);
+						need_replay_check = true;
+					}
+					else if(group_loss[key] > 0.99 * extensives[i].Eg[g])
+						need_replay_check = true;
+				}
+				if(need_replay_check && !donor_application_is_safe(i, radiation_scale[i]))
+				{
+					radiation_scale[i] = std::nextafter(radiation_scale[i], 0.0);
+					if(!donor_application_is_safe(i, radiation_scale[i]))
+						radiation_scale[i] = 0.0;
+					if(!donor_application_is_safe(i, radiation_scale[i]))
+					{
+						local_fast_ok = false;
+						break;
+					}
+				}
+				if(radiation_scale[i] < 1.0)
+					local_any_rad_limited = 1;
+			}
+		}
+
+		int fast_flags[2] = {local_fast_ok ? 0 : 1, local_any_rad_limited};
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, fast_flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+		if(fast_flags[0] == 0)
+		{
+			const bool any_rad_limited = fast_flags[1] != 0;
+			std::vector<double>().swap(erad_loss);
+			std::vector<double>().swap(group_loss);
+			std::vector<std::uint8_t>().swap(has_rad_outflow);
+#ifdef RICH_MPI
+			std::vector<std::uint8_t>().swap(has_owner);
+			if(any_rad_limited)
+			{
+				const std::vector<std::vector<double> > incoming_scales =
+					MPI_exchange_data_indexed(fast_dup_procs, radiation_scale, fast_dup_all);
+				radiation_scale.resize(point_count, 1.0);
+				for(std::size_t p = 0;
+					p < incoming_scales.size() && p < fast_ghost_indices.size(); ++p)
+				{
+					const std::size_t cnt =
+						std::min(incoming_scales[p].size(), fast_ghost_indices[p].size());
+					for(std::size_t j = 0; j < cnt; ++j)
+						radiation_scale[fast_ghost_indices[p][j]] = incoming_scales[p][j];
+				}
+			}
+			else
+				std::vector<double>().swap(radiation_scale);
+#else
+			if(any_rad_limited)
+				radiation_scale.resize(point_count, 1.0);
+			else
+				std::vector<double>().swap(radiation_scale);
+#endif
+
+			arrays_.reset();
+			oldEk_.resize(norg);
+			oldEtherm_.resize(norg);
+			oldE_.resize(norg);
+			for(std::size_t i = 0; i < norg; ++i)
+			{
+				const Conserved3D& ext = extensives[i];
+				oldEk_[i] = 0.5 * (ext.momentum.x * ext.momentum.x +
+					ext.momentum.y * ext.momentum.y +
+					ext.momentum.z * ext.momentum.z) / ext.mass;
+				oldEtherm_[i] = ext.internal_energy;
+				oldE_[i] = ext.energy;
+			}
+
+			std::vector<std::uint8_t> touched(norg, 0);
+			double delta[extensive::fields];
+			for(std::size_t face = 0; face < nfluxes; ++face)
+			{
+				const auto neighbors = tess.GetFaceNeighbors(face);
+				const bool first_owned = neighbors.first < norg;
+				const bool second_owned = neighbors.second < norg;
+				if(!first_owned && !second_owned)
+					continue;
+				const bool first_physical = !tess.IsPointOutsideBox(neighbors.first);
+				const bool second_physical = !tess.IsPointOutsideBox(neighbors.second);
+				if(!first_physical && !second_physical)
+					continue;
+				double face_dt = 0.0;
+				if(first_physical && second_physical)
+					face_dt = context.hydroFaceTimeStep(neighbors.first, neighbors.second);
+				else if(first_physical)
+					face_dt = context.cellTimeStep(neighbors.first);
+				else
+					face_dt = context.cellTimeStep(neighbors.second);
+				const double dt_area = face_dt * tess.GetArea(face);
+				ToFields(fluxes[face], delta);
+				for(std::size_t k = 0; k < extensive::fields; ++k)
+					delta[k] *= dt_area;
+				delta[extensive::InternalEnergy] = 0.0;
+
+				if(any_rad_limited)
+				{
+					bool pos_rad = delta[extensive::Erad] > 0.0;
+					bool neg_rad = delta[extensive::Erad] < 0.0;
+					for(std::size_t g = 0; g < radiation_group_count; ++g)
+					{
+						if(delta[extensive::FirstGroup + g] > 0.0)
+							pos_rad = true;
+						if(delta[extensive::FirstGroup + g] < 0.0)
+							neg_rad = true;
+					}
+					double face_scale = 1.0;
+					if(pos_rad)
+						face_scale = first_physical ? radiation_scale[neighbors.first] : 1.0;
+					else if(neg_rad)
+						face_scale = second_physical ? radiation_scale[neighbors.second] : 1.0;
+					if(face_scale < 1.0)
+					{
+						delta[extensive::Erad] *= face_scale;
+						delta[extensive::EradDt] *= face_scale;
+						delta[extensive::EradDtDt] *= face_scale;
+						for(std::size_t g = 0; g < radiation_group_count; ++g)
+							delta[extensive::FirstGroup + g] *= face_scale;
+					}
+				}
+
+				if(first_owned)
+				{
+					if(first_physical)
+						ApplyFaceToConserved(extensives[neighbors.first], delta,
+							cells[neighbors.first].velocity, true);
+					touched[neighbors.first] = 1;
+				}
+				if(second_owned)
+				{
+					if(second_physical)
+						ApplyFaceToConserved(extensives[neighbors.second], delta,
+							cells[neighbors.second].velocity, false);
+					touched[neighbors.second] = 1;
+				}
+			}
+
+			constexpr std::uint64_t no_invalid_id =
+				std::numeric_limits<std::uint64_t>::max();
+			struct FastInvalidInfo
+			{
+				std::uint64_t cell_id = no_invalid_id;
+				std::uint64_t component_mask = 0;
+				std::uint64_t group = no_invalid_id;
+				std::uint64_t mass_cell_id = no_invalid_id;
+				std::size_t mass_index = std::numeric_limits<std::size_t>::max();
+			};
+			auto scan_invalid = [&]() -> FastInvalidInfo
+			{
+				FastInvalidInfo info;
+				for(std::size_t i = 0; i < norg; ++i)
+				{
+					if(touched[i] == 0)
+						continue;
+					const std::uint64_t cmask =
+						IndividualHydroInvalidComponentMask(extensives[i]);
+					if(cmask == 0)
+						continue;
+					std::uint64_t cell_group = no_invalid_id;
+					if((cmask & 8) != 0)
+					{
+						for(std::size_t g = 0; g < radiation_group_count; ++g)
+							if(!std::isfinite(extensives[i].Eg[g]) ||
+								extensives[i].Eg[g] < 0.0)
+							{
+								cell_group = std::min(cell_group,
+									static_cast<std::uint64_t>(g));
+							}
+					}
+					const std::uint64_t cid =
+						static_cast<std::uint64_t>(cells[i].ID);
+					if((cmask & 16) != 0 && cid < info.mass_cell_id)
+					{
+						info.mass_cell_id = cid;
+						info.mass_index = i;
+					}
+					if(cid < info.cell_id)
+					{
+						info.cell_id = cid;
+						info.component_mask = cmask;
+						info.group = cell_group;
+					}
+					else if(cid == info.cell_id)
+					{
+						info.component_mask |= cmask;
+						info.group = std::min(info.group, cell_group);
+					}
+				}
+				return info;
+			};
+
+			const FastInvalidInfo before_info = scan_invalid();
+			FastInvalidInfo after_info;
+			if(before_info.cell_id == no_invalid_id)
+			{
+				// Stage 2: exact ITS 0.95-1.05 dual-energy synchronization
+				for(std::size_t i = 0; i < norg; ++i)
+				{
+					if(touched[i] == 0)
+						continue;
+					Conserved3D& ext = extensives[i];
+					const double dEtherm = ext.internal_energy - oldEtherm_[i];
+					const double Eknew = 0.5 * (ext.momentum.x * ext.momentum.x +
+						ext.momentum.y * ext.momentum.y +
+						ext.momentum.z * ext.momentum.z) / ext.mass;
+					const double dEk = Eknew - oldEk_[i];
+					const double dE = ext.energy - oldE_[i];
+					if(dEtherm * (dE - dEk) > 0.0 &&
+						std::abs(dEtherm) > 0.95 * std::abs(dE - dEk) &&
+						std::abs(dEtherm) < 1.05 * std::abs(dE - dEk))
+					{
+						const double synchronized_internal_energy = ext.energy - Eknew;
+						if(synchronized_internal_energy > 0.0 &&
+							std::isfinite(synchronized_internal_energy))
+						{
+							ext.internal_energy = synchronized_internal_energy;
+						}
+					}
+				}
+				after_info = scan_invalid();
+			}
+
+			std::uint64_t global_invalid_ids[2] = {
+				before_info.cell_id, after_info.cell_id};
+#ifdef RICH_MPI
+			MPI_Allreduce(MPI_IN_PLACE, global_invalid_ids, 2, MPI_UINT64_T,
+				MPI_MIN, MPI_COMM_WORLD);
+#endif
+			if(global_invalid_ids[0] != no_invalid_id ||
+				global_invalid_ids[1] != no_invalid_id)
+			{
+				const bool is_before = global_invalid_ids[0] != no_invalid_id;
+				const char* phase = is_before ?
+					"before_dual_energy_synchronization" :
+					"after_dual_energy_synchronization";
+				const FastInvalidInfo& local_info = is_before ? before_info : after_info;
+				const std::uint64_t invalid_cell_id =
+					is_before ? global_invalid_ids[0] : global_invalid_ids[1];
+				std::uint64_t invalid_component_mask =
+					local_info.cell_id == invalid_cell_id ? local_info.component_mask : 0;
+				std::uint64_t invalid_group =
+					local_info.cell_id == invalid_cell_id ? local_info.group : no_invalid_id;
+				std::uint64_t invalid_mass_cell_id = local_info.mass_cell_id;
+#ifdef RICH_MPI
+				MPI_Allreduce(MPI_IN_PLACE, &invalid_component_mask, 1, MPI_UINT64_T,
+					MPI_BOR, MPI_COMM_WORLD);
+				MPI_Allreduce(MPI_IN_PLACE, &invalid_group, 1, MPI_UINT64_T,
+					MPI_MIN, MPI_COMM_WORLD);
+				MPI_Allreduce(MPI_IN_PLACE, &invalid_mass_cell_id, 1, MPI_UINT64_T,
+					MPI_MIN, MPI_COMM_WORLD);
+#endif
+				if(local_info.mass_cell_id == invalid_mass_cell_id &&
+					local_info.mass_index < norg)
+				{
+					const std::size_t bad_idx = local_info.mass_index;
+					std::vector<std::size_t> diag_ids(norg);
+					for(std::size_t i = 0; i < norg; ++i)
+						diag_ids[i] = cells[i].ID;
+					std::vector<PendingIndividualHydroDelta> diag_deltas;
+					for(std::size_t face = 0; face < nfluxes; ++face)
+					{
+						const auto nb = tess.GetFaceNeighbors(face);
+						const bool is_first = nb.first == bad_idx;
+						const bool is_second = nb.second == bad_idx;
+						if(!is_first && !is_second)
+							continue;
+						const bool fp = !tess.IsPointOutsideBox(nb.first);
+						const bool sp = !tess.IsPointOutsideBox(nb.second);
+						if(!fp && !sp)
+							continue;
+						double fdt = 0.0;
+						if(fp && sp)
+							fdt = context.hydroFaceTimeStep(nb.first, nb.second);
+						else if(fp)
+							fdt = context.cellTimeStep(nb.first);
+						else
+							fdt = context.cellTimeStep(nb.second);
+						Conserved3D fdelta = fluxes[face] * (fdt * tess.GetArea(face));
+						fdelta.internal_energy = 0.0;
+						if(any_rad_limited)
+						{
+							bool pr = fdelta.Erad > 0.0;
+							bool nr = fdelta.Erad < 0.0;
+							for(std::size_t g = 0; g < radiation_group_count; ++g)
+							{
+								if(fdelta.Eg[g] > 0.0) pr = true;
+								if(fdelta.Eg[g] < 0.0) nr = true;
+							}
+							double fscale = 1.0;
+							if(pr)
+								fscale = fp ? radiation_scale[nb.first] : 1.0;
+							else if(nr)
+								fscale = sp ? radiation_scale[nb.second] : 1.0;
+							if(fscale < 1.0)
+							{
+								fdelta.Erad *= fscale;
+								fdelta.Erad_dt *= fscale;
+								fdelta.Erad_dt_dt *= fscale;
+								for(std::size_t g = 0; g < radiation_group_count; ++g)
+									fdelta.Eg[g] *= fscale;
+							}
+						}
+						const double sign = is_first ? -1.0 : 1.0;
+						const std::size_t other = is_first ? nb.second : nb.first;
+						const bool other_physical = is_first ? sp : fp;
+						PendingIndividualHydroDelta pending;
+						pending.cell_index = bad_idx;
+						pending.delta = fdelta * sign;
+						pending.delta.internal_energy = sign * (fdelta.energy -
+							ScalarProd(cells[bad_idx].velocity, fdelta.momentum) +
+							0.5 * ScalarProd(cells[bad_idx].velocity, cells[bad_idx].velocity) *
+								fdelta.mass);
+						if(other_physical)
+						{
+							pending.counterpart_cell_id = cells[other].ID;
+							pending.counterpart_owner = fast_rank;
+						}
+						diag_deltas.push_back(pending);
+					}
+					report_applied_individual_hydro_deltas(diag_deltas,
+						diag_deltas.size(), fluxes, tess, context, cells, extensives,
+						diag_ids, edge_velocities, point_velocities, interp_values,
+						bad_idx, phase, fast_rank);
+				}
+				if(invalid_mass_cell_id != invalid_cell_id)
+				{
+					for(std::size_t i = 0; i < norg; ++i)
+					{
+						if(touched[i] == 0 ||
+							static_cast<std::uint64_t>(cells[i].ID) != invalid_cell_id)
+							continue;
+						const std::string record_id = std::to_string(fast_rank) + ":" +
+							std::to_string(context.event_tick) + ":" +
+							std::to_string(invalid_cell_id);
+						std::ostringstream record;
+						record << std::setprecision(17) << "INDIVIDUAL_HYDRO_INVALID_STATE"
+							<< " record_id=" << record_id << " phase=" << phase
+							<< " component_mask=" << invalid_component_mask
+							<< " state=" << extensives[i] << '\n';
+						PersistIndividualHydroDiagnosticRecord(record_id, record.str());
+						break;
+					}
+				}
+#ifdef RICH_MPI
+				MPI_Barrier(MPI_COMM_WORLD);
+#endif
+				const std::string group_detail = invalid_group != no_invalid_id ?
+					" group " + std::to_string(invalid_group) : "";
+				throw std::runtime_error(
+					"Individual hydro update produced an invalid "
+					"state " + std::string(phase) + " for cell ID " +
+					std::to_string(invalid_cell_id) + group_detail +
+					" component mask " +
+					std::to_string(invalid_component_mask));
+			}
+
+			std::size_t write_count = 0;
+			for(std::size_t i = 0; i < norg; ++i)
+				if(touched[i] != 0)
+					++write_count;
+			LastCanonicalWrites_.resize(write_count);
+			std::size_t write_pos = 0;
+			for(std::size_t i = 0; i < norg; ++i)
+			{
+				if(touched[i] == 0)
+					continue;
+				Conserved3D& Canonical = (*canonical_extensives)[i];
+				LastCanonicalWrites_[write_pos++] = {i, Canonical.mass,
+					Canonical.energy, Canonical.internal_energy};
+				Canonical = extensives[i];
+			}
+			LastCanonicalWritesComplete_ = true;
+			extensives.resize(norg);
+			return;
+		}
+	}
+
+	std::vector<PendingIndividualHydroDelta> local_deltas;
+	std::unordered_map<std::size_t, std::size_t> owned_index_by_id;
+	unsigned local_mapping_issues = 0;
     // All-active identity: every canonical cell is a target at its own index, so the persistent
     // canonical index answers every lookup the per-event target map would, and no cell is appended.
     bool const Identity = AllActiveIdentity_;

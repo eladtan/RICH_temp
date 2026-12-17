@@ -256,8 +256,24 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 		{
 			Vector3D normal = tess.Normal(face);
 			normal *= 1.0 / fastabs(normal);
-			signal_speed = std::max(signal_speed, sound_speed +
-				std::abs(ScalarProd(normal, cell.velocity - face_velocities.at(face))));
+			double face_speed = std::abs(ScalarProd(normal, cell.velocity - face_velocities.at(face)));
+			if(!tess.BoundaryFace(face))
+			{
+				auto const neighbors = tess.GetFaceNeighbors(face);
+				std::size_t const other = neighbors.first == index ? neighbors.second : neighbors.first;
+				if(other < cells.size() && !tess.IsPointOutsideBox(other))
+				{
+					Vector3D const dv = cells[other].velocity - cell.velocity;
+					double const outward_sign = neighbors.first == index ? 1.0 : -1.0;
+					double const dv_n = outward_sign * ScalarProd(normal, dv);
+					double const dv_sq = ScalarProd(dv, dv);
+					double const dv_t_sq = dv_sq - dv_n * dv_n;
+					double const dv_t = dv_t_sq > 0.0 ? fastsqrt(dv_t_sq) : 0.0;
+					double const jump_speed = 0.75 * std::max(0.0, -dv_n) + 0.30 * dv_t;
+					face_speed = std::max(face_speed, jump_speed);
+				}
+			}
+			signal_speed = std::max(signal_speed, sound_speed + face_speed);
 			maximum_face_area = std::max(maximum_face_area, tess.GetArea(face));
 		}
 		double hydro_limit = std::numeric_limits<double>::infinity();

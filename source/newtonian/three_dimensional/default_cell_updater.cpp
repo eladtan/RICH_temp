@@ -1,9 +1,12 @@
 #include "default_cell_updater.hpp"
 #include "../../misc/utils.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include "VOLT/Host.hpp"
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
@@ -84,19 +87,18 @@ namespace
 	bool HighRelativeKineticEnergy(Tessellation3D const& tess, size_t index, Conserved3D const& cell, double &maxDV,
 		NeighborVelocityT const& NeighborVelocity)
 	{
-		std::vector<size_t> neigh;
-		tess.GetNeighbors(index, neigh);
-		size_t N = neigh.size();
+		const auto &faces = tess.GetCellFaces(index);
+		size_t N = faces.size();
 		maxDV = 0;
 		size_t Norg = tess.GetPointNo();
 		Vector3D Vcell = cell.momentum / cell.mass;
 		double Et = cell.energy / cell.mass - 0.5*ScalarProd(Vcell, Vcell);
 		double div_V = 0;
 		Vector3D const r_i = tess.GetMeshPoint(index);
-		const auto &faces = tess.GetCellFaces(index);
 		for (size_t i = 0; i < N; ++i)
 		{
-			size_t neighbor_j = neigh[i];
+			auto const& fn = tess.GetFaceNeighbors(faces[i]);
+			size_t neighbor_j = fn.first == index ? fn.second : fn.first;
 			if (neighbor_j < Norg || !tess.IsPointOutsideBox(neighbor_j))
 			{
 				auto const r_ij = normalize(r_i - tess.GetMeshPoint(neighbor_j));
@@ -449,6 +451,23 @@ namespace
                 return false;
         return true;
     }
+    // Compact POD snapshot of only the fields mutated by ApplyDensityFloor/RecoverRegularCell.
+    // Preserves bit-for-bit strong exception safety without allocating full ComputationalCell3D + Conserved3D vectors.
+    struct SavedActiveState
+    {
+        SavedActiveState() noexcept {}
+        double density;
+        double pressure;
+        double internal_energy;
+        double temperature;
+        double vx, vy, vz;
+        double erad;
+        double eg[ENERGY_GROUPS_NUM];
+        double cell_tracers[MAX_TRACERS];
+        double ext_energy;
+        double ext_internal_energy;
+        double ext_entropy;
+    };
 }
 
 DefaultCellUpdater::DefaultCellUpdater(bool SR, double G, bool const includes_temperature, double const min_temperature, const RadiationDriver* diffusion) :SR_(SR), G_(G), includes_temperature_(includes_temperature), min_temperature_(min_temperature), diffusion_(diffusion), entropy_index_(9999999) {}
@@ -502,70 +521,167 @@ void DefaultCellUpdater::UpdateActiveCells(vector<ComputationalCell3D>& Cells, E
     size_t const Nactive = ActiveIndices.size();
     if (Nactive == 0)
         return;
+    size_t const OwnedCount = Tess.GetPointNo();
     size_t const Ntracers = ComputationalCell3D::tracerNames.size();
-    // The full path leaves both arrays untouched when it throws, so the active targets are restored on an exception.
-    vector<ComputationalCell3D> SavedCells(Nactive);
-    vector<Conserved3D> SavedExtensives(Nactive);
+    size_t const EntropyIdx = entropy_index_;
+    bool const has_entropy = EntropyIdx < Ntracers;
+    bool const save_rad = includes_temperature_ && diffusion_ != nullptr;
+    bool const all_active = Nactive == OwnedCount;
+
+    // The full path leaves both arrays untouched when it throws, so the mutated fields of
+    // active targets are saved in a reusable thread-local POD buffer (zero mmap/small_vector overhead).
+    thread_local std::vector<SavedActiveState> saved_scratch;
+    saved_scratch.resize(Nactive);
     VOLT::HostParallelFor("rich.hydro.update", Nactive, [&](size_t Position) {
         size_t const Index = ActiveIndices[Position];
-        SavedCells[Position] = Cells[Index];
-        SavedExtensives[Position] = Extensives[Index];
+        ComputationalCell3D const& c = Cells[Index];
+        Conserved3D const& e = Extensives[Index];
+        SavedActiveState& s = saved_scratch[Position];
+        s.density = c.density;
+        s.pressure = c.pressure;
+        s.internal_energy = c.internal_energy;
+        s.temperature = c.temperature;
+        s.vx = c.velocity.x;
+        s.vy = c.velocity.y;
+        s.vz = c.velocity.z;
+        if (save_rad)
+        {
+            s.erad = c.Erad;
+            for (size_t g = 0; g < ENERGY_GROUPS_NUM && g < c.Eg.size(); ++g)
+                s.eg[g] = c.Eg[g];
+        }
+        for (size_t tr = 0; tr < Ntracers && tr < MAX_TRACERS; ++tr)
+            s.cell_tracers[tr] = c.tracers[tr];
+        s.ext_energy = e.energy;
+        s.ext_internal_energy = e.internal_energy;
+        if (has_entropy)
+            s.ext_entropy = e.tracers[EntropyIdx];
     });
+
     Unfloored ActiveUnfloored;
-    if (entropy_index_ < Ntracers)
-    {
-        ActiveUnfloored.floored.assign(Nactive, 0);
-        ActiveUnfloored.mass.resize(Nactive);
-        ActiveUnfloored.momentum.resize(Nactive);
-    }
+    std::vector<std::pair<size_t, Conserved3D> > saved_floored_ext;
+    bool any_floored = false;
     try {
-        // Pass 1: apply density floor to active targets in parallel, recording pre-floor mass/momentum
+        // Pass 1: set density and detect whether any active cell actually hits the 2e-21 density floor.
+        // In the common case (zero floored cells), ActiveUnfloored allocates 0 bytes.
+        std::atomic<std::uint8_t> any_needs_floor{0};
         VOLT::HostParallelFor("rich.hydro.update", Nactive, [&](size_t Position) {
-            ApplyDensityFloor(ActiveIndices[Position], Position, Cells, Extensives, Tess, Ntracers, ActiveUnfloored);
+            size_t const i = ActiveIndices[Position];
+            double const density = Extensives[i].mass / Tess.GetVolume(i);
+            Cells[i].density = density;
+            if (density > 0 && density < 2e-21)
+                any_needs_floor.store(1, std::memory_order_relaxed);
         });
-        // Pass 2: recover active targets in parallel (or serially when Eos.ThreadSafe() is false)
-        size_t const EntropyIdx = entropy_index_;
-        VOLT::HostParallelFor("rich.hydro.update", Nactive, [&](size_t Position) {
-            size_t const Current = ActiveIndices[Position];
-            auto const SweptVelocity = [&](size_t j) {
-                if (j < Current) {
-                    if (!std::binary_search(ActiveIndices.begin(),
-                            ActiveIndices.begin() + static_cast<std::ptrdiff_t>(Position), j)) {
-                        // regular_update's density floor of passive target j, as the full sweep applied it before Current.
-                        Conserved3D const& Passive = Extensives.at(j);
-                        double const Density = Passive.mass / Tess.GetVolume(j);
-                        if (Density > 0 && Density < 2e-21) {
-                            double const DFactor = 2e-21 / Density;
-                            double Mass = Passive.mass;
-                            Mass *= DFactor;
-                            Vector3D Momentum = Passive.momentum;
-                            Momentum *= DFactor;
-                            return Momentum / Mass;
-                        }
-                    }
-                    return Extensives.at(j).momentum / Extensives[j].mass;
+        if (any_needs_floor.load(std::memory_order_relaxed) != 0)
+        {
+            if (has_entropy)
+            {
+                ActiveUnfloored.floored.assign(Nactive, 0);
+                ActiveUnfloored.mass.resize(Nactive);
+                ActiveUnfloored.momentum.resize(Nactive);
+                any_floored = true;
+            }
+            for (size_t Position = 0; Position < Nactive; ++Position)
+            {
+                size_t const i = ActiveIndices[Position];
+                if (Cells[i].density > 0 && Cells[i].density < 2e-21)
+                {
+                    saved_floored_ext.emplace_back(i, Extensives[i]);
+                    ApplyDensityFloor(i, Position, Cells, Extensives, Tess, Ntracers, ActiveUnfloored);
                 }
-                if (j > Current && !ActiveUnfloored.floored.empty()) {
-                    auto const Found = std::lower_bound(
-                        ActiveIndices.begin() + static_cast<std::ptrdiff_t>(Position + 1),
-                        ActiveIndices.end(), j);
-                    if (Found != ActiveIndices.end() && *Found == j) {
-                        size_t const Slot = static_cast<size_t>(Found - ActiveIndices.begin());
-                        if (ActiveUnfloored.floored[Slot])
+            }
+        }
+
+        // O(1) lookup structures for SweptVelocity (only needed when Entropy tracer is active
+        // and not all owned cells are active; replaces ~500k binary_search/lower_bound calls per rank).
+        std::vector<std::uint8_t> active_mask;
+        std::vector<size_t> active_slot;
+        if (has_entropy && !all_active)
+        {
+            active_mask.assign(OwnedCount, 0);
+            for (size_t idx : ActiveIndices)
+                active_mask[idx] = 1;
+            if (any_floored)
+            {
+                active_slot.assign(OwnedCount, Nactive);
+                for (size_t Position = 0; Position < Nactive; ++Position)
+                    if (ActiveUnfloored.floored[Position])
+                        active_slot[ActiveIndices[Position]] = Position;
+            }
+        }
+
+        // Pass 2: recover active targets in parallel (or serially when Eos.ThreadSafe() is false)
+        if (all_active)
+        {
+            VOLT::HostParallelFor("rich.hydro.update", Nactive, [&](size_t Current) {
+                auto const SweptVelocity = [&](size_t j) {
+                    if (any_floored && j > Current && j < OwnedCount && ActiveUnfloored.floored[j])
+                        return ActiveUnfloored.momentum[j] / ActiveUnfloored.mass[j];
+                    return Extensives.at(j).momentum / Extensives[j].mass;
+                };
+                RecoverRegularCell(Current, Cells, Extensives, Tess, EntropyIdx, Eos, includes_temperature_, diffusion_,
+                    min_temperature_, Ntracers, SweptVelocity);
+            }, Eos.ThreadSafe());
+        }
+        else
+        {
+            VOLT::HostParallelFor("rich.hydro.update", Nactive, [&](size_t Position) {
+                size_t const Current = ActiveIndices[Position];
+                auto const SweptVelocity = [&](size_t j) {
+                    if (j < Current) {
+                        if (active_mask[j] == 0) {
+                            // regular_update's density floor of passive target j, as the full sweep applied it before Current.
+                            Conserved3D const& Passive = Extensives.at(j);
+                            double const Density = Passive.mass / Tess.GetVolume(j);
+                            if (Density > 0 && Density < 2e-21) {
+                                double const DFactor = 2e-21 / Density;
+                                double Mass = Passive.mass;
+                                Mass *= DFactor;
+                                Vector3D Momentum = Passive.momentum;
+                                Momentum *= DFactor;
+                                return Momentum / Mass;
+                            }
+                        }
+                        return Extensives.at(j).momentum / Extensives[j].mass;
+                    }
+                    if (any_floored && j > Current && j < OwnedCount) {
+                        size_t const Slot = active_slot[j];
+                        if (Slot < Nactive)
                             return ActiveUnfloored.momentum[Slot] / ActiveUnfloored.mass[Slot];
                     }
-                }
-                return Extensives.at(j).momentum / Extensives[j].mass;
-            };
-            RecoverRegularCell(Current, Cells, Extensives, Tess, EntropyIdx, Eos, includes_temperature_, diffusion_,
-                min_temperature_, Ntracers, SweptVelocity);
-        }, Eos.ThreadSafe());
+                    return Extensives.at(j).momentum / Extensives[j].mass;
+                };
+                RecoverRegularCell(Current, Cells, Extensives, Tess, EntropyIdx, Eos, includes_temperature_, diffusion_,
+                    min_temperature_, Ntracers, SweptVelocity);
+            }, Eos.ThreadSafe());
+        }
     }
     catch(...) {
         for(size_t Position = 0; Position < Nactive; ++Position) {
-            Cells[ActiveIndices[Position]] = SavedCells[Position];
-            Extensives[ActiveIndices[Position]] = SavedExtensives[Position];
+            size_t const Index = ActiveIndices[Position];
+            ComputationalCell3D& c = Cells[Index];
+            Conserved3D& e = Extensives[Index];
+            SavedActiveState const& s = saved_scratch[Position];
+            c.density = s.density;
+            c.pressure = s.pressure;
+            c.internal_energy = s.internal_energy;
+            c.temperature = s.temperature;
+            c.velocity.Set(s.vx, s.vy, s.vz);
+            if (save_rad)
+            {
+                c.Erad = s.erad;
+                for (size_t g = 0; g < ENERGY_GROUPS_NUM && g < c.Eg.size(); ++g)
+                    c.Eg[g] = s.eg[g];
+            }
+            for (size_t tr = 0; tr < Ntracers && tr < MAX_TRACERS; ++tr)
+                c.tracers[tr] = s.cell_tracers[tr];
+            e.energy = s.ext_energy;
+            e.internal_energy = s.ext_internal_energy;
+            if (has_entropy)
+                e.tracers[EntropyIdx] = s.ext_entropy;
         }
+        for(auto const& floored_entry : saved_floored_ext)
+            Extensives[floored_entry.first] = floored_entry.second;
         throw;
     }
 }

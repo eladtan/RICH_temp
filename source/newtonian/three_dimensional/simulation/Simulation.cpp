@@ -6489,7 +6489,11 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                         {
                             double const Base = decision.age_base_sum[k] /
                                 static_cast<double>(decision.age_base_count[k]);
-                            decision.age_debt = std::max(0.0, decision.age_debt + (last_event_mesh - Base));
+                            // Cap any single event's positive aging spike (e.g. a
+                            // radiation retry or FMM rebuild on a full event) so
+                            // one noisy event cannot spoof plan aging.
+                            double const Delta = std::min(last_event_mesh - Base, 2.0 * Base);
+                            decision.age_debt = std::max(0.0, decision.age_debt + Delta);
                         }
                         if(decision.baseline_pending)
                         {
@@ -6611,8 +6615,9 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                 }
                 else if(!options.segment_bins &&
                         decision.event_counter >= decision.cooldown_until_event &&
+                        decision.events_since_migration >= 256 &&
                         decision.last_migration_seconds > 0 &&
-                        decision.age_debt > balance_options.amortization_factor *
+                        decision.age_debt > 4.0 * balance_options.amortization_factor *
                             decision.last_migration_seconds)
                 {
                     // The plan aged (each rank's pieces spread as the gas
@@ -7528,6 +7533,8 @@ void Simulation::stepIndividual(void)
                                            this->cells, timeStepLimits,
                                            signalWakeDeadlines,
                                            changeWakeRatios);
+    this->individualScheduler->alignSignalWakeEndTicks(context,
+                                                       signalWakeDeadlines);
     individual_commit_seconds += seconds_since(commit_start);
     if(full_source_sweep.performed)
     {

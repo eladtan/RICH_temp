@@ -46,7 +46,7 @@ public:
 		vector<Vector3D>& all_velocities) const override;
 
 	/*! \brief ApplyFix variant using per-cell time steps for individual-time-step
-	  centroid-rounding kick capping (|dw| * dt_i <= 0.55 * d) before SlowDown and
+	  centroid-rounding kick capping (|dw| * dt_i <= 0.75 * d) before SlowDown and
 	  box-boundary overshoot protection over dt_i.
 	*/
 	void ApplyFixWithCellTimeSteps(Tessellation3D const& tess,

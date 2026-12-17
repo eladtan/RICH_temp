@@ -800,23 +800,12 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
     double candidate_fraction_ceiling = 1;
     RetryProbeBackoff retry_probe_backoff;
     bool const entry_probe = context.radiation_entry_probe;
-    // With the entry probe the controller state is a collective object: every
-    // rank restores and persists it, so the unified state below stays common
-    // instead of a rank without retry history silently vetoing recovery.
-    if(defect_accounting != nullptr &&
-       (entry_probe ||
-        defect_accounting->accepted_dirichlet_candidates > 0 ||
-        defect_accounting->defect_rejections > 0)) {
-        candidate_fraction_ceiling =
-            defect_accounting->cooldown_fraction_ceiling;
-        retry_probe_backoff.restore(
-            defect_accounting->cooldown_accepted_candidates,
-            defect_accounting->cooldown_required_candidates);
-    }
     // Anchor-crossing accuracy ceiling: the tightest pending limit / elapsed
     // interval over the active cells, collectively (the limits live in the
     // scheduler state, so they follow migration, AMR and restarts).  Kept apart
-    // from the retry ceiling the defect accounting persists.
+    // from the retry ceiling the defect accounting persists.  Reduce the
+    // full-active flag in the same collective so partial-event retries can be
+    // scoped without poisoning subsequent full-active events.
     double accuracy_ceiling = 1;
     bool const anchor_subcycle =
         context.radiation_accuracy_limits.size() == canonical_owned_size;
@@ -828,9 +817,43 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
             if(limit > 0 && interval > 0)
                 accuracy_ceiling = std::min(accuracy_ceiling, std::max(1e-6, limit / interval));
         }
+    double accuracy_and_full[2] = {
+        accuracy_ceiling,
+        context.active_indices.size() == canonical_owned_size ? 1.0 : 0.0};
 #ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &accuracy_ceiling, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, accuracy_and_full, 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
 #endif
+    accuracy_ceiling = accuracy_and_full[0];
+    bool const all_active_global = accuracy_and_full[1] > 0.5;
+    // With the entry probe enabled, scope persisted retry ceilings to full-active
+    // events: partial events cover a small/different active submesh with frozen
+    // Dirichlet boundaries and must not carry a lowered ceiling onto a subsequent
+    // full-active 3D event (or unrelated smaller partial events).
+    bool const scope_partial_ceiling = entry_probe && !all_active_global;
+    double persisted_fraction_ceiling = 1;
+    RetryProbeBackoff persisted_retry_probe_backoff;
+    // With the entry probe the controller state is a collective object: every
+    // rank restores and persists it, so the unified state below stays common
+    // instead of a rank without retry history silently vetoing recovery.
+    if(defect_accounting != nullptr &&
+       (entry_probe ||
+        defect_accounting->accepted_dirichlet_candidates > 0 ||
+        defect_accounting->defect_rejections > 0)) {
+        if(scope_partial_ceiling) {
+            persisted_fraction_ceiling =
+                defect_accounting->cooldown_fraction_ceiling;
+            persisted_retry_probe_backoff.restore(
+                defect_accounting->cooldown_accepted_candidates,
+                defect_accounting->cooldown_required_candidates);
+        }
+        else {
+            candidate_fraction_ceiling =
+                defect_accounting->cooldown_fraction_ceiling;
+            retry_probe_backoff.restore(
+                defect_accounting->cooldown_accepted_candidates,
+                defect_accounting->cooldown_required_candidates);
+        }
+    }
     double candidate_fraction = std::min(candidate_fraction_ceiling, accuracy_ceiling);
     std::uint64_t observed_defect_rejections =
         defect_accounting == nullptr ? 0 :
@@ -839,6 +862,7 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
     bool defect_retry_active = false;
     bool candidate_is_retry_probe = false;
     double event_minimum_candidate_fraction = 1;
+    std::size_t accepted_candidates = 0;
     std::size_t rejected_candidates = 0;
     std::size_t rejected_retry_probes = 0;
     std::size_t maximum_retry_probe_cooldown = retry_probe_backoff.cooldown();
@@ -866,38 +890,49 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
         // classification are identical on every rank -- for the probe and for
         // the no-probe case alike -- and the unified triple is what gets
         // persisted, so ranks cannot drift apart across events.
+        double& state_ceiling = scope_partial_ceiling ?
+            persisted_fraction_ceiling : candidate_fraction_ceiling;
+        RetryProbeBackoff& state_backoff = scope_partial_ceiling ?
+            persisted_retry_probe_backoff : retry_probe_backoff;
         double unified[3] = {
-            candidate_fraction_ceiling,
-            static_cast<double>(retry_probe_backoff.successfulCandidates()),
-            -static_cast<double>(retry_probe_backoff.cooldown())};
+            state_ceiling,
+            static_cast<double>(state_backoff.successfulCandidates()),
+            -static_cast<double>(state_backoff.cooldown())};
 #ifdef RICH_MPI
         MPI_Allreduce(MPI_IN_PLACE, unified, 3, MPI_DOUBLE, MPI_MIN,
                       MPI_COMM_WORLD);
 #endif
-        candidate_fraction_ceiling = unified[0];
-        retry_probe_backoff.restore(
+        state_ceiling = unified[0];
+        state_backoff.restore(
             static_cast<std::uint64_t>(unified[1]),
             static_cast<std::uint64_t>(-unified[2]));
-        maximum_retry_probe_cooldown = retry_probe_backoff.cooldown();
-        candidate_fraction = std::min(candidate_fraction_ceiling,
-                                      accuracy_ceiling);
-        // Step 2: the probe itself raises only the attempted interval.  The
-        // committed ceiling stays where it is until this candidate is actually
-        // accepted (see the acceptance path), so a solver rejection cannot persist a
-        // promotion that no candidate earned.  A rejection additionally halves the fraction and
-        // doubles the probe cooldown through the ordinary failure path.
-        if(candidate_fraction_ceiling < 1 &&
-           retry_probe_backoff.readyToProbe()) {
-            double const probe_fraction = std::min(
-                std::min(1.0, 2 * candidate_fraction_ceiling), accuracy_ceiling);
-            if(probe_fraction > candidate_fraction) {
-                candidate_fraction = probe_fraction;
-                retry_probe_backoff.recordProbeScheduled();
-                candidate_is_retry_probe = true;
-                ++entry_retry_probes;
-                maximum_retry_probe_cooldown = std::max(
-                    maximum_retry_probe_cooldown,
-                    retry_probe_backoff.cooldown());
+        if(!scope_partial_ceiling) {
+            maximum_retry_probe_cooldown = retry_probe_backoff.cooldown();
+            candidate_fraction = std::min(candidate_fraction_ceiling,
+                                          accuracy_ceiling);
+            // Step 2: the probe itself raises only the attempted interval.  The
+            // committed ceiling stays where it is until this candidate is actually
+            // accepted (see the acceptance path), so a solver rejection cannot persist a
+            // promotion that no candidate earned.  A rejection additionally halves the fraction and
+            // doubles the probe cooldown through the ordinary failure path.
+            // Only schedule a probe when accuracy_ceiling allows testing the full
+            // doubled target; otherwise accuracy_ceiling would leak a near-1
+            // non-dyadic fraction (e.g. 0.996) into the persisted retry ceiling and
+            // force tiny sliver substeps on subsequent events.
+            if(candidate_fraction_ceiling < 1 &&
+               retry_probe_backoff.readyToProbe()) {
+                double const probe_target = std::min(
+                    1.0, 2 * candidate_fraction_ceiling);
+                if(accuracy_ceiling >= probe_target &&
+                   probe_target > candidate_fraction) {
+                    candidate_fraction = probe_target;
+                    retry_probe_backoff.recordProbeScheduled();
+                    candidate_is_retry_probe = true;
+                    ++entry_retry_probes;
+                    maximum_retry_probe_cooldown = std::max(
+                        maximum_retry_probe_cooldown,
+                        retry_probe_backoff.cooldown());
+                }
             }
         }
     }
@@ -948,6 +983,7 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
         }
         maximum_iterations = std::max(maximum_iterations, iterations);
         if(accepted) {
+            ++accepted_candidates;
             if(defect_retry_active)
                 ++pending_defect_retry_substeps;
             completed_fraction += candidate_fraction;
@@ -987,8 +1023,11 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
             candidate_is_retry_probe = false;
             double const old_ceiling = candidate_fraction_ceiling;
             double next_ceiling = old_ceiling;
-            if(retry_probe_backoff.readyToProbe() && old_ceiling < 1)
-                next_ceiling = std::min(1.0, 2 * old_ceiling);
+            if(retry_probe_backoff.readyToProbe() && old_ceiling < 1) {
+                double const probe_target = std::min(1.0, 2 * old_ceiling);
+                if(!entry_probe || accuracy_ceiling >= probe_target)
+                    next_ceiling = probe_target;
+            }
             double const next_fraction = std::min(std::min(
                 1 - completed_fraction,
                 std::min(2 * candidate_fraction,
@@ -1097,12 +1136,20 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
         double const anchor_band = context.radiation_anchor_band;
         bool const relax = anchor > 0 && anchor_band > 0 && anchor_band < 1 &&
             dynamic_cast<Diffusion const*>(&matrix_builder) != nullptr;
+        std::vector<double> const* const impulse_limits =
+            relax ? matrix_builder.lastCellTimeStepLimits() : nullptr;
         for(std::size_t local : local_context.active_indices)
         {
             double& pending = context.radiation_accuracy_limits.at(mesh_view.localToGlobal(local));
             pending = 0;
             double& limit = local_suggested_dt.at(local);
-            if(relax && limit >= anchor_band * anchor && limit < anchor)
+            bool const impulse_limited =
+                impulse_limits != nullptr &&
+                local < impulse_limits->size() &&
+                (*impulse_limits)[local] > 0 &&
+                std::isfinite((*impulse_limits)[local]) &&
+                (*impulse_limits)[local] < anchor;
+            if(relax && !impulse_limited && limit >= anchor_band * anchor && limit < anchor)
             {
                 pending = limit;
                 limit = anchor;
@@ -1323,7 +1370,10 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
                      << event_minimum_candidate_fraction
                      << ", failed recovery probes " << rejected_retry_probes
                      << ", entry recovery probes " << entry_retry_probes
-                     << ", persisted ceiling " << candidate_fraction_ceiling
+                     << ", persisted ceiling "
+                     << (scope_partial_ceiling ?
+                         persisted_fraction_ceiling :
+                         candidate_fraction_ceiling)
                      << ", maximum probe cooldown "
                      << maximum_retry_probe_cooldown
                      << std::endl;
@@ -1335,12 +1385,26 @@ void RadiationStep::stepIndividual(IndividualStepContext const& context)
        (entry_probe ||
         defect_accounting->accepted_dirichlet_candidates > 0 ||
         defect_accounting->defect_rejections > 0)) {
-        defect_accounting->cooldown_accepted_candidates =
-            retry_probe_backoff.successfulCandidates();
-        defect_accounting->cooldown_required_candidates =
-            retry_probe_backoff.cooldown();
-        defect_accounting->cooldown_fraction_ceiling =
-            candidate_fraction_ceiling;
+        if(scope_partial_ceiling) {
+            if(rejected_candidates == 0 && persisted_fraction_ceiling < 1)
+                for(std::size_t accepted_idx = 0;
+                    accepted_idx < accepted_candidates; ++accepted_idx)
+                    persisted_retry_probe_backoff.recordAcceptance(false);
+            defect_accounting->cooldown_accepted_candidates =
+                persisted_retry_probe_backoff.successfulCandidates();
+            defect_accounting->cooldown_required_candidates =
+                persisted_retry_probe_backoff.cooldown();
+            defect_accounting->cooldown_fraction_ceiling =
+                persisted_fraction_ceiling;
+        }
+        else {
+            defect_accounting->cooldown_accepted_candidates =
+                retry_probe_backoff.successfulCandidates();
+            defect_accounting->cooldown_required_candidates =
+                retry_probe_backoff.cooldown();
+            defect_accounting->cooldown_fraction_ceiling =
+                candidate_fraction_ceiling;
+        }
         defect_accounting->defect_retry_substeps +=
             pending_defect_retry_substeps;
     }

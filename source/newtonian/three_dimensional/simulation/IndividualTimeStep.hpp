@@ -2,6 +2,7 @@
 #define INDIVIDUAL_TIME_STEP_HPP
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -432,6 +433,64 @@ public:
                          std::vector<double>(),
                      const std::vector<double> &change_wake_ratios =
                          std::vector<double>());
+
+    /** Conservatively snap passive signal-wake end ticks onto the binary grid.
+     *
+     * Called right after commitEvent (before AMR and finalizeChangeWakes).
+     * When event_tick lies off a wake_bin grid (e.g. during a transient fine
+     * b28 dip), commitEvent sets raw_end = event_tick + 2^w, preserving the
+     * fine low bit of event_tick and cascading future odd half-tick wakes
+     * across coarser bins.  Snapping raw_end down to the coarsest binary grid
+     * tick in [event_tick + 2^(w-1), event_tick + 2^w] guarantees:
+     *   - strict causality: snapped_end <= raw_end (never wakes late);
+     *   - bounded earliness: snapped_end - event_tick >= 0.5 * 2^w (never
+     *     collapses a long wake into a 1-tick wake);
+     *   - bit-identity when event_tick is already aligned to 2^w;
+     *   - for every w >= ctz(event_tick), lsb(snapped_end) >= max(2^(ctz+1), 2^(w-1)),
+     *     preventing transient sub-grid wake cascades.
+     */
+    void alignSignalWakeEndTicks(
+        const IndividualStepContext& context,
+        const std::vector<double>& signal_wake_deadlines)
+    {
+        if(!initialized_ || options_.force_synchronized ||
+           context.event_tick == 0 || signal_wake_deadlines.empty() ||
+           signal_wake_deadlines.size() != states_.size())
+            return;
+        std::uint64_t const max_aligned_ticks =
+            context.event_tick & (~context.event_tick + std::uint64_t(1));
+        if(max_aligned_ticks >= ticksForBin(options_.maximum_bin))
+            return;
+        for(std::size_t index = 0; index < states_.size(); ++index)
+        {
+            if(context.isActive(index))
+                continue;
+            double const wake_interval = signal_wake_deadlines[index];
+            if(std::isinf(wake_interval) && wake_interval > 0)
+                continue;
+            std::uint8_t const wake_bin = quantizeTimeStep(wake_interval);
+            if(wake_bin == 0)
+                continue;
+            std::uint64_t const wake_ticks = ticksForBin(wake_bin);
+            std::uint64_t const rem = context.event_tick & (wake_ticks - std::uint64_t(1));
+            if(rem == 0)
+                continue;
+            std::uint64_t const current_end = states_[index].end_tick;
+            if(current_end <= context.event_tick)
+                continue;
+            std::uint64_t const remaining_ticks = current_end - context.event_tick;
+            std::uint64_t const half_ticks = wake_ticks >> 1;
+            std::uint64_t const snapped_ticks = rem <= half_ticks
+                ? (wake_ticks - rem)
+                : (wake_ticks - (rem - half_ticks));
+            if(snapped_ticks < remaining_ticks)
+            {
+                std::uint64_t const old_end = current_end;
+                states_[index].end_tick = context.event_tick + snapped_ticks;
+                NoteScheduleChange(states_[index].time_bin, old_end, states_[index]);
+            }
+        }
+    }
 
     struct ChangeWakeFinalization
     {
