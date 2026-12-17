@@ -370,8 +370,95 @@ void applyRemoteLatticeMetadata(std::uint64_t latticeId,
     node.latticeAligned = 1;
 }
 
-constexpr std::uint64_t kEmptyLeafDeferSourceParticles = 2048;
-constexpr std::uint32_t kEmptyLeafMaxPlannedP2PBlocks = 4096;
+// Empty-leaf deferral thresholds:
+// 1. Distant empty leaves (strictly separated from every occupied local
+//    particle by > max(4 * occ.halfSize, 0.25 * target.halfSize)) cannot be
+//    entered on warm solves, so defer them aggressively to eliminate latent
+//    core-overlap P2P bloat and keep LET plan memory compact.
+// 2. Adjacent empty leaves (near local particles that may drift across an
+//    octant face on the next step) are NOT deferred for normal neighbor
+//    overlap (avoiding warm LET rebuild churn), and are only capped if they
+//    would pull a multi-rank core surge (> 32k P2P blocks or > 512k remote
+//    particles, ~6 MB compact quantized payload).
+constexpr std::uint64_t kDistantEmptyLeafDeferSourceParticles = 8192;
+constexpr std::uint32_t kDistantEmptyLeafMaxPlannedP2PBlocks = 4096;
+constexpr std::uint64_t kDistantEmptyLeafMaxPlannedP2PParticles = 65536;
+constexpr std::uint32_t kAdjacentEmptyLeafMaxPlannedP2PBlocks = 32768;
+constexpr std::uint64_t kAdjacentEmptyLeafMaxPlannedP2PParticles = 524288;
+
+bool isEmptyLeafFarFromLocalParticles(const FmmTree& localTree,
+                                      const std::vector<Vector3D>& positions,
+                                      const FmmNode& target)
+{
+    const std::vector<FmmNode>& nodes = localTree.nodes();
+    if(nodes.empty() || nodes[0].particleCount() == 0)
+        return true;
+
+    const double minTargetSep = 0.25 * target.halfSize;
+    constexpr double kMaxSquareSafe = 1e150;
+    std::array<std::size_t, 512> stack;
+    std::size_t top = 0;
+    stack[top++] = 0;
+    while(top > 0)
+    {
+        const FmmNode& node = nodes[stack[--top]];
+        if(node.particleCount() == 0)
+            continue;
+        const double dx = std::max(0.0,
+            std::abs(target.center.x - node.center.x) -
+            (target.halfSize + node.halfSize));
+        const double dy = std::max(0.0,
+            std::abs(target.center.y - node.center.y) -
+            (target.halfSize + node.halfSize));
+        const double dz = std::max(0.0,
+            std::abs(target.center.z - node.center.z) -
+            (target.halfSize + node.halfSize));
+        const double nodeSep =
+            (node.halfSize < 0.25 * std::numeric_limits<double>::max()) ?
+            (4.0 * node.halfSize) : std::numeric_limits<double>::max();
+        const double upperSafeSep = std::max(nodeSep, minTargetSep);
+        if(dx > upperSafeSep || dy > upperSafeSep || dz > upperSafeSep)
+            continue;
+        if(upperSafeSep < kMaxSquareSafe &&
+           dx * dx + dy * dy + dz * dz > upperSafeSep * upperSafeSep)
+            continue;
+        if(node.isLeaf())
+        {
+            const double leafSafeSep = upperSafeSep;
+            const bool canSquare = leafSafeSep < kMaxSquareSafe;
+            const double leafSafeSepSq = canSquare ? leafSafeSep * leafSafeSep : 0.0;
+            const std::vector<std::size_t>& order = localTree.particleOrder();
+            for(std::size_t k = node.particleBegin; k < node.particleEnd; ++k)
+            {
+                const Vector3D& pos = positions[order[k]];
+                const double pdx = std::max(0.0,
+                    std::abs(target.center.x - pos.x) - target.halfSize);
+                const double pdy = std::max(0.0,
+                    std::abs(target.center.y - pos.y) - target.halfSize);
+                const double pdz = std::max(0.0,
+                    std::abs(target.center.z - pos.z) - target.halfSize);
+                if(pdx > leafSafeSep || pdy > leafSafeSep || pdz > leafSafeSep)
+                    continue;
+                if(!canSquare ||
+                   pdx * pdx + pdy * pdy + pdz * pdz <= leafSafeSepSq)
+                    return false;
+            }
+            continue;
+        }
+        for(int octant = 0; octant < 8; ++octant)
+        {
+            const std::size_t child = localTree.childIndex(node, octant);
+            if(child != std::numeric_limits<std::size_t>::max() &&
+               nodes[child].particleCount() > 0)
+            {
+                if(top >= stack.size())
+                    return false;
+                stack[top++] = child;
+            }
+        }
+    }
+    return true;
+}
 
 }
 
@@ -589,7 +676,17 @@ void FmmLetPlan::build(const FmmTree& localTree,
     // particle (where m2pAdmissible evaluates at the real particle position).
     std::vector<unsigned char> deferredEmptyTarget(localTree.nodes().size(), 0u);
     std::vector<std::uint32_t> emptyTargetP2PCount(localTree.nodes().size(), 0u);
+    std::vector<std::uint64_t> emptyTargetP2PParticles(localTree.nodes().size(), 0u);
+    std::vector<std::uint64_t> roundOverlapParticles(localTree.nodes().size(), 0u);
+    std::vector<std::int8_t> emptyTargetFarCache(localTree.nodes().size(), -1);
     bool anyDeferredEmptyTarget = false;
+    auto isTargetFar = [&](std::size_t nodeIndex, const FmmNode& target) -> bool
+    {
+        std::int8_t& cached = emptyTargetFarCache[nodeIndex];
+        if(cached < 0)
+            cached = isEmptyLeafFarFromLocalParticles(localTree, positions, target) ? 1 : 0;
+        return cached != 0;
+    };
     for(int sourceRank : processPlan.letSourceRanks)
     {
         if(sourceRank < 0 ||
@@ -648,6 +745,7 @@ void FmmLetPlan::build(const FmmTree& localTree,
         blocked.clear();
         work.clear();
         work.swap(pending);
+        std::fill(roundOverlapParticles.begin(), roundOverlapParticles.end(), 0u);
 
         auto lastPatchIt = remoteDescriptors_.end();
         while(!work.empty())
@@ -695,13 +793,25 @@ void FmmLetPlan::build(const FmmTree& localTree,
             }
             if(target.isLeaf() && source.isLeaf != 0)
             {
-                if(target.particleCount() == 0 &&
-                   ++emptyTargetP2PCount[pair.targetNode] >
-                       kEmptyLeafMaxPlannedP2PBlocks)
+                if(target.particleCount() == 0)
                 {
-                    deferredEmptyTarget[pair.targetNode] = 1u;
-                    anyDeferredEmptyTarget = true;
-                    continue;
+                    const std::uint32_t p2pBlocks =
+                        ++emptyTargetP2PCount[pair.targetNode];
+                    const std::uint64_t p2pParticles =
+                        (emptyTargetP2PParticles[pair.targetNode] += source.particleCount);
+                    const bool exceedsAdjacentCap =
+                        p2pBlocks > kAdjacentEmptyLeafMaxPlannedP2PBlocks ||
+                        p2pParticles > kAdjacentEmptyLeafMaxPlannedP2PParticles;
+                    const bool exceedsDistantCap =
+                        p2pBlocks > kDistantEmptyLeafMaxPlannedP2PBlocks ||
+                        p2pParticles > kDistantEmptyLeafMaxPlannedP2PParticles;
+                    if(exceedsAdjacentCap ||
+                       (exceedsDistantCap && isTargetFar(pair.targetNode, target)))
+                    {
+                        deferredEmptyTarget[pair.targetNode] = 1u;
+                        anyDeferredEmptyTarget = true;
+                        continue;
+                    }
                 }
                 pendingP2PInteractions.push_back(PendingInteraction{
                     pair.targetNode, pair.sourcePatch, pair.sourceKey});
@@ -722,12 +832,38 @@ void FmmLetPlan::build(const FmmTree& localTree,
             }
 
             if(target.isLeaf() && target.particleCount() == 0 &&
-               source.halfSize <= target.halfSize &&
-               source.particleCount > kEmptyLeafDeferSourceParticles)
+               source.halfSize <= 0.5 * target.halfSize)
             {
-                deferredEmptyTarget[pair.targetNode] = 1u;
-                anyDeferredEmptyTarget = true;
-                continue;
+                const double overlapLimit =
+                    (target.halfSize + source.halfSize) * (1.0 - 1e-9);
+                if(std::abs(target.center.x - source.center[0]) < overlapLimit &&
+                   std::abs(target.center.y - source.center[1]) < overlapLimit &&
+                   std::abs(target.center.z - source.center[2]) < overlapLimit)
+                {
+                    if(source.particleCount > kDistantEmptyLeafDeferSourceParticles &&
+                       isTargetFar(pair.targetNode, target))
+                    {
+                        deferredEmptyTarget[pair.targetNode] = 1u;
+                        anyDeferredEmptyTarget = true;
+                        continue;
+                    }
+                    // Count disjoint remote subtrees once at the halfSize band
+                    // entry (root or parent > 0.5*target.halfSize) so an
+                    // adjacent giant core-enclosing empty leaf defers at round
+                    // 1-2 instead of pulling descriptors from hundreds of ranks.
+                    if(source.spatialKey == 1 ||
+                       source.halfSize > 0.25 * target.halfSize)
+                    {
+                        roundOverlapParticles[pair.targetNode] += source.particleCount;
+                        if(roundOverlapParticles[pair.targetNode] >
+                           kAdjacentEmptyLeafMaxPlannedP2PParticles)
+                        {
+                            deferredEmptyTarget[pair.targetNode] = 1u;
+                            anyDeferredEmptyTarget = true;
+                            continue;
+                        }
+                    }
+                }
             }
 
             if(source.isLeaf != 0 || source.childMask == 0)

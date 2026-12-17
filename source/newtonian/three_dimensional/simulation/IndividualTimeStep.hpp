@@ -524,6 +524,46 @@ public:
         RebuildScheduleCounts();
     }
 
+    /** Seed per-cell equilibrium bins on a freshly initialized synchronized
+     *  timeline (`current_tick_ == 0`, every cell opening at `current_tick_`),
+     *  bypassing the multi-FULL startup doubling climb (`b30 -> b31 -> ...`).
+     *  Collective under MPI (refreshes minimum occupied bin and spread cap).
+     */
+    void seedSynchronizedBins(std::vector<std::uint8_t> const& target_bins)
+    {
+        if(!initialized_)
+            throw std::logic_error(
+                "Cannot seed bins for an uninitialized individual timestep scheduler");
+        if(options_.force_synchronized)
+            throw std::logic_error(
+                "Cannot seed heterogeneous bins when force_synchronized is enabled");
+        if(current_tick_ != 0)
+            throw std::logic_error(
+                "Synchronized bin seeding requires a fresh timeline at tick zero");
+        if(target_bins.size() != states_.size())
+            throw std::logic_error(
+                "Synchronized bin seeding target count differs from owned cell count");
+        for(CellTimeState const& state : states_)
+            if(state.begin_tick != current_tick_ ||
+               state.last_primitive_tick != current_tick_)
+                throw std::logic_error(
+                    "Synchronized bin seeding requires every interval to open at the current tick");
+        std::uint8_t const no_pending = std::numeric_limits<std::uint8_t>::max();
+        for(std::size_t i = 0; i < states_.size(); ++i)
+        {
+            std::uint8_t const bin = std::min(target_bins[i], options_.maximum_bin);
+            std::uint64_t const span = ticksForBin(bin);
+            if(span > std::numeric_limits<std::uint64_t>::max() - current_tick_)
+                throw std::overflow_error("Individual timestep timeline overflow during bin seeding");
+            states_[i].time_bin = bin;
+            states_[i].pending_neighbor_bin = no_pending;
+            states_[i].end_tick = current_tick_ + span;
+        }
+        RebuildScheduleCounts();
+        refreshMinimumOccupiedBin();
+        applyBinSpreadCap(current_tick_, false);
+    }
+
     struct ChangeWakeFinalization
     {
         // Next scheduled event over all ranks, which the wakes leave unchanged.

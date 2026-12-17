@@ -1290,18 +1290,18 @@ WakeRouteBox MakeWakeRouteBox(Simulation::IndividualWakeFastCache::BvhNode const
                Node.MaxRemainingSleep > 0.0 && Node.MaxRemainingSleep < PadGuard)
             {
                 double const Cap = Span < PadGuard && MaxSpan < PadGuard ?
-                    (0.05 * Span + 1e-6 * MaxSpan) : 0.0;
+                    (0.03 * Span + 1e-6 * MaxSpan) : 0.0;
                 double const HalfDrift = 0.5 * MaxAbsV * Node.MaxRemainingSleep;
                 DriftPad = std::min(Cap, HalfDrift);
             }
-            double const PosPad = Span < PadGuard ? (0.01 * Span + DriftPad) : 0.0;
+            double const PosPad = Span < PadGuard ? (0.003 * Span + DriftPad) : 0.0;
             if(PosPad > 0.0 && std::abs(LoP) < PadGuard && std::abs(HiP) < PadGuard)
             {
                 LoP -= PosPad;
                 HiP += PosPad;
             }
             double const VelPad = (VelSpan < PadGuard && MaxAbsV < PadGuard) ?
-                (0.05 * VelSpan + 0.02 * MaxAbsV) : 0.0;
+                (0.04 * VelSpan + 0.015 * MaxAbsV) : 0.0;
             if(VelPad > 0.0 && std::abs(LoV) < PadGuard && std::abs(HiV) < PadGuard)
             {
                 LoV -= VelPad;
@@ -1315,9 +1315,10 @@ WakeRouteBox MakeWakeRouteBox(Simulation::IndividualWakeFastCache::BvhNode const
     }
     double Cs = Node.MaxSoundSpeed;
     if(PadForCache && std::isfinite(Cs) && Cs > 0.0 && Cs < PadGuard)
-        Cs *= 1.05;
+        Cs *= 1.04;
     Box.MaxSoundSpeed = RoundUpToFloat(Cs);
-    Box.MaxRemainingSleep = RoundUpToFloat(Node.MaxRemainingSleep);
+    Box.MaxRemainingSleep = Node.MaxRemainingSleep > 0.0 ?
+        RoundUpToFloat(Node.MaxRemainingSleep) : 0.0f;
     return Box;
 }
 
@@ -1338,6 +1339,42 @@ bool WakeNodeEnclosedByBox(Simulation::IndividualWakeFastCache::BvhNode const& N
            static_cast<double>(Cached.MaxPos[d]) < Node.MaxPos[d] ||
            static_cast<double>(Cached.MinVel[d]) > Node.MinVel[d] ||
            static_cast<double>(Cached.MaxVel[d]) < Node.MaxVel[d])
+            return false;
+    }
+    return true;
+}
+
+bool WakeBoxTightEnough(Simulation::IndividualWakeFastCache::BvhNode const& Node,
+                        WakeRouteBox const& Cached,
+                        double const RootSpan)
+{
+    if(!WakeNodeEnclosedByBox(Node, Cached))
+        return false;
+    // Detect stale over-inflated cached boxes when fast inner bins (e.g. b31/b32)
+    // become active and drop out of the passive set, leaving only slower outer
+    // shells (b33/b34) passive.
+    constexpr double Guard = 1e100;
+    double const CachedCs = static_cast<double>(Cached.MaxSoundSpeed);
+    if(std::isfinite(CachedCs) && std::isfinite(Node.MaxSoundSpeed) &&
+       Node.MaxSoundSpeed < Guard && CachedCs > 1.25 * Node.MaxSoundSpeed &&
+       CachedCs > 1e-12)
+        return false;
+    double const SpanFloor = (std::isfinite(RootSpan) && RootSpan > 0.0 && RootSpan < Guard) ?
+        (0.02 * RootSpan) : 0.0;
+    for(std::size_t d = 0; d < 3; ++d)
+    {
+        double const NodeSpan = std::max(0.0, Node.MaxPos[d] - Node.MinPos[d]);
+        double const CachedSpan = std::max(0.0,
+            static_cast<double>(Cached.MaxPos[d]) - static_cast<double>(Cached.MinPos[d]));
+        if(NodeSpan < Guard && CachedSpan < Guard &&
+           CachedSpan > 1.35 * NodeSpan + SpanFloor)
+            return false;
+        double const NodeVelSpan = std::max(0.0, Node.MaxVel[d] - Node.MinVel[d]);
+        double const CachedVelSpan = std::max(0.0,
+            static_cast<double>(Cached.MaxVel[d]) - static_cast<double>(Cached.MinVel[d]));
+        double const MaxAbsNodeV = std::max(std::abs(Node.MinVel[d]), std::abs(Node.MaxVel[d]));
+        if(NodeVelSpan < Guard && CachedVelSpan < Guard && MaxAbsNodeV < Guard &&
+           CachedVelSpan > 1.35 * NodeVelSpan + 0.15 * MaxAbsNodeV + 1e-12)
             return false;
     }
     return true;
@@ -1947,13 +1984,26 @@ double WakeNodeSplitGain(Simulation::IndividualWakeFastCache::BvhNode const& Par
     double const PPerim = (PE[0] + PE[1] + PE[2]) * InvScale;
     double const ChildPerim = 0.5 * ((LE[0] + LE[1] + LE[2]) + (RE[0] + RE[1] + RE[2])) * InvScale;
     double const NormPerimGain = PPerim > 0.0 ? std::max(0.0, PPerim - ChildPerim) / PPerim : 0.0;
-    double const Factor = EmptyFrac > 1e-6 ? EmptyFrac : (1e-6 * NormPerimGain);
+    // Separate mixed sleep-horizon shells (e.g. b33 vs b34 2-3x sleep jump) so inner
+    // passive shells never inherit outer shells' long MaxRemainingSleep.
+    double SleepFactor = 0.0;
+    if(Left.HasPassive != 0 && Right.HasPassive != 0 &&
+       std::isfinite(Left.MaxRemainingSleep) && std::isfinite(Right.MaxRemainingSleep))
+    {
+        double const SMax = std::max(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
+        double const SMin = std::min(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
+        if(SMax > 1.25 * SMin && SMax > 0.0)
+            SleepFactor = 0.5 * (SMax - SMin) / SMax;
+    }
+    double const GeomFactor = EmptyFrac > 1e-6 ? EmptyFrac : (1e-6 * NormPerimGain);
+    double const Factor = std::max(GeomFactor, SleepFactor);
     return Factor * static_cast<double>(ParentCount);
 }
 
 WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastCache const& Cache,
                                                  std::uint64_t const LocalSourceCount,
                                                  std::vector<std::uint32_t>& OutFrontierNodes,
+                                                 std::vector<std::uint32_t>& OutSkippedActiveNodes,
                                                  bool const PadForCache = true)
 {
     WakeRankRouteSummary Summary;
@@ -1961,23 +2011,52 @@ WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastC
     Summary.SubBoxCount = 0;
     Summary.LocalSourceCount = LocalSourceCount;
     OutFrontierNodes.clear();
+    OutSkippedActiveNodes.clear();
     if(Cache.BvhNodes.empty() || Cache.BvhNodes[0].HasPassive == 0)
         return Summary;
     std::size_t const NodeCount = Cache.BvhNodes.size();
-    std::vector<std::uint32_t> SubtreeCount(NodeCount, 0);
+    std::vector<std::uint32_t> PassiveSubtreeCount(NodeCount, 0);
     for(std::size_t Idx = NodeCount; Idx-- > 0; )
     {
         auto const& Node = Cache.BvhNodes[Idx];
-        SubtreeCount[Idx] = Node.IsLeaf != 0 ? Node.RightOrCount :
-            (SubtreeCount[Node.LeftOrStart] + SubtreeCount[Node.RightOrCount]);
+        if(Node.HasPassive == 0)
+            PassiveSubtreeCount[Idx] = 0;
+        else if(Node.IsLeaf != 0)
+            PassiveSubtreeCount[Idx] = Node.RightOrCount;
+        else
+            PassiveSubtreeCount[Idx] = PassiveSubtreeCount[Node.LeftOrStart] +
+                PassiveSubtreeCount[Node.RightOrCount];
     }
     Summary.Root = MakeWakeRouteBox(Cache.BvhNodes[0], PadForCache);
-    // Keep a complete disjoint partition of all leaves in Cache.BvhNodes so the cached
-    // frontier continues covering 100% of owned cells across subsequent events (even when
-    // currently active subtrees turn passive again).
+    // Descend past any active-only sibling (HasPassive == 0), recording it in
+    // OutSkippedActiveNodes so OutFrontierNodes U OutSkippedActiveNodes remains a
+    // complete disjoint partition of all BVH leaves while spending all 32 route
+    // slots exclusively on passive subtrees.
+    auto const StripActiveOnly = [&](std::uint32_t NodeIdx) -> std::uint32_t
+    {
+        while(Cache.BvhNodes[NodeIdx].IsLeaf == 0)
+        {
+            auto const& N = Cache.BvhNodes[NodeIdx];
+            bool const LPass = Cache.BvhNodes[N.LeftOrStart].HasPassive != 0;
+            bool const RPass = Cache.BvhNodes[N.RightOrCount].HasPassive != 0;
+            if(LPass && !RPass)
+            {
+                OutSkippedActiveNodes.push_back(N.RightOrCount);
+                NodeIdx = N.LeftOrStart;
+            }
+            else if(!LPass && RPass)
+            {
+                OutSkippedActiveNodes.push_back(N.LeftOrStart);
+                NodeIdx = N.RightOrCount;
+            }
+            else
+                break;
+        }
+        return NodeIdx;
+    };
     std::array<std::uint32_t, WakeRouteMaxSubBoxes> Frontier{};
     std::size_t FrontierCount = 1;
-    Frontier[0] = 0;
+    Frontier[0] = StripActiveOnly(0);
     while(FrontierCount < WakeRouteMaxSubBoxes)
     {
         std::size_t BestSlot = FrontierCount;
@@ -1991,19 +2070,19 @@ WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastC
                 continue;
             auto const& Left = Cache.BvhNodes[Node.LeftOrStart];
             auto const& Right = Cache.BvhNodes[Node.RightOrCount];
-            double const Gain = WakeNodeSplitGain(Node, Left, Right, SubtreeCount[NodeIdx]);
-            if(Gain > BestGain || (Gain == BestGain && SubtreeCount[NodeIdx] > BestCount))
+            double const Gain = WakeNodeSplitGain(Node, Left, Right, PassiveSubtreeCount[NodeIdx]);
+            if(Gain > BestGain || (Gain == BestGain && PassiveSubtreeCount[NodeIdx] > BestCount))
             {
                 BestGain = Gain;
-                BestCount = SubtreeCount[NodeIdx];
+                BestCount = PassiveSubtreeCount[NodeIdx];
                 BestSlot = Slot;
             }
         }
         if(BestSlot == FrontierCount)
             break;
         std::uint32_t const SplitNode = Frontier[BestSlot];
-        Frontier[BestSlot] = Cache.BvhNodes[SplitNode].LeftOrStart;
-        Frontier[FrontierCount++] = Cache.BvhNodes[SplitNode].RightOrCount;
+        Frontier[BestSlot] = StripActiveOnly(Cache.BvhNodes[SplitNode].LeftOrStart);
+        Frontier[FrontierCount++] = StripActiveOnly(Cache.BvhNodes[SplitNode].RightOrCount);
     }
     Summary.SubBoxCount = static_cast<std::uint64_t>(FrontierCount);
     OutFrontierNodes.assign(Frontier.begin(), Frontier.begin() + static_cast<std::ptrdiff_t>(FrontierCount));
@@ -2169,6 +2248,55 @@ void RefitRemoteRouteBvhSleep(std::vector<WakeRemoteRouteEntry> const& Entries,
     }
 }
 
+void RefitRemoteRouteBvhFull(std::vector<WakeRemoteRouteEntry> const& Entries,
+                             std::vector<WakeRemoteBvhNode>& Nodes)
+{
+    for(std::size_t NodeIdx = Nodes.size(); NodeIdx-- > 0; )
+    {
+        WakeRemoteBvhNode& Node = Nodes[NodeIdx];
+        if(Node.IsLeaf != 0)
+        {
+            WakeRouteBox const& First = Entries[Node.LeftOrStart].Box;
+            for(std::size_t d = 0; d < 3; ++d)
+            {
+                Node.MinPos[d] = static_cast<double>(First.MinPos[d]);
+                Node.MaxPos[d] = static_cast<double>(First.MaxPos[d]);
+                Node.MinVel[d] = static_cast<double>(First.MinVel[d]);
+                Node.MaxVel[d] = static_cast<double>(First.MaxVel[d]);
+            }
+            Node.MaxSoundSpeed = static_cast<double>(First.MaxSoundSpeed);
+            Node.MaxRemainingSleep = static_cast<double>(First.MaxRemainingSleep);
+            for(std::uint32_t k = 1; k < Node.RightOrCount; ++k)
+            {
+                WakeRouteBox const& B = Entries[Node.LeftOrStart + k].Box;
+                for(std::size_t d = 0; d < 3; ++d)
+                {
+                    Node.MinPos[d] = std::min(Node.MinPos[d], static_cast<double>(B.MinPos[d]));
+                    Node.MaxPos[d] = std::max(Node.MaxPos[d], static_cast<double>(B.MaxPos[d]));
+                    Node.MinVel[d] = std::min(Node.MinVel[d], static_cast<double>(B.MinVel[d]));
+                    Node.MaxVel[d] = std::max(Node.MaxVel[d], static_cast<double>(B.MaxVel[d]));
+                }
+                Node.MaxSoundSpeed = std::max(Node.MaxSoundSpeed, static_cast<double>(B.MaxSoundSpeed));
+                Node.MaxRemainingSleep = std::max(Node.MaxRemainingSleep, static_cast<double>(B.MaxRemainingSleep));
+            }
+        }
+        else
+        {
+            WakeRemoteBvhNode const& Left = Nodes[Node.LeftOrStart];
+            WakeRemoteBvhNode const& Right = Nodes[Node.RightOrCount];
+            for(std::size_t d = 0; d < 3; ++d)
+            {
+                Node.MinPos[d] = std::min(Left.MinPos[d], Right.MinPos[d]);
+                Node.MaxPos[d] = std::max(Left.MaxPos[d], Right.MaxPos[d]);
+                Node.MinVel[d] = std::min(Left.MinVel[d], Right.MinVel[d]);
+                Node.MaxVel[d] = std::max(Left.MaxVel[d], Right.MaxVel[d]);
+            }
+            Node.MaxSoundSpeed = std::max(Left.MaxSoundSpeed, Right.MaxSoundSpeed);
+            Node.MaxRemainingSleep = std::max(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
+        }
+    }
+}
+
 struct WakeDistributedRouteCache
 {
     Simulation::IndividualWakeFastCache const* Owner = nullptr;
@@ -2178,6 +2306,7 @@ struct WakeDistributedRouteCache
     std::uint64_t CachedBvhNodeCount = 0;
     std::uint64_t EventsSinceFullRefresh = 0;
     std::vector<std::uint32_t> LocalFrontierNodes;
+    std::vector<std::uint32_t> LocalSkippedActiveNodes;
     std::vector<WakeRankRouteSummary> AllSummaries;
     std::vector<WakeRemoteRouteEntry> RemoteEntries;
     std::vector<WakeRemoteBvhNode> RemoteBvhNodes;
@@ -2190,6 +2319,7 @@ struct WakeDistributedRouteCache
         RemoteBvhValid = false;
         EventsSinceFullRefresh = 0;
         LocalFrontierNodes.clear();
+        LocalSkippedActiveNodes.clear();
     }
 };
 
@@ -2680,7 +2810,7 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     if(local_failure.empty() && TableMatches)
     {
         WakeRankRouteSummary const& CachedOwn = RouteCache.AllSummaries[static_cast<std::size_t>(local_rank)];
-        if(Cache.BvhNodes.empty())
+        if(Cache.BvhNodes.empty() || !LocalHasPassive)
         {
             OwnSummaryClean = (CachedOwn.SubBoxCount == 0);
             LocalDelta.RootMaxRemainingSleep = 0.0f;
@@ -2691,10 +2821,27 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
                 RouteCache.LocalFrontierNodes.size() == CachedOwn.SubBoxCount)
         {
             OwnSummaryClean = true;
-            if(LocalHasPassive)
+            for(std::uint32_t const SkippedIdx : RouteCache.LocalSkippedActiveNodes)
             {
-                LocalDelta.RootMaxRemainingSleep = RoundUpToFloat(Cache.BvhNodes[0].MaxRemainingSleep);
-                if(!WakeNodeEnclosedByBox(Cache.BvhNodes[0], CachedOwn.Root))
+                if(SkippedIdx >= Cache.BvhNodes.size() ||
+                   Cache.BvhNodes[SkippedIdx].HasPassive != 0)
+                {
+                    OwnSummaryClean = false;
+                    break;
+                }
+            }
+            double RootSpan = 0.0;
+            if(OwnSummaryClean)
+            {
+                auto const& Root = Cache.BvhNodes[0];
+                for(std::size_t d = 0; d < 3; ++d)
+                {
+                    double const S = Root.MaxPos[d] - Root.MinPos[d];
+                    if(std::isfinite(S) && S > RootSpan)
+                        RootSpan = S;
+                }
+                LocalDelta.RootMaxRemainingSleep = RoundUpToFloat(Root.MaxRemainingSleep);
+                if(!WakeBoxTightEnough(Root, CachedOwn.Root, RootSpan))
                     OwnSummaryClean = false;
             }
             for(std::size_t k = 0; OwnSummaryClean && k < RouteCache.LocalFrontierNodes.size(); ++k)
@@ -2713,7 +2860,7 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
                 else
                 {
                     LocalDelta.SubBoxMaxRemainingSleep[k] = RoundUpToFloat(Node.MaxRemainingSleep);
-                    if(!WakeNodeEnclosedByBox(Node, CachedOwn.SubBoxes[k]))
+                    if(!WakeBoxTightEnough(Node, CachedOwn.SubBoxes[k], RootSpan))
                     {
                         OwnSummaryClean = false;
                         break;
@@ -2773,11 +2920,12 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     bool const DoFullAllgather = NeedFullAllgather || DirtyCount * 2 >= rank_count ||
         static_cast<std::uint64_t>(DirtyCount) * sizeof(WakeRankRouteSummary) >
             static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+    bool FullRemoteRefitNeeded = false;
     if(DoFullAllgather)
     {
         WakeRankRouteSummary LocalSummary = ExtractWakeRankRouteSummary(
             Cache, static_cast<std::uint64_t>(local_wake_sources.size()),
-            RouteCache.LocalFrontierNodes, true);
+            RouteCache.LocalFrontierNodes, RouteCache.LocalSkippedActiveNodes, true);
         RouteCache.AllSummaries.resize(static_cast<std::size_t>(rank_count));
         MPI_Allgather(&LocalSummary, SummaryBytes, MPI_BYTE,
                       RouteCache.AllSummaries.data(), SummaryBytes, MPI_BYTE,
@@ -2799,7 +2947,7 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         {
             LocalSummary = ExtractWakeRankRouteSummary(
                 Cache, static_cast<std::uint64_t>(local_wake_sources.size()),
-                RouteCache.LocalFrontierNodes, true);
+                RouteCache.LocalFrontierNodes, RouteCache.LocalSkippedActiveNodes, true);
             RouteCache.CachedBvhNodeCount = Cache.BvhNodes.size();
         }
         std::vector<int> RecvCounts(static_cast<std::size_t>(rank_count), 0);
@@ -2818,13 +2966,29 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         MPI_Allgatherv(&LocalSummary, LocalDirty ? SummaryBytes : 0, MPI_BYTE,
                        DirtySummaries.data(), RecvCounts.data(), RecvDispls.data(), MPI_BYTE,
                        MPI_COMM_WORLD);
+        bool SameRemoteLayout = RouteCache.RemoteBvhValid;
         std::size_t DirtyOrdinal = 0;
         for(int r = 0; r < rank_count; ++r)
         {
             WakeSleepDelta const& D = AllDeltas[static_cast<std::size_t>(r)];
             if((D.Flags & 2u) != 0u)
             {
-                RouteCache.AllSummaries[static_cast<std::size_t>(r)] = DirtySummaries[DirtyOrdinal++];
+                WakeRankRouteSummary const& Updated = DirtySummaries[DirtyOrdinal++];
+                WakeRankRouteSummary const& Prev = RouteCache.AllSummaries[static_cast<std::size_t>(r)];
+                if(r != local_rank && SameRemoteLayout)
+                {
+                    if(Updated.SubBoxCount != Prev.SubBoxCount)
+                        SameRemoteLayout = false;
+                    else
+                        for(std::uint64_t k = 0; k < Updated.SubBoxCount; ++k)
+                            if((Updated.SubBoxes[k].MinPos[0] <= Updated.SubBoxes[k].MaxPos[0]) !=
+                               (Prev.SubBoxes[k].MinPos[0] <= Prev.SubBoxes[k].MaxPos[0]))
+                            {
+                                SameRemoteLayout = false;
+                                break;
+                            }
+                }
+                RouteCache.AllSummaries[static_cast<std::size_t>(r)] = Updated;
             }
             else
             {
@@ -2836,7 +3000,8 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
             }
         }
         ++RouteCache.EventsSinceFullRefresh;
-        RouteCache.RemoteBvhValid = false;
+        RouteCache.RemoteBvhValid = SameRemoteLayout;
+        FullRemoteRefitNeeded = SameRemoteLayout;
     }
     else
     {
@@ -2854,10 +3019,19 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
 
     if(RouteCache.RemoteBvhValid)
     {
-        for(WakeRemoteRouteEntry& Entry : RouteCache.RemoteEntries)
-            Entry.Box.MaxRemainingSleep =
-                RouteCache.AllSummaries[static_cast<std::size_t>(Entry.Rank)].SubBoxes[Entry.SubBoxIdx].MaxRemainingSleep;
-        RefitRemoteRouteBvhSleep(RouteCache.RemoteEntries, RouteCache.RemoteBvhNodes);
+        if(FullRemoteRefitNeeded)
+        {
+            for(WakeRemoteRouteEntry& Entry : RouteCache.RemoteEntries)
+                Entry.Box = RouteCache.AllSummaries[static_cast<std::size_t>(Entry.Rank)].SubBoxes[Entry.SubBoxIdx];
+            RefitRemoteRouteBvhFull(RouteCache.RemoteEntries, RouteCache.RemoteBvhNodes);
+        }
+        else
+        {
+            for(WakeRemoteRouteEntry& Entry : RouteCache.RemoteEntries)
+                Entry.Box.MaxRemainingSleep =
+                    RouteCache.AllSummaries[static_cast<std::size_t>(Entry.Rank)].SubBoxes[Entry.SubBoxIdx].MaxRemainingSleep;
+            RefitRemoteRouteBvhSleep(RouteCache.RemoteEntries, RouteCache.RemoteBvhNodes);
+        }
     }
     else
     {
@@ -3004,8 +3178,17 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
             report.local_route_seconds += RoundRouteSeconds;
 
             round_phase_start = std::chrono::steady_clock::now();
-            int AnyHasMore = NextSourceOrdinal < WaveEnd ? 1 : 0;
-            MPI_Allreduce(MPI_IN_PLACE, &AnyHasMore, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            int RoundFlags[2] = {NextSourceOrdinal < WaveEnd ? 1 : 0, TotalSend > 0 ? 1 : 0};
+            MPI_Allreduce(MPI_IN_PLACE, RoundFlags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            int const AnyHasMore = RoundFlags[0];
+            if(RoundFlags[1] == 0)
+            {
+                report.exchange_seconds += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - round_phase_start).count();
+                if(AnyHasMore == 0)
+                    break;
+                continue;
+            }
             MPI_Alltoall(sendCounts.data(), 1, MPI_INT, recvCounts.data(), 1, MPI_INT, MPI_COMM_WORLD);
 
             std::size_t TotalRecv = 0;
@@ -3514,41 +3697,109 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
         throw std::logic_error("Bin-balanced segments need aligned points and scheduler states");
     std::vector<int> constrained_index(64, -1);
     std::vector<int> constrained_bins;
-    for(int bin = 0; bin < 64; ++bin)
-        if(occupancy.constrained(bin, ranks, threshold))
-        {
-            constrained_index[static_cast<std::size_t>(bin)] =
-                static_cast<int>(constrained_bins.size());
-            constrained_bins.push_back(bin);
-        }
-    std::size_t const bins = constrained_bins.size();
+    std::vector<int> inner_slots;
     unsigned long long global_cells = 0;
     for(unsigned long long const count : occupancy.total)
         global_cells += count;
+    for(int bin = 0; bin < 64; ++bin)
+    {
+        unsigned long long const count = occupancy.total[static_cast<std::size_t>(bin)];
+        if(count == 0)
+            continue;
+        unsigned long long const per_rank =
+            (count + static_cast<unsigned long long>(ranks) - 1) /
+            static_cast<unsigned long long>(ranks);
+        bool const highly_skewed_small_bin =
+            count >= static_cast<unsigned long long>(ranks) &&
+            occupancy.maximum[static_cast<std::size_t>(bin)] > 2 * per_rank;
+        if(occupancy.constrained(bin, ranks, threshold) || highly_skewed_small_bin)
+        {
+            int const slot = static_cast<int>(constrained_bins.size());
+            constrained_index[static_cast<std::size_t>(bin)] = slot;
+            constrained_bins.push_back(bin);
+            if(2 * count < global_cells)
+                inner_slots.push_back(slot);
+        }
+    }
+    std::size_t const bins = constrained_bins.size();
+    unsigned long long inner_total_cells = 0;
+    for(int const slot : inner_slots)
+        inner_total_cells += occupancy.total[static_cast<std::size_t>(
+            constrained_bins[static_cast<std::size_t>(slot)])];
+    unsigned long long const outer_total_cells =
+        global_cells > inner_total_cells ? (global_cells - inner_total_cells) : 0;
 
+    // Two-zone contiguous-outer mode: when a dominant background (e.g. b34 >= 50%
+    // of cells) coexists with finer inner active bins (b30..b33), balance inner bins
+    // greedily across fine pieces while assigning the background as ONE contiguous
+    // Hilbert chunk per rank sized to equalize total owned cells (owned_skew <= 1.06).
+    int const base_pieces_per_rank = std::max(1, piecesPerRank);
+    bool const use_two_zone =
+        !inner_slots.empty() &&
+        outer_total_cells * 2 >= global_cells &&
+        ranks > 1 &&
+        global_cells >= static_cast<unsigned long long>(ranks) * 16;
+
+    int cut_pieces = base_pieces_per_rank * ranks;
     std::vector<curve_index_t> indices(points.size());
     std::vector<double> weights(points.size(), 1.0);
-    for(std::size_t i = 0; i < points.size(); ++i)
+    if(use_two_zone)
     {
-        indices[i] = current.getCurveIndex(points[i]);
-        int const k = constrained_index[std::min<std::size_t>(states[i].time_bin, 63)];
-        if(k >= 0)
-            weights[i] += static_cast<double>(global_cells) /
-                static_cast<double>(occupancy.total[static_cast<std::size_t>(constrained_bins[static_cast<std::size_t>(k)])]);
+        int const inner_per_rank = std::max(1, base_pieces_per_rank > 1 ?
+            (base_pieces_per_rank - 1) : 1);
+        int const outer_micro_cap = static_cast<int>(std::min<unsigned long long>(
+            12ULL, outer_total_cells / std::max<unsigned long long>(1ULL, static_cast<unsigned long long>(ranks) * 4ULL)));
+        int const outer_micro_per_rank = std::max(2, outer_micro_cap);
+        int const inner_pieces_budget = inner_per_rank * ranks;
+        int const outer_pieces_budget = outer_micro_per_rank * ranks;
+        cut_pieces = inner_pieces_budget + outer_pieces_budget;
+        double const w_outer = static_cast<double>(outer_pieces_budget) /
+            static_cast<double>(outer_total_cells);
+        double const per_inner_bin_budget = static_cast<double>(inner_pieces_budget) /
+            static_cast<double>(inner_slots.size());
+        std::array<double, 64> bin_weight{};
+        bin_weight.fill(w_outer);
+        for(int const slot : inner_slots)
+        {
+            int const bin = constrained_bins[static_cast<std::size_t>(slot)];
+            unsigned long long const bin_count = occupancy.total[static_cast<std::size_t>(bin)];
+            if(bin_count > 0)
+                bin_weight[static_cast<std::size_t>(bin)] =
+                    per_inner_bin_budget / static_cast<double>(bin_count);
+        }
+        for(std::size_t i = 0; i < points.size(); ++i)
+        {
+            indices[i] = current.getCurveIndex(points[i]);
+            weights[i] = bin_weight[std::min<std::size_t>(states[i].time_bin, 63)];
+        }
     }
-    int const pieces = std::max(1, piecesPerRank) * ranks;
+    else
+    {
+        for(std::size_t i = 0; i < points.size(); ++i)
+        {
+            indices[i] = current.getCurveIndex(points[i]);
+            int const k = constrained_index[std::min<std::size_t>(states[i].time_bin, 63)];
+            if(k >= 0)
+            {
+                unsigned long long const bin_count =
+                    occupancy.total[static_cast<std::size_t>(constrained_bins[static_cast<std::size_t>(k)])];
+                if(bin_count > 0 && 2 * bin_count < global_cells)
+                    weights[i] += static_cast<double>(global_cells) / static_cast<double>(bin_count);
+            }
+        }
+    }
     std::vector<curve_index_t> borders = getWeightedBorders3(indices, weights,
-        std::less<curve_index_t>{}, MPI_COMM_WORLD, pieces);
-    if(borders.size() != static_cast<std::size_t>(pieces))
+        std::less<curve_index_t>{}, MPI_COMM_WORLD, cut_pieces);
+    if(borders.size() != static_cast<std::size_t>(cut_pieces))
         throw std::logic_error("Bin-balanced segments got an unexpected piece count");
 
     std::size_t const width = bins + 1;
-    std::vector<unsigned long long> histogram(static_cast<std::size_t>(pieces) * width, 0);
+    std::vector<unsigned long long> histogram(static_cast<std::size_t>(cut_pieces) * width, 0);
     for(std::size_t i = 0; i < points.size(); ++i)
     {
         std::size_t const piece = std::min<std::size_t>(static_cast<std::size_t>(std::distance(
             borders.cbegin(), std::upper_bound(borders.cbegin(), borders.cend(), indices[i]))),
-            static_cast<std::size_t>(pieces - 1));
+            static_cast<std::size_t>(cut_pieces - 1));
         ++histogram[piece * width];
         int const k = constrained_index[std::min<std::size_t>(states[i].time_bin, 63)];
         if(k >= 0)
@@ -3557,71 +3808,291 @@ std::shared_ptr<HilbertLoadBalancer<Vector3D>> buildIndividualBinBalancedSegment
     MPI_Allreduce(MPI_IN_PLACE, histogram.data(), static_cast<int>(histogram.size()),
                   MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
-    int const coarsest = constrained_bins.empty() ? 0 : constrained_bins.back();
-    std::vector<double> priority(static_cast<std::size_t>(pieces), 0);
-    for(std::size_t piece = 0; piece < static_cast<std::size_t>(pieces); ++piece)
-    {
-        priority[piece] = static_cast<double>(histogram[piece * width]);
-        for(std::size_t k = 0; k < bins; ++k)
-            priority[piece] += std::ldexp(static_cast<double>(histogram[piece * width + 1 + k]),
-                coarsest - constrained_bins[k]);
-    }
-    std::vector<std::size_t> order(static_cast<std::size_t>(pieces));
-    std::iota(order.begin(), order.end(), std::size_t(0));
-    std::stable_sort(order.begin(), order.end(), [&priority](std::size_t a, std::size_t b)
-        { return priority[a] > priority[b]; });
-
     std::vector<double> mean(width, 0);
     mean[0] = static_cast<double>(global_cells) / ranks;
     for(std::size_t k = 0; k < bins; ++k)
         mean[1 + k] = static_cast<double>(occupancy.total[static_cast<std::size_t>(constrained_bins[k])]) / ranks;
     std::vector<double> load(static_cast<std::size_t>(ranks) * width, 0);
-    std::vector<double> worst(static_cast<std::size_t>(ranks), 0);
-    std::vector<int> owners(static_cast<std::size_t>(pieces), 0);
-    for(std::size_t const piece : order)
+    std::vector<int> owners(static_cast<std::size_t>(cut_pieces), -1);
+
+    if(use_two_zone)
     {
-        int best_rank = 0;
-        double best_cost = std::numeric_limits<double>::infinity();
-        double best_tie = std::numeric_limits<double>::infinity();
-        for(int rank = 0; rank < ranks; ++rank)
+        std::vector<std::size_t> inner_pieces;
+        std::vector<std::size_t> outer_pieces;
+        inner_pieces.reserve(static_cast<std::size_t>(cut_pieces));
+        outer_pieces.reserve(static_cast<std::size_t>(cut_pieces));
+        unsigned long long outer_pieces_cells = 0;
+        for(std::size_t piece = 0; piece < static_cast<std::size_t>(cut_pieces); ++piece)
         {
-            double cost = 0;
-            for(std::size_t c = 0; c < width; ++c)
-                if(mean[c] > 0)
-                    cost = std::max(cost, (load[static_cast<std::size_t>(rank) * width + c] +
-                        static_cast<double>(histogram[piece * width + c])) / mean[c]);
-            // Ties: the rank with the smaller current worst load.
-            if(cost < best_cost || (cost == best_cost && worst[static_cast<std::size_t>(rank)] < best_tie))
+            unsigned long long const tot = histogram[piece * width];
+            if(tot == 0)
+                continue;
+            unsigned long long inner_sum = 0;
+            for(int const slot : inner_slots)
+                inner_sum += histogram[piece * width + 1 + static_cast<std::size_t>(slot)];
+            if(inner_sum > 0)
+                inner_pieces.push_back(piece);
+            else
             {
-                best_cost = cost;
-                best_tie = worst[static_cast<std::size_t>(rank)];
-                best_rank = rank;
+                outer_pieces.push_back(piece);
+                outer_pieces_cells += tot;
             }
         }
-        owners[piece] = best_rank;
-        for(std::size_t c = 0; c < width; ++c)
-            load[static_cast<std::size_t>(best_rank) * width + c] +=
-                static_cast<double>(histogram[piece * width + c]);
-        worst[static_cast<std::size_t>(best_rank)] = best_cost;
+        int const coarsest_inner = constrained_bins[static_cast<std::size_t>(inner_slots.back())];
+        std::vector<double> priority(static_cast<std::size_t>(cut_pieces), 0.0);
+        for(std::size_t const piece : inner_pieces)
+        {
+            double p = 0.0;
+            for(int const slot : inner_slots)
+                p += std::ldexp(static_cast<double>(histogram[piece * width + 1 + static_cast<std::size_t>(slot)]),
+                    coarsest_inner - constrained_bins[static_cast<std::size_t>(slot)]);
+            priority[piece] = p;
+        }
+        std::stable_sort(inner_pieces.begin(), inner_pieces.end(),
+            [&priority, &histogram, width](std::size_t a, std::size_t b)
+            {
+                if(priority[a] != priority[b])
+                    return priority[a] > priority[b];
+                return histogram[a * width] > histogram[b * width];
+            });
+
+        // Phase A: assign inner pieces greedily to balance inner bins while keeping
+        // total cells well below 1 rank quota so Phase B can fill the exact remainder.
+        std::vector<double> inner_pos_sum(static_cast<std::size_t>(ranks), 0.0);
+        std::vector<double> inner_pos_weight(static_cast<std::size_t>(ranks), 0.0);
+        for(std::size_t const piece : inner_pieces)
+        {
+            int best_rank = 0;
+            double best_cost = std::numeric_limits<double>::infinity();
+            double best_owned = std::numeric_limits<double>::infinity();
+            int const prev_owner = piece > 0 ? owners[piece - 1] : -1;
+            int const next_owner = piece + 1 < static_cast<std::size_t>(cut_pieces) ? owners[piece + 1] : -1;
+            for(int rank = 0; rank < ranks; ++rank)
+            {
+                double cost = 0.0;
+                for(int const slot : inner_slots)
+                {
+                    std::size_t const col = 1 + static_cast<std::size_t>(slot);
+                    if(mean[col] > 0)
+                        cost = std::max(cost, (load[static_cast<std::size_t>(rank) * width + col] +
+                            static_cast<double>(histogram[piece * width + col])) / mean[col]);
+                }
+                double const owned_ratio = mean[0] > 0 ?
+                    (load[static_cast<std::size_t>(rank) * width] +
+                     static_cast<double>(histogram[piece * width])) / mean[0] : 0.0;
+                if(owned_ratio > 0.95)
+                    cost = std::max(cost, 2.0 * owned_ratio);
+                bool const adjacent = (rank == prev_owner || rank == next_owner);
+                double const adj_tie = adjacent ? owned_ratio * 0.995 : owned_ratio;
+                if(cost < best_cost ||
+                   (cost == best_cost && adj_tie < best_owned))
+                {
+                    best_cost = cost;
+                    best_owned = adj_tie;
+                    best_rank = rank;
+                }
+            }
+            owners[piece] = best_rank;
+            for(std::size_t c = 0; c < width; ++c)
+                load[static_cast<std::size_t>(best_rank) * width + c] +=
+                    static_cast<double>(histogram[piece * width + c]);
+            double const piece_cells = static_cast<double>(histogram[piece * width]);
+            inner_pos_sum[static_cast<std::size_t>(best_rank)] +=
+                static_cast<double>(piece) * piece_cells;
+            inner_pos_weight[static_cast<std::size_t>(best_rank)] += piece_cells;
+        }
+
+        // Phase B: water-fill exact per-rank cell deficits and sweep pure-outer
+        // pieces contiguously in Hilbert order so every rank gets ONE compact outer
+        // block sized to equalize total owned cells (owned_skew ~ 1.03-1.06).
+        if(!outer_pieces.empty())
+        {
+            if(outer_pieces.size() < static_cast<std::size_t>(ranks))
+            {
+                for(std::size_t const piece : outer_pieces)
+                {
+                    int best_rank = 0;
+                    double best_load = std::numeric_limits<double>::infinity();
+                    for(int r = 0; r < ranks; ++r)
+                    {
+                        double const cur_l = load[static_cast<std::size_t>(r) * width];
+                        if(cur_l < best_load)
+                        {
+                            best_load = cur_l;
+                            best_rank = r;
+                        }
+                    }
+                    owners[piece] = best_rank;
+                    for(std::size_t c = 0; c < width; ++c)
+                        load[static_cast<std::size_t>(best_rank) * width + c] +=
+                            static_cast<double>(histogram[piece * width + c]);
+                }
+            }
+            else
+            {
+                std::vector<double> current_owned(static_cast<std::size_t>(ranks));
+                for(int r = 0; r < ranks; ++r)
+                    current_owned[static_cast<std::size_t>(r)] = load[static_cast<std::size_t>(r) * width];
+                std::vector<double> sorted_owned = current_owned;
+                std::sort(sorted_owned.begin(), sorted_owned.end());
+                double rem = static_cast<double>(outer_pieces_cells);
+                double water_level = sorted_owned[0];
+                for(int i = 0; i < ranks; ++i)
+                {
+                    double const next_level = (i + 1 < ranks) ?
+                        sorted_owned[static_cast<std::size_t>(i + 1)] :
+                        std::numeric_limits<double>::infinity();
+                    double const width_i = static_cast<double>(i + 1);
+                    double const gap = next_level - sorted_owned[static_cast<std::size_t>(i)];
+                    if(std::isfinite(gap) && gap * width_i <= rem)
+                    {
+                        rem -= gap * width_i;
+                        water_level = next_level;
+                    }
+                    else
+                    {
+                        water_level = sorted_owned[static_cast<std::size_t>(i)] + rem / width_i;
+                        rem = 0.0;
+                        break;
+                    }
+                }
+                std::vector<double> deficit(static_cast<std::size_t>(ranks), 0.0);
+                for(int r = 0; r < ranks; ++r)
+                    deficit[static_cast<std::size_t>(r)] =
+                        std::max(0.0, water_level - current_owned[static_cast<std::size_t>(r)]);
+
+                // Order ranks by their inner Hilbert barycenter so each rank's outer
+                // block lies near its inner pieces (improving locality & segment merging).
+                std::vector<int> rank_order(static_cast<std::size_t>(ranks));
+                std::iota(rank_order.begin(), rank_order.end(), 0);
+                std::stable_sort(rank_order.begin(), rank_order.end(),
+                    [&inner_pos_sum, &inner_pos_weight, cut_pieces](int a, int b)
+                    {
+                        double const pa = inner_pos_weight[static_cast<std::size_t>(a)] > 0.0 ?
+                            inner_pos_sum[static_cast<std::size_t>(a)] /
+                                inner_pos_weight[static_cast<std::size_t>(a)] :
+                            static_cast<double>(cut_pieces) * (static_cast<double>(a) + 0.5) /
+                                static_cast<double>(inner_pos_weight.size());
+                        double const pb = inner_pos_weight[static_cast<std::size_t>(b)] > 0.0 ?
+                            inner_pos_sum[static_cast<std::size_t>(b)] /
+                                inner_pos_weight[static_cast<std::size_t>(b)] :
+                            static_cast<double>(cut_pieces) * (static_cast<double>(b) + 0.5) /
+                                static_cast<double>(inner_pos_weight.size());
+                        return pa < pb;
+                    });
+
+                std::vector<double> rank_prefix(static_cast<std::size_t>(ranks), 0.0);
+                double acc_def = 0.0;
+                for(std::size_t j = 0; j < static_cast<std::size_t>(ranks); ++j)
+                {
+                    acc_def += deficit[static_cast<std::size_t>(rank_order[j])];
+                    rank_prefix[j] = acc_def;
+                }
+
+                double assigned_outer = 0.0;
+                std::size_t cur = 0;
+                while(cur + 1 < static_cast<std::size_t>(ranks) &&
+                      deficit[static_cast<std::size_t>(rank_order[cur])] <= 0.0 &&
+                      load[static_cast<std::size_t>(rank_order[cur]) * width] > 0.0)
+                    ++cur;
+                for(std::size_t const piece : outer_pieces)
+                {
+                    double const sz = static_cast<double>(histogram[piece * width]);
+                    while(cur + 1 < static_cast<std::size_t>(ranks) &&
+                          load[static_cast<std::size_t>(rank_order[cur]) * width] > 0.0 &&
+                          assigned_outer + 0.5 * sz >= rank_prefix[cur])
+                        ++cur;
+                    int const r = rank_order[cur];
+                    owners[piece] = r;
+                    for(std::size_t c = 0; c < width; ++c)
+                        load[static_cast<std::size_t>(r) * width + c] +=
+                            static_cast<double>(histogram[piece * width + c]);
+                    assigned_outer += sz;
+                }
+            }
+        }
+        // Fill any empty pieces (zero cells) with an adjacent valid owner so they
+        // merge seamlessly without creating empty segments.
+        int last_valid = -1;
+        for(std::size_t piece = 0; piece < static_cast<std::size_t>(cut_pieces); ++piece)
+        {
+            if(owners[piece] >= 0)
+                last_valid = owners[piece];
+            else if(last_valid >= 0)
+                owners[piece] = last_valid;
+        }
+        int next_valid = 0;
+        for(std::size_t piece = static_cast<std::size_t>(cut_pieces); piece-- > 0; )
+        {
+            if(owners[piece] >= 0)
+                next_valid = owners[piece];
+            else
+                owners[piece] = next_valid;
+        }
+    }
+    else
+    {
+        int const coarsest = constrained_bins.empty() ? 0 : constrained_bins.back();
+        std::vector<double> priority(static_cast<std::size_t>(cut_pieces), 0);
+        for(std::size_t piece = 0; piece < static_cast<std::size_t>(cut_pieces); ++piece)
+        {
+            priority[piece] = static_cast<double>(histogram[piece * width]);
+            for(std::size_t k = 0; k < bins; ++k)
+                priority[piece] += std::ldexp(static_cast<double>(histogram[piece * width + 1 + k]),
+                    coarsest - constrained_bins[k]);
+        }
+        std::vector<std::size_t> order(static_cast<std::size_t>(cut_pieces));
+        std::iota(order.begin(), order.end(), std::size_t(0));
+        std::stable_sort(order.begin(), order.end(), [&priority](std::size_t a, std::size_t b)
+            { return priority[a] > priority[b]; });
+
+        std::vector<double> worst(static_cast<std::size_t>(ranks), 0);
+        for(std::size_t const piece : order)
+        {
+            int best_rank = 0;
+            double best_cost = std::numeric_limits<double>::infinity();
+            double best_tie = std::numeric_limits<double>::infinity();
+            for(int rank = 0; rank < ranks; ++rank)
+            {
+                double cost = 0;
+                for(std::size_t c = 0; c < width; ++c)
+                    if(mean[c] > 0)
+                        cost = std::max(cost, (load[static_cast<std::size_t>(rank) * width + c] +
+                            static_cast<double>(histogram[piece * width + c])) / mean[c]);
+                // Ties: the rank with the smaller current worst load.
+                if(cost < best_cost || (cost == best_cost && worst[static_cast<std::size_t>(rank)] < best_tie))
+                {
+                    best_cost = cost;
+                    best_tie = worst[static_cast<std::size_t>(rank)];
+                    best_rank = rank;
+                }
+            }
+            owners[piece] = best_rank;
+            for(std::size_t c = 0; c < width; ++c)
+                load[static_cast<std::size_t>(best_rank) * width + c] +=
+                    static_cast<double>(histogram[piece * width + c]);
+            worst[static_cast<std::size_t>(best_rank)] = best_cost;
+        }
     }
 
-    stats.pieces = pieces;
+    stats.pieces = cut_pieces;
     stats.constrained_bins = static_cast<int>(bins);
     stats.planned_owned_skew = 0;
     stats.planned_bin_skew = 1;
     for(int rank = 0; rank < ranks; ++rank)
     {
-        stats.planned_owned_skew = std::max(stats.planned_owned_skew,
-            load[static_cast<std::size_t>(rank) * width] / mean[0]);
+        if(mean[0] > 0)
+            stats.planned_owned_skew = std::max(stats.planned_owned_skew,
+                load[static_cast<std::size_t>(rank) * width] / mean[0]);
         for(std::size_t k = 0; k < bins; ++k)
-            if(mean[1 + k] > 0)
+            if(mean[1 + k] > 0 && occupancy.constrained(constrained_bins[k], ranks, threshold))
                 stats.planned_bin_skew = std::max(stats.planned_bin_skew,
                     load[static_cast<std::size_t>(rank) * width + 1 + k] / mean[1 + k]);
     }
 
     std::vector<curve_index_t> merged_borders;
     std::vector<int> merged_owners;
-    for(std::size_t piece = 0; piece < static_cast<std::size_t>(pieces); ++piece)
+    for(std::size_t piece = 0; piece < static_cast<std::size_t>(cut_pieces); ++piece)
     {
         if(!merged_owners.empty() && merged_owners.back() == owners[piece])
             merged_borders.back() = borders[piece];
@@ -6799,11 +7270,16 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     if((dominant || measuring) && !decision.HasPositionalReference(k))
                         references_ready = false;
                 }
-                // The reference-period gate reads measured seconds: off when segment_revert is false
-                // so non-reverting segmented ownership activates on the first skewed event.
+                // The reference-period gate reads measured seconds: off when
+                // segment_revert is false OR when initial positional active-bin skew
+                // is extreme (>20x with zero prior reverts), so segmented ownership
+                // activates immediately on Event 1 instead of suffering 8 positional
+                // events and FULL fallbacks.
+                bool const extreme_initial_skew =
+                    decision.reverts == 0 && current_bin_skew > 20.0;
                 replan = decision.event_counter >= decision.cooldown_until_event &&
-                    (positional_samples >= cooldown || !options.segment_revert) &&
-                    (references_ready || !options.segment_revert) &&
+                    (positional_samples >= cooldown || !options.segment_revert || extreme_initial_skew) &&
+                    (references_ready || !options.segment_revert || extreme_initial_skew) &&
                     current_bin_skew > options.active_threshold;
                 replan_reason = "positional-bin-skew";
             }
@@ -6895,25 +7371,28 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                            decision.class_seconds[static_cast<std::size_t>(c)] > 0 &&
                            !decision.HasPositionalReference(static_cast<std::size_t>(c)))
                             dominant_classes_referenced = false;
-                    // A dominant class without a reference: return to
-                    // positional ownership to measure it, once per class and
-                    // without the revert backoff, instead of keeping an
-                    // unjudgeable probe for good.
+                    // A dominant partial class without a reference: return to
+                    // positional ownership to measure it only when references
+                    // actually exist for other classes (not after immediate
+                    // extreme-skew or direct-seeded adoption) and genuine severe
+                    // aging has accumulated.  Never include the all-active/FULL
+                    // class (ledger_classes - 1) under bin-balanced segmentation.
                     unsigned missing_mask = 0;
-                    for(int c = 0; c < ledger_classes; ++c)
+                    int const check_classes = options.segment_bins ?
+                        (ledger_classes - 1) : ledger_classes;
+                    for(int c = 0; c < check_classes; ++c)
                         if(4 * decision.class_seconds[static_cast<std::size_t>(c)] >=
                                decision.measured_seconds &&
                            decision.class_seconds[static_cast<std::size_t>(c)] > 0 &&
                            !decision.HasPositionalReference(static_cast<std::size_t>(c)))
                             missing_mask |= 1u << c;
-                    // Only a probe showing aging is measured: in a regime where
-                    // segmented ownership wins, a positional stretch costs
-                    // (TDE job 10232945: positional partial events 3.7 s
-                    // against 2.2 s on a fresh segmented plan).
-                    measure_revert = options.segment_revert && missing_mask != 0 &&
+                    bool const allow_measure_revert =
+                        options.segment_revert &&
+                        !(options.segment_bins && positional_samples == 0);
+                    measure_revert = allow_measure_revert && missing_mask != 0 &&
                         (missing_mask & ~decision.measure_mask) != 0 &&
                         decision.probe_events >= 3 * cooldown &&
-                        decision.age_debt > 0.5 * balance_options.amortization_factor *
+                        decision.age_debt > 4.0 * balance_options.amortization_factor *
                             decision.last_migration_seconds;
                     if(measure_revert)
                         measure_classes = missing_mask;
@@ -6921,7 +7400,7 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     // stretch never produced two samples before its
                     // deadline): the probe cannot be judged, so it ends as an
                     // ordinary revert with its backoff.
-                    unjudgeable_revert = options.segment_revert && missing_mask != 0 &&
+                    unjudgeable_revert = allow_measure_revert && missing_mask != 0 &&
                         (missing_mask & decision.measure_mask) != 0 &&
                         !measure_revert && decision.probe_events >= 3 * cooldown;
                     revert = options.segment_revert &&
@@ -6960,14 +7439,35 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     replan_reason = "segmented-owned-skew";
                     force_segment_migration = true;
                 }
-                else if(options.segment_bins && !decision.baseline_pending &&
+                else if(options.segment_bins &&
                         decision.event_counter >= decision.cooldown_until_event &&
-                        decision.debt > balance_options.amortization_factor *
-                            decision.last_migration_seconds &&
-                        current_bin_skew > options.active_threshold)
+                        decision.events_since_migration >= 256 &&
+                        decision.last_migration_seconds > 0 &&
+                        decision.age_debt > 4.0 * balance_options.amortization_factor *
+                            decision.last_migration_seconds)
                 {
-                    replan = true;
-                    replan_reason = "segmented-debt";
+                    bool CanonicalMesh = this->tess.GetPointNo() == this->cells.size();
+                    Tessellation3D::AllPointsMap const& BuildMap = this->tess.GetIndicesInAllPoints();
+                    for(std::size_t Index = 0; CanonicalMesh && Index < this->cells.size(); ++Index)
+                    {
+                        auto const Entry = BuildMap.find(Index);
+                        CanonicalMesh = Entry != BuildMap.end() && Entry->second == Index;
+                    }
+                    int CanonicalEverywhere = CanonicalMesh ? 1 : 0;
+                    MPI_Allreduce(MPI_IN_PLACE, &CanonicalEverywhere, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                    constexpr std::uint64_t MaxAgingDeferEvents = 32;
+                    if(CanonicalEverywhere != 0 || decision.age_defer_events >= MaxAgingDeferEvents)
+                    {
+                        replan = true;
+                        replan_reason = "segmented-debt";
+                        decision.age_defer_events = 0;
+                    }
+                    else
+                    {
+                        ++decision.age_defer_events;
+                        proposal_source = "none";
+                        action = "defer-segmented-debt";
+                    }
                 }
                 else if(!options.segment_bins &&
                         decision.event_counter >= decision.cooldown_until_event &&
@@ -7060,11 +7560,20 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     *proposed_load_balance, points, context.active_mask,
                     this->size);
                 proposal_source = "segmented";
-                // Bin plans must also meet the per-bin cap (slack 2 on the
-                // active threshold, plan section 1.2) and improve the skew.
+                // Bin plans must preserve good bin balance: when leaving positional
+                // ownership accept either within 2 * active_threshold or >=2x skew
+                // reduction (so a 380x -> 2.6x improvement is never rejected); when
+                // refreshing an existing segmented plan (safety repair or spatial
+                // aging refresh) accept any compact plan within max(2*threshold,
+                // 1.05*current_bin_skew) so aging refreshes do not thrash.
                 bool const bins_ok = !options.segment_bins ||
-                    (plan_stats.planned_bin_skew <= 2 * options.active_threshold &&
-                     plan_stats.planned_bin_skew < current_bin_skew);
+                    (current_positional
+                         ? (plan_stats.planned_bin_skew < current_bin_skew &&
+                            (plan_stats.planned_bin_skew <= 2.0 * options.active_threshold ||
+                             plan_stats.planned_bin_skew <= 0.5 * current_bin_skew))
+                         : (plan_stats.planned_bin_skew <=
+                                std::max(2.0 * options.active_threshold,
+                                         1.05 * current_bin_skew)));
                 if(!proposed_load.ownsEveryRank())
                 {
                     proposed_load_balance.reset();
@@ -7079,6 +7588,8 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                 else if(!bins_ok)
                 {
                     proposed_load_balance.reset();
+                    if(!current_positional)
+                        decision.age_debt = 0;
                     action = "reject-segmented-bins";
                 }
                 else
@@ -7487,12 +7998,111 @@ void Simulation::stepIndividual(void)
         // The first interval stays within every synchronized per-cell limit of
         // the switch state (wave speed, sources, drift); the anchor keeps the
         // pre-drift reference above.
-        double entry_bound = 0;
-        for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
+        bool const allow_direct_seed =
+            anchor_dt > 0 && !this->individualScheduler->options().force_synchronized;
+        bool direct_seed_enabled = false;
+        if(allow_direct_seed)
         {
-            double const candidate = physicsStep->individualEntryIntervalBound();
-            if(candidate > 0)
-                entry_bound = entry_bound > 0 ? std::min(entry_bound, candidate) : candidate;
+            static bool const parsed_direct_seed = []()
+            {
+                bool valid = true;
+                bool const parsed = parseEnvironmentToggle(
+                    "RICH_ITS_DIRECT_EQUILIBRIUM_SEED", true, valid);
+#ifdef RICH_MPI
+                int agree[3] = {parsed ? 1 : 0, parsed ? -1 : 0, valid ? 0 : 1};
+                MPI_Allreduce(MPI_IN_PLACE, agree, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                if(agree[2] != 0 || agree[0] != -agree[1])
+                    throw std::invalid_argument(
+                        "RICH_ITS_DIRECT_EQUILIBRIUM_SEED must be one boolean on every rank");
+                return agree[0] != 0;
+#else
+                if(!valid)
+                    throw std::invalid_argument(
+                        "RICH_ITS_DIRECT_EQUILIBRIUM_SEED must be a boolean");
+                return parsed;
+#endif
+            }();
+            direct_seed_enabled = parsed_direct_seed;
+        }
+        std::size_t const owned_count = this->cells.size();
+        std::vector<std::vector<std::pair<std::size_t, Vector3D> > > saved_entry_velocities;
+        std::vector<Vector3D> seed_point_velocities;
+        std::vector<double> seed_limits;
+        std::vector<Vector3D> seed_accelerations;
+        bool local_have_seed_limits = false;
+        int has_entry_velocities = 0;
+        double entry_bound = 0;
+        if(direct_seed_enabled)
+        {
+            saved_entry_velocities.reserve(this->physics.size());
+            std::unordered_map<std::size_t, Vector3D> entry_vel_by_id;
+            for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
+            {
+                std::vector<std::pair<std::size_t, Vector3D> > entry_velocities;
+                if(physicsStep->takeIndividualEntryPointVelocities(entry_velocities))
+                {
+                    has_entry_velocities = 1;
+                    entry_vel_by_id.reserve(entry_vel_by_id.size() + entry_velocities.size());
+                    for(auto const& entry : entry_velocities)
+                        entry_vel_by_id[entry.first] = entry.second;
+                    saved_entry_velocities.push_back(std::move(entry_velocities));
+                }
+            }
+#ifdef RICH_MPI
+            MPI_Allreduce(MPI_IN_PLACE, &has_entry_velocities, 1, MPI_INT, MPI_MAX,
+                          MPI_COMM_WORLD);
+#endif
+            seed_point_velocities.assign(owned_count, Vector3D());
+            for(std::size_t i = 0; i < owned_count; ++i)
+            {
+                auto const found = entry_vel_by_id.find(this->cells[i].ID);
+                if(found != entry_vel_by_id.end())
+                    seed_point_velocities[i] = found->second;
+            }
+            seed_limits.assign(owned_count, std::numeric_limits<double>::infinity());
+            for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
+            {
+                std::vector<double> step_limits;
+                std::vector<Vector3D> step_accelerations;
+                if(physicsStep->synchronizedCellTimeStepLimits(
+                       seed_point_velocities, step_limits, step_accelerations))
+                {
+                    double local_min = std::numeric_limits<double>::infinity();
+                    std::size_t const lim_n = std::min(owned_count, step_limits.size());
+                    for(std::size_t i = 0; i < lim_n; ++i)
+                        if(std::isfinite(step_limits[i]) && step_limits[i] > 0.0)
+                            local_min = std::min(local_min, step_limits[i]);
+#ifdef RICH_MPI
+                    MPI_Allreduce(MPI_IN_PLACE, &local_min, 1, MPI_DOUBLE, MPI_MIN,
+                                  MPI_COMM_WORLD);
+#endif
+                    if(std::isfinite(local_min) && local_min > 0.0)
+                        entry_bound = entry_bound > 0 ? std::min(entry_bound, local_min) : local_min;
+                    if(step_limits.size() >= owned_count)
+                    {
+                        local_have_seed_limits = true;
+                        for(std::size_t i = 0; i < owned_count; ++i)
+                            seed_limits[i] = std::min(seed_limits[i], step_limits[i]);
+                        if(!step_accelerations.empty())
+                            seed_accelerations.swap(step_accelerations);
+                    }
+                }
+                else
+                {
+                    double const candidate = physicsStep->individualEntryIntervalBound();
+                    if(candidate > 0)
+                        entry_bound = entry_bound > 0 ? std::min(entry_bound, candidate) : candidate;
+                }
+            }
+        }
+        else
+        {
+            for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
+            {
+                double const candidate = physicsStep->individualEntryIntervalBound();
+                if(candidate > 0)
+                    entry_bound = entry_bound > 0 ? std::min(entry_bound, candidate) : candidate;
+            }
         }
         double const entry_reference = this->individualEntryReference();
         if(entry_reference > 0)
@@ -7505,22 +8115,304 @@ void Simulation::stepIndividual(void)
                                               anchor_dt);
         for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
             physicsStep->onIndividualSchedulerStart(this->tsc->GetTimeStep());
-        for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
+        if(direct_seed_enabled)
         {
-            std::vector<std::pair<std::size_t, Vector3D> > entry_velocities;
-            if(physicsStep->takeIndividualEntryPointVelocities(entry_velocities))
+            for(auto const& entry_velocities : saved_entry_velocities)
                 this->individualScheduler->setInitialPointVelocities(entry_velocities);
         }
-        if(anchor_dt > 0 && !this->individualScheduler->options().force_synchronized)
+        else
         {
-            std::uint64_t first_end_ticks = this->individualScheduler->nextEventTick();
+            for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
+            {
+                std::vector<std::pair<std::size_t, Vector3D> > entry_velocities;
+                if(physicsStep->takeIndividualEntryPointVelocities(entry_velocities))
+                    this->individualScheduler->setInitialPointVelocities(entry_velocities);
+            }
+        }
+        bool direct_seeded = false;
+        if(allow_direct_seed)
+        {
+            if(direct_seed_enabled)
+            {
+                IndividualTimeStepScheduler& scheduler = *this->individualScheduler;
+                IndividualTimeStepOptions const& sched_opts = scheduler.options();
+                std::vector<CellTimeState>& states = scheduler.states();
+                int all_have_limits = local_have_seed_limits ? 1 : 0;
 #ifdef RICH_MPI
-            MPI_Allreduce(MPI_IN_PLACE, &first_end_ticks, 1, MPI_UINT64_T,
-                          MPI_MIN, MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE, &all_have_limits, 1, MPI_INT, MPI_MIN,
+                              MPI_COMM_WORLD);
 #endif
-            if(first_end_ticks > 0 &&
-               first_end_ticks != std::numeric_limits<std::uint64_t>::max())
-                this->individualScheduler->alignFreshTimelineToDoublingPhase(first_end_ticks);
+                if(all_have_limits != 0)
+                {
+                    // Fold in any non-hydro per-cell limits (e.g. RadiationStep),
+                    // respecting radiation_anchor_band (and recording
+                    // radiation_accuracy_limit so Event 1 subcycles identically to
+                    // RadiationStep::suggestIndividualTimeSteps).
+                    std::vector<double> seed_rad_accuracy(owned_count, 0.0);
+                    for(std::shared_ptr<PhysicsStep> const& physicsStep : this->physics)
+                    {
+                        if(physicsStep->contributesIndividualHydrodynamicSignal())
+                            continue;
+                        std::vector<double> step_limits;
+                        int ok = (owned_count == 0 ||
+                                  (!physicsStep->cellTimeStepLimitsStale() &&
+                                   physicsStep->collectCellTimeStepLimits(step_limits) &&
+                                   step_limits.size() >= owned_count)) ? 1 : 0;
+                        int any_collected = (owned_count > 0 && !step_limits.empty()) ? 1 : 0;
+#ifdef RICH_MPI
+                        MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN,
+                                      MPI_COMM_WORLD);
+                        MPI_Allreduce(MPI_IN_PLACE, &any_collected, 1, MPI_INT, MPI_MAX,
+                                      MPI_COMM_WORLD);
+#endif
+                        if(ok == 0 || any_collected == 0)
+                            continue;
+                        bool const relax_band = sched_opts.radiation_anchor_band > 0.0 &&
+                            sched_opts.radiation_anchor_band < 1.0;
+                        for(std::size_t i = 0; i < owned_count; ++i)
+                        {
+                            double lim = step_limits[i];
+                            if(!(std::isfinite(lim) && lim > 0.0))
+                                continue;
+                            if(relax_band &&
+                               lim >= sched_opts.radiation_anchor_band * anchor_dt &&
+                               lim < anchor_dt)
+                            {
+                                if(seed_rad_accuracy[i] <= 0.0 || lim < seed_rad_accuracy[i])
+                                    seed_rad_accuracy[i] = lim;
+                                lim = anchor_dt;
+                            }
+                            seed_limits[i] = std::min(seed_limits[i], lim);
+                        }
+                    }
+                    // Verify canonical identity mesh before using index-aligned geometry.
+                    bool have_canonical_mesh = this->tess.GetPointNo() == owned_count;
+                    if(have_canonical_mesh)
+                    {
+                        Tessellation3D::AllPointsMap const& build_map =
+                            this->tess.GetIndicesInAllPoints();
+                        if(!build_map.empty())
+                        {
+                            for(std::size_t i = 0; have_canonical_mesh && i < owned_count; ++i)
+                            {
+                                auto const entry = build_map.find(i);
+                                have_canonical_mesh = entry != build_map.end() && entry->second == i;
+                            }
+                        }
+                    }
+                    // Guard against box-wall exit over multi-bin seeded intervals
+                    // (FPE-safe against FE_OVERFLOW when v_out is tiny).
+                    if(have_canonical_mesh && owned_count > 0)
+                    {
+                        auto const box = this->tess.GetBoxCoordinates();
+                        auto const clamp_wall = [](double& lim, double const dist, double const v_out)
+                        {
+                            if(!(v_out > 0.0 && dist > 0.0 &&
+                                 std::isfinite(v_out) && std::isfinite(dist)))
+                                return;
+                            constexpr double Guard = 1e140;
+                            if(dist < Guard && v_out > dist * 1e-140)
+                                lim = std::min(lim, 0.5 * dist / v_out);
+                        };
+                        for(std::size_t i = 0; i < owned_count; ++i)
+                        {
+                            Vector3D const& p = this->tess.GetMeshPoint(i);
+                            Vector3D const& v = seed_point_velocities[i];
+                            if(v.x > 0.0)
+                                clamp_wall(seed_limits[i], box.second.x - p.x, v.x);
+                            else if(v.x < 0.0)
+                                clamp_wall(seed_limits[i], p.x - box.first.x, -v.x);
+                            if(v.y > 0.0)
+                                clamp_wall(seed_limits[i], box.second.y - p.y, v.y);
+                            else if(v.y < 0.0)
+                                clamp_wall(seed_limits[i], p.y - box.first.y, -v.y);
+                            if(v.z > 0.0)
+                                clamp_wall(seed_limits[i], box.second.z - p.z, v.z);
+                            else if(v.z < 0.0)
+                                clamp_wall(seed_limits[i], p.z - box.first.z, -v.z);
+                        }
+                    }
+                    // Apply the same anchor-boundary tiny-count hysteresis as commitEvent.
+                    if(sched_opts.initial_bin > 0)
+                    {
+                        double const hyst_floor = 0.82 * anchor_dt;
+                        std::uint64_t counts[3] = {
+                            static_cast<std::uint64_t>(owned_count), 0, 0};
+                        for(double const lim : seed_limits)
+                        {
+                            if(std::isfinite(lim) && lim > 0.0 && lim < anchor_dt)
+                            {
+                                if(lim < hyst_floor)
+                                    ++counts[1];
+                                else
+                                    ++counts[2];
+                            }
+                        }
+#ifdef RICH_MPI
+                        MPI_Allreduce(MPI_IN_PLACE, counts, 3, MPI_UINT64_T,
+                                      MPI_SUM, MPI_COMM_WORLD);
+#endif
+                        if(counts[0] >= 10000 && counts[1] == 0 &&
+                           counts[2] > 0 && counts[2] <= counts[0] / 10000)
+                        {
+                            for(double& lim : seed_limits)
+                                if(std::isfinite(lim) && lim >= hyst_floor && lim < anchor_dt)
+                                    lim = anchor_dt;
+                        }
+                    }
+                    double min_seed_limit = std::numeric_limits<double>::infinity();
+                    int seed_valid = 1;
+                    for(double const lim : seed_limits)
+                    {
+                        if(!(std::isfinite(lim) && lim > 0.0))
+                        {
+                            if(!(std::isinf(lim) && lim > 0.0))
+                                seed_valid = 0;
+                        }
+                        else
+                        {
+                            min_seed_limit = std::min(min_seed_limit, lim);
+                        }
+                    }
+#ifdef RICH_MPI
+                    MPI_Allreduce(MPI_IN_PLACE, &seed_valid, 1, MPI_INT, MPI_MIN,
+                                  MPI_COMM_WORLD);
+                    MPI_Allreduce(MPI_IN_PLACE, &min_seed_limit, 1, MPI_DOUBLE, MPI_MIN,
+                                  MPI_COMM_WORLD);
+#endif
+                    if(seed_valid != 0 && min_seed_limit >= scheduler.timeQuantum())
+                    {
+                        std::vector<std::uint8_t> target_bins(owned_count, sched_opts.initial_bin);
+                        for(std::size_t i = 0; i < owned_count; ++i)
+                            target_bins[i] = scheduler.binForTimeStep(seed_limits[i]);
+                        scheduler.seedSynchronizedBins(target_bins);
+                        scheduler.enforceNeighborBinClosure(this->tess, this->cells);
+                        for(std::size_t i = 0; i < owned_count; ++i)
+                            if(seed_rad_accuracy[i] > 0.0)
+                                states[i].radiation_accuracy_limit = seed_rad_accuracy[i];
+                        // Bound genuine entry RoundCells3D centroid-rounding offsets dw
+                        // over the final post-closure interval so |dw| * dt_seeded <= 0.75 * d_cm.
+                        // Never touch Eulerian/static meshes, pinned no_move cells (w==0),
+                        // CorrectPointOverShoot/SlowDownAll radial damping, or box-wall speeds.
+                        if(has_entry_velocities != 0 && have_canonical_mesh && owned_count > 0)
+                        {
+                            constexpr double Guard = 1e140;
+                            auto const box = this->tess.GetBoxCoordinates();
+                            auto const wall_ok = [](double const w_new_c, double const w_old_c,
+                                                    double const dist, double const dt_s)
+                            {
+                                if(!(w_new_c > 0.0 && w_new_c > w_old_c))
+                                    return true;
+                                if(!(dist > 0.0 && std::isfinite(dist)))
+                                    return false;
+                                if(w_new_c < Guard && dt_s < Guard)
+                                    return w_new_c * dt_s <= 0.3 * dist;
+                                return false;
+                            };
+                            for(std::size_t i = 0; i < owned_count; ++i)
+                            {
+                                double const dt_seeded = std::ldexp(
+                                    scheduler.timeQuantum(), static_cast<int>(states[i].time_bin));
+                                if(!(dt_seeded > first_step && std::isfinite(dt_seeded)))
+                                    continue;
+                                Vector3D const& w_old = states[i].point_velocity;
+                                double const w_mag = fastabs(w_old);
+                                if(!(w_mag > 0.0 && std::isfinite(w_mag) && w_mag < Guard))
+                                    continue;
+                                Vector3D const& v_cell = this->cells[i].velocity;
+                                double const v_mag = fastabs(v_cell);
+                                if(!std::isfinite(v_mag) || v_mag >= Guard)
+                                    continue;
+                                // Skip cells slowed down radially (CorrectPointOverShoot / SlowDownAll).
+                                if(v_mag > 0.0 && w_mag < v_mag &&
+                                   ScalarProd(w_old, v_cell) >= (1.0 - 1e-4) * w_mag * v_mag)
+                                    continue;
+                                Vector3D const s_minus_r =
+                                    this->tess.GetCellCM(i) - this->tess.GetMeshPoint(i);
+                                double const d_cm = fastabs(s_minus_r);
+                                Vector3D const dw = w_old - v_cell;
+                                double const dw_mag = fastabs(dw);
+                                if(!(d_cm > 0.0 && dw_mag > 0.0 &&
+                                     d_cm < Guard && dw_mag < Guard &&
+                                     dt_seeded > d_cm * 1e-140 &&
+                                     std::isfinite(d_cm) && std::isfinite(dw_mag)))
+                                    continue;
+                                // Require dw strictly aligned with (CM - r) (RoundCells3D offset).
+                                if(ScalarProd(dw, s_minus_r) < (1.0 - 1e-6) * dw_mag * d_cm)
+                                    continue;
+                                double const max_dw = 0.75 * d_cm / dt_seeded;
+                                if(!(dw_mag > max_dw))
+                                    continue;
+                                Vector3D const w_new = v_cell + dw * (max_dw / dw_mag);
+                                Vector3D const& p = this->tess.GetMeshPoint(i);
+                                if(wall_ok(w_new.x, w_old.x, box.second.x - p.x, dt_seeded) &&
+                                   wall_ok(-w_new.x, -w_old.x, p.x - box.first.x, dt_seeded) &&
+                                   wall_ok(w_new.y, w_old.y, box.second.y - p.y, dt_seeded) &&
+                                   wall_ok(-w_new.y, -w_old.y, p.y - box.first.y, dt_seeded) &&
+                                   wall_ok(w_new.z, w_old.z, box.second.z - p.z, dt_seeded) &&
+                                   wall_ok(-w_new.z, -w_old.z, p.z - box.first.z, dt_seeded))
+                                {
+                                    states[i].point_velocity = w_new;
+                                }
+                            }
+                        }
+                        int refreshed = seed_accelerations.empty() ? 0 : 1;
+#ifdef RICH_MPI
+                        MPI_Allreduce(MPI_IN_PLACE, &refreshed, 1, MPI_INT, MPI_MAX,
+                                      MPI_COMM_WORLD);
+#endif
+                        int accel_size_ok = (refreshed == 0 ||
+                                             seed_accelerations.size() == owned_count) ? 1 : 0;
+#ifdef RICH_MPI
+                        MPI_Allreduce(MPI_IN_PLACE, &accel_size_ok, 1, MPI_INT, MPI_MIN,
+                                      MPI_COMM_WORLD);
+#endif
+                        if(refreshed != 0 && accel_size_ok != 0 &&
+                           seed_accelerations.size() == owned_count)
+                        {
+                            for(std::size_t i = 0; i < owned_count; ++i)
+                            {
+                                states[i].cached_acceleration = seed_accelerations[i];
+                                states[i].gravity_half_kick_pending = true;
+                            }
+                        }
+                        direct_seeded = true;
+                        std::array<unsigned long long, 64> bin_hist{};
+                        for(CellTimeState const& st : states)
+                            ++bin_hist[std::min<std::size_t>(st.time_bin, 63)];
+#ifdef RICH_MPI
+                        MPI_Allreduce(MPI_IN_PLACE, bin_hist.data(), 64,
+                                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+                        if(this->rank == 0)
+                        {
+                            std::cout << "RICH_INDIVIDUAL_DIRECT_SEED time=" << std::setprecision(12)
+                                      << this->tracker.getTime()
+                                      << " accel_refreshed=" << refreshed << " bins=[";
+                            bool first_b = true;
+                            for(int b = 0; b < 64; ++b)
+                                if(bin_hist[static_cast<std::size_t>(b)] > 0)
+                                {
+                                    if(!first_b) std::cout << ", ";
+                                    std::cout << "b" << b << ":" << bin_hist[static_cast<std::size_t>(b)];
+                                    first_b = false;
+                                }
+                            std::cout << "]" << std::setprecision(6) << std::endl;
+                        }
+                    }
+                }
+            }
+            if(!direct_seeded)
+            {
+                std::uint64_t first_end_ticks = this->individualScheduler->nextEventTick();
+#ifdef RICH_MPI
+                MPI_Allreduce(MPI_IN_PLACE, &first_end_ticks, 1, MPI_UINT64_T,
+                              MPI_MIN, MPI_COMM_WORLD);
+#endif
+                if(first_end_ticks > 0 &&
+                   first_end_ticks != std::numeric_limits<std::uint64_t>::max())
+                    this->individualScheduler->alignFreshTimelineToDoublingPhase(first_end_ticks);
+            }
         }
         if(this->rank == 0 && anchor_margin > 0)
             std::cout << std::setprecision(12)
@@ -7531,8 +8423,9 @@ void Simulation::stepIndividual(void)
                       << " anchor_dt=" << (anchor_dt > 0 ? anchor_dt : this->tsc->GetTimeStep())
                       << " entry_bound=" << entry_bound
                       << " first_interval=" << this->individualScheduler->nextEventTimeStep() << std::endl;
-        this->individualScheduler->enforceNeighborBinClosure(
-            this->tess, this->cells);
+        if(!direct_seeded)
+            this->individualScheduler->enforceNeighborBinClosure(
+                this->tess, this->cells);
     }
 
     this->lastPhysicsTimes.clear();

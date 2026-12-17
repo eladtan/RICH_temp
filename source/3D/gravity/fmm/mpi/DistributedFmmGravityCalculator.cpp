@@ -3707,7 +3707,7 @@ void DistributedFmmGravityCalculator::solveOwned(
             "DistributedFmmGravityCalculator::solve output validation", comm_);
     }
 #ifdef __GLIBC__
-    if(stats_.letTopologyRebuilt || stats_.processTopologyRebuilt)
+    if(stats_.processTopologyRebuilt)
         malloc_trim(0);
 #endif
     stats_.totalSeconds = elapsed(totalStart);
