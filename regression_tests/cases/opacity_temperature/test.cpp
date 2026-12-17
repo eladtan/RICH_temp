@@ -67,7 +67,7 @@ int main(int argc, char **argv)
         cell.pressure = 3.0;
         cell.tracers[0] = 0.7;
         cell.ID = 42;
-        cell.Eg.assign(ENERGY_GROUPS_NUM, 7.0);
+        cell.Eg.fill(7.0);
         const double *groupStorage = cell.Eg.data();
         const double originalTemperature = cell.temperature;
         const double faceTemperature = std::exp(5.3);
