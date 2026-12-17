@@ -239,6 +239,11 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 	for(std::size_t i = 0; i < no_calc_.size(); ++i)
 		no_calc_indices[i] = binary_index_find(ComputationalCell3D::stickerNames, no_calc_[i]);
 
+	double const anchor = (context.anchor_time_step > 0.0 &&
+		std::isfinite(context.anchor_time_step))
+		? context.anchor_time_step
+		: 0.0;
+
 	VOLT::HostParallelFor("rich.hydro.timestep", active_count, [&](std::size_t k)
 	{
 		std::size_t const index = context.active_indices[k];
@@ -249,6 +254,7 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 
 		const double sound_speed = eos.de2c(cell.density, cell.internal_energy,
 			cell.tracers, ComputationalCell3D::tracerNames);
+		double base_signal_speed = 0;
 		double signal_speed = 0;
 		double maximum_face_area = 0;
 		const face_vec& faces = tess.GetCellFaces(index);
@@ -256,7 +262,8 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 		{
 			Vector3D normal = tess.Normal(face);
 			normal *= 1.0 / fastabs(normal);
-			double face_speed = std::abs(ScalarProd(normal, cell.velocity - face_velocities.at(face)));
+			double const base_face_speed = std::abs(ScalarProd(normal, cell.velocity - face_velocities.at(face)));
+			double face_speed = base_face_speed;
 			if(!tess.BoundaryFace(face))
 			{
 				auto const neighbors = tess.GetFaceNeighbors(face);
@@ -273,6 +280,7 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 					face_speed = std::max(face_speed, jump_speed);
 				}
 			}
+			base_signal_speed = std::max(base_signal_speed, sound_speed + base_face_speed);
 			signal_speed = std::max(signal_speed, sound_speed + face_speed);
 			maximum_face_area = std::max(maximum_face_area, tess.GetArea(face));
 		}
@@ -281,7 +289,18 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 		{
 			const double effective_radius = std::min(tess.GetWidth(index),
 				tess.GetVolume(index) / maximum_face_area);
-			hydro_limit = cfl_ * effective_radius / signal_speed;
+			const double jump_hydro_limit = cfl_ * effective_radius / signal_speed;
+			if(anchor > 0.0)
+			{
+				const double base_hydro_limit = base_signal_speed > 0
+					? (cfl_ * effective_radius / base_signal_speed)
+					: std::numeric_limits<double>::infinity();
+				hydro_limit = base_hydro_limit < anchor
+					? base_hydro_limit
+					: std::max(anchor, jump_hydro_limit);
+			}
+			else
+				hydro_limit = jump_hydro_limit;
 		}
 		time_step_limits.at(index) = std::min(time_step_limits.at(index),
 			hydro_limit);

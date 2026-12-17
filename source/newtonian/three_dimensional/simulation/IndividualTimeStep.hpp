@@ -492,6 +492,38 @@ public:
         }
     }
 
+    /** Shift a freshly initialized timeline (current_tick_ == 0) forward by
+     *  one collective initial interval (`shift_ticks = 2^start_bin`) while
+     *  preserving the exact physical start time (`time_origin_ + current_tick_ * dt_q`).
+     *  This places Event 1's end tick on an even `2^(start_bin + 1)` boundary
+     *  so cells whose physical limit already allows `start_bin + 1` promote
+     *  immediately at Event 1 (`2 -> 4 -> 8 -> 16`) instead of executing a
+     *  redundant second all-active step solely to cross odd tick `1 -> 2`.
+     */
+    void alignFreshTimelineToDoublingPhase(std::uint64_t const shift_ticks)
+    {
+        if(!initialized_ || current_tick_ != 0 || options_.force_synchronized)
+            return;
+        if(options_.initial_bin >= options_.maximum_bin)
+            return;
+        if(shift_ticks == 0 || shift_ticks > std::numeric_limits<std::uint64_t>::max() / 2)
+            return;
+        if(shift_ticks >= ticksForBin(options_.maximum_bin))
+            return;
+        if((shift_ticks & (shift_ticks - std::uint64_t(1))) != 0)
+            return;
+        time_origin_ -= time_quantum_ * static_cast<double>(shift_ticks);
+        current_tick_ = shift_ticks;
+        last_full_source_sweep_tick_ = shift_ticks;
+        for(CellTimeState& state : states_)
+        {
+            state.begin_tick = shift_ticks;
+            state.last_primitive_tick = shift_ticks;
+            state.end_tick = shift_ticks + shift_ticks;
+        }
+        RebuildScheduleCounts();
+    }
+
     struct ChangeWakeFinalization
     {
         // Next scheduled event over all ranks, which the wakes leave unchanged.

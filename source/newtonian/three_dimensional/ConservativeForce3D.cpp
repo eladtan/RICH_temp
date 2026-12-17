@@ -12,6 +12,10 @@
 
 namespace
 {
+	// Safety factor for individual-timestep gravitational limits (dt_g = eta_g * sqrt(w / |g|)).
+	// Leaves Global SuggestInverseTimeStep() / dt_ untouched (0 ULP Global).
+	constexpr double kIndividualGravityEta = 0.25;
+
 	void RequireOnEveryRank(bool valid, char const* message)
 	{
 #ifdef RICH_MPI
@@ -390,7 +394,8 @@ void ConservativeForce3D::ApplyIndividual(
 			const double inverse_dt =
 				fastsqrt(acceleration / tess.GetWidth(index));
 			active_inv_dt[target] = inverse_dt;
-			individual_time_step_limits_[index] = 1.0 / inverse_dt;
+			if(inverse_dt > 0)
+				individual_time_step_limits_[index] = kIndividualGravityEta / inverse_dt;
 		});
 		for(std::size_t target = 0; target < n_active; ++target)
 			dt_ = std::max(dt_, active_inv_dt[target]);
@@ -518,8 +523,12 @@ void ConservativeForce3D::SuggestIndividualTimeSteps(
 		double limit = std::numeric_limits<double>::infinity();
 		if(index < individual_time_step_limits_.size())
 			limit = individual_time_step_limits_[index];
-		else if(index < acc_buf_.size() && fastabs(acc_buf_[index]) > 0)
-			limit = fastsqrt(tess.GetWidth(index) / fastabs(acc_buf_[index]));
+		else if(index < acc_buf_.size())
+		{
+			double const magnitude = fastabs(acc_buf_[index]);
+			if(magnitude > 0)
+				limit = kIndividualGravityEta * fastsqrt(tess.GetWidth(index) / magnitude);
+		}
 		time_step_limits.at(index) = std::min(time_step_limits.at(index), limit);
 	});
 }
@@ -576,8 +585,11 @@ void ConservativeForce3D::SynchronizedIndividualLimits(
 	{
 		double const magnitude = fastabs(accelerations[index]);
 		if(magnitude > 0)
-			limits[index] = std::min(limits[index],
-				1.0 / fastsqrt(magnitude / tess.GetWidth(index)));
+		{
+			double const inverse_dt = fastsqrt(magnitude / tess.GetWidth(index));
+			if(inverse_dt > 0)
+				limits[index] = std::min(limits[index], kIndividualGravityEta / inverse_dt);
+		}
 	});
 }
 

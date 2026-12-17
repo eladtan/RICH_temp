@@ -1,7 +1,10 @@
 #include "DiffusionForce.hpp"
+#include "STAgreyOpacity.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <boost/math/special_functions/pow.hpp>
@@ -43,7 +46,122 @@ double CalcEnthalpyEddingtonFactor(Vector3D const& grad, double const diff_coeff
     return lambda / 3.0 + boost::math::pow<2>(limiter_times_r / 3.0);
 }
 
+bool CheckDiffusionAllActiveIdentity(
+    Tessellation3D const& tess,
+    std::vector<ComputationalCell3D> const& cells,
+    IndividualStepContext const& context)
+{
+    std::size_t const N = tess.GetPointNo();
+    std::size_t const total_points = tess.GetTotalPointNumber();
+    bool local_ok = !tess.HasPeriodic() &&
+        N == tess.GetAllPointsNo() &&
+        context.active_indices.size() == N &&
+        context.active_mask.size() >= N &&
+        total_points >= N &&
+        cells.size() >= total_points;
+    for(std::size_t i = 0; local_ok && i < N; ++i)
+        if(context.active_mask[i] == 0)
+            local_ok = false;
+    if(local_ok)
+    {
+        auto const& local_to_canonical = tess.GetIndicesInAllPoints();
+        if(local_to_canonical.size() < N)
+        {
+            local_ok = false;
+        }
+        else
+        {
+            auto it = local_to_canonical.begin();
+            for(std::size_t c = 0; c < N; ++c, ++it)
+            {
+                if(it == local_to_canonical.end() ||
+                   it->first != c || it->second != c ||
+                   tess.GetInputIndexForAllPoint(c) != c)
+                {
+                    local_ok = false;
+                    break;
+                }
+            }
+            for(; local_ok && it != local_to_canonical.end(); ++it)
+            {
+                if(it->first < N || it->first >= total_points || it->second >= N)
+                    local_ok = false;
+            }
+        }
+    }
 #ifdef RICH_MPI
+    if(local_ok)
+    {
+        auto const peers = tess.GetDuplicatedProcs();
+        auto const& dup_pts = tess.GetDuplicatedPoints();
+        auto const& dup_all = tess.GetDuplicatedAllPointIndices();
+        auto const& ghost_indices = tess.GetGhostIndeces();
+        if(peers.size() != dup_pts.size() ||
+           peers.size() != dup_all.size() ||
+           peers.size() != ghost_indices.size())
+        {
+            local_ok = false;
+        }
+        std::vector<unsigned char> ghost_covered(local_ok ? (total_points - N) : 0, 0);
+        for(std::size_t p = 0; local_ok && p < peers.size(); ++p)
+        {
+            if(dup_pts[p].size() != dup_all[p].size())
+            {
+                local_ok = false;
+                break;
+            }
+            for(std::size_t k = 0; k < dup_pts[p].size(); ++k)
+            {
+                std::size_t const idx = dup_pts[p][k];
+                if(idx >= N || dup_all[p][k] != idx)
+                {
+                    local_ok = false;
+                    break;
+                }
+            }
+            for(std::size_t g : ghost_indices[p])
+            {
+                if(g < N || g >= total_points)
+                {
+                    local_ok = false;
+                    break;
+                }
+                ghost_covered[g - N] = 1;
+            }
+        }
+        for(std::size_t g = N; local_ok && g < total_points; ++g)
+            if(ghost_covered[g - N] == 0 && !tess.IsPointOutsideBox(g))
+                local_ok = false;
+    }
+    int ok_int = local_ok ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &ok_int, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    return ok_int != 0;
+#else
+    for(std::size_t g = N; local_ok && g < total_points; ++g)
+        if(!tess.IsPointOutsideBox(g))
+            local_ok = false;
+    return local_ok;
+#endif
+}
+
+#ifdef RICH_MPI
+static_assert(sizeof(double) == sizeof(std::uint64_t),
+    "DiffusionForce requires 64-bit IEEE double");
+
+inline std::uint64_t DoubleToU64(double value)
+{
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+inline double U64ToDouble(std::uint64_t bits)
+{
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 struct DiffusionGhostSlot
 {
     std::size_t id;
@@ -52,12 +170,15 @@ struct DiffusionGhostSlot
 
 // Flat-vector replacement for CollectIndividualGhostSourceIndices: avoids
 // building a per-call std::map RB-tree over all owned cells while enforcing
-// the exact same collective metadata check.
+// the exact same collective metadata check, and fuses the optional
+// demand-driven R2 filter agreement into the same MPI_Allreduce.
 std::vector<std::vector<std::size_t> > CollectDiffusionGhostSources(
-    Tessellation3D const& tess)
+    Tessellation3D const& tess,
+    bool local_demand_r2_ok,
+    bool& use_demand_r2)
 {
     const std::size_t owned_count = tess.GetPointNo();
-    auto const& peers = tess.GetDuplicatedProcs();
+    auto const peers = tess.GetDuplicatedProcs();
     auto const& duplicated_all_points = tess.GetDuplicatedAllPointIndices();
     auto const& local_to_canonical = tess.GetIndicesInAllPoints();
     bool metadata_valid = peers.size() == duplicated_all_points.size() &&
@@ -149,11 +270,11 @@ std::vector<std::vector<std::size_t> > CollectDiffusionGhostSources(
             sources[peer].end());
     }
 
-    int metadata_valid_int = metadata_valid ? 1 : 0;
-    MPI_Allreduce(MPI_IN_PLACE, &metadata_valid_int, 1, MPI_INT, MPI_MIN,
-        MPI_COMM_WORLD);
-    if(metadata_valid_int == 0)
+    int votes[2] = {metadata_valid ? 1 : 0, local_demand_r2_ok ? 1 : 0};
+    MPI_Allreduce(MPI_IN_PLACE, votes, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(votes[0] == 0)
         throw UniversalError("Individual ghost source metadata is invalid");
+    use_demand_r2 = (votes[1] != 0);
     return sources;
 }
 
@@ -172,44 +293,130 @@ void ForEachGhostSlot(
         apply(it->slot);
 }
 
-void exchange_individual_diffusion_kinematics(
+template<class EnsureGhostSlotsFn>
+void exchange_individual_diffusion_kinematics_and_requests(
     Tessellation3D const& tess,
     std::vector<ComputationalCell3D> const& cells,
+    IndividualStepContext const& context,
     std::vector<std::vector<std::size_t> > const& source_indices,
+    bool use_demand_r2,
+    std::vector<std::vector<std::size_t> > const& outgoing_r2_req_ids,
+    EnsureGhostSlotsFn&& ensure_ghost_slots,
     std::vector<DiffusionGhostSlot> const& ghost_slots,
     std::vector<double>& new_Er,
-    std::vector<Vector3D>& velocities)
+    std::vector<Vector3D>& velocities,
+    std::vector<std::vector<std::size_t> >& r2_source_indices)
 {
-    using TaggedKinematics = std::pair<std::size_t, std::array<double, 4> >;
-    std::vector<std::vector<TaggedKinematics> > outgoing(source_indices.size());
-    for(std::size_t peer = 0; peer < source_indices.size(); ++peer)
+    std::size_t const peer_count = source_indices.size();
+    std::vector<std::vector<std::uint64_t> > outgoing(peer_count);
+    for(std::size_t peer = 0; peer < peer_count; ++peer)
     {
-        outgoing[peer].reserve(source_indices[peer].size());
+        std::size_t active_count = 0;
+        for(std::size_t source : source_indices[peer])
+            if(context.isActive(source))
+                ++active_count;
+        std::size_t const req_count =
+            (use_demand_r2 && peer < outgoing_r2_req_ids.size())
+            ? outgoing_r2_req_ids[peer].size() : 0;
+        if(active_count == 0 && req_count == 0)
+            continue;
+        auto& buf = outgoing[peer];
+        buf.reserve(1 + 5 * active_count + req_count);
+        buf.push_back(static_cast<std::uint64_t>(active_count));
         for(std::size_t source : source_indices[peer])
         {
+            if(!context.isActive(source))
+                continue;
             Vector3D const& v = velocities[source];
-            outgoing[peer].emplace_back(
-                cells[source].ID,
-                std::array<double, 4>{new_Er[source], v.x, v.y, v.z});
+            buf.push_back(static_cast<std::uint64_t>(cells[source].ID));
+            buf.push_back(DoubleToU64(new_Er[source]));
+            buf.push_back(DoubleToU64(v.x));
+            buf.push_back(DoubleToU64(v.y));
+            buf.push_back(DoubleToU64(v.z));
+        }
+        if(req_count > 0)
+        {
+            for(std::size_t req_id : outgoing_r2_req_ids[peer])
+                buf.push_back(static_cast<std::uint64_t>(req_id));
         }
     }
     auto const incoming = MPI_exchange_data(tess.GetDuplicatedProcs(), outgoing);
+    if(use_demand_r2)
+        r2_source_indices.assign(peer_count, std::vector<std::size_t>());
+    std::vector<std::pair<std::size_t, std::size_t> > peer_id_map;
     // Several communication paths may supply the same ID. Match the
     // tessellation synchronization rule: the final peer's value wins.
-    for(auto const& peer_values : incoming)
-        for(auto const& tagged : peer_values)
-            ForEachGhostSlot(ghost_slots, tagged.first, [&](std::size_t slot)
+    for(std::size_t peer = 0; peer < incoming.size(); ++peer)
+    {
+        auto const& words = incoming[peer];
+        if(words.empty())
+            continue;
+        std::size_t const n_kin = static_cast<std::size_t>(words[0]);
+        if(n_kin > (words.size() - 1) / 5)
+            throw UniversalError("Corrupt individual diffusion kinematics payload");
+        std::size_t const req_offset = 1 + 5 * n_kin;
+        if(n_kin > 0)
+        {
+            ensure_ghost_slots();
+            for(std::size_t k = 0; k < n_kin; ++k)
             {
-                new_Er[slot] = tagged.second[0];
-                velocities[slot] = Vector3D(
-                    tagged.second[1], tagged.second[2], tagged.second[3]);
-            });
+                std::size_t const base = 1 + 5 * k;
+                std::size_t const id = static_cast<std::size_t>(words[base]);
+                double const er_val = U64ToDouble(words[base + 1]);
+                Vector3D const v_val(
+                    U64ToDouble(words[base + 2]),
+                    U64ToDouble(words[base + 3]),
+                    U64ToDouble(words[base + 4]));
+                ForEachGhostSlot(ghost_slots, id, [&](std::size_t slot)
+                {
+                    new_Er[slot] = er_val;
+                    velocities[slot] = v_val;
+                });
+            }
+        }
+        if(use_demand_r2 && req_offset < words.size() && peer < source_indices.size())
+        {
+            auto const& peer_sources = source_indices[peer];
+            if(peer_sources.empty())
+                continue;
+            peer_id_map.clear();
+            peer_id_map.reserve(peer_sources.size());
+            for(std::size_t local : peer_sources)
+                peer_id_map.emplace_back(cells[local].ID, local);
+            std::sort(peer_id_map.begin(), peer_id_map.end(),
+                [](std::pair<std::size_t, std::size_t> const& a,
+                   std::pair<std::size_t, std::size_t> const& b)
+                {
+                    return a.first < b.first;
+                });
+            auto& out_r2 = r2_source_indices[peer];
+            out_r2.reserve(words.size() - req_offset);
+            for(std::size_t w = req_offset; w < words.size(); ++w)
+            {
+                std::size_t const req_id = static_cast<std::size_t>(words[w]);
+                auto it = std::lower_bound(peer_id_map.begin(), peer_id_map.end(), req_id,
+                    [](std::pair<std::size_t, std::size_t> const& entry, std::size_t target)
+                    {
+                        return entry.first < target;
+                    });
+                for(; it != peer_id_map.end() && it->first == req_id; ++it)
+                    out_r2.push_back(it->second);
+            }
+            if(out_r2.size() > 1)
+            {
+                std::sort(out_r2.begin(), out_r2.end());
+                out_r2.erase(std::unique(out_r2.begin(), out_r2.end()), out_r2.end());
+            }
+        }
+    }
 }
 
+template<class EnsureGhostSlotsFn>
 void exchange_individual_diffusion_r2(
     Tessellation3D const& tess,
     std::vector<ComputationalCell3D> const& cells,
     std::vector<std::vector<std::size_t> > const& source_indices,
+    EnsureGhostSlotsFn&& ensure_ghost_slots,
     std::vector<DiffusionGhostSlot> const& ghost_slots,
     std::vector<double>& values)
 {
@@ -217,17 +424,24 @@ void exchange_individual_diffusion_r2(
     std::vector<std::vector<TaggedField> > outgoing(source_indices.size());
     for(std::size_t peer = 0; peer < source_indices.size(); ++peer)
     {
+        if(source_indices[peer].empty())
+            continue;
         outgoing[peer].reserve(source_indices[peer].size());
         for(std::size_t source : source_indices[peer])
             outgoing[peer].emplace_back(cells[source].ID, values[source]);
     }
     auto const incoming = MPI_exchange_data(tess.GetDuplicatedProcs(), outgoing);
     for(auto const& peer_values : incoming)
+    {
+        if(peer_values.empty())
+            continue;
+        ensure_ghost_slots();
         for(auto const& tagged : peer_values)
             ForEachGhostSlot(ghost_slots, tagged.first, [&](std::size_t slot)
             {
                 values[slot] = tagged.second;
             });
+    }
 }
 #endif
 }
@@ -293,21 +507,22 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
 	    std::vector<size_t> neighbors;
-	    face_vec faces;
 		size_t const N = tess.GetPointNo();
 	    if(cells.size() < N || extensives.size() < N ||
 	       (context != nullptr && context->active_mask.size() < N))
 	        throw std::invalid_argument("DiffusionForce individual cell counts are inconsistent");
 	    if(context != nullptr && diffusion_.implicit_enthalpy_advection_)
 	        throw UniversalError("Diffusion::implicit_enthalpy_advection_ is not supported with individual time steps");
-	    std::vector<double> old_erad(N, 0.0);
+	    std::vector<double> old_erad;
 	    if(context == nullptr)
 	    {
+	        old_erad.resize(N, 0.0);
 	        for(size_t i = 0; i < N; ++i)
 	            old_erad[i] = extensives[i].Erad;
 	    }
-	    else
+	    else if(!context->active_indices.empty())
 	    {
+	        old_erad.assign(N, 0.0);
 	        for(size_t i : context->active_indices)
 	        {
 	            if(i >= N)
@@ -317,14 +532,52 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	    }
         const std::size_t field_count = context == nullptr ? N :
             std::min(cells.size(), tess.GetTotalPointNumber());
+        auto const& all_face_neighbors = tess.GetAllFaceNeighbors();
+        auto const& mesh_points = tess.getMeshPoints();
+        bool const use_bulk_geometry = (context != nullptr) &&
+            all_face_neighbors.size() >= tess.GetTotalFacesNumber() &&
+            mesh_points.size() >= tess.GetTotalPointNumber();
+        std::vector<unsigned char> is_outside_box;
+        if(use_bulk_geometry && N > 0)
+        {
+            is_outside_box.resize(mesh_points.size(), 0);
+            for(std::size_t idx = 0; idx < mesh_points.size(); ++idx)
+                is_outside_box[idx] = tess.IsPointOutsideBox(idx) ? 1 : 0;
+        }
+        auto const point_outside_box = [&](std::size_t idx) -> bool
+        {
+            return idx < is_outside_box.size() ? (is_outside_box[idx] != 0) : tess.IsPointOutsideBox(idx);
+        };
         std::vector<double> new_Er(field_count, 0.0);
         std::vector<Vector3D> vel;
         std::vector<double> pred_density;
         std::vector<double> pred_temperature;
         bool tracers_overridden = false;
+        bool all_active_identity = false;
+        std::vector<size_t> limiter_cells;
 #ifdef RICH_MPI
         std::vector<std::vector<std::size_t> > ghost_source_indices;
+        std::vector<std::vector<std::size_t> > r2_source_indices;
         std::vector<DiffusionGhostSlot> ghost_slots;
+        bool ghost_slots_built = false;
+        auto const ensure_ghost_slots = [&]()
+        {
+            if(ghost_slots_built)
+                return;
+            ghost_slots_built = true;
+            if(field_count > N)
+            {
+                ghost_slots.reserve(field_count - N);
+                for(std::size_t ghost = N; ghost < field_count; ++ghost)
+                    if(!point_outside_box(ghost))
+                        ghost_slots.push_back(DiffusionGhostSlot{cells[ghost].ID, ghost});
+                std::sort(ghost_slots.begin(), ghost_slots.end(),
+                    [](DiffusionGhostSlot const& a, DiffusionGhostSlot const& b)
+                    {
+                        return a.id < b.id;
+                    });
+            }
+        };
 #endif
 	    if(context == nullptr)
 	    {
@@ -343,7 +596,7 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	        }
 	        for(size_t ghost = N; ghost < field_count; ++ghost)
 	        {
-	            if(!tess.IsPointOutsideBox(ghost))
+	            if(!point_outside_box(ghost))
 	            {
 	                vel[ghost] = cells[ghost].velocity;
 	                new_Er[ghost] = cells[ghost].Erad * cells[ghost].density;
@@ -420,56 +673,150 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	                }
 	            }
 	        }
-#ifdef RICH_MPI
-            ghost_source_indices = CollectDiffusionGhostSources(tess);
-            if(field_count > N)
+            all_active_identity = CheckDiffusionAllActiveIdentity(tess, cells, *context);
+            if(all_active_identity)
             {
-                ghost_slots.reserve(field_count - N);
+#ifdef RICH_MPI
+                std::vector<double> kin(N * 4);
+                for(std::size_t i = 0; i < N; ++i)
+                {
+                    kin[4 * i] = new_Er[i];
+                    kin[4 * i + 1] = vel[i].x;
+                    kin[4 * i + 2] = vel[i].y;
+                    kin[4 * i + 3] = vel[i].z;
+                }
+                MPI_exchange_data(tess, kin, true, 4);
                 for(std::size_t ghost = N; ghost < field_count; ++ghost)
-                    if(!tess.IsPointOutsideBox(ghost))
-                        ghost_slots.push_back(DiffusionGhostSlot{cells[ghost].ID, ghost});
-                std::sort(ghost_slots.begin(), ghost_slots.end(),
-                    [](DiffusionGhostSlot const& a, DiffusionGhostSlot const& b)
+                {
+                    if(!point_outside_box(ghost))
                     {
-                        return a.id < b.id;
-                    });
-            }
-            // Exchange only compact (new_Er, velocity) kinematics (40 B/ghost vs
-            // 200+ B ComputationalCell3D); both come from the same owner-predicted state.
-            exchange_individual_diffusion_kinematics(tess, cells, ghost_source_indices,
-                ghost_slots, new_Er, vel);
+                        new_Er[ghost] = kin[4 * ghost];
+                        vel[ghost].Set(kin[4 * ghost + 1], kin[4 * ghost + 2], kin[4 * ghost + 3]);
+                    }
+                }
 #endif
+            }
+            else
+            {
+                std::vector<unsigned char> limiter_needed(N, 0);
+                limiter_cells.reserve(std::min(N, context->active_indices.size() * 16 + 64));
+                auto const mark_limiter = [&](size_t idx)
+                {
+                    if(idx < N && limiter_needed[idx] == 0)
+                    {
+                        limiter_needed[idx] = 1;
+                        limiter_cells.push_back(idx);
+                    }
+                };
+#ifdef RICH_MPI
+                std::vector<unsigned char> ghost_needed(field_count > N ? field_count - N : 0, 0);
+                bool local_demand_r2_ok = !tess.HasPeriodic();
+#endif
+                for(size_t active : context->active_indices)
+                {
+                    mark_limiter(active);
+                    if(use_bulk_geometry)
+                    {
+                        face_vec const& active_faces = tess.GetCellFaces(active);
+                        for(std::size_t face_idx : active_faces)
+                        {
+                            auto const& fn = all_face_neighbors[face_idx];
+                            std::size_t const neighbor = (fn.first == active) ? fn.second : fn.first;
+                            if(neighbor < N)
+                                mark_limiter(neighbor);
+#ifdef RICH_MPI
+                            else if(!point_outside_box(neighbor))
+                            {
+                                if(neighbor < field_count)
+                                    ghost_needed[neighbor - N] = 1;
+                                else
+                                    local_demand_r2_ok = false;
+                            }
+#endif
+                        }
+                    }
+                    else
+                    {
+                        tess.GetNeighbors(active, neighbors);
+                        for(size_t neighbor : neighbors)
+                        {
+                            if(neighbor < N)
+                                mark_limiter(neighbor);
+#ifdef RICH_MPI
+                            else if(!point_outside_box(neighbor))
+                            {
+                                if(neighbor < field_count)
+                                    ghost_needed[neighbor - N] = 1;
+                                else
+                                    local_demand_r2_ok = false;
+                            }
+#endif
+                        }
+                    }
+                }
+#ifdef RICH_MPI
+                auto const peers = tess.GetDuplicatedProcs();
+                auto const& ghost_indices = tess.GetGhostIndeces();
+                std::vector<std::vector<std::size_t> > outgoing_r2_req_ids;
+                if(local_demand_r2_ok)
+                {
+                    if(ghost_indices.size() != peers.size())
+                    {
+                        local_demand_r2_ok = false;
+                    }
+                    else
+                    {
+                        outgoing_r2_req_ids.resize(peers.size());
+                        std::vector<unsigned char> ghost_covered(ghost_needed.size(), 0);
+                        for(std::size_t peer = 0; peer < peers.size(); ++peer)
+                        {
+                            auto& reqs = outgoing_r2_req_ids[peer];
+                            for(std::size_t g : ghost_indices[peer])
+                            {
+                                if(g >= N && g < field_count && ghost_needed[g - N] != 0)
+                                {
+                                    ghost_covered[g - N] = 1;
+                                    reqs.push_back(cells[g].ID);
+                                }
+                            }
+                            if(reqs.size() > 1)
+                            {
+                                std::sort(reqs.begin(), reqs.end());
+                                reqs.erase(std::unique(reqs.begin(), reqs.end()), reqs.end());
+                            }
+                        }
+                        for(std::size_t k = 0; k < ghost_needed.size(); ++k)
+                        {
+                            if(ghost_needed[k] != 0 && ghost_covered[k] == 0)
+                            {
+                                local_demand_r2_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                bool use_demand_r2 = false;
+                ghost_source_indices = CollectDiffusionGhostSources(tess,
+                    local_demand_r2_ok, use_demand_r2);
+                // Single round-trip exchange: sends active-only (new_Er, velocity)
+                // kinematics (passive cells already match peer's SyncPartialBuildDataReadOnly
+                // copy) and piggybacks exact demand-driven R2 ghost-ID requests.
+                exchange_individual_diffusion_kinematics_and_requests(
+                    tess, cells, *context, ghost_source_indices,
+                    use_demand_r2, outgoing_r2_req_ids,
+                    ensure_ghost_slots, ghost_slots,
+                    new_Er, vel, r2_source_indices);
+                if(!use_demand_r2)
+                    r2_source_indices = ghost_source_indices;
+                for(auto const& peer_sources : r2_source_indices)
+                    for(std::size_t local : peer_sources)
+                        mark_limiter(local);
+#endif
+            }
 		    }
-        std::vector<double> flux_limiter(N, 0.0), R2(field_count,
+        std::vector<double> R2(field_count,
             std::numeric_limits<double>::quiet_NaN());
         std::fill_n(R2.begin(), N, 0.0);
-	    std::vector<size_t> limiter_cells;
-	    if(context != nullptr)
-	    {
-	        std::vector<unsigned char> limiter_needed(N, 0);
-	        limiter_cells.reserve(std::min(N, context->active_indices.size() * 16 + 64));
-	        auto const mark_limiter = [&](size_t idx)
-	        {
-	            if(idx < N && limiter_needed[idx] == 0)
-	            {
-	                limiter_needed[idx] = 1;
-	                limiter_cells.push_back(idx);
-	            }
-	        };
-	        for(size_t active : context->active_indices)
-	        {
-	            mark_limiter(active);
-	            tess.GetNeighbors(active, neighbors);
-	            for(size_t neighbor : neighbors)
-	                if(neighbor < N)
-	                    mark_limiter(neighbor);
-	        }
-#ifdef RICH_MPI
-            for(auto const& peer_sources : ghost_source_indices)
-                for(std::size_t local : peer_sources)
-                    mark_limiter(local);
-#endif
-	    }
 			double max_Er = N == 0 ? 0.0 :
 				*std::max_element(new_Er.begin(), new_Er.begin() + N);
 #ifdef RICH_MPI
@@ -482,6 +829,13 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
     for(size_t i = 0; i < Nzero; ++i)
         zero_indeces.push_back(binary_index_find(ComputationalCell3D::stickerNames, diffusion_.zero_cells_[i]));
 	    ComputationalCell3D dummy_cell;
+	    STAgreyOpacity const* const sta_opacity = (context != nullptr)
+	        ? dynamic_cast<STAgreyOpacity const*>(&diffusion_.D_coefficient_calcualtor)
+	        : nullptr;
+	    double const density_scale =
+	        (diffusion_.length_scale_ > 0.0 && std::isfinite(diffusion_.length_scale_))
+	        ? diffusion_.mass_scale_ / (diffusion_.length_scale_ * diffusion_.length_scale_ * diffusion_.length_scale_)
+	        : 1.0;
 	    if(context != nullptr &&
 	       (phase != IndividualSourcePhase::SecondHalf || individual_time_step_limits_.size() != N))
 	        individual_time_step_limits_.assign(N, std::numeric_limits<double>::infinity());
@@ -492,24 +846,29 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	                return;
 	        if(!momentum_limit_ || !diffusion_.flux_limiter_)
 	        {
-	            flux_limiter[i] = 1.0;
 	            R2[i] = 1.0 / 3.0;
 	            return;
 	        }
 	        double const volume = tess.GetVolume(i);
 	        // Calculate gradient of radiation field
-	        faces = tess.GetCellFaces(i);
-	        tess.GetNeighbors(i, neighbors);
-	        size_t const Nneigh = neighbors.size();
-	        Vector3D const point = tess.GetMeshPoint(i);
+	        face_vec const& faces = tess.GetCellFaces(i);
+	        size_t const Nneigh = faces.size();
+	        if(!use_bulk_geometry)
+	            tess.GetNeighbors(i, neighbors);
+	        Vector3D const point = use_bulk_geometry ? mesh_points[i] : tess.GetMeshPoint(i);
 	        Vector3D gradE(0, 0, 0);
 	        for(size_t j = 0; j < Nneigh; ++j)
 	        {
-	            size_t const neighbor_j = neighbors[j];
-	            Vector3D r_ij = point - tess.GetMeshPoint(neighbor_j);
+	            size_t const face_idx = faces[j];
+	            size_t const neighbor_j = use_bulk_geometry
+	                ? (all_face_neighbors[face_idx].first == i
+	                    ? all_face_neighbors[face_idx].second
+	                    : all_face_neighbors[face_idx].first)
+	                : neighbors[j];
+	            Vector3D r_ij = point - (use_bulk_geometry ? mesh_points[neighbor_j] : tess.GetMeshPoint(neighbor_j));
 	            r_ij *= 1.0 / abs(r_ij);
 	            double Emid = 0;
-	            if(!tess.IsPointOutsideBox(neighbor_j))
+	            if(!point_outside_box(neighbor_j))
 	                Emid = 0.5 * (new_Er[i] + new_Er[neighbor_j]);
 	            else
 	            {
@@ -518,27 +877,50 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	                Emid *= 0.5;
 	                Emid += 0.5 * new_Er[i];
 	            }
-	            gradE += r_ij * (tess.GetArea(faces[j]) * Emid);
+	            gradE += r_ij * (tess.GetArea(face_idx) * Emid);
 	        }
 	        gradE *= -1.0 / (diffusion_.length_scale_ * volume);
-	        dummy_cell = cells[i];
-	        if(context != nullptr)
+	        double D = 0.0;
+	        if(sta_opacity != nullptr)
 	        {
-	            dummy_cell.density = pred_density[i];
-	            if(i < pred_temperature.size() && pred_temperature[i] > 0.0)
-	                dummy_cell.temperature = pred_temperature[i];
-	            if(tracers_overridden && context->isActive(i))
+	            double const scaled_rho = pred_density[i] * density_scale;
+	            double const cell_T = (i < pred_temperature.size() && pred_temperature[i] > 0.0)
+	                ? pred_temperature[i] : cells[i].temperature;
+	            if(scaled_rho > 0.0 && cell_T > 0.0 &&
+	               std::isfinite(scaled_rho) && std::isfinite(cell_T))
 	            {
-	                double const inv_m = 1.0 / extensives[i].mass;
-	                size_t const n_tr = std::min(dummy_cell.tracers.size(), extensives[i].tracers.size());
-	                for(size_t tr = 0; tr < n_tr; ++tr)
-	                    dummy_cell.tracers[tr] = extensives[i].tracers[tr] * inv_m;
+	                D = sta_opacity->CalcDiffusionCoefficientFast(
+	                    scaled_rho, std::log(scaled_rho), std::log(cell_T));
+	            }
+	            else
+	            {
+	                dummy_cell = cells[i];
+	                dummy_cell.density = scaled_rho;
+	                dummy_cell.temperature = cell_T;
+	                D = diffusion_.D_coefficient_calcualtor.CalcDiffusionCoefficient(dummy_cell);
 	            }
 	        }
-	        dummy_cell.density *= diffusion_.mass_scale_ / (diffusion_.length_scale_ * diffusion_.length_scale_ * diffusion_.length_scale_);
-	        double const D = diffusion_.D_coefficient_calcualtor.CalcDiffusionCoefficient(dummy_cell);
-	        flux_limiter[i] = CG::CalcSingleFluxLimiter(gradE, D, new_Er[i]);
-	        R2[i] = flux_limiter[i] / 3 + boost::math::pow<2>(flux_limiter[i] * abs(gradE) * D
+	        else
+	        {
+	            dummy_cell = cells[i];
+	            if(context != nullptr)
+	            {
+	                dummy_cell.density = pred_density[i];
+	                if(i < pred_temperature.size() && pred_temperature[i] > 0.0)
+	                    dummy_cell.temperature = pred_temperature[i];
+	                if(tracers_overridden && context->isActive(i))
+	                {
+	                    double const inv_m = 1.0 / extensives[i].mass;
+	                    size_t const n_tr = std::min(dummy_cell.tracers.size(), extensives[i].tracers.size());
+	                    for(size_t tr = 0; tr < n_tr; ++tr)
+	                        dummy_cell.tracers[tr] = extensives[i].tracers[tr] * inv_m;
+	                }
+	            }
+	            dummy_cell.density *= density_scale;
+	            D = diffusion_.D_coefficient_calcualtor.CalcDiffusionCoefficient(dummy_cell);
+	        }
+	        double const lambda = CG::CalcSingleFluxLimiter(gradE, D, new_Er[i]);
+	        R2[i] = lambda / 3 + boost::math::pow<2>(lambda * abs(gradE) * D
 	            / (CG::speed_of_light * new_Er[i]));
 	        if(!std::isfinite(R2[i]) || R2[i] < 0.3)
 	        {
@@ -548,11 +930,11 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	            double const limiter_times_R = R < 1e-2
 	                ? R * (1 - R * R / 15 + 2 * boost::math::pow<4>(R) / 315)
 	                : 3 * (1.0 / std::tanh(R) - 1.0 / R);
-	            R2[i] = flux_limiter[i] / 3 +
+	            R2[i] = lambda / 3 +
 	                boost::math::pow<2>(limiter_times_R / 3);
 	        }
 	    };
-	    if(context == nullptr)
+	    if(context == nullptr || all_active_identity)
 	    {
 	        for(size_t i = 0; i < N; ++i)
 	            calc_cell_r2(i);
@@ -563,11 +945,11 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	            calc_cell_r2(i);
 	    }
 #ifdef RICH_MPI
-    if(context == nullptr)
+    if(context == nullptr || all_active_identity)
         MPI_exchange_data(tess, R2, true);
     else
-        exchange_individual_diffusion_r2(tess, cells, ghost_source_indices,
-            ghost_slots, R2);
+        exchange_individual_diffusion_r2(tess, cells, r2_source_indices,
+            ensure_ghost_slots, ghost_slots, R2);
 #endif
     if(context != nullptr)
     {
@@ -575,13 +957,40 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
         // neighbor of an active cell must therefore have a complete owner
         // target whose R2 was computed above, never an inferred ghost gradient.
         int neighbors_ready = 1;
-        for(std::size_t active : context->active_indices)
+        if(all_active_identity)
         {
-            tess.GetNeighbors(active, neighbors);
-            for(std::size_t neighbor : neighbors)
-                if(!tess.IsPointOutsideBox(neighbor) &&
-                    (neighbor >= R2.size() || !std::isfinite(R2[neighbor])))
+            for(std::size_t i = 0; i < N; ++i)
+                if(!std::isfinite(R2[i]))
                     neighbors_ready = 0;
+            for(std::size_t g = N; g < field_count; ++g)
+                if(!point_outside_box(g) && !std::isfinite(R2[g]))
+                    neighbors_ready = 0;
+        }
+        else
+        {
+            for(std::size_t active : context->active_indices)
+            {
+                if(use_bulk_geometry)
+                {
+                    face_vec const& active_faces = tess.GetCellFaces(active);
+                    for(std::size_t face_idx : active_faces)
+                    {
+                        auto const& fn = all_face_neighbors[face_idx];
+                        std::size_t const neighbor = (fn.first == active) ? fn.second : fn.first;
+                        if(!point_outside_box(neighbor) &&
+                            (neighbor >= R2.size() || !std::isfinite(R2[neighbor])))
+                            neighbors_ready = 0;
+                    }
+                }
+                else
+                {
+                    tess.GetNeighbors(active, neighbors);
+                    for(std::size_t neighbor : neighbors)
+                        if(!point_outside_box(neighbor) &&
+                            (neighbor >= R2.size() || !std::isfinite(R2[neighbor])))
+                            neighbors_ready = 0;
+                }
+            }
         }
 #ifdef RICH_MPI
         MPI_Allreduce(MPI_IN_PLACE, &neighbors_ready, 1, MPI_INT, MPI_MIN,
@@ -591,7 +1000,7 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
             throw std::runtime_error("DiffusionForce is missing an owner-computed neighbor R2");
     }
 	    std::vector<double> gross_outflow_vol_rates;
-	    if(context != nullptr)
+	    if(context != nullptr && !context->active_indices.empty())
 	        gross_outflow_vol_rates.assign(N, 0.0);
 	    std::vector<ComputationalCell3D> boundary_cells;
 	    auto const apply_enthalpy_cell = [&](size_t i)
@@ -599,10 +1008,11 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	        for(size_t j = 0; j < Nzero; ++j)
 	            if(cells[i].stickers[zero_indeces[j]])
 	                return;
-	        faces = tess.GetCellFaces(i);
-	        tess.GetNeighbors(i, neighbors);
-	        size_t const Nneigh = neighbors.size();
-	        Vector3D const point = tess.GetMeshPoint(i);
+	        face_vec const& faces = tess.GetCellFaces(i);
+	        size_t const Nneigh = faces.size();
+	        if(!use_bulk_geometry)
+	            tess.GetNeighbors(i, neighbors);
+	        Vector3D const point = use_bulk_geometry ? mesh_points[i] : tess.GetMeshPoint(i);
 	        Vector3D const& cell_vel = context == nullptr ? cells[i].velocity : vel[i];
 	        double dE = 0;
 	        double gross_outflow_vol_rate = 0.0;
@@ -613,13 +1023,18 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	        // With Diffusion::implicit_enthalpy_advection_ the enthalpy flux is part of the radiation solve (BuildMatrix)
 	        for(size_t j = 0; j < Nneigh && !diffusion_.implicit_enthalpy_advection_; ++j)
 	        {
-	            size_t const neighbor_j = neighbors[j];
-	            Vector3D r_ij = point - tess.GetMeshPoint(neighbor_j);
+	            size_t const face_idx = faces[j];
+	            size_t const neighbor_j = use_bulk_geometry
+	                ? (all_face_neighbors[face_idx].first == i
+	                    ? all_face_neighbors[face_idx].second
+	                    : all_face_neighbors[face_idx].first)
+	                : neighbors[j];
+	            Vector3D r_ij = point - (use_bulk_geometry ? mesh_points[neighbor_j] : tess.GetMeshPoint(neighbor_j));
 	            r_ij *= 1.0 / abs(r_ij);
 	            Vector3D velocity_outside;
 	            double Er_outside, R2_outside;
 	            // Add enthalpy advection, remember that we already had some advection in the hydro
-	            if(!tess.IsPointOutsideBox(neighbor_j))
+	            if(!point_outside_box(neighbor_j))
 	            {
 	                velocity_outside = context == nullptr ? cells[neighbor_j].velocity : vel[neighbor_j];
 	                Er_outside = new_Er[neighbor_j];
@@ -650,14 +1065,15 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	            double const v_cell1 = ScalarProd(r_ij, velocity_outside);
 	            if(v_cell0 * v_cell1 > 0)
 	            {
+	                double const face_area = tess.GetArea(face_idx);
 	                if(v_cell1 > 0)
-	                    dE += Er_outside * tess.GetArea(faces[j]) * applied_dt * v_cell1 * (0.5 - 0.5 * R2_outside);
+	                    dE += Er_outside * face_area * applied_dt * v_cell1 * (0.5 - 0.5 * R2_outside);
 	                else
 	                {
-	                    dE += (0.5 - 0.5 * R2[i]) * new_Er[i] * tess.GetArea(faces[j]) * applied_dt * v_cell0;
+	                    dE += (0.5 - 0.5 * R2[i]) * new_Er[i] * face_area * applied_dt * v_cell0;
 	                    if(context != nullptr)
 	                    {
-	                        double const out_vol_rate = (0.5 - 0.5 * R2[i]) * tess.GetArea(faces[j]) * (-v_cell0);
+	                        double const out_vol_rate = (0.5 - 0.5 * R2[i]) * face_area * (-v_cell0);
 	                        if(out_vol_rate > 0.0)
 	                            gross_outflow_vol_rate += out_vol_rate;
 	                    }
@@ -843,8 +1259,25 @@ void DiffusionForce::SynchronizedIndividualLimits(const Tessellation3D& tess,
 
 	std::vector<double> R2(N, 0.0);
 	std::vector<size_t> neighbors;
-	face_vec faces;
+	auto const& all_face_neighbors = tess.GetAllFaceNeighbors();
+	auto const& mesh_points = tess.getMeshPoints();
+	bool const use_bulk_geometry =
+		all_face_neighbors.size() >= tess.GetTotalFacesNumber() &&
+		mesh_points.size() >= tess.GetTotalPointNumber();
+	std::vector<unsigned char> is_outside_box;
+	if(use_bulk_geometry && N > 0)
+	{
+		is_outside_box.resize(mesh_points.size(), 0);
+		for(std::size_t idx = 0; idx < mesh_points.size(); ++idx)
+			is_outside_box[idx] = tess.IsPointOutsideBox(idx) ? 1 : 0;
+	}
+	auto const point_outside_box = [&](std::size_t idx) -> bool
+	{
+		return idx < is_outside_box.size() ? (is_outside_box[idx] != 0) : tess.IsPointOutsideBox(idx);
+	};
 	ComputationalCell3D dummy_cell;
+	STAgreyOpacity const* const sta_opacity =
+		dynamic_cast<STAgreyOpacity const*>(&diffusion_.D_coefficient_calcualtor);
 	bool const compute_flux_limited_R2 = diffusion_.flux_limiter_ && momentum_limit_ &&
 		diffusion_.length_scale_ > 0.0 && std::isfinite(diffusion_.length_scale_);
 	double const inv_length_scale = compute_flux_limited_R2 ? 1.0 / diffusion_.length_scale_ : 0.0;
@@ -866,21 +1299,27 @@ void DiffusionForce::SynchronizedIndividualLimits(const Tessellation3D& tess,
 			R2[i] = 1.0 / 3.0;
 			continue;
 		}
-		faces = tess.GetCellFaces(i);
-		tess.GetNeighbors(i, neighbors);
-		size_t const Nneigh = neighbors.size();
-		Vector3D const point = tess.GetMeshPoint(i);
+		face_vec const& faces = tess.GetCellFaces(i);
+		size_t const Nneigh = faces.size();
+		if(!use_bulk_geometry)
+			tess.GetNeighbors(i, neighbors);
+		Vector3D const point = use_bulk_geometry ? mesh_points[i] : tess.GetMeshPoint(i);
 		Vector3D gradE(0, 0, 0);
 		for(size_t j = 0; j < Nneigh; ++j)
 		{
-			size_t const neighbor_j = neighbors[j];
-			Vector3D r_ij = point - tess.GetMeshPoint(neighbor_j);
+			size_t const face_idx = faces[j];
+			size_t const neighbor_j = use_bulk_geometry
+				? (all_face_neighbors[face_idx].first == i
+					? all_face_neighbors[face_idx].second
+					: all_face_neighbors[face_idx].first)
+				: neighbors[j];
+			Vector3D r_ij = point - (use_bulk_geometry ? mesh_points[neighbor_j] : tess.GetMeshPoint(neighbor_j));
 			double const r_ij_len = abs(r_ij);
 			if(!(r_ij_len > 0.0))
 				continue;
 			r_ij *= 1.0 / r_ij_len;
 			double Emid = 0.0;
-			if(!tess.IsPointOutsideBox(neighbor_j))
+			if(!point_outside_box(neighbor_j))
 				Emid = 0.5 * (new_Er[i] + new_Er[neighbor_j]);
 			else
 			{
@@ -888,12 +1327,33 @@ void DiffusionForce::SynchronizedIndividualLimits(const Tessellation3D& tess,
 				diffusion_.boundary_calc_.GetOutSideValues(tess, cells, i, neighbor_j, new_Er, Emid, dummy_v);
 				Emid = 0.5 * Emid + 0.5 * new_Er[i];
 			}
-			gradE += r_ij * (tess.GetArea(faces[j]) * Emid);
+			gradE += r_ij * (tess.GetArea(face_idx) * Emid);
 		}
 		gradE *= -inv_length_scale / volume;
-		dummy_cell = cells[i];
-		dummy_cell.density *= density_scale;
-		double const D = diffusion_.D_coefficient_calcualtor.CalcDiffusionCoefficient(dummy_cell);
+		double D = 0.0;
+		if(sta_opacity != nullptr)
+		{
+			double const scaled_rho = cells[i].density * density_scale;
+			double const cell_T = cells[i].temperature;
+			if(scaled_rho > 0.0 && cell_T > 0.0 &&
+			   std::isfinite(scaled_rho) && std::isfinite(cell_T))
+			{
+				D = sta_opacity->CalcDiffusionCoefficientFast(
+					scaled_rho, std::log(scaled_rho), std::log(cell_T));
+			}
+			else
+			{
+				dummy_cell = cells[i];
+				dummy_cell.density = scaled_rho;
+				D = diffusion_.D_coefficient_calcualtor.CalcDiffusionCoefficient(dummy_cell);
+			}
+		}
+		else
+		{
+			dummy_cell = cells[i];
+			dummy_cell.density *= density_scale;
+			D = diffusion_.D_coefficient_calcualtor.CalcDiffusionCoefficient(dummy_cell);
+		}
 		R2[i] = CalcEnthalpyEddingtonFactor(gradE, D, new_Er[i]);
 	}
 #ifdef RICH_MPI
@@ -904,16 +1364,22 @@ void DiffusionForce::SynchronizedIndividualLimits(const Tessellation3D& tess,
 	{
 		if(is_zero_cell(i))
 			continue;
-		faces = tess.GetCellFaces(i);
-		tess.GetNeighbors(i, neighbors);
-		size_t const Nneigh = neighbors.size();
-		Vector3D const point = tess.GetMeshPoint(i);
+		face_vec const& faces = tess.GetCellFaces(i);
+		size_t const Nneigh = faces.size();
+		if(!use_bulk_geometry)
+			tess.GetNeighbors(i, neighbors);
+		Vector3D const point = use_bulk_geometry ? mesh_points[i] : tess.GetMeshPoint(i);
 		double dE_rate = 0.0;
 		double gross_outflow_vol_rate = 0.0;
 		for(size_t j = 0; j < Nneigh; ++j)
 		{
-			size_t const neighbor_j = neighbors[j];
-			Vector3D r_ij = point - tess.GetMeshPoint(neighbor_j);
+			size_t const face_idx = faces[j];
+			size_t const neighbor_j = use_bulk_geometry
+				? (all_face_neighbors[face_idx].first == i
+					? all_face_neighbors[face_idx].second
+					: all_face_neighbors[face_idx].first)
+				: neighbors[j];
+			Vector3D r_ij = point - (use_bulk_geometry ? mesh_points[neighbor_j] : tess.GetMeshPoint(neighbor_j));
 			double const r_ij_len = abs(r_ij);
 			if(!(r_ij_len > 0.0))
 				continue;
@@ -921,7 +1387,7 @@ void DiffusionForce::SynchronizedIndividualLimits(const Tessellation3D& tess,
 			Vector3D velocity_outside;
 			double Er_outside = 0.0;
 			double R2_outside = 0.0;
-			if(!tess.IsPointOutsideBox(neighbor_j))
+			if(!point_outside_box(neighbor_j))
 			{
 				velocity_outside = velocities[neighbor_j];
 				Er_outside = new_Er[neighbor_j];
@@ -936,12 +1402,13 @@ void DiffusionForce::SynchronizedIndividualLimits(const Tessellation3D& tess,
 			double const v_cell1 = ScalarProd(r_ij, velocity_outside);
 			if(v_cell0 * v_cell1 > 0.0)
 			{
+				double const face_area = tess.GetArea(face_idx);
 				if(v_cell1 > 0.0)
-					dE_rate += Er_outside * tess.GetArea(faces[j]) * v_cell1 * (0.5 - 0.5 * R2_outside);
+					dE_rate += Er_outside * face_area * v_cell1 * (0.5 - 0.5 * R2_outside);
 				else
 				{
-					dE_rate += (0.5 - 0.5 * R2[i]) * new_Er[i] * tess.GetArea(faces[j]) * v_cell0;
-					double const out_vol_rate = (0.5 - 0.5 * R2[i]) * tess.GetArea(faces[j]) * (-v_cell0);
+					dE_rate += (0.5 - 0.5 * R2[i]) * new_Er[i] * face_area * v_cell0;
+					double const out_vol_rate = (0.5 - 0.5 * R2[i]) * face_area * (-v_cell0);
 					if(out_vol_rate > 0.0)
 						gross_outflow_vol_rate += out_vol_rate;
 				}

@@ -2736,6 +2736,120 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			if(!additions.empty())
 				mesh_record.closureRound()[9] = 1;
 
+			// If every active cell (depth 0) and every direct neighbour (depth 1)
+			// is already built and closed on this mesh, and only a tiny handful of
+			// depth-2 cells (from moving-mesh Voronoi flips beyond shell 3) are
+			// missing, patch their drifted centroids (`individual_centroids_`) and
+			// positive canonical volumes (`mass / density`) into the unbuilt
+			// depth-2 slots of `tess_.GetAllCM()` and `tess_.GetAllVolumes()`
+			// instead of throwing away and rebuilding millions of cells.  Disabled
+			// for closure probes, parity checks, periodic meshes, or when
+			// RICH_INDIVIDUAL_EXACT_DEPTH2_REBUILD=1 on any rank.
+			if(any_rank(closure_changed))
+			{
+				static bool const exact_d2_rebuild = []()
+				{
+					char const* const v = std::getenv("RICH_INDIVIDUAL_EXACT_DEPTH2_REBUILD");
+					return v != nullptr && v[0] == '1' && v[1] == '\0';
+				}();
+				bool local_has_d1_addition = false;
+				for(size_t const g : additions)
+				{
+					if(depth[g] < 2)
+					{
+						local_has_d1_addition = true;
+						break;
+					}
+				}
+				bool local_d2_blocked =
+					exact_d2_rebuild ||
+					local_has_d1_addition || tess_.HasPeriodic() ||
+					individual_centroids_.size() != canonical_count ||
+					(closure_changed && additions.empty());
+#ifdef RICH_MPI
+				local_d2_blocked = local_d2_blocked || !remote_depth_frontier.empty();
+#endif
+				unsigned long long d2_counts[3] = {
+					static_cast<unsigned long long>(additions.size()),
+					static_cast<unsigned long long>(target.size()),
+					local_d2_blocked ? 1ULL : 0ULL
+				};
+#ifdef RICH_MPI
+				MPI_Allreduce(MPI_IN_PLACE, d2_counts, 3, MPI_UNSIGNED_LONG_LONG,
+					MPI_SUM, MPI_COMM_WORLD);
+#endif
+				bool const can_patch_d2_cm =
+					individual_closure_probe_ == nullptr &&
+					!parity_requested &&
+					d2_counts[2] == 0 &&
+					d2_counts[0] > 0 &&
+					d2_counts[0] <= std::max<unsigned long long>(64ULL, d2_counts[1] / 1000ULL);
+				if(can_patch_d2_cm)
+				{
+					// Pack (cm.x, cm.y, cm.z, volume) into one trivially-copyable
+					// SyncPartialBuildDataReadOnly exchange so depth-1 RoundCells3D
+					// (cold=true) also sees positive GetWidth() on unbuilt depth-2
+					// neighbours instead of 0.0 from SyncGhostValues().
+					vector<std::array<double, 4> > canonical_geo(canonical_count);
+					for(size_t g = 0; g < canonical_count; ++g)
+					{
+						double vol = 0.0;
+						if(g < extensive_.size() && g < cells_.size())
+						{
+							double const m = extensive_[g].mass;
+							double const rho = cells_[g].density;
+							if(m > 0.0 && rho > 0.0 &&
+							   std::isfinite(m) && std::isfinite(rho) &&
+							   (rho >= 1.0 || m < std::numeric_limits<double>::max() * rho))
+								vol = m / rho;
+						}
+						Vector3D const& c = individual_centroids_[g];
+						canonical_geo[g] = std::array<double, 4>{c.x, c.y, c.z, vol};
+					}
+					size_t const owned_n = tess_.GetPointNo();
+					vector<std::array<double, 4> > synced_geo(owned_n);
+					for(size_t local = 0; local < owned_n; ++local)
+					{
+						Vector3D const& c = tess_.GetCellCM(local);
+						double const v = tess_.GetVolume(local);
+						std::array<double, 4> const entry{c.x, c.y, c.z, v};
+						if(local < view.localSize())
+							canonical_geo[view.localToGlobal(local)] = entry;
+						synced_geo[local] = entry;
+					}
+					tess_.SyncPartialBuildDataReadOnly(synced_geo, canonical_geo);
+					vector<Vector3D>& mesh_cm = tess_.GetAllCM();
+					vector<double>& mesh_vol = tess_.GetAllVolumes();
+					for(size_t idx = owned_n; idx < synced_geo.size(); ++idx)
+					{
+						if(tess_.IsPointOutsideBox(idx))
+							continue;
+						size_t const g = view.meshLocalToGlobal(idx);
+						bool const is_unbuilt_local =
+							(g < canonical_count && !view.containsGlobal(g));
+#ifdef RICH_MPI
+						bool const is_unbuilt_remote = (g >= canonical_count &&
+							idx < ghost_owner.size() && ghost_owner[idx] >= 0 &&
+							idx < mesh_target.size() && mesh_target[idx] == 0);
+#else
+						bool const is_unbuilt_remote = false;
+#endif
+						if(!(is_unbuilt_local || is_unbuilt_remote))
+							continue;
+						auto const& geo = synced_geo[idx];
+						if(idx < mesh_cm.size() &&
+						   std::isfinite(geo[0]) && std::isfinite(geo[1]) &&
+						   std::isfinite(geo[2]))
+							mesh_cm[idx].Set(geo[0], geo[1], geo[2]);
+						if(idx < mesh_vol.size() && !(mesh_vol[idx] > 0.0) &&
+						   geo[3] > 0.0 && std::isfinite(geo[3]))
+							mesh_vol[idx] = geo[3];
+					}
+					additions.clear();
+					closure_changed = false;
+				}
+			}
+
 			if(!any_rank(closure_changed))
 			{
 				bool closed = true;
@@ -3399,6 +3513,59 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		bool const event_mesh_is_partial = any_rank(
 			event_view.localSize() != canonical_count);
         RoundCells3D const* const RoundCellsMotion = dynamic_cast<RoundCells3D const*>(&pm_);
+        if(pm_.MovedPoints() && RoundCellsMotion != nullptr)
+        {
+            // Hydrostatic-gated leapfrog midpoint gravity velocity shift:
+            // in ballistic gravity-dominated cells (2*P < |g|*R*rho), shifts
+            // base Lagrangian drift from v_0 -> v_0 + 0.5*alpha*g*dt_mid so
+            // generators track midpoint velocity v^* (2nd-order KDK), while
+            // staying identically zero in hydrostatic equilibria (alpha == 0).
+            // Runs before RoundCells3D::ApplyFix* so SlowDownAll, no_move_,
+            // and box-boundary overshoot guards are always enforced afterward.
+            size_t const owned_n = tess_.GetPointNo();
+            for(size_t const local : local_context.active_indices)
+            {
+                if(local >= owned_n || local >= next_point_velocities.size() ||
+                   local >= local_context.gravity_half_kick_pending.size() ||
+                   local >= local_context.cached_accelerations.size() ||
+                   local_context.gravity_half_kick_pending[local] == 0)
+                    continue;
+                Vector3D const& g = local_context.cached_accelerations[local];
+                if(!(std::isfinite(g.x) && std::isfinite(g.y) && std::isfinite(g.z)))
+                    continue;
+                double const g_mag = fastabs(g);
+                double const R = tess_.GetWidth(local);
+                double const rho = local_cells[local].density;
+                double const P = local_cells[local].pressure;
+                if(!(g_mag > 0.0 && R > 0.0 && rho > 0.0 &&
+                     std::isfinite(g_mag) && std::isfinite(R) &&
+                     std::isfinite(rho) && std::isfinite(P)))
+                    continue;
+                double const g_scale = g_mag * R;
+                if(!(g_scale > 0.0 && std::isfinite(g_scale)))
+                    continue;
+                double const denom = g_scale * rho;
+                if(!(denom > 0.0 && std::isfinite(denom)))
+                    continue;
+                // Avoid overflow in (2*P)/denom: if P >= 0.5*denom then alpha == 0.
+                if(P >= 0.5 * denom)
+                    continue;
+                double const alpha = P <= 0.0 ? 1.0 : (1.0 - (2.0 * P) / denom);
+                if(!(alpha > 0.0))
+                    continue;
+                double const dt_nom = local_context.nominalCellTimeStep(local);
+                if(!(dt_nom > 0.0 && std::isfinite(dt_nom)))
+                    continue;
+                double dt_mid = dt_nom;
+                if(g_mag >= 1.0 || R < std::numeric_limits<double>::max() * g_mag)
+                {
+                    double const dt_grav_cap = 0.25 * std::sqrt(R / g_mag);
+                    if(std::isfinite(dt_grav_cap) && dt_grav_cap > 0.0)
+                        dt_mid = std::min(dt_mid, dt_grav_cap);
+                }
+                next_point_velocities[local] += g * (0.5 * alpha * dt_mid);
+            }
+        }
         struct ActiveTargetsGuard {
             RoundCells3D const* Motion;
             ~ActiveTargetsGuard() {
@@ -3749,9 +3916,21 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 	vector<double> local_limits(tess_.GetPointNo(),
 		std::numeric_limits<double>::infinity());
 	{
-		vector<ComputationalCell3D> local_cells;
-		view.gatherOwnedInto(cells_, local_cells);
-		tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
+		// Sync only 24 B Vector3D velocities (8.3x smaller MPI payload than
+		// ~200 B ComputationalCell3D) for passive owned + MPI ghost neighbors
+		// needed by CourantFriedrichsLewy's shear guard; copy full cells only
+		// for active targets.
+		vector<Vector3D> canonical_velocities(cells_.size());
+		for(size_t global = 0; global < cells_.size(); ++global)
+			canonical_velocities[global] = cells_[global].velocity;
+		vector<Vector3D> local_velocities;
+		view.gatherOwnedInto(canonical_velocities, local_velocities);
+		tess_.SyncPartialBuildDataReadOnly(local_velocities, canonical_velocities);
+		vector<ComputationalCell3D> local_cells(local_velocities.size());
+		for(size_t idx = 0; idx < local_velocities.size(); ++idx)
+			local_cells[idx].velocity = local_velocities[idx];
+		for(size_t const local : local_context.active_indices)
+			local_cells[local] = cells_.at(view.localToGlobal(local));
 		tsc_.SuggestIndividualTimeSteps(tess_, local_cells, eos_, face_vel_scratch_,
 			context.event_time, local_context, local_limits);
 	}
@@ -3828,11 +4007,21 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 	individual_global_step_reference_ =
 		std::isfinite(guard_floor) && guard_floor > 0 ? guard_floor : 0;
 	bool const apply_floor = std::isfinite(guard_floor) && guard_floor > 0;
+	// Prevent ITS-only conserved guards (mesh_drift, mass_loss, thermal_loss)
+	// on low-density halo cells from dropping into b29 when global hydro
+	// guard_floor dips marginally below anchor_time_step (within [0.5*anchor, anchor)).
+	// Genuine cell hydro/source CFL limits (< anchor) are already applied in
+	// time_step_limits and are never weakened by floor_guard.
+	double effective_guard_floor = guard_floor;
+	if(apply_floor && context.anchor_time_step > 0.0 &&
+	   std::isfinite(context.anchor_time_step) &&
+	   guard_floor >= 0.5 * context.anchor_time_step)
+		effective_guard_floor = std::max(guard_floor, context.anchor_time_step);
 	IndividualGuardFloorTally floor_tally;
 	// A guard limit below the floor and binding is counted and raised to the floor.
 	auto floor_guard = [&](int kind, double& limit, size_t global)
 	{
-		if(!apply_floor || !(limit < guard_floor) || !(limit < time_step_limits.at(global)))
+		if(!apply_floor || !(limit < effective_guard_floor) || !(limit < time_step_limits.at(global)))
 			return;
 		double hydro_limit = std::numeric_limits<double>::infinity();
 		Vector3D position;
@@ -3843,9 +4032,9 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 				hydro_limit = local_limits[local];
 			position = tess_.GetMeshPoint(local);
 		}
-		floor_tally.note(kind, limit, guard_floor, hydro_limit, cells_[global].ID,
+		floor_tally.note(kind, limit, effective_guard_floor, hydro_limit, cells_[global].ID,
 			position, cells_[global]);
-		limit = guard_floor;
+		limit = effective_guard_floor;
 	};
 	// The effective guard settings, once per run on rank 0: nothing else in a
 	// log shows a guard that never binds.
@@ -4047,7 +4236,7 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 		WakeOutstanding, wake_ratio_limit,
 		limited, tightest_ratio, tightest_id,
 		thermal_limited, thermal_tightest, thermal_id,
-		true, floor_tally, guard_floor, apply_floor,
+		true, floor_tally, effective_guard_floor, apply_floor,
 		floor_covered, static_cast<unsigned long long>(cells_.size()),
 		context.event_tick);
 	individual_change_wake_accounting_.ClearTally();

@@ -370,6 +370,9 @@ void applyRemoteLatticeMetadata(std::uint64_t latticeId,
     node.latticeAligned = 1;
 }
 
+constexpr std::uint64_t kEmptyLeafDeferSourceParticles = 2048;
+constexpr std::uint32_t kEmptyLeafMaxPlannedP2PBlocks = 4096;
+
 }
 
 FmmLetPlan::FmmLetPlan():
@@ -578,6 +581,15 @@ void FmmLetPlan::build(const FmmTree& localTree,
     std::vector<PendingInteraction> pendingM2LInteractions;
     std::vector<PendingInteraction> pendingP2PInteractions;
     std::vector<PendingInteraction> pendingM2PInteractions;
+    // Empty leaves whose cubes overlap large dense remote subtrees (e.g. a
+    // coarse empty outer octant overlapping the core) would otherwise pull
+    // millions of latent P2P blocks during build() and trigger >100 MB warm
+    // surges if a single particle later drifts in.  Defer such empty leaves
+    // and trigger a LET rebuild only if one actually receives an active target
+    // particle (where m2pAdmissible evaluates at the real particle position).
+    std::vector<unsigned char> deferredEmptyTarget(localTree.nodes().size(), 0u);
+    std::vector<std::uint32_t> emptyTargetP2PCount(localTree.nodes().size(), 0u);
+    bool anyDeferredEmptyTarget = false;
     for(int sourceRank : processPlan.letSourceRanks)
     {
         if(sourceRank < 0 ||
@@ -644,6 +656,8 @@ void FmmLetPlan::build(const FmmTree& localTree,
             work.pop_back();
             if(pair.targetNode >= localTree.nodes().size())
                 throw UniversalError("FmmLetPlan::build: invalid target node");
+            if(deferredEmptyTarget[pair.targetNode] != 0)
+                continue;
             const FmmNode& target = localTree.nodes()[pair.targetNode];
             if(lastPatchIt == remoteDescriptors_.end() ||
                !(lastPatchIt->first == pair.sourcePatch))
@@ -681,6 +695,14 @@ void FmmLetPlan::build(const FmmTree& localTree,
             }
             if(target.isLeaf() && source.isLeaf != 0)
             {
+                if(target.particleCount() == 0 &&
+                   ++emptyTargetP2PCount[pair.targetNode] >
+                       kEmptyLeafMaxPlannedP2PBlocks)
+                {
+                    deferredEmptyTarget[pair.targetNode] = 1u;
+                    anyDeferredEmptyTarget = true;
+                    continue;
+                }
                 pendingP2PInteractions.push_back(PendingInteraction{
                     pair.targetNode, pair.sourcePatch, pair.sourceKey});
                 continue;
@@ -696,6 +718,15 @@ void FmmLetPlan::build(const FmmTree& localTree,
                     if(child != std::numeric_limits<std::size_t>::max())
                         work.push_back(PendingPair{child, pair.sourcePatch, pair.sourceKey});
                 }
+                continue;
+            }
+
+            if(target.isLeaf() && target.particleCount() == 0 &&
+               source.halfSize <= target.halfSize &&
+               source.particleCount > kEmptyLeafDeferSourceParticles)
+            {
+                deferredEmptyTarget[pair.targetNode] = 1u;
+                anyDeferredEmptyTarget = true;
                 continue;
             }
 
@@ -898,6 +929,25 @@ void FmmLetPlan::build(const FmmTree& localTree,
     stats.letDescriptorTraversalSeconds += elapsed(descriptorStart);
     const Clock::time_point finalizeStart = Clock::now();
     Clock::time_point finalizePhaseStart = finalizeStart;
+
+    if(anyDeferredEmptyTarget)
+    {
+        const auto isDeferred = [&](const PendingInteraction& interaction) {
+            return deferredEmptyTarget[interaction.targetNode] != 0;
+        };
+        pendingM2LInteractions.erase(
+            std::remove_if(pendingM2LInteractions.begin(),
+                           pendingM2LInteractions.end(), isDeferred),
+            pendingM2LInteractions.end());
+        pendingM2PInteractions.erase(
+            std::remove_if(pendingM2PInteractions.begin(),
+                           pendingM2PInteractions.end(), isDeferred),
+            pendingM2PInteractions.end());
+        pendingP2PInteractions.erase(
+            std::remove_if(pendingP2PInteractions.begin(),
+                           pendingP2PInteractions.end(), isDeferred),
+            pendingP2PInteractions.end());
+    }
 
     std::sort(pendingM2LInteractions.begin(), pendingM2LInteractions.end(),
         [](const PendingInteraction& a, const PendingInteraction& b)
@@ -1506,6 +1556,18 @@ void FmmLetPlan::build(const FmmTree& localTree,
                           m2pTargetRanges_, m2pTargetWaveRanges_);
         buildTargetRanges(p2pInteractions_, p2pWaveRanges_,
                           p2pTargetRanges_, p2pTargetWaveRanges_);
+        // Append deferred empty target leaves past the wave range tail so
+        // warm solves detect occupancy in O(deferred) with zero struct growth.
+        if(anyDeferredEmptyTarget)
+        {
+            for(std::size_t nodeIndex = 0;
+                nodeIndex < deferredEmptyTarget.size(); ++nodeIndex)
+            {
+                if(deferredEmptyTarget[nodeIndex] != 0)
+                    p2pTargetRanges_.push_back(InteractionTargetRange{
+                        static_cast<std::uint32_t>(nodeIndex), 0u, 0u});
+            }
+        }
     }
 
     stats.letSubscriptionPackSeconds += elapsed(packStart);
@@ -1790,6 +1852,30 @@ std::size_t FmmLetPlan::bytesOwned() const
             entry.second.capacity(), sizeof(ResolvedSubscription)));
 
     return result;
+}
+
+bool FmmLetPlan::hasOccupiedDeferredTarget(
+    const FmmTree& localTree,
+    const std::vector<unsigned char>* nodeTargets) const
+{
+    const std::size_t deferredBegin = p2pTargetWaveRanges_.empty() ?
+        0 : p2pTargetWaveRanges_.back().second;
+    if(deferredBegin >= p2pTargetRanges_.size())
+        return false;
+    const std::vector<FmmNode>& nodes = localTree.nodes();
+    for(std::size_t i = deferredBegin; i < p2pTargetRanges_.size(); ++i)
+    {
+        const std::uint32_t targetNode = p2pTargetRanges_[i].targetNode;
+        if(targetNode >= nodes.size())
+            return true;
+        if(nodes[targetNode].particleCount() == 0)
+            continue;
+        if(nodeTargets != nullptr && targetNode < nodeTargets->size() &&
+           (*nodeTargets)[targetNode] == 0)
+            continue;
+        return true;
+    }
+    return false;
 }
 
 void FmmLetPlan::beginExecute(

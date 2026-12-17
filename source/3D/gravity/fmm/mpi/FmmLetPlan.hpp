@@ -78,6 +78,13 @@ public:
     std::size_t m2lSourceCount() const { return m2lSources_.size(); }
     std::size_t p2pSourceCount() const { return p2pSources_.size(); }
 
+    // True when any empty leaf whose remote descent was deferred during build()
+    // now holds at least one active target particle and therefore requires a
+    // LET rebuild before execution.
+    bool hasOccupiedDeferredTarget(
+        const FmmTree& localTree,
+        const std::vector<unsigned char>* nodeTargets = nullptr) const;
+
 
     void beginExecute(std::size_t wave,
                       const FmmTree& localTree,

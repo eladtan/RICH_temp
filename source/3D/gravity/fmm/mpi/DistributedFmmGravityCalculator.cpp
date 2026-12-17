@@ -3154,7 +3154,11 @@ void DistributedFmmGravityCalculator::solveOwned(
     double globalMassTerms[2] = {0.0, 0.0};
     MPI_Allreduce(localMassTerms, globalMassTerms, 2, MPI_DOUBLE, MPI_SUM, comm_);
 
-    const unsigned long long localTopologyTerms[9] = {
+    const bool deferredTargetOccupied =
+        !localChange.rootGeometryChanged && !localChange.leafTopologyChanged &&
+        !forceFreshLocalTree_ &&
+        letPlan_.hasOccupiedDeferredTarget(localTree_, nodeTargets);
+    const unsigned long long localTopologyTerms[10] = {
         static_cast<unsigned long long>(positions.size()),
         localChange.rootGeometryChanged ? 1ull : 0ull,
         localChange.leafTopologyChanged ? 1ull : 0ull,
@@ -3163,9 +3167,10 @@ void DistributedFmmGravityCalculator::solveOwned(
         localChange.persistentTreeRefit ? 1ull : 0ull,
         static_cast<unsigned long long>(localChange.persistentLeafSplits),
         static_cast<unsigned long long>(localChange.persistentSubtreeMerges),
-        static_cast<unsigned long long>(localChange.persistentEmptyLeaves)};
-    unsigned long long globalTopologyTerms[9] = {};
-    MPI_Allreduce(localTopologyTerms, globalTopologyTerms, 9,
+        static_cast<unsigned long long>(localChange.persistentEmptyLeaves),
+        deferredTargetOccupied ? 1ull : 0ull};
+    unsigned long long globalTopologyTerms[10] = {};
+    MPI_Allreduce(localTopologyTerms, globalTopologyTerms, 10,
                   MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
 
     stats_.totalMass = globalMassTerms[0];
@@ -3204,7 +3209,7 @@ void DistributedFmmGravityCalculator::solveOwned(
         globalTopologyTerms[3] != 0ull;
     const bool letTopologyChanged =
         processTopologyChanged || globalTopologyTerms[2] != 0ull ||
-        globalOccupancyRequiresRebuild;
+        globalOccupancyRequiresRebuild || globalTopologyTerms[9] != 0ull;
     stats_.countOnlyTopologyReused =
         globalTopologyTerms[4] != 0ull && !letTopologyChanged;
     if(letTopologyChanged)

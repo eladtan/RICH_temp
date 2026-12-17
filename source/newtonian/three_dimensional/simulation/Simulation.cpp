@@ -1245,20 +1245,115 @@ float RoundUpToFloat(double const Value)
     return Result;
 }
 
-WakeRouteBox MakeWakeRouteBox(Simulation::IndividualWakeFastCache::BvhNode const& Node)
+WakeRouteBox MakeWakeRouteBox(Simulation::IndividualWakeFastCache::BvhNode const& Node,
+                              bool const PadForCache = false)
 {
     WakeRouteBox Box;
+    if(Node.HasPassive == 0)
+    {
+        for(std::size_t d = 0; d < 3; ++d)
+        {
+            Box.MinPos[d] = std::numeric_limits<float>::infinity();
+            Box.MaxPos[d] = -std::numeric_limits<float>::infinity();
+            Box.MinVel[d] = 0.0f;
+            Box.MaxVel[d] = 0.0f;
+        }
+        Box.MaxSoundSpeed = 0.0f;
+        Box.MaxRemainingSleep = 0.0f;
+        return Box;
+    }
+    constexpr double PadGuard = 1e100;
+    double MaxSpan = 0.0;
+    if(PadForCache)
+    {
+        for(std::size_t d = 0; d < 3; ++d)
+        {
+            double const Span = Node.MaxPos[d] - Node.MinPos[d];
+            if(std::isfinite(Span) && Span > MaxSpan)
+                MaxSpan = Span;
+        }
+    }
     for(std::size_t d = 0; d < 3; ++d)
     {
-        Box.MinPos[d] = RoundDownToFloat(Node.MinPos[d]);
-        Box.MaxPos[d] = RoundUpToFloat(Node.MaxPos[d]);
-        Box.MinVel[d] = RoundDownToFloat(Node.MinVel[d]);
-        Box.MaxVel[d] = RoundUpToFloat(Node.MaxVel[d]);
+        double LoP = Node.MinPos[d];
+        double HiP = Node.MaxPos[d];
+        double LoV = Node.MinVel[d];
+        double HiV = Node.MaxVel[d];
+        if(PadForCache && std::isfinite(LoP) && std::isfinite(HiP) &&
+           std::isfinite(LoV) && std::isfinite(HiV))
+        {
+            double const Span = std::max(0.0, HiP - LoP);
+            double const VelSpan = std::max(0.0, HiV - LoV);
+            double const MaxAbsV = std::max(std::abs(LoV), std::abs(HiV));
+            double DriftPad = 0.0;
+            if(MaxAbsV < PadGuard && std::isfinite(Node.MaxRemainingSleep) &&
+               Node.MaxRemainingSleep > 0.0 && Node.MaxRemainingSleep < PadGuard)
+            {
+                double const Cap = Span < PadGuard && MaxSpan < PadGuard ?
+                    (0.05 * Span + 1e-6 * MaxSpan) : 0.0;
+                double const HalfDrift = 0.5 * MaxAbsV * Node.MaxRemainingSleep;
+                DriftPad = std::min(Cap, HalfDrift);
+            }
+            double const PosPad = Span < PadGuard ? (0.01 * Span + DriftPad) : 0.0;
+            if(PosPad > 0.0 && std::abs(LoP) < PadGuard && std::abs(HiP) < PadGuard)
+            {
+                LoP -= PosPad;
+                HiP += PosPad;
+            }
+            double const VelPad = (VelSpan < PadGuard && MaxAbsV < PadGuard) ?
+                (0.05 * VelSpan + 0.02 * MaxAbsV) : 0.0;
+            if(VelPad > 0.0 && std::abs(LoV) < PadGuard && std::abs(HiV) < PadGuard)
+            {
+                LoV -= VelPad;
+                HiV += VelPad;
+            }
+        }
+        Box.MinPos[d] = RoundDownToFloat(LoP);
+        Box.MaxPos[d] = RoundUpToFloat(HiP);
+        Box.MinVel[d] = RoundDownToFloat(LoV);
+        Box.MaxVel[d] = RoundUpToFloat(HiV);
     }
-    Box.MaxSoundSpeed = RoundUpToFloat(Node.MaxSoundSpeed);
-    Box.MaxRemainingSleep = Node.HasPassive != 0 ? RoundUpToFloat(Node.MaxRemainingSleep) : 0.0f;
+    double Cs = Node.MaxSoundSpeed;
+    if(PadForCache && std::isfinite(Cs) && Cs > 0.0 && Cs < PadGuard)
+        Cs *= 1.05;
+    Box.MaxSoundSpeed = RoundUpToFloat(Cs);
+    Box.MaxRemainingSleep = RoundUpToFloat(Node.MaxRemainingSleep);
     return Box;
 }
+
+bool WakeNodeEnclosedByBox(Simulation::IndividualWakeFastCache::BvhNode const& Node,
+                           WakeRouteBox const& Cached)
+{
+    if(!(Cached.MinPos[0] <= Cached.MaxPos[0]))
+        return false;
+    if(!std::isfinite(Node.MaxSoundSpeed) ||
+       static_cast<double>(Cached.MaxSoundSpeed) < Node.MaxSoundSpeed)
+        return false;
+    for(std::size_t d = 0; d < 3; ++d)
+    {
+        if(!std::isfinite(Node.MinPos[d]) || !std::isfinite(Node.MaxPos[d]) ||
+           !std::isfinite(Node.MinVel[d]) || !std::isfinite(Node.MaxVel[d]))
+            return false;
+        if(static_cast<double>(Cached.MinPos[d]) > Node.MinPos[d] ||
+           static_cast<double>(Cached.MaxPos[d]) < Node.MaxPos[d] ||
+           static_cast<double>(Cached.MinVel[d]) > Node.MinVel[d] ||
+           static_cast<double>(Cached.MaxVel[d]) < Node.MaxVel[d])
+            return false;
+    }
+    return true;
+}
+
+struct WakeSleepDelta
+{
+    float SubBoxMaxRemainingSleep[WakeRouteMaxSubBoxes] = {};
+    float RootMaxRemainingSleep = 0.0f;
+    std::uint32_t Flags = 0; // bit0=Valid, bit1=NeedOwnSummaryRefresh, bit2=HasPassive, bit3=NeedAllSummaries
+    std::uint64_t LocalSourceCount = 0;
+};
+static_assert(std::is_trivially_copyable<WakeSleepDelta>::value,
+              "WakeSleepDelta must be trivially copyable");
+static_assert(sizeof(WakeSleepDelta) == 144,
+              "WakeSleepDelta must remain compact (144 B)");
 #endif
 
 // Conservative directional reachability test for both local BVH nodes and per-rank multi-box routing summaries.
@@ -1794,94 +1889,126 @@ bool EvaluateWakeBvhBatch(IndividualWakeSource const* const BatchSources,
 }
 
 #ifdef RICH_MPI
-double WakeNodeRoutingScore(Simulation::IndividualWakeFastCache::BvhNode const& Node)
+// Scale-invariant empty-volume fraction carved out by splitting Parent into (Left, Right),
+// weighted by passive/total subtree cell count so dense hollow shells & disjoint Hilbert segments
+// around the inner disk are carved first rather than spending splits on sparse outer vacuum.
+double WakeNodeSplitGain(Simulation::IndividualWakeFastCache::BvhNode const& Parent,
+                         Simulation::IndividualWakeFastCache::BvhNode const& Left,
+                         Simulation::IndividualWakeFastCache::BvhNode const& Right,
+                         std::uint32_t const ParentCount)
 {
-    if(Node.HasPassive == 0 || !(Node.MaxRemainingSleep > 0.0))
+    if(Parent.HasPassive == 0 || !(Parent.MaxRemainingSleep > 0.0) || ParentCount == 0)
         return 0.0;
-    double const Dx = Node.MaxPos[0] - Node.MinPos[0];
-    double const Dy = Node.MaxPos[1] - Node.MinPos[1];
-    double const Dz = Node.MaxPos[2] - Node.MinPos[2];
-    double const DvX = Node.MaxVel[0] - Node.MinVel[0];
-    double const DvY = Node.MaxVel[1] - Node.MinVel[1];
-    double const DvZ = Node.MaxVel[2] - Node.MinVel[2];
-    constexpr double Guard = 1e140;
-    if(!std::isfinite(Dx) || !std::isfinite(Dy) || !std::isfinite(Dz) ||
-       !std::isfinite(DvX) || !std::isfinite(DvY) || !std::isfinite(DvZ) ||
-       !std::isfinite(Node.MaxSoundSpeed) || !std::isfinite(Node.MaxRemainingSleep) ||
-       DvX > Guard || DvY > Guard || DvZ > Guard)
-        return std::numeric_limits<double>::max();
-    double const VelSpread = std::sqrt(DvX * DvX + DvY * DvY + DvZ * DvZ);
-    double const SpeedScale = Node.MaxSoundSpeed + VelSpread;
-    double const SafeLimit = std::numeric_limits<double>::max() / std::max(SpeedScale, 1.0);
-    double const Reach = Node.MaxRemainingSleep >= SafeLimit * 0.125 ?
-        std::numeric_limits<double>::max() * 0.125 : Node.MaxRemainingSleep * SpeedScale;
-    double const Spatial = Dx + Dy + Dz;
-    return Spatial > std::numeric_limits<double>::max() - 6.0 * Reach ?
-        std::numeric_limits<double>::max() : Spatial + 6.0 * Reach;
+    auto PaddedExtents = [](Simulation::IndividualWakeFastCache::BvhNode const& Node, double Out[3]) -> bool
+    {
+        if(Node.HasPassive == 0 || !(Node.MaxRemainingSleep > 0.0))
+        {
+            Out[0] = Out[1] = Out[2] = 0.0;
+            return true;
+        }
+        double const Dx = std::max(0.0, Node.MaxPos[0] - Node.MinPos[0]);
+        double const Dy = std::max(0.0, Node.MaxPos[1] - Node.MinPos[1]);
+        double const Dz = std::max(0.0, Node.MaxPos[2] - Node.MinPos[2]);
+        double const DvX = std::max(0.0, Node.MaxVel[0] - Node.MinVel[0]);
+        double const DvY = std::max(0.0, Node.MaxVel[1] - Node.MinVel[1]);
+        double const DvZ = std::max(0.0, Node.MaxVel[2] - Node.MinVel[2]);
+        constexpr double Guard = 1e100;
+        if(!std::isfinite(Dx) || !std::isfinite(Dy) || !std::isfinite(Dz) ||
+           !std::isfinite(DvX) || !std::isfinite(DvY) || !std::isfinite(DvZ) ||
+           !std::isfinite(Node.MaxSoundSpeed) || !std::isfinite(Node.MaxRemainingSleep) ||
+           Dx > Guard || Dy > Guard || Dz > Guard ||
+           DvX > Guard || DvY > Guard || DvZ > Guard)
+            return false;
+        double const MaxSpan = std::max({Dx, Dy, Dz});
+        double const Speed = Node.MaxSoundSpeed + std::sqrt(DvX * DvX + DvY * DvY + DvZ * DvZ);
+        double const Reach = (Speed > 0.0 && Node.MaxRemainingSleep < Guard / std::max(Speed, 1.0)) ?
+            (Node.MaxRemainingSleep * Speed) : Guard;
+        double const Pad = std::max(Reach, 1e-6 * MaxSpan);
+        if(Pad > Guard)
+            return false;
+        Out[0] = Dx + 2.0 * Pad;
+        Out[1] = Dy + 2.0 * Pad;
+        Out[2] = Dz + 2.0 * Pad;
+        return true;
+    };
+
+    double PE[3], LE[3], RE[3];
+    if(!PaddedExtents(Parent, PE) || !PaddedExtents(Left, LE) || !PaddedExtents(Right, RE))
+        return static_cast<double>(ParentCount);
+    double const Scale = std::max({PE[0], PE[1], PE[2]});
+    if(!(Scale > 0.0))
+        return 0.0;
+    double const InvScale = 1.0 / Scale;
+    double const PVol = (PE[0] * InvScale) * (PE[1] * InvScale) * (PE[2] * InvScale);
+    double const LVol = (LE[0] * InvScale) * (LE[1] * InvScale) * (LE[2] * InvScale);
+    double const RVol = (RE[0] * InvScale) * (RE[1] * InvScale) * (RE[2] * InvScale);
+    double const EmptyFrac = PVol > 0.0 ? std::max(0.0, PVol - (LVol + RVol)) / PVol : 0.0;
+    // Normalized perimeter reduction tie-breaker when EmptyFrac is tiny (e.g. uniform solid blocks).
+    double const PPerim = (PE[0] + PE[1] + PE[2]) * InvScale;
+    double const ChildPerim = 0.5 * ((LE[0] + LE[1] + LE[2]) + (RE[0] + RE[1] + RE[2])) * InvScale;
+    double const NormPerimGain = PPerim > 0.0 ? std::max(0.0, PPerim - ChildPerim) / PPerim : 0.0;
+    double const Factor = EmptyFrac > 1e-6 ? EmptyFrac : (1e-6 * NormPerimGain);
+    return Factor * static_cast<double>(ParentCount);
 }
 
 WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastCache const& Cache,
-                                                 std::uint64_t const LocalSourceCount)
+                                                 std::uint64_t const LocalSourceCount,
+                                                 std::vector<std::uint32_t>& OutFrontierNodes,
+                                                 bool const PadForCache = true)
 {
     WakeRankRouteSummary Summary;
     Summary.Valid = 1;
     Summary.SubBoxCount = 0;
     Summary.LocalSourceCount = LocalSourceCount;
+    OutFrontierNodes.clear();
     if(Cache.BvhNodes.empty() || Cache.BvhNodes[0].HasPassive == 0)
         return Summary;
-    Summary.Root = MakeWakeRouteBox(Cache.BvhNodes[0]);
-    auto const DescendSinglePassive = [&Cache](std::uint32_t Idx)
+    std::size_t const NodeCount = Cache.BvhNodes.size();
+    std::vector<std::uint32_t> SubtreeCount(NodeCount, 0);
+    for(std::size_t Idx = NodeCount; Idx-- > 0; )
     {
-        while(Cache.BvhNodes[Idx].IsLeaf == 0)
-        {
-            std::uint32_t const Left = Cache.BvhNodes[Idx].LeftOrStart;
-            std::uint32_t const Right = Cache.BvhNodes[Idx].RightOrCount;
-            bool const HasLeft = Cache.BvhNodes[Left].HasPassive != 0;
-            bool const HasRight = Cache.BvhNodes[Right].HasPassive != 0;
-            if(HasLeft && !HasRight)
-                Idx = Left;
-            else if(!HasLeft && HasRight)
-                Idx = Right;
-            else
-                break;
-        }
-        return Idx;
-    };
+        auto const& Node = Cache.BvhNodes[Idx];
+        SubtreeCount[Idx] = Node.IsLeaf != 0 ? Node.RightOrCount :
+            (SubtreeCount[Node.LeftOrStart] + SubtreeCount[Node.RightOrCount]);
+    }
+    Summary.Root = MakeWakeRouteBox(Cache.BvhNodes[0], PadForCache);
+    // Keep a complete disjoint partition of all leaves in Cache.BvhNodes so the cached
+    // frontier continues covering 100% of owned cells across subsequent events (even when
+    // currently active subtrees turn passive again).
     std::array<std::uint32_t, WakeRouteMaxSubBoxes> Frontier{};
     std::size_t FrontierCount = 1;
-    Frontier[0] = DescendSinglePassive(0);
+    Frontier[0] = 0;
     while(FrontierCount < WakeRouteMaxSubBoxes)
     {
         std::size_t BestSlot = FrontierCount;
         double BestGain = -1.0;
-        double BestParentScore = -1.0;
+        std::uint32_t BestCount = 0;
         for(std::size_t Slot = 0; Slot < FrontierCount; ++Slot)
         {
-            auto const& Node = Cache.BvhNodes[Frontier[Slot]];
-            if(Node.IsLeaf != 0)
+            std::uint32_t const NodeIdx = Frontier[Slot];
+            auto const& Node = Cache.BvhNodes[NodeIdx];
+            if(Node.IsLeaf != 0 || Node.HasPassive == 0)
                 continue;
-            std::uint32_t const LeftIdx = DescendSinglePassive(Node.LeftOrStart);
-            std::uint32_t const RightIdx = DescendSinglePassive(Node.RightOrCount);
-            double const ParentScore = WakeNodeRoutingScore(Node);
-            double const ChildAvg = 0.5 * WakeNodeRoutingScore(Cache.BvhNodes[LeftIdx]) +
-                                    0.5 * WakeNodeRoutingScore(Cache.BvhNodes[RightIdx]);
-            double const Gain = std::max(0.0, ParentScore - ChildAvg);
-            if(Gain > BestGain || (Gain == BestGain && ParentScore > BestParentScore))
+            auto const& Left = Cache.BvhNodes[Node.LeftOrStart];
+            auto const& Right = Cache.BvhNodes[Node.RightOrCount];
+            double const Gain = WakeNodeSplitGain(Node, Left, Right, SubtreeCount[NodeIdx]);
+            if(Gain > BestGain || (Gain == BestGain && SubtreeCount[NodeIdx] > BestCount))
             {
                 BestGain = Gain;
-                BestParentScore = ParentScore;
+                BestCount = SubtreeCount[NodeIdx];
                 BestSlot = Slot;
             }
         }
         if(BestSlot == FrontierCount)
             break;
         std::uint32_t const SplitNode = Frontier[BestSlot];
-        Frontier[BestSlot] = DescendSinglePassive(Cache.BvhNodes[SplitNode].LeftOrStart);
-        Frontier[FrontierCount++] = DescendSinglePassive(Cache.BvhNodes[SplitNode].RightOrCount);
+        Frontier[BestSlot] = Cache.BvhNodes[SplitNode].LeftOrStart;
+        Frontier[FrontierCount++] = Cache.BvhNodes[SplitNode].RightOrCount;
     }
     Summary.SubBoxCount = static_cast<std::uint64_t>(FrontierCount);
+    OutFrontierNodes.assign(Frontier.begin(), Frontier.begin() + static_cast<std::ptrdiff_t>(FrontierCount));
     for(std::size_t k = 0; k < FrontierCount; ++k)
-        Summary.SubBoxes[k] = MakeWakeRouteBox(Cache.BvhNodes[Frontier[k]]);
+        Summary.SubBoxes[k] = MakeWakeRouteBox(Cache.BvhNodes[Frontier[k]], PadForCache);
     return Summary;
 }
 
@@ -1889,6 +2016,7 @@ struct WakeRemoteRouteEntry
 {
     WakeRouteBox Box;
     int Rank = 0;
+    std::uint8_t SubBoxIdx = 0;
 };
 
 struct WakeRemoteBvhNode
@@ -2017,6 +2145,58 @@ std::uint32_t BuildRemoteRouteBvhRecursive(std::uint32_t const Start, std::uint3
     Node.MaxSoundSpeed = std::max(Left.MaxSoundSpeed, Right.MaxSoundSpeed);
     Node.MaxRemainingSleep = std::max(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
     return NodeIdx;
+}
+
+void RefitRemoteRouteBvhSleep(std::vector<WakeRemoteRouteEntry> const& Entries,
+                              std::vector<WakeRemoteBvhNode>& Nodes)
+{
+    for(std::size_t NodeIdx = Nodes.size(); NodeIdx-- > 0; )
+    {
+        WakeRemoteBvhNode& Node = Nodes[NodeIdx];
+        if(Node.IsLeaf != 0)
+        {
+            double MaxSleep = 0.0;
+            for(std::uint32_t k = 0; k < Node.RightOrCount; ++k)
+                MaxSleep = std::max(MaxSleep, static_cast<double>(Entries[Node.LeftOrStart + k].Box.MaxRemainingSleep));
+            Node.MaxRemainingSleep = MaxSleep;
+        }
+        else
+        {
+            Node.MaxRemainingSleep = std::max(
+                Nodes[Node.LeftOrStart].MaxRemainingSleep,
+                Nodes[Node.RightOrCount].MaxRemainingSleep);
+        }
+    }
+}
+
+struct WakeDistributedRouteCache
+{
+    Simulation::IndividualWakeFastCache const* Owner = nullptr;
+    int RankCount = 0;
+    int LocalRank = -1;
+    std::uint64_t OwnershipEpoch = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t CachedBvhNodeCount = 0;
+    std::uint64_t EventsSinceFullRefresh = 0;
+    std::vector<std::uint32_t> LocalFrontierNodes;
+    std::vector<WakeRankRouteSummary> AllSummaries;
+    std::vector<WakeRemoteRouteEntry> RemoteEntries;
+    std::vector<WakeRemoteBvhNode> RemoteBvhNodes;
+    bool RemoteBvhValid = false;
+    bool Valid = false;
+
+    void Invalidate(void)
+    {
+        Valid = false;
+        RemoteBvhValid = false;
+        EventsSinceFullRefresh = 0;
+        LocalFrontierNodes.clear();
+    }
+};
+
+WakeDistributedRouteCache& WakeDistributedCacheInstance(void)
+{
+    static WakeDistributedRouteCache Instance;
+    return Instance;
 }
 
 void QueryRemoteRouteBvh(WakeSourceBox const& QueryBox,
@@ -2258,6 +2438,9 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         // Periodic full-source sweeps turn all owned cells into sources, where DistributedOctTree routing avoids
         // coarse multi-box false positives (~12-17x fewer routed records and lower peak RSS on 256 ranks).
         Cache.BvhEventsSinceRebuild = WakeBvhRebuildInterval;
+#ifdef RICH_MPI
+        WakeDistributedCacheInstance().Invalidate();
+#endif
         return limitIndividualTreeWakeTimeSteps(
             context, tess, cells, eos, physics, scheduler_states, physical_time_step_limits,
             signal_wake_deadlines, last_full_source_sweep_tick, full_source_sweep_interval_minimum_steps);
@@ -2378,6 +2561,9 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
 
     std::vector<double> effective_sleep;
     std::vector<IndividualWakeSource> local_wake_sources;
+#ifdef RICH_MPI
+    bool ReusedWakeBvhTopology = false;
+#endif
     if(local_failure.empty())
     {
         try
@@ -2404,6 +2590,9 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
             for(std::size_t i = 0; CanReuseTopology && i < CellCount; ++i)
                 if(Cache.BvhCellIds[i] != cells[i].ID)
                     CanReuseTopology = false;
+#ifdef RICH_MPI
+            ReusedWakeBvhTopology = CanReuseTopology;
+#endif
             if(CanReuseTopology)
                 ++Cache.BvhEventsSinceRebuild;
             else
@@ -2473,30 +2662,98 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     MPI_Comm_rank(MPI_COMM_WORLD, &local_rank);
 
     auto const distributed_start = std::chrono::steady_clock::now();
-    WakeRankRouteSummary LocalSummary;
-    if(local_failure.empty())
-        LocalSummary = ExtractWakeRankRouteSummary(Cache, static_cast<std::uint64_t>(local_wake_sources.size()));
-    else
-        LocalSummary.Valid = 0;
-    std::vector<WakeRankRouteSummary> AllSummaries(static_cast<std::size_t>(rank_count));
-    MPI_Allgather(&LocalSummary, static_cast<int>(sizeof(WakeRankRouteSummary)), MPI_BYTE,
-                  AllSummaries.data(), static_cast<int>(sizeof(WakeRankRouteSummary)), MPI_BYTE,
+    WakeDistributedRouteCache& RouteCache = WakeDistributedCacheInstance();
+    bool const LocalHasPassive = local_failure.empty() &&
+        !Cache.BvhNodes.empty() && Cache.BvhNodes[0].HasPassive != 0;
+    bool const TableMatches =
+        RouteCache.Valid &&
+        RouteCache.Owner == &Cache &&
+        RouteCache.RankCount == rank_count &&
+        RouteCache.LocalRank == local_rank &&
+        RouteCache.OwnershipEpoch == OwnershipEpoch &&
+        RouteCache.AllSummaries.size() == static_cast<std::size_t>(rank_count) &&
+        RouteCache.EventsSinceFullRefresh < 32;
+
+    WakeSleepDelta LocalDelta;
+    LocalDelta.LocalSourceCount = static_cast<std::uint64_t>(local_wake_sources.size());
+    bool OwnSummaryClean = false;
+    if(local_failure.empty() && TableMatches)
+    {
+        WakeRankRouteSummary const& CachedOwn = RouteCache.AllSummaries[static_cast<std::size_t>(local_rank)];
+        if(Cache.BvhNodes.empty())
+        {
+            OwnSummaryClean = (CachedOwn.SubBoxCount == 0);
+            LocalDelta.RootMaxRemainingSleep = 0.0f;
+        }
+        else if(ReusedWakeBvhTopology &&
+                RouteCache.CachedBvhNodeCount == Cache.BvhNodes.size() &&
+                !RouteCache.LocalFrontierNodes.empty() &&
+                RouteCache.LocalFrontierNodes.size() == CachedOwn.SubBoxCount)
+        {
+            OwnSummaryClean = true;
+            if(LocalHasPassive)
+            {
+                LocalDelta.RootMaxRemainingSleep = RoundUpToFloat(Cache.BvhNodes[0].MaxRemainingSleep);
+                if(!WakeNodeEnclosedByBox(Cache.BvhNodes[0], CachedOwn.Root))
+                    OwnSummaryClean = false;
+            }
+            for(std::size_t k = 0; OwnSummaryClean && k < RouteCache.LocalFrontierNodes.size(); ++k)
+            {
+                std::uint32_t const NodeIdx = RouteCache.LocalFrontierNodes[k];
+                if(NodeIdx >= Cache.BvhNodes.size())
+                {
+                    OwnSummaryClean = false;
+                    break;
+                }
+                auto const& Node = Cache.BvhNodes[NodeIdx];
+                if(Node.HasPassive == 0)
+                {
+                    LocalDelta.SubBoxMaxRemainingSleep[k] = 0.0f;
+                }
+                else
+                {
+                    LocalDelta.SubBoxMaxRemainingSleep[k] = RoundUpToFloat(Node.MaxRemainingSleep);
+                    if(!WakeNodeEnclosedByBox(Node, CachedOwn.SubBoxes[k]))
+                    {
+                        OwnSummaryClean = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    LocalDelta.Flags =
+        (local_failure.empty() ? 1u : 0u) |
+        (!OwnSummaryClean ? 2u : 0u) |
+        (LocalHasPassive ? 4u : 0u) |
+        (!TableMatches ? 8u : 0u);
+
+    std::vector<WakeSleepDelta> AllDeltas(static_cast<std::size_t>(rank_count));
+    MPI_Allgather(&LocalDelta, static_cast<int>(sizeof(WakeSleepDelta)), MPI_BYTE,
+                  AllDeltas.data(), static_cast<int>(sizeof(WakeSleepDelta)), MPI_BYTE,
                   MPI_COMM_WORLD);
 
     bool CollectiveValid = true;
     std::uint64_t global_signal_sources = 0;
     bool AnyRankHasPassive = false;
+    bool NeedFullAllgather = false;
+    int DirtyCount = 0;
     for(int r = 0; r < rank_count; ++r)
     {
-        WakeRankRouteSummary const& S = AllSummaries[static_cast<std::size_t>(r)];
-        if(S.Valid == 0)
+        WakeSleepDelta const& D = AllDeltas[static_cast<std::size_t>(r)];
+        if((D.Flags & 1u) == 0u)
             CollectiveValid = false;
-        global_signal_sources += S.LocalSourceCount;
-        if(S.SubBoxCount > 0)
+        global_signal_sources += D.LocalSourceCount;
+        if((D.Flags & 4u) != 0u)
             AnyRankHasPassive = true;
+        if((D.Flags & 8u) != 0u)
+            NeedFullAllgather = true;
+        if((D.Flags & 2u) != 0u)
+            ++DirtyCount;
     }
     if(!CollectiveValid)
     {
+        RouteCache.Invalidate();
         if(local_failure.empty())
             local_failure = "individual signal tree failed on another MPI rank";
         throw std::runtime_error(local_failure);
@@ -2504,34 +2761,131 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
 
     if(rank_count <= 1 || !AnyRankHasPassive || global_signal_sources == 0)
     {
+        if(NeedFullAllgather || DirtyCount > 0)
+            RouteCache.Invalidate();
         report.tree_distributed_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - distributed_start).count();
         report.tree_seconds = report.tree_local_seconds + report.tree_distributed_seconds;
         return report;
     }
 
-    std::vector<WakeRemoteRouteEntry> RemoteEntries;
-    RemoteEntries.reserve(static_cast<std::size_t>(rank_count) * 8);
-    for(int r = 0; r < rank_count; ++r)
+    constexpr int SummaryBytes = static_cast<int>(sizeof(WakeRankRouteSummary));
+    bool const DoFullAllgather = NeedFullAllgather || DirtyCount * 2 >= rank_count ||
+        static_cast<std::uint64_t>(DirtyCount) * sizeof(WakeRankRouteSummary) >
+            static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+    if(DoFullAllgather)
     {
-        if(r == local_rank)
-            continue;
-        WakeRankRouteSummary const& Remote = AllSummaries[static_cast<std::size_t>(r)];
-        if(Remote.SubBoxCount == 0 || !(Remote.Root.MaxRemainingSleep > 0.0f))
-            continue;
-        for(std::uint64_t BoxIdx = 0; BoxIdx < Remote.SubBoxCount; ++BoxIdx)
+        WakeRankRouteSummary LocalSummary = ExtractWakeRankRouteSummary(
+            Cache, static_cast<std::uint64_t>(local_wake_sources.size()),
+            RouteCache.LocalFrontierNodes, true);
+        RouteCache.AllSummaries.resize(static_cast<std::size_t>(rank_count));
+        MPI_Allgather(&LocalSummary, SummaryBytes, MPI_BYTE,
+                      RouteCache.AllSummaries.data(), SummaryBytes, MPI_BYTE,
+                      MPI_COMM_WORLD);
+        RouteCache.Owner = &Cache;
+        RouteCache.RankCount = rank_count;
+        RouteCache.LocalRank = local_rank;
+        RouteCache.OwnershipEpoch = OwnershipEpoch;
+        RouteCache.CachedBvhNodeCount = Cache.BvhNodes.size();
+        RouteCache.EventsSinceFullRefresh = 0;
+        RouteCache.Valid = true;
+        RouteCache.RemoteBvhValid = false;
+    }
+    else if(DirtyCount > 0)
+    {
+        bool const LocalDirty = (AllDeltas[static_cast<std::size_t>(local_rank)].Flags & 2u) != 0u;
+        WakeRankRouteSummary LocalSummary;
+        if(LocalDirty)
         {
-            if(Remote.SubBoxes[BoxIdx].MaxRemainingSleep > 0.0f)
-                RemoteEntries.push_back(WakeRemoteRouteEntry{Remote.SubBoxes[BoxIdx], r});
+            LocalSummary = ExtractWakeRankRouteSummary(
+                Cache, static_cast<std::uint64_t>(local_wake_sources.size()),
+                RouteCache.LocalFrontierNodes, true);
+            RouteCache.CachedBvhNodeCount = Cache.BvhNodes.size();
         }
+        std::vector<int> RecvCounts(static_cast<std::size_t>(rank_count), 0);
+        std::vector<int> RecvDispls(static_cast<std::size_t>(rank_count), 0);
+        int ByteOffset = 0;
+        for(int r = 0; r < rank_count; ++r)
+        {
+            RecvDispls[static_cast<std::size_t>(r)] = ByteOffset;
+            if((AllDeltas[static_cast<std::size_t>(r)].Flags & 2u) != 0u)
+            {
+                RecvCounts[static_cast<std::size_t>(r)] = SummaryBytes;
+                ByteOffset += SummaryBytes;
+            }
+        }
+        std::vector<WakeRankRouteSummary> DirtySummaries(static_cast<std::size_t>(DirtyCount));
+        MPI_Allgatherv(&LocalSummary, LocalDirty ? SummaryBytes : 0, MPI_BYTE,
+                       DirtySummaries.data(), RecvCounts.data(), RecvDispls.data(), MPI_BYTE,
+                       MPI_COMM_WORLD);
+        std::size_t DirtyOrdinal = 0;
+        for(int r = 0; r < rank_count; ++r)
+        {
+            WakeSleepDelta const& D = AllDeltas[static_cast<std::size_t>(r)];
+            if((D.Flags & 2u) != 0u)
+            {
+                RouteCache.AllSummaries[static_cast<std::size_t>(r)] = DirtySummaries[DirtyOrdinal++];
+            }
+            else
+            {
+                WakeRankRouteSummary& S = RouteCache.AllSummaries[static_cast<std::size_t>(r)];
+                S.LocalSourceCount = D.LocalSourceCount;
+                S.Root.MaxRemainingSleep = D.RootMaxRemainingSleep;
+                for(std::uint64_t k = 0; k < S.SubBoxCount; ++k)
+                    S.SubBoxes[k].MaxRemainingSleep = D.SubBoxMaxRemainingSleep[k];
+            }
+        }
+        ++RouteCache.EventsSinceFullRefresh;
+        RouteCache.RemoteBvhValid = false;
     }
-    std::vector<WakeRemoteBvhNode> RemoteBvhNodes;
-    if(!RemoteEntries.empty())
+    else
     {
-        RemoteBvhNodes.reserve((2 * RemoteEntries.size()) / WakeRemoteBvhLeafCapacity + 16);
-        BuildRemoteRouteBvhRecursive(0, static_cast<std::uint32_t>(RemoteEntries.size()),
-                                     RemoteEntries, RemoteBvhNodes, 0);
+        for(int r = 0; r < rank_count; ++r)
+        {
+            WakeSleepDelta const& D = AllDeltas[static_cast<std::size_t>(r)];
+            WakeRankRouteSummary& S = RouteCache.AllSummaries[static_cast<std::size_t>(r)];
+            S.LocalSourceCount = D.LocalSourceCount;
+            S.Root.MaxRemainingSleep = D.RootMaxRemainingSleep;
+            for(std::uint64_t k = 0; k < S.SubBoxCount; ++k)
+                S.SubBoxes[k].MaxRemainingSleep = D.SubBoxMaxRemainingSleep[k];
+        }
+        ++RouteCache.EventsSinceFullRefresh;
     }
+
+    if(RouteCache.RemoteBvhValid)
+    {
+        for(WakeRemoteRouteEntry& Entry : RouteCache.RemoteEntries)
+            Entry.Box.MaxRemainingSleep =
+                RouteCache.AllSummaries[static_cast<std::size_t>(Entry.Rank)].SubBoxes[Entry.SubBoxIdx].MaxRemainingSleep;
+        RefitRemoteRouteBvhSleep(RouteCache.RemoteEntries, RouteCache.RemoteBvhNodes);
+    }
+    else
+    {
+        RouteCache.RemoteEntries.clear();
+        RouteCache.RemoteEntries.reserve(static_cast<std::size_t>(rank_count) * 8);
+        for(int r = 0; r < rank_count; ++r)
+        {
+            if(r == local_rank)
+                continue;
+            WakeRankRouteSummary const& Remote = RouteCache.AllSummaries[static_cast<std::size_t>(r)];
+            for(std::uint64_t BoxIdx = 0; BoxIdx < Remote.SubBoxCount; ++BoxIdx)
+            {
+                WakeRouteBox const& B = Remote.SubBoxes[BoxIdx];
+                if(B.MinPos[0] <= B.MaxPos[0])
+                    RouteCache.RemoteEntries.push_back(WakeRemoteRouteEntry{B, r, static_cast<std::uint8_t>(BoxIdx)});
+            }
+        }
+        RouteCache.RemoteBvhNodes.clear();
+        if(!RouteCache.RemoteEntries.empty())
+        {
+            RouteCache.RemoteBvhNodes.reserve((2 * RouteCache.RemoteEntries.size()) / WakeRemoteBvhLeafCapacity + 16);
+            BuildRemoteRouteBvhRecursive(0, static_cast<std::uint32_t>(RouteCache.RemoteEntries.size()),
+                                         RouteCache.RemoteEntries, RouteCache.RemoteBvhNodes, 0);
+        }
+        RouteCache.RemoteBvhValid = true;
+    }
+    std::vector<WakeRemoteRouteEntry> const& RemoteEntries = RouteCache.RemoteEntries;
+    std::vector<WakeRemoteBvhNode> const& RemoteBvhNodes = RouteCache.RemoteBvhNodes;
     report.tree_distributed_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - distributed_start).count();
     report.tree_seconds = report.tree_local_seconds + report.tree_distributed_seconds;
@@ -6445,9 +6799,11 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     if((dominant || measuring) && !decision.HasPositionalReference(k))
                         references_ready = false;
                 }
-                // The gate reads measured seconds: off when segment_revert is false.
+                // The reference-period gate reads measured seconds: off when segment_revert is false
+                // so non-reverting segmented ownership activates on the first skewed event.
                 replan = decision.event_counter >= decision.cooldown_until_event &&
-                    positional_samples >= cooldown && (references_ready || !options.segment_revert) &&
+                    (positional_samples >= cooldown || !options.segment_revert) &&
+                    (references_ready || !options.segment_revert) &&
                     current_bin_skew > options.active_threshold;
                 replan_reason = "positional-bin-skew";
             }
@@ -7155,6 +7511,17 @@ void Simulation::stepIndividual(void)
             if(physicsStep->takeIndividualEntryPointVelocities(entry_velocities))
                 this->individualScheduler->setInitialPointVelocities(entry_velocities);
         }
+        if(anchor_dt > 0 && !this->individualScheduler->options().force_synchronized)
+        {
+            std::uint64_t first_end_ticks = this->individualScheduler->nextEventTick();
+#ifdef RICH_MPI
+            MPI_Allreduce(MPI_IN_PLACE, &first_end_ticks, 1, MPI_UINT64_T,
+                          MPI_MIN, MPI_COMM_WORLD);
+#endif
+            if(first_end_ticks > 0 &&
+               first_end_ticks != std::numeric_limits<std::uint64_t>::max())
+                this->individualScheduler->alignFreshTimelineToDoublingPhase(first_end_ticks);
+        }
         if(this->rank == 0 && anchor_margin > 0)
             std::cout << std::setprecision(12)
                       << "RICH_INDIVIDUAL_BIN_ANCHOR time=" << this->tracker.getTime()
@@ -7529,6 +7896,53 @@ void Simulation::stepIndividual(void)
     this->lastLocalPhysicsTimes["individual-wake-remote"] =
         full_source_sweep.remote_seconds;
     auto const commit_start = std::chrono::high_resolution_clock::now();
+    // Anchor-boundary marginal hysteresis: when no cell in the domain genuinely
+    // drops below 0.82 * anchor_dt (effective CFL <= 0.43 for CFL=0.35) and no
+    // passive cell is already below anchor_bin, absorb tiny (<= 0.01% of mesh)
+    // marginal dips just below anchor_dt onto anchor_bin so 1-13 cells cannot
+    // force the entire 960-rank simulation onto sub-anchor half-tick events.
+    {
+        IndividualTimeStepOptions const& sched_opts =
+            this->individualScheduler->options();
+        double const anchor_dt = context.anchor_time_step;
+        if(sched_opts.initial_bin > 0 && !sched_opts.force_synchronized &&
+           std::isfinite(anchor_dt) && anchor_dt > 0.0)
+        {
+            double const hysteresis_floor = 0.82 * anchor_dt;
+            std::uint64_t counts[4] = {
+                static_cast<std::uint64_t>(this->cells.size()), 0, 0, 0};
+            for(std::size_t i = 0; i < timeStepLimits.size(); ++i)
+            {
+                if(!context.isActive(i) &&
+                   scheduler_states[i].time_bin < sched_opts.initial_bin)
+                    ++counts[3];
+                double const lim = timeStepLimits[i];
+                if(std::isfinite(lim) && lim > 0.0 && lim < anchor_dt)
+                {
+                    if(lim < hysteresis_floor)
+                        ++counts[1];
+                    else
+                        ++counts[2];
+                }
+            }
+#ifdef RICH_MPI
+            MPI_Allreduce(MPI_IN_PLACE, counts, 4, MPI_UINT64_T,
+                          MPI_SUM, MPI_COMM_WORLD);
+#endif
+            std::uint64_t const total_cells = counts[0];
+            std::uint64_t const severe_below = counts[1];
+            std::uint64_t const marginal_below = counts[2];
+            std::uint64_t const passive_already_below = counts[3];
+            if(total_cells >= 10000 && severe_below == 0 &&
+               passive_already_below == 0 && marginal_below > 0 &&
+               marginal_below <= total_cells / 10000)
+            {
+                for(double& lim : timeStepLimits)
+                    if(std::isfinite(lim) && lim >= hysteresis_floor && lim < anchor_dt)
+                        lim = anchor_dt;
+            }
+        }
+    }
     this->individualScheduler->commitEvent(context, this->tess,
                                            this->cells, timeStepLimits,
                                            signalWakeDeadlines,

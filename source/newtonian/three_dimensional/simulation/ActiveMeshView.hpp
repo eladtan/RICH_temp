@@ -123,6 +123,7 @@ public:
         local.previous_event_time = global.previous_event_time;
         local.event_time = global.event_time;
         local.time_quantum = global.time_quantum;
+        local.anchor_time_step = global.anchor_time_step;
         local.mesh_build_policy = global.mesh_build_policy;
         local.partial_build_fraction = global.partial_build_fraction;
         local.verify_partial_build = global.verify_partial_build;
@@ -275,6 +276,7 @@ public:
         local.previous_event_time = global.previous_event_time;
         local.event_time = global.event_time;
         local.time_quantum = global.time_quantum;
+        local.anchor_time_step = global.anchor_time_step;
         local.mesh_build_policy = global.mesh_build_policy;
         local.partial_build_fraction = global.partial_build_fraction;
         local.verify_partial_build = global.verify_partial_build;
@@ -365,6 +367,7 @@ public:
         local.previous_event_time = global.previous_event_time;
         local.event_time = global.event_time;
         local.time_quantum = global.time_quantum;
+        local.anchor_time_step = global.anchor_time_step;
         local.mesh_build_policy = global.mesh_build_policy;
         local.partial_build_fraction = global.partial_build_fraction;
         local.verify_partial_build = global.verify_partial_build;
