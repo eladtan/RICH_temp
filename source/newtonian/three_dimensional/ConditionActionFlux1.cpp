@@ -590,15 +590,15 @@ void ConditionActionFlux1::CalculateIndividual(
 		{
 			VOLT::Stage stage("rich.hydro.fluxes");
 			PredictPrimitives predKernel;
-			predKernel.original = stage.Read(data.indOrigValues).data();
-			predKernel.cellData = stage.Read(data.indPredCell).data();
-			predKernel.slopeData = stage.Read(data.indPredSlope).data();
-			predKernel.faceVelocities = stage.Read(data.indFaceVelocities).data();
-			predKernel.accelerations = stage.Read(data.indPredAccel).data();
-			predKernel.timeOffsets = stage.Read(data.indPredTimeOffset).data();
-			predKernel.mask = stage.Read(data.indPredMask).data();
-			predKernel.candidate = stage.Write(data.indValues).data();
-			predKernel.predStatus = stage.Write(data.indPredStatus).data();
+			predKernel.original = stage.Read(data.indOrigValues);
+			predKernel.cellData = stage.Read(data.indPredCell);
+			predKernel.slopeData = stage.Read(data.indPredSlope);
+			predKernel.faceVelocities = stage.Read(data.indFaceVelocities);
+			predKernel.accelerations = stage.Read(data.indPredAccel);
+			predKernel.timeOffsets = stage.Read(data.indPredTimeOffset);
+			predKernel.mask = stage.Read(data.indPredMask);
+			predKernel.candidate = stage.Write(data.indValues);
+			predKernel.predStatus = stage.Write(data.indPredStatus);
 			stage.For(sidesNum, predKernel);
 		}
 
@@ -779,16 +779,16 @@ void ConditionActionFlux1::CalculateIndividual(
 		eos.dp2cArrays(dp2c);
 
 		VOLT::Stage stage("rich.hydro.fluxes");
-		kernel.values = stage.Read(data.indValues).data();
+		kernel.values = stage.Read(data.indValues);
 		kernel.fields = predFields;
-		kernel.sideStatus = stage.Read(data.indSideStatus).data();
-		kernel.soundSpeeds = stage.Read(data.indSoundSpeeds).data();
-		kernel.normals = stage.Read(data.indNormals).data();
-		kernel.faceVelocities = stage.Read(data.indFaceVelocities).data();
-		kernel.action = stage.Read(data.indAction).data();
-		kernel.aux = stage.Read(data.indAux).data();
-		kernel.fluxes = stage.Write(data.indFluxes).data();
-		kernel.status = stage.Write(data.indStatus).data();
+		kernel.sideStatus = stage.Read(data.indSideStatus);
+		kernel.soundSpeeds = stage.Read(data.indSoundSpeeds);
+		kernel.normals = stage.Read(data.indNormals);
+		kernel.faceVelocities = stage.Read(data.indFaceVelocities);
+		kernel.action = stage.Read(data.indAction);
+		kernel.aux = stage.Read(data.indAux);
+		kernel.fluxes = stage.Write(data.indFluxes);
+		kernel.status = stage.Write(data.indStatus);
 		stage.For(Mf, kernel);
 	}
 
@@ -964,16 +964,16 @@ const ConditionActionFluxArrays *ConditionActionFlux1::KernelFluxes(const Tessel
 	eos.dp2cArrays(arrays);
 
 	VOLT::Stage stage("rich.hydro.fluxes");
-	kernel.values = stage.Read(sides->faceValues).data();
+	kernel.values = stage.Read(sides->faceValues);
 	kernel.fields = fields;
-	kernel.sideStatus = stage.Read(data.sideStatus).data();
-	kernel.soundSpeeds = stage.Read(data.soundSpeeds).data();
-	kernel.normals = stage.Read(data.normals).data();
-	kernel.faceVelocities = stage.Read(data.faceVelocities).data();
-	kernel.action = stage.Read(data.action).data();
-	kernel.aux = stage.Read(data.aux).data();
-	kernel.fluxes = stage.Write(data.fluxes).data();
-	kernel.status = stage.Write(data.status).data();
+	kernel.sideStatus = stage.Read(data.sideStatus);
+	kernel.soundSpeeds = stage.Read(data.soundSpeeds);
+	kernel.normals = stage.Read(data.normals);
+	kernel.faceVelocities = stage.Read(data.faceVelocities);
+	kernel.action = stage.Read(data.action);
+	kernel.aux = stage.Read(data.aux);
+	kernel.fluxes = stage.Write(data.fluxes);
+	kernel.status = stage.Write(data.status);
 	stage.For(faces, kernel);
 	return &data;
 }

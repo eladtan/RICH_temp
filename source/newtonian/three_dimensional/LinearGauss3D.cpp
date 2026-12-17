@@ -805,12 +805,12 @@ namespace
 			kernel.mesh = data.MeshView(stage);
 			kernel.state = data.StateView(stage);
 			kernel.config = data.config;
-			kernel.cells = active_subset ? stage.Read(data.activeCells).data() : nullptr;
-			kernel.soundSpeeds = data.soundSpeeds.empty() ? nullptr : stage.Read(data.soundSpeeds).data();
-			kernel.soundSpeedStatus = data.soundSpeedStatus.empty() ? nullptr : stage.Read(data.soundSpeedStatus).data();
-			kernel.slopes = stage.Write(data.slopes).data();
-			kernel.naive = stage.Write(data.naive).data();
-			kernel.status = stage.Write(data.cellStatus).data();
+			kernel.cells = active_subset ? stage.Read(data.activeCells) : nullptr;
+			kernel.soundSpeeds = stage.Read(data.soundSpeeds);
+			kernel.soundSpeedStatus = stage.Read(data.soundSpeedStatus);
+			kernel.slopes = stage.Write(data.slopes);
+			kernel.naive = stage.Write(data.naive);
+			kernel.status = stage.Write(data.cellStatus);
 			stage.For(count, kernel);
 		}
 
@@ -1135,12 +1135,12 @@ namespace
 			sides.mesh = data.MeshView(stage);
 			sides.state = data.StateView(stage);
 			sides.config = data.config;
-			sides.faces = active_subset ? stage.Read(data.activeFaces).data() : nullptr;
-			sides.slopes = data.slopes.empty() ? nullptr : stage.Read(data.slopes).data();
-			sides.ghostSlopes = data.ghostSlopes.empty() ? nullptr : stage.Read(data.ghostSlopes).data();
-			sides.wallSlopes = data.wallSlopes.empty() ? nullptr : stage.Read(data.wallSlopes).data();
-			sides.values = stage.Write(valuesVec).data();
-			sides.status = stage.Write(statusVec).data();
+			sides.faces = active_subset ? stage.Read(data.activeFaces) : nullptr;
+			sides.slopes = stage.Read(data.slopes);
+			sides.ghostSlopes = stage.Read(data.ghostSlopes);
+			sides.wallSlopes = stage.Read(data.wallSlopes);
+			sides.values = stage.Write(valuesVec);
+			sides.status = stage.Write(statusVec);
 			stage.For(faceCount, sides);
 		}
 		// The equation of state of the sides, then their checks
@@ -1157,8 +1157,8 @@ namespace
 		VOLT::Stage stage("rich.hydro.slopes");
 		gauss::FaceChecks checks;
 		checks.config = data.config;
-		checks.values = stage.Write(valuesVec).data();
-		checks.status = stage.Write(statusVec).data();
+		checks.values = stage.Write(valuesVec);
+		checks.status = stage.Write(statusVec);
 		stage.For(2 * faceCount, checks);
 	}
 

@@ -745,13 +745,13 @@ void ConditionExtensiveUpdater3D::operator()(const vector<Conserved3D>& fluxes, 
 	{
 		VOLT::Stage stage("rich.hydro.update");
 		extensive::CellUpdates kernel;
-		kernel.faceOffsets = stage.Read(data.faceOffsets).data();
-		kernel.faces = stage.Read(data.faces).data();
-		kernel.first = stage.Read(data.first).data();
-		kernel.deltas = stage.Read(data.deltas).data();
-		kernel.velocities = stage.Read(data.velocities).data();
-		kernel.extensives = stage.Write(data.extensives).data();
-		kernel.status = stage.Write(data.status).data();
+		kernel.faceOffsets = stage.Read(data.faceOffsets);
+		kernel.faces = stage.Read(data.faces);
+		kernel.first = stage.Read(data.first);
+		kernel.deltas = stage.Read(data.deltas);
+		kernel.velocities = stage.Read(data.velocities);
+		kernel.extensives = stage.Write(data.extensives);
+		kernel.status = stage.Write(data.status);
 		kernel.check = check;
 		kernel.entropy = entropy;
 		kernel.entropyTracer = entropy_index;

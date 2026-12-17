@@ -102,11 +102,10 @@ namespace
 	void ForEachItem(EosArrays const& arrays, double g)
 	{
 		VOLT::Stage stage(arrays.feature);
-		const VOLT::Span<const double> values = stage.Read(*arrays.values);
-		const VOLT::Span<double> result = stage.Write(*arrays.result);
-		const VOLT::Span<std::uint8_t> status = arrays.status != nullptr ? stage.Write(*arrays.status)
-			: VOLT::Span<std::uint8_t>();
-		const bool hasStatus = not status.empty();
+		const double *values = stage.Read(*arrays.values);
+		double *result = stage.Write(*arrays.result);
+		std::uint8_t *status = arrays.status != nullptr ? stage.Write(*arrays.status) : nullptr;
+		const bool hasStatus = status != nullptr;
 		const std::size_t stride = arrays.stride, density = arrays.density, second = arrays.second;
 		const std::size_t resultStride = arrays.resultStride, resultOffset = arrays.resultOffset;
 		const std::uint8_t failure = arrays.failure;

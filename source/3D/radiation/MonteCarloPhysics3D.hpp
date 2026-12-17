@@ -24,7 +24,7 @@ public:
 
     MonteCarloRadiationPhysics3D(Tessellation3D &grid, const std::shared_ptr<BoundaryCond> &boundary, std::vector<ComputationalCell3D> &cells, std::vector<Conserved3D> &conserved, std::shared_ptr<EquationOfState> eos, std::shared_ptr<OpacityCalculator> opacity);
     
-    virtual Particle generateSingleParticle(size_t cellIndex, const ComputationalCell3D &cell) const = 0;
+    virtual Particle generateSingleParticle(size_t cellIndex, const ComputationalCell3D &cell) = 0;
 
     virtual std::vector<Particle> generateInitialParticles(size_t /*particlesPerCell*/) { return {}; }
 

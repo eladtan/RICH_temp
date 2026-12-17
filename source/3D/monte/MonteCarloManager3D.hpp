@@ -27,9 +27,12 @@ public:
                         const std::shared_ptr<Physics> &physics,
                         const std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> &populationControl,
                         const std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> &boundaryCondition,
-                        const MonteCarloConfig &config = MonteCarloConfig(),
-                        std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine =
-                            std::make_unique<STORM::SerialCommunicationEngine<Vector3D>>());
+#ifdef RICH_MPI
+                        const MonteCarloConfig &config,
+                        std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine);
+#else
+                        const MonteCarloConfig &config = MonteCarloConfig());
+#endif
 
     const std::vector<size_t> &GetCellsStepsCounters(void) const;
     std::vector<size_t> &GetCellsStepsCounters(void);
@@ -101,9 +104,14 @@ private:
                             const std::shared_ptr<Physics> &physics,
                             const std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> &populationControl,
                             const std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> &boundaryCondition,
+#ifdef RICH_MPI
                             const MonteCarloConfig &config,
                             std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine)
             : manager(grid, physics, populationControl, boundaryCondition, config, std::move(engine)), grid(grid),
+#else
+                            const MonteCarloConfig &config)
+            : manager(grid, physics, populationControl, boundaryCondition, config), grid(grid),
+#endif
               latestCells(nullptr)
         {
         }
@@ -256,10 +264,16 @@ MonteCarloManager3D::MonteCarloManager3D(
     const std::shared_ptr<Physics> &physics,
     const std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> &populationControl,
     const std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> &boundaryCondition,
+#ifdef RICH_MPI
     const MonteCarloConfig &config,
     std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine)
     : implementation(std::make_unique<TypedImplementation<Physics>>(
           grid, physics, populationControl, boundaryCondition, config, std::move(engine)))
+#else
+    const MonteCarloConfig &config)
+    : implementation(std::make_unique<TypedImplementation<Physics>>(
+          grid, physics, populationControl, boundaryCondition, config))
+#endif
 {
 }
 

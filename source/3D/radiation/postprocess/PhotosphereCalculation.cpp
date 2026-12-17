@@ -3,7 +3,7 @@
 
 #include "source/monte/physics/MonteCarloPhysics.hpp"
 #include "source/monte/particle/StepResult.hpp"
-#include "source/monte/particle/ParticleStatus.hpp"
+#include "source/monte/particle/StepResult.hpp"
 #include "NearestCellOwner.hpp"
 #ifdef RICH_MPI
 #include "source/monte/manager/communication/RDMACommunicationEngine.hpp"
@@ -208,7 +208,7 @@ class PhotosphereProbePhysics : public MonteCarloPhysics<Vector3D, Tessellation3
 {
 public:
     using Particle = STORM::Particle<Vector3D>;
-    using Functionality = MonteCarloFunctionality;
+    using Functionality = STORM::StepResult;
     using BoundaryCond = BoundaryCondition<Vector3D, Tessellation3D>;
 
     PhotosphereProbePhysics(Tessellation3D const& grid,
@@ -239,7 +239,7 @@ public:
                        std::vector<Particle>& /*particlesToAdd*/) override
     {
         Functionality functionality;
-        functionality.change = MonteCarloParticleStatus::REMOVE;
+        functionality.change = STORM::ParticleStatus::REMOVE;
 
         if (particle.id >= values_.size() || channels_.empty())
             return functionality;
@@ -314,7 +314,7 @@ public:
             return functionality;
         }
 
-        functionality.change = MonteCarloParticleStatus::CELL_MOVE;
+        functionality.change = STORM::ParticleStatus::CELL_MOVE;
         functionality.nextCellIndex = nextCellIndex;
         return functionality;
     }
