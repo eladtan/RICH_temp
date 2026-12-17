@@ -138,6 +138,39 @@ public:
 		const IndividualStepContext& context,
 		vector<Conserved3D>& extensives) const;
 
+	/*! \brief Whether a source requiring geometry in FirstHalf can defer it to event_mesh
+	  Checked collectively when IndividualFirstHalfNeedsGeometry returned true on
+	  some rank.  Returning true means this source's FirstHalf does not depend on
+	  interval-start geometry before generator prediction and may run on the closed
+	  event mesh (after event_gather_sync, before extensive flux application) via
+	  ApplyIndividualFirstHalfOnEventMesh, avoiding an extra first-half Voronoi
+	  build.  A source returning true here must: (1) tolerate
+	  ApplyIndividualFirstHalfFromCache being invoked as a no-op (leaving its work
+	  to ApplyIndividualFirstHalfOnEventMesh), (2) return rank-uniform
+	  IndividualFirstHalfNeedsGeometry (not mixed across ranks), and (3) only
+	  modify active owned extensives not read from ghost local_extensives during
+	  flux calculation.
+	  \param context Canonical event context (owned cells, scheduler order)
+	  \return true when every geometry-requiring first-half work can defer to event_mesh
+	*/
+	virtual bool IndividualFirstHalfCanRunOnEventMesh(
+		const IndividualStepContext& context) const;
+
+	/*! \brief Apply deferred first-half individual work on the closed event mesh
+	  Valid only after IndividualFirstHalfNeedsGeometry returned true on some rank
+	  and IndividualFirstHalfCanRunOnEventMesh returned true on every rank.
+	  Sources that already applied their cached kick in ApplyIndividualFirstHalfFromCache
+	  perform no work here (the default is a no-op).
+	*/
+	virtual void ApplyIndividualFirstHalfOnEventMesh(
+		const Tessellation3D& tess,
+		const vector<ComputationalCell3D>& cells,
+		const vector<Conserved3D>& fluxes,
+		const vector<Vector3D>& point_velocities,
+		double time,
+		const IndividualStepContext& context,
+		vector<Conserved3D>& extensives) const;
+
 	/*! \brief Whether global operator() can produce a per-cell quadratic stage energy
 	  excess over the linear RK2 work rate m * (v . g) * dt.
 	*/

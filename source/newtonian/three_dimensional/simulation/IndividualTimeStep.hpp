@@ -42,7 +42,7 @@ struct IndividualTimeStepOptions
     // smallest currently occupied time bin.
     std::uint64_t full_source_sweep_interval_minimum_steps = 128;
     IndividualMeshBuildPolicy mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
-    double partial_build_fraction = 0.5;
+    double partial_build_fraction = 0.88;
     bool verify_partial_build = false;
     // Keep every owned cell on one adaptively selected shared bin.
     bool force_synchronized = false;
@@ -243,7 +243,7 @@ struct IndividualStepContext
     // Interval of the anchor bin (initial_bin) on this timeline.
     double anchor_time_step = 0;
     IndividualMeshBuildPolicy mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
-    double partial_build_fraction = 0.5;
+    double partial_build_fraction = 0.88;
     bool verify_partial_build = false;
     double radiation_anchor_band = 0.5;
     bool radiation_entry_probe = false;

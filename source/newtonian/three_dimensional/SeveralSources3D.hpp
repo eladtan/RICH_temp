@@ -67,6 +67,18 @@ public:
 		const IndividualStepContext& context,
 		vector<Conserved3D>& extensives) const override;
 
+	bool IndividualFirstHalfCanRunOnEventMesh(
+		const IndividualStepContext& context) const override;
+
+	void ApplyIndividualFirstHalfOnEventMesh(
+		const Tessellation3D& tess,
+		const vector<ComputationalCell3D>& cells,
+		const vector<Conserved3D>& fluxes,
+		const vector<Vector3D>& point_velocities,
+		double time,
+		const IndividualStepContext& context,
+		vector<Conserved3D>& extensives) const override;
+
 	bool HasStageEnergyExcess(void) const override;
 
 	void ApplyWithStageEnergyExcess(

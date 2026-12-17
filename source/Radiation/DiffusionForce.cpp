@@ -90,6 +90,35 @@ void DiffusionForce::ApplyIndividual(const Tessellation3D& tess,
 	ApplyImpl(tess, cells, 0, &context, phase, extensives);
 }
 
+bool DiffusionForce::IndividualFirstHalfCanRunOnEventMesh(
+	const IndividualStepContext& /*context*/) const
+{
+	return true;
+}
+
+void DiffusionForce::ApplyIndividualFirstHalfFromCache(
+	const vector<ComputationalCell3D>& /*cells*/,
+	const vector<Vector3D>& /*point_velocities*/,
+	double /*time*/,
+	const IndividualStepContext& /*context*/,
+	vector<Conserved3D>& /*extensives*/) const
+{
+	// Deferred to ApplyIndividualFirstHalfOnEventMesh once event_mesh is built.
+}
+
+void DiffusionForce::ApplyIndividualFirstHalfOnEventMesh(
+	const Tessellation3D& tess,
+	const vector<ComputationalCell3D>& cells,
+	const vector<Conserved3D>& fluxes,
+	const vector<Vector3D>& point_velocities,
+	double time,
+	const IndividualStepContext& context,
+	vector<Conserved3D>& extensives) const
+{
+	ApplyIndividual(tess, cells, fluxes, point_velocities, time, context,
+		IndividualSourcePhase::FirstHalf, extensives);
+}
+
 void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	const vector<ComputationalCell3D>& cells,
 	double dt,
@@ -415,14 +444,16 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 	                    nominal_dt * 2.0) :
 	                nominal_dt * 2.0;
 	            // Unpadded positivity bound on GROSS explicit enthalpy outflow:
-	            // cannot be masked by canceling inflow or by 0.005 * max_Er padding,
-	            // guaranteeing dE_out <= 25% of E_rad per half-kick even if upwind E_r -> 0.
+	            // cannot be masked by canceling inflow or by 0.005 * max_Er padding.
+	            // Individual half-kicks apply 0.5 * dt, so pos_factor = 1.0 guarantees
+	            // dE_out <= 0.50 * E_rad per half-kick (2x safety headroom even at
+	            // zero upwind inflow) without creating phantom fine bins below CFL.
 	            double const gross_vol_rate = gross_outflow_vol_rates[i];
 	            double const volume = tess.GetVolume(i);
 	            if(gross_vol_rate > 0.0 && volume > 0.0 &&
 	               std::isfinite(gross_vol_rate) && std::isfinite(volume))
 	            {
-	                double const pos_factor = phase == IndividualSourcePhase::Full ? 0.3 : 0.5;
+	                double const pos_factor = phase == IndividualSourcePhase::Full ? 0.3 : 1.0;
 	                double const pos_numer = pos_factor * volume;
 	                if(gross_vol_rate >= 1.0 || pos_numer < std::numeric_limits<double>::max() * gross_vol_rate)
 	                {
@@ -637,11 +668,13 @@ void DiffusionForce::SynchronizedIndividualLimits(const Tessellation3D& tess,
 				limits[i] = std::min(limits[i], numer / effective_rate);
 		}
 		// Unpadded positivity bound on GROSS explicit enthalpy outflow.
+		// Individual hydro applies two 0.5 * dt half-kicks, so 1.0 * volume / rate
+		// bounds dE_out <= 0.50 * E_rad per half-kick (2x headroom at zero inflow).
 		double const volume = tess.GetVolume(i);
 		if(gross_outflow_vol_rate > 0.0 && volume > 0.0 &&
 		   std::isfinite(gross_outflow_vol_rate) && std::isfinite(volume))
 		{
-			double const pos_numer = 0.5 * volume;
+			double const pos_numer = 1.0 * volume;
 			if(gross_outflow_vol_rate >= 1.0 || pos_numer < std::numeric_limits<double>::max() * gross_outflow_vol_rate)
 				limits[i] = std::min(limits[i], pos_numer / gross_outflow_vol_rate);
 		}

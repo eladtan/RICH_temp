@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
+#include <unordered_map>
 #include <utility>
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
@@ -232,11 +233,139 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
     RegularUpdate_.UpdateIndividual(fluxes, tess, context, cells, extensives, time, edge_velocities,
         point_velocities, interp_values, canonical_cells, canonical_extensives);
 
+    // Match global ConditionExtensiveUpdater3D::operator() (and ExtensiveUpdaterKernels::FixEnergy):
+    // restore exact conservative internal_energy = energy - Eknew on every touched and active cell
+    // before any condition/action or primitive recovery runs, so stale-velocity linearized dE_th from
+    // DefaultExtensiveUpdater::UpdateIndividual cannot inject spurious quadratic heating into cold
+    // hypersonic cells and bypass DefaultCellUpdater::EntropyFix.
+    const std::size_t owned_count = tess.GetPointNo();
+    auto const set_conservative_internal_energy = [](Conserved3D& ext)
+    {
+        if(!(ext.mass > 0.0))
+            return;
+        const double Eknew = 0.5 * (ext.momentum.x * ext.momentum.x +
+            ext.momentum.y * ext.momentum.y + ext.momentum.z * ext.momentum.z) / ext.mass;
+        ext.internal_energy = ext.energy - Eknew;
+    };
+    if(canonical_extensives != nullptr && RegularUpdate_.LastCanonicalWritesComplete())
+    {
+        std::vector<IndividualCanonicalWrite> const& writes = RegularUpdate_.GetLastCanonicalWrites();
+        const std::size_t canonical_count = canonical_extensives->size();
+        VOLT::HostParallelFor("rich.hydro.update", writes.size(), [&](std::size_t k)
+        {
+            std::size_t const canonical_index = writes[k].CanonicalIndex;
+            if(canonical_index < canonical_count)
+                set_conservative_internal_energy((*canonical_extensives)[canonical_index]);
+        });
+        if(AllActiveIdentity_)
+        {
+            VOLT::HostParallelFor("rich.hydro.update", writes.size(), [&](std::size_t k)
+            {
+                std::size_t const idx = writes[k].CanonicalIndex;
+                if(idx < owned_count && idx < extensives.size())
+                    extensives[idx].internal_energy = (*canonical_extensives)[idx].internal_energy;
+            });
+            if(writes.size() < context.active_indices.size())
+            {
+                VOLT::HostParallelFor("rich.hydro.update", context.active_indices.size(), [&](std::size_t k)
+                {
+                    std::size_t const idx = context.active_indices[k];
+                    if(idx < owned_count && idx < extensives.size())
+                        set_conservative_internal_energy(extensives[idx]);
+                });
+            }
+        }
+        else
+        {
+            if(!writes.empty())
+            {
+                std::vector<std::uint8_t> canonical_written(canonical_count, 0);
+                for(IndividualCanonicalWrite const& write : writes)
+                    if(write.CanonicalIndex < canonical_count)
+                        canonical_written[write.CanonicalIndex] = 1;
+
+                Tessellation3D::AllPointsMap const& all_points_map = tess.GetIndicesInAllPoints();
+                auto map_it = all_points_map.begin();
+                auto const map_end = all_points_map.end();
+                std::unordered_map<std::size_t, std::size_t> written_id_to_canonical;
+                bool built_id_map = false;
+                for(std::size_t i = 0; i < owned_count && i < extensives.size(); ++i)
+                {
+                    while(map_it != map_end && map_it->first < i)
+                        ++map_it;
+                    std::size_t canonical_index = canonical_count;
+                    if(map_it != map_end && map_it->first == i &&
+                       map_it->second < canonical_count &&
+                       canonical_cells != nullptr &&
+                       i < cells.size() &&
+                       (*canonical_cells)[map_it->second].ID == cells[i].ID)
+                    {
+                        canonical_index = map_it->second;
+                    }
+                    else if(i < canonical_count && canonical_cells != nullptr &&
+                       i < cells.size() &&
+                       (*canonical_cells)[i].ID == cells[i].ID)
+                    {
+                        canonical_index = i;
+                    }
+                    else if(canonical_cells != nullptr && i < cells.size())
+                    {
+                        if(!built_id_map)
+                        {
+                            written_id_to_canonical.reserve(writes.size());
+                            for(IndividualCanonicalWrite const& write : writes)
+                                if(write.CanonicalIndex < canonical_count)
+                                    written_id_to_canonical.emplace(
+                                        (*canonical_cells)[write.CanonicalIndex].ID,
+                                        write.CanonicalIndex);
+                            built_id_map = true;
+                        }
+                        auto const found = written_id_to_canonical.find(cells[i].ID);
+                        if(found != written_id_to_canonical.end())
+                            canonical_index = found->second;
+                    }
+                    if(canonical_index < canonical_count && canonical_written[canonical_index] != 0)
+                        extensives[i].internal_energy =
+                            (*canonical_extensives)[canonical_index].internal_energy;
+                }
+            }
+            VOLT::HostParallelFor("rich.hydro.update", context.active_indices.size(), [&](std::size_t k)
+            {
+                std::size_t const idx = context.active_indices[k];
+                if(idx < owned_count && idx < extensives.size())
+                    set_conservative_internal_energy(extensives[idx]);
+            });
+        }
+    }
+    else
+    {
+        std::vector<std::uint8_t> touched(owned_count, 0);
+        for(std::size_t idx : context.active_indices)
+            if(idx < owned_count)
+                touched[idx] = 1;
+        const std::size_t nfluxes = fluxes.size();
+        for(std::size_t face = 0; face < nfluxes; ++face)
+        {
+            const auto neighbors = tess.GetFaceNeighbors(face);
+            if(!context.isActive(neighbors.first) && !context.isActive(neighbors.second))
+                continue;
+            if(neighbors.first < owned_count)
+                touched[neighbors.first] = 1;
+            if(neighbors.second < owned_count)
+                touched[neighbors.second] = 1;
+        }
+        VOLT::HostParallelFor("rich.hydro.update", owned_count, [&](std::size_t i)
+        {
+            if(touched[i] != 0 && i < extensives.size())
+                set_conservative_internal_energy(extensives[i]);
+        });
+    }
+
     if(SequenceEmpty)
     {
         // No action can run; the inner updater has already validated owned work and canonical states collectively.
         for(std::size_t index : context.active_indices)
-            if(index >= tess.GetPointNo() || index >= cells.size() || index >= extensives.size())
+            if(index >= owned_count || index >= cells.size() || index >= extensives.size())
                 throw std::out_of_range("Condition extensive individual cell is out of range");
         LastCallForwarded_ = RegularUpdate_.LastCanonicalWritesComplete();
         return;
@@ -265,7 +394,6 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
 		action_exception = std::current_exception();
 	}
 
-	const std::size_t owned_count = tess.GetPointNo();
 	std::size_t invalid_index = owned_count;
 	std::uint64_t invalid_component_mask = 0;
 	bool invalid_canonical = false;

@@ -94,6 +94,86 @@ double CalcEnthalpyEddingtonFactor(Vector3D const& Grad, double const DiffCoeff,
     return Lambda / 3.0 + boost::math::pow<2>(LimiterTimesR / 3.0);
 }
 
+// Largest positive timestep scale factor tau = dt_limit / dt_cell such that
+// PostCG's radiation momentum-impulse kinetic change stays within target_fraction
+// of available radiation energy:
+//   quadratic * tau^2 + linear * tau <= target_fraction * (Erad_post + tau * Erad_dE)
+// and available radiation energy stays positive when Erad_dE < 0.
+// Returns +infinity when no finite limit applies. Overflow- and FPE-safe.
+double ComputeMomentumImpulseTimeStepLimit(
+    double const dt_cell,
+    double const Erad_post,
+    double const Erad_dE,
+    double const linear,
+    double const quadratic,
+    double const target_fraction)
+{
+    double const inf = std::numeric_limits<double>::infinity();
+    if(!(dt_cell > 0.0) || !std::isfinite(dt_cell) ||
+       !(Erad_post > 0.0) || !std::isfinite(Erad_post) ||
+       !std::isfinite(Erad_dE) || !std::isfinite(linear) ||
+       !std::isfinite(quadratic) || quadratic < 0.0 ||
+       !(target_fraction > 0.0) || !std::isfinite(target_fraction))
+        return inf;
+
+    double tau = inf;
+    double const mag = std::max(
+        std::max(std::abs(linear), std::abs(Erad_dE)),
+        std::max(quadratic, Erad_post));
+    if(mag > 0.0 && std::isfinite(mag))
+    {
+        double const qa = quadratic / mag;
+        double const qb = (linear / mag) - target_fraction * (Erad_dE / mag);
+        double const qc = target_fraction * (Erad_post / mag);
+        if(qa == 0.0)
+        {
+            if(qb > 0.0)
+            {
+                if(!(qc > 0.0))
+                    tau = 0.25;
+                else if(qb >= 1.0 || qc < qb * std::numeric_limits<double>::max())
+                    tau = qc / qb;
+            }
+        }
+        else if(qb >= 0.0)
+        {
+            if(!(qc > 0.0))
+                tau = 0.25;
+            else
+            {
+                double const disc = std::hypot(qb, 2.0 * std::sqrt(qa) * std::sqrt(qc));
+                double const denom = qb + disc;
+                if(denom > 0.0 &&
+                   (denom >= 1.0 || 2.0 * qc < denom * std::numeric_limits<double>::max()))
+                    tau = (2.0 * qc) / denom;
+            }
+        }
+        else
+        {
+            double const disc = std::hypot(qb, 2.0 * std::sqrt(qa) * std::sqrt(qc));
+            double const numer = disc - qb;
+            double const denom = 2.0 * qa;
+            if(denom > 0.0 && numer > 0.0 &&
+               (denom >= 1.0 || numer < denom * std::numeric_limits<double>::max()))
+                tau = numer / denom;
+        }
+    }
+    if(Erad_dE < 0.0)
+    {
+        double const neg_work = -Erad_dE;
+        double const avail_numer = 0.9 * Erad_post;
+        if(neg_work > 0.0 && avail_numer > 0.0 &&
+           (neg_work >= 1.0 || avail_numer < neg_work * std::numeric_limits<double>::max()))
+            tau = std::min(tau, avail_numer / neg_work);
+    }
+    if(!(tau > 0.0) || !std::isfinite(tau))
+        return inf;
+    if(dt_cell > 1.0 && tau >= std::numeric_limits<double>::max() / dt_cell)
+        return inf;
+    double const dt_limit = tau * dt_cell;
+    return (dt_limit > 0.0 && std::isfinite(dt_limit)) ? dt_limit : inf;
+}
+
 }
 
 namespace CG
@@ -222,6 +302,8 @@ bool Diffusion::PrestepCore(Tessellation3D const& tess,
 
 bool Diffusion::prestep(Tessellation3D const& tess,
                         std::vector<ComputationalCell3D> const& cells) const {
+    individual_event_old_Er.clear();
+    individual_event_old_T.clear();
     return PrestepCore(tess, cells, true);
 }
 
@@ -235,6 +317,8 @@ bool Diffusion::prestepIndividual(
 	bool const result = PrestepCore(tess, cells, false);
 	individual_event_old_Er = old_Er;
 	individual_event_old_T = old_T;
+	last_cell_dt_limits_.assign(tess.GetPointNo(), std::numeric_limits<double>::infinity());
+	conditional_shrink(last_cell_dt_limits_);
 	return result;
 }
 
@@ -520,6 +604,11 @@ void Diffusion::calculateIndividualTimeSteps(
 
     std::vector<double> const& event_old_Er =
         individual_event_old_Er.empty() ? old_Er : individual_event_old_Er;
+    // Hoist MomentumPositivityEnabled() outside the active loop (first call is collective in MPI).
+    bool const apply_momentum_impulse_limit =
+        MomentumPositivityEnabled() && hydro_on_ &&
+        !individual_event_old_Er.empty() &&
+        last_cell_dt_limits_.size() == tess.GetPointNo();
     std::vector<std::size_t> zero_indices;
     zero_indices.reserve(zero_cells_.size());
     for(std::string const& name : zero_cells_)
@@ -562,10 +651,14 @@ void Diffusion::calculateIndividualTimeSteps(
             difference *= 0.2;
         double const applied_dt = context.cellTimeStep(i);
         double const nominal_dt = context.nominalCellTimeStep(i);
-        double const suggested_dt = std::min(
+        double suggested_dt = std::min(
             applied_dt * 0.15 /
                 std::max(difference, std::numeric_limits<double>::min()),
             nominal_dt * 2.0);
+        if(apply_momentum_impulse_limit &&
+           last_cell_dt_limits_[i] > 0.0 &&
+           std::isfinite(last_cell_dt_limits_[i]))
+            suggested_dt = std::min(suggested_dt, last_cell_dt_limits_[i]);
         time_step_limits.at(i) = std::min(
 			time_step_limits.at(i), suggested_dt);
 		if(difference > local_max_difference)
@@ -2459,6 +2552,9 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
     // signed and absolute lumping energy sum e(E_i - E_j), interior pressure
     // work, relativity exchange to the gas, kinetic-energy change.
     bool const momentum_positivity_post = MomentumPositivityEnabled() && hydro_on_;
+    bool const track_impulse_dt = individual_context_ != nullptr && momentum_positivity_post;
+    std::vector<double> candidate_impulse_dt_limits(
+        track_impulse_dt ? N : 0, std::numeric_limits<double>::infinity());
     int rank_postcg = 0;
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank_postcg);
@@ -2776,6 +2872,14 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
                 setCellLocalStepFailure("momentum positivity: invalid kinetic cap", cells[i].ID);
                 good_end = 0;
                 break;
+            }
+            if(track_impulse_dt)
+            {
+                double const dt_impulse = ComputeMomentumImpulseTimeStepLimit(
+                    dt_cell, extensives[i].Erad, Erad_dE, linear, quadratic,
+                    0.8 * loss_fraction);
+                if(dt_impulse < candidate_impulse_dt_limits[i])
+                    candidate_impulse_dt_limits[i] = dt_impulse;
             }
             if(scale < 1)
             {
@@ -3132,6 +3236,14 @@ void Diffusion::PostCG(Tessellation3D const& tess, std::vector<Conserved3D>& ext
     if(good_end == 0)
     {
         throw UniversalError("Negative energy in POSTCG");
+    }
+    if(track_impulse_dt)
+    {
+        if(last_cell_dt_limits_.size() != N)
+            last_cell_dt_limits_.assign(N, std::numeric_limits<double>::infinity());
+        for(size_t i = 0; i < N; ++i)
+            if(candidate_impulse_dt_limits[i] < last_cell_dt_limits_[i])
+                last_cell_dt_limits_[i] = candidate_impulse_dt_limits[i];
     }
 
 }

@@ -364,6 +364,7 @@ IndividualSignalSource individualWakeSourceState(
     return result;
 }
 
+#ifdef RICH_MPI
 IndividualSignalTreePoint individualWakeSourcePoint(
     IndividualWakeSource const& source)
 {
@@ -371,6 +372,7 @@ IndividualSignalTreePoint individualWakeSourcePoint(
         Vector3D(source.position[0], source.position[1], source.position[2]),
         0);
 }
+#endif
 
 double minimumDistanceToIndividualSignalNode(
     Vector3D const& position,
@@ -1125,19 +1127,56 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
 }
 
 constexpr std::uint32_t WakeBvhLeafCapacity = 32;
+constexpr std::uint32_t WakeBvhMaxSpatialDepth = 48;
 constexpr std::uint64_t WakeBvhRebuildInterval = 16;
 
-#ifdef RICH_MPI
-constexpr std::size_t WakeRouteMaxSubBoxes = 16;
-
-struct WakeRouteBox
+struct WakeSourceBox
 {
     double MinPos[3] = {0.0, 0.0, 0.0};
     double MaxPos[3] = {0.0, 0.0, 0.0};
     double MinVel[3] = {0.0, 0.0, 0.0};
     double MaxVel[3] = {0.0, 0.0, 0.0};
     double MaxSoundSpeed = 0.0;
-    double MaxRemainingSleep = 0.0;
+};
+
+WakeSourceBox MakeWakeSourceBox(IndividualWakeSource const* const Sources, std::size_t const Count)
+{
+    WakeSourceBox Box;
+    if(Count == 0)
+        return Box;
+    for(std::size_t d = 0; d < 3; ++d)
+    {
+        Box.MinPos[d] = Box.MaxPos[d] = Sources[0].position[d];
+        Box.MinVel[d] = Box.MaxVel[d] = Sources[0].velocity[d];
+    }
+    Box.MaxSoundSpeed = Sources[0].sound_speed;
+    for(std::size_t i = 1; i < Count; ++i)
+    {
+        IndividualWakeSource const& Src = Sources[i];
+        for(std::size_t d = 0; d < 3; ++d)
+        {
+            Box.MinPos[d] = std::min(Box.MinPos[d], Src.position[d]);
+            Box.MaxPos[d] = std::max(Box.MaxPos[d], Src.position[d]);
+            Box.MinVel[d] = std::min(Box.MinVel[d], Src.velocity[d]);
+            Box.MaxVel[d] = std::max(Box.MaxVel[d], Src.velocity[d]);
+        }
+        Box.MaxSoundSpeed = std::max(Box.MaxSoundSpeed, Src.sound_speed);
+    }
+    return Box;
+}
+
+#ifdef RICH_MPI
+constexpr std::size_t WakeRouteMaxSubBoxes = 32;
+constexpr std::uint32_t WakeRemoteBvhLeafCapacity = 16;
+
+struct WakeRouteBox
+{
+    float MinPos[3] = {0.0f, 0.0f, 0.0f};
+    float MaxPos[3] = {0.0f, 0.0f, 0.0f};
+    float MinVel[3] = {0.0f, 0.0f, 0.0f};
+    float MaxVel[3] = {0.0f, 0.0f, 0.0f};
+    float MaxSoundSpeed = 0.0f;
+    float MaxRemainingSleep = 0.0f;
 };
 
 struct WakeRankRouteSummary
@@ -1145,6 +1184,7 @@ struct WakeRankRouteSummary
     WakeRouteBox Root;
     WakeRouteBox SubBoxes[WakeRouteMaxSubBoxes];
     std::uint64_t SubBoxCount = 0;
+    std::uint64_t LocalSourceCount = 0;
     std::uint64_t Valid = 1;
 };
 static_assert(std::is_trivially_copyable<WakeRouteBox>::value, "WakeRouteBox must be trivially copyable");
@@ -1167,73 +1207,226 @@ double OrderedU64ToNonNegativeDouble(std::uint64_t const Bits)
     return Value;
 }
 
+// FPE-safe and FTZ/DAZ-proof conservative outward double -> float conversions
+// (no FE_OVERFLOW on extreme values and no subnormal floats that FTZ/DAZ could flush).
+float RoundDownToFloat(double const Value)
+{
+    constexpr double FloatLimit = 0.5 * static_cast<double>(std::numeric_limits<float>::max());
+    constexpr double FloatMinNormal = static_cast<double>(std::numeric_limits<float>::min());
+    if(!std::isfinite(Value) || Value < -FloatLimit)
+        return -std::numeric_limits<float>::infinity();
+    if(Value > FloatLimit)
+        return std::numeric_limits<float>::max();
+    if(Value == 0.0 || (Value > 0.0 && Value < FloatMinNormal))
+        return 0.0f;
+    if(Value < 0.0 && Value > -FloatMinNormal)
+        return -std::numeric_limits<float>::min();
+    float Result = static_cast<float>(Value);
+    if(static_cast<double>(Result) > Value)
+        Result = std::nextafter(Result, -std::numeric_limits<float>::infinity());
+    return Result;
+}
+
+float RoundUpToFloat(double const Value)
+{
+    constexpr double FloatLimit = 0.5 * static_cast<double>(std::numeric_limits<float>::max());
+    constexpr double FloatMinNormal = static_cast<double>(std::numeric_limits<float>::min());
+    if(!std::isfinite(Value) || Value > FloatLimit)
+        return std::numeric_limits<float>::infinity();
+    if(Value < -FloatLimit)
+        return -std::numeric_limits<float>::max();
+    if(Value == 0.0 || (Value < 0.0 && Value > -FloatMinNormal))
+        return 0.0f;
+    if(Value > 0.0 && Value < FloatMinNormal)
+        return std::numeric_limits<float>::min();
+    float Result = static_cast<float>(Value);
+    if(static_cast<double>(Result) < Value)
+        Result = std::nextafter(Result, std::numeric_limits<float>::infinity());
+    return Result;
+}
+
 WakeRouteBox MakeWakeRouteBox(Simulation::IndividualWakeFastCache::BvhNode const& Node)
 {
     WakeRouteBox Box;
     for(std::size_t d = 0; d < 3; ++d)
     {
-        Box.MinPos[d] = Node.MinPos[d];
-        Box.MaxPos[d] = Node.MaxPos[d];
-        Box.MinVel[d] = Node.MinVel[d];
-        Box.MaxVel[d] = Node.MaxVel[d];
+        Box.MinPos[d] = RoundDownToFloat(Node.MinPos[d]);
+        Box.MaxPos[d] = RoundUpToFloat(Node.MaxPos[d]);
+        Box.MinVel[d] = RoundDownToFloat(Node.MinVel[d]);
+        Box.MaxVel[d] = RoundUpToFloat(Node.MaxVel[d]);
     }
-    Box.MaxSoundSpeed = Node.MaxSoundSpeed;
-    Box.MaxRemainingSleep = Node.HasPassive != 0 ? Node.MaxRemainingSleep : 0.0;
+    Box.MaxSoundSpeed = RoundUpToFloat(Node.MaxSoundSpeed);
+    Box.MaxRemainingSleep = Node.HasPassive != 0 ? RoundUpToFloat(Node.MaxRemainingSleep) : 0.0f;
     return Box;
 }
 #endif
 
-// Conservative reachability test for both local BVH nodes and per-rank multi-box routing summaries.
-// Uses a (1 + 16*eps) safety margin so floating-point rounding in distance/closing speed can never drop a reachable
-// passive target or rank, guaranteeing 100% bit-identical signal_wake_deadlines.
+// Conservative directional reachability test for both local BVH nodes and per-rank multi-box routing summaries.
+// Uses cone-projected Cauchy-Schwarz on the directional closing speed plus a (1 + 64*eps) safety margin so
+// floating-point rounding can never drop a reachable passive target or rank, guaranteeing 100% bit-identical
+// signal_wake_deadlines while staying FPE-safe under FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW.
 template<typename BoxT>
 bool WakeBoundsCanBeReached(IndividualWakeSource const& Source, BoxT const& Box)
 {
-    if(Box.MaxRemainingSleep <= 0.0)
+    double const BoxSleep = static_cast<double>(Box.MaxRemainingSleep);
+    if(!(BoxSleep > 0.0))
         return false;
+    double const BoxCs = static_cast<double>(Box.MaxSoundSpeed);
+    if(!std::isfinite(BoxSleep) || !std::isfinite(BoxCs))
+        return true;
+
+    constexpr double OverflowGuard = 1e140;
     double DistanceSquared = 0.0;
+    double ClosingSpeedSquared = 0.0;
     for(std::size_t Dimension = 0; Dimension < 3; ++Dimension)
     {
+        double const MinP = static_cast<double>(Box.MinPos[Dimension]);
+        double const MaxP = static_cast<double>(Box.MaxPos[Dimension]);
+        double const MinV = static_cast<double>(Box.MinVel[Dimension]);
+        double const MaxV = static_cast<double>(Box.MaxVel[Dimension]);
+        if(!std::isfinite(MinP) || !std::isfinite(MaxP) ||
+           !std::isfinite(MinV) || !std::isfinite(MaxV))
+            return true;
+
+        double const SrcP = Source.position[Dimension];
+        double const SrcV = Source.velocity[Dimension];
         double Separation = 0.0;
-        if(Source.position[Dimension] < Box.MinPos[Dimension])
-            Separation = Box.MinPos[Dimension] - Source.position[Dimension];
-        else if(Source.position[Dimension] > Box.MaxPos[Dimension])
-            Separation = Source.position[Dimension] - Box.MaxPos[Dimension];
+        double WPlus = 0.0;
+        if(SrcP < MinP)
+        {
+            Separation = MinP - SrcP;
+            double const WMax = SrcV - MinV;
+            if(WMax > 0.0)
+                WPlus = WMax;
+        }
+        else if(SrcP > MaxP)
+        {
+            Separation = SrcP - MaxP;
+            double const WNeg = MaxV - SrcV;
+            if(WNeg > 0.0)
+                WPlus = WNeg;
+        }
+        else
+        {
+            WPlus = std::max(std::abs(SrcV - MinV), std::abs(SrcV - MaxV));
+        }
+
+        if(Separation > OverflowGuard || WPlus > OverflowGuard)
+            return true;
         DistanceSquared += Separation * Separation;
+        ClosingSpeedSquared += WPlus * WPlus;
     }
-    double RelativeSpeedSquared = 0.0;
-    for(std::size_t Dimension = 0; Dimension < 3; ++Dimension)
-    {
-        double const MaximumDifference = std::max(
-            std::abs(Box.MinVel[Dimension] - Source.velocity[Dimension]),
-            std::abs(Box.MaxVel[Dimension] - Source.velocity[Dimension]));
-        RelativeSpeedSquared += MaximumDifference * MaximumDifference;
-    }
-    double const MaxSignalSpeed = Source.sound_speed + Box.MaxSoundSpeed +
-        std::sqrt(std::max(RelativeSpeedSquared, 0.0));
+
+    if(DistanceSquared <= 0.0)
+        return true;
+
+    double const ClosingSpeed = ClosingSpeedSquared > 0.0 ? std::sqrt(ClosingSpeedSquared) : 0.0;
+    double const MaxSignalSpeed = Source.sound_speed + BoxCs + ClosingSpeed;
     if(std::isnan(MaxSignalSpeed) || MaxSignalSpeed < 0.0)
         throw std::runtime_error("invalid node hydrodynamic signal speed");
     if(MaxSignalSpeed <= 0.0)
         return false;
     if(!std::isfinite(MaxSignalSpeed))
         return true;
-    if(DistanceSquared <= 0.0)
-        return true;
-    double const MinDistance = std::sqrt(std::max(DistanceSquared, 0.0));
-    constexpr double ConservativeFactor = 1.0 + 16.0 * std::numeric_limits<double>::epsilon();
-    double SafeSleep = Box.MaxRemainingSleep;
+
+    constexpr double ConservativeFactor = 1.0 + 64.0 * std::numeric_limits<double>::epsilon();
+    double SafeSleep = BoxSleep;
     if(SafeSleep <= 0.5 * std::numeric_limits<double>::max())
         SafeSleep *= ConservativeFactor;
     double const SafeSpeed = std::max(MaxSignalSpeed, std::numeric_limits<double>::min());
     double const SafeSleepLimit = std::numeric_limits<double>::max() / std::max(SafeSpeed, 1.0);
     if(SafeSleep >= SafeSleepLimit)
         return true;
-    return MinDistance < SafeSleep * SafeSpeed;
+    double const MaxReach = SafeSleep * SafeSpeed;
+    if(MaxReach <= OverflowGuard)
+        return DistanceSquared < MaxReach * MaxReach;
+    double const MinDistance = std::sqrt(DistanceSquared);
+    return MinDistance < MaxReach;
+}
+
+// Conservative box-vs-box directional reachability test for leaf-batched routing and evaluation.
+template<typename BoxT>
+bool WakeBoxCanReachBox(WakeSourceBox const& SrcBox, BoxT const& DstBox)
+{
+    double const BoxSleep = static_cast<double>(DstBox.MaxRemainingSleep);
+    if(!(BoxSleep > 0.0))
+        return false;
+    double const BoxCs = static_cast<double>(DstBox.MaxSoundSpeed);
+    if(!std::isfinite(BoxSleep) || !std::isfinite(BoxCs) || !std::isfinite(SrcBox.MaxSoundSpeed))
+        return true;
+
+    constexpr double OverflowGuard = 1e140;
+    double DistanceSquared = 0.0;
+    double ClosingSpeedSquared = 0.0;
+    for(std::size_t Dimension = 0; Dimension < 3; ++Dimension)
+    {
+        double const DstMinP = static_cast<double>(DstBox.MinPos[Dimension]);
+        double const DstMaxP = static_cast<double>(DstBox.MaxPos[Dimension]);
+        double const DstMinV = static_cast<double>(DstBox.MinVel[Dimension]);
+        double const DstMaxV = static_cast<double>(DstBox.MaxVel[Dimension]);
+        if(!std::isfinite(DstMinP) || !std::isfinite(DstMaxP) ||
+           !std::isfinite(DstMinV) || !std::isfinite(DstMaxV))
+            return true;
+
+        double Separation = 0.0;
+        double WPlus = 0.0;
+        if(SrcBox.MaxPos[Dimension] < DstMinP)
+        {
+            Separation = DstMinP - SrcBox.MaxPos[Dimension];
+            double const WMax = SrcBox.MaxVel[Dimension] - DstMinV;
+            if(WMax > 0.0)
+                WPlus = WMax;
+        }
+        else if(SrcBox.MinPos[Dimension] > DstMaxP)
+        {
+            Separation = SrcBox.MinPos[Dimension] - DstMaxP;
+            double const WNeg = DstMaxV - SrcBox.MinVel[Dimension];
+            if(WNeg > 0.0)
+                WPlus = WNeg;
+        }
+        else
+        {
+            WPlus = std::max(std::abs(SrcBox.MaxVel[Dimension] - DstMinV),
+                             std::abs(DstMaxV - SrcBox.MinVel[Dimension]));
+        }
+
+        if(Separation > OverflowGuard || WPlus > OverflowGuard)
+            return true;
+        DistanceSquared += Separation * Separation;
+        ClosingSpeedSquared += WPlus * WPlus;
+    }
+
+    if(DistanceSquared <= 0.0)
+        return true;
+
+    double const ClosingSpeed = ClosingSpeedSquared > 0.0 ? std::sqrt(ClosingSpeedSquared) : 0.0;
+    double const MaxSignalSpeed = SrcBox.MaxSoundSpeed + BoxCs + ClosingSpeed;
+    if(std::isnan(MaxSignalSpeed) || MaxSignalSpeed < 0.0)
+        throw std::runtime_error("invalid node hydrodynamic signal speed");
+    if(MaxSignalSpeed <= 0.0)
+        return false;
+    if(!std::isfinite(MaxSignalSpeed))
+        return true;
+
+    constexpr double ConservativeFactor = 1.0 + 64.0 * std::numeric_limits<double>::epsilon();
+    double SafeSleep = BoxSleep;
+    if(SafeSleep <= 0.5 * std::numeric_limits<double>::max())
+        SafeSleep *= ConservativeFactor;
+    double const SafeSpeed = std::max(MaxSignalSpeed, std::numeric_limits<double>::min());
+    double const SafeSleepLimit = std::numeric_limits<double>::max() / std::max(SafeSpeed, 1.0);
+    if(SafeSleep >= SafeSleepLimit)
+        return true;
+    double const MaxReach = SafeSleep * SafeSpeed;
+    if(MaxReach <= OverflowGuard)
+        return DistanceSquared < MaxReach * MaxReach;
+    double const MinDistance = std::sqrt(DistanceSquared);
+    return MinDistance < MaxReach;
 }
 
 std::uint32_t BuildWakeBvhRecursive(std::uint32_t const Start, std::uint32_t const End,
                                     std::vector<IndividualSignalSource> const& Sources,
-                                    Simulation::IndividualWakeFastCache& Cache)
+                                    Simulation::IndividualWakeFastCache& Cache,
+                                    std::uint32_t const Depth)
 {
     std::uint32_t const NodeIdx = static_cast<std::uint32_t>(Cache.BvhNodes.size());
     Cache.BvhNodes.emplace_back();
@@ -1281,15 +1474,31 @@ std::uint32_t BuildWakeBvhRecursive(std::uint32_t const Start, std::uint32_t con
         return NodeIdx;
     }
 
-    std::uint32_t const Mid = Start + Count / 2;
+    // Spatial-midpoint partitioning separates disjoint segmented-Hilbert clusters at depth 1-2;
+    // fall back to object median when degenerate or past WakeBvhMaxSpatialDepth to guarantee stack depth < 128.
     auto& Perm = Cache.BvhPermutation;
-    std::nth_element(Perm.begin() + static_cast<std::ptrdiff_t>(Start),
-                     Perm.begin() + static_cast<std::ptrdiff_t>(Mid),
-                     Perm.begin() + static_cast<std::ptrdiff_t>(End),
-                     [&Sources, Axis](std::uint32_t const LeftIdx, std::uint32_t const RightIdx)
-                     { return Sources[LeftIdx].position[Axis] < Sources[RightIdx].position[Axis]; });
-    std::uint32_t const LeftChild = BuildWakeBvhRecursive(Start, Mid, Sources, Cache);
-    std::uint32_t const RightChild = BuildWakeBvhRecursive(Mid, End, Sources, Cache);
+    std::uint32_t Mid = Start;
+    if(Depth < WakeBvhMaxSpatialDepth && std::isfinite(BestExtent))
+    {
+        double const SplitCoord = Lo[Axis] + 0.5 * BestExtent;
+        auto const MidIt = std::partition(
+            Perm.begin() + static_cast<std::ptrdiff_t>(Start),
+            Perm.begin() + static_cast<std::ptrdiff_t>(End),
+            [&Sources, Axis, SplitCoord](std::uint32_t const Idx)
+            { return Sources[Idx].position[Axis] < SplitCoord; });
+        Mid = static_cast<std::uint32_t>(MidIt - Perm.begin());
+    }
+    if(Mid == Start || Mid == End)
+    {
+        Mid = Start + Count / 2;
+        std::nth_element(Perm.begin() + static_cast<std::ptrdiff_t>(Start),
+                         Perm.begin() + static_cast<std::ptrdiff_t>(Mid),
+                         Perm.begin() + static_cast<std::ptrdiff_t>(End),
+                         [&Sources, Axis](std::uint32_t const LeftIdx, std::uint32_t const RightIdx)
+                         { return Sources[LeftIdx].position[Axis] < Sources[RightIdx].position[Axis]; });
+    }
+    std::uint32_t const LeftChild = BuildWakeBvhRecursive(Start, Mid, Sources, Cache, Depth + 1);
+    std::uint32_t const RightChild = BuildWakeBvhRecursive(Mid, End, Sources, Cache, Depth + 1);
     Simulation::IndividualWakeFastCache::BvhNode& Node = Cache.BvhNodes[NodeIdx];
     Node.IsLeaf = 0;
     Node.LeftOrStart = LeftChild;
@@ -1316,11 +1525,122 @@ void BuildWakeBvh(std::vector<IndividualSignalSource> const& Sources,
     if(CellCount == 0)
         return;
     Cache.BvhNodes.reserve((2 * CellCount) / WakeBvhLeafCapacity + 16);
-    BuildWakeBvhRecursive(0, static_cast<std::uint32_t>(CellCount), Sources, Cache);
+    BuildWakeBvhRecursive(0, static_cast<std::uint32_t>(CellCount), Sources, Cache, 0);
+}
+
+void RefitWakeBvhLeaf(Simulation::IndividualWakeFastCache::BvhNode& Node,
+                      std::vector<IndividualSignalSource> const& Sources,
+                      std::vector<double> const& EffectiveSleep,
+                      std::vector<std::uint32_t> const& Permutation)
+{
+    std::uint8_t HasPassive = 0;
+    double MinPos[3] = {0.0, 0.0, 0.0};
+    double MaxPos[3] = {0.0, 0.0, 0.0};
+    double MinVel[3] = {0.0, 0.0, 0.0};
+    double MaxVel[3] = {0.0, 0.0, 0.0};
+    double MaxSoundSpeed = 0.0;
+    double MaxSleep = 0.0;
+    for(std::uint32_t k = 0; k < Node.RightOrCount; ++k)
+    {
+        std::uint32_t const TargetIdx = Permutation[Node.LeftOrStart + k];
+        double const Sleep = EffectiveSleep[TargetIdx];
+        if(!(Sleep > 0.0))
+            continue;
+        IndividualSignalSource const& Target = Sources[TargetIdx];
+        if(HasPassive == 0)
+        {
+            MinPos[0] = MaxPos[0] = Target.position.x;
+            MinPos[1] = MaxPos[1] = Target.position.y;
+            MinPos[2] = MaxPos[2] = Target.position.z;
+            MinVel[0] = MaxVel[0] = Target.velocity.x;
+            MinVel[1] = MaxVel[1] = Target.velocity.y;
+            MinVel[2] = MaxVel[2] = Target.velocity.z;
+            MaxSoundSpeed = Target.sound_speed;
+            MaxSleep = Sleep;
+            HasPassive = 1;
+        }
+        else
+        {
+            MinPos[0] = std::min(MinPos[0], Target.position.x);
+            MinPos[1] = std::min(MinPos[1], Target.position.y);
+            MinPos[2] = std::min(MinPos[2], Target.position.z);
+            MaxPos[0] = std::max(MaxPos[0], Target.position.x);
+            MaxPos[1] = std::max(MaxPos[1], Target.position.y);
+            MaxPos[2] = std::max(MaxPos[2], Target.position.z);
+            MinVel[0] = std::min(MinVel[0], Target.velocity.x);
+            MinVel[1] = std::min(MinVel[1], Target.velocity.y);
+            MinVel[2] = std::min(MinVel[2], Target.velocity.z);
+            MaxVel[0] = std::max(MaxVel[0], Target.velocity.x);
+            MaxVel[1] = std::max(MaxVel[1], Target.velocity.y);
+            MaxVel[2] = std::max(MaxVel[2], Target.velocity.z);
+            MaxSoundSpeed = std::max(MaxSoundSpeed, Target.sound_speed);
+            MaxSleep = std::max(MaxSleep, Sleep);
+        }
+    }
+    Node.HasPassive = HasPassive;
+    for(std::size_t d = 0; d < 3; ++d)
+    {
+        Node.MinPos[d] = MinPos[d];
+        Node.MaxPos[d] = MaxPos[d];
+        Node.MinVel[d] = MinVel[d];
+        Node.MaxVel[d] = MaxVel[d];
+    }
+    Node.MaxSoundSpeed = MaxSoundSpeed;
+    Node.MaxRemainingSleep = HasPassive != 0 ? MaxSleep : 0.0;
+}
+
+void RefitWakeBvhInternalNode(Simulation::IndividualWakeFastCache::BvhNode& Node,
+                              Simulation::IndividualWakeFastCache::BvhNode const& Left,
+                              Simulation::IndividualWakeFastCache::BvhNode const& Right)
+{
+    if(Left.HasPassive == 0 && Right.HasPassive == 0)
+    {
+        Node.HasPassive = 0;
+        Node.MaxRemainingSleep = 0.0;
+    }
+    else if(Left.HasPassive != 0 && Right.HasPassive == 0)
+    {
+        Node.HasPassive = 1;
+        for(std::size_t d = 0; d < 3; ++d)
+        {
+            Node.MinPos[d] = Left.MinPos[d];
+            Node.MaxPos[d] = Left.MaxPos[d];
+            Node.MinVel[d] = Left.MinVel[d];
+            Node.MaxVel[d] = Left.MaxVel[d];
+        }
+        Node.MaxSoundSpeed = Left.MaxSoundSpeed;
+        Node.MaxRemainingSleep = Left.MaxRemainingSleep;
+    }
+    else if(Left.HasPassive == 0 && Right.HasPassive != 0)
+    {
+        Node.HasPassive = 1;
+        for(std::size_t d = 0; d < 3; ++d)
+        {
+            Node.MinPos[d] = Right.MinPos[d];
+            Node.MaxPos[d] = Right.MaxPos[d];
+            Node.MinVel[d] = Right.MinVel[d];
+            Node.MaxVel[d] = Right.MaxVel[d];
+        }
+        Node.MaxSoundSpeed = Right.MaxSoundSpeed;
+        Node.MaxRemainingSleep = Right.MaxRemainingSleep;
+    }
+    else
+    {
+        Node.HasPassive = 1;
+        for(std::size_t d = 0; d < 3; ++d)
+        {
+            Node.MinPos[d] = std::min(Left.MinPos[d], Right.MinPos[d]);
+            Node.MaxPos[d] = std::max(Left.MaxPos[d], Right.MaxPos[d]);
+            Node.MinVel[d] = std::min(Left.MinVel[d], Right.MinVel[d]);
+            Node.MaxVel[d] = std::max(Left.MaxVel[d], Right.MaxVel[d]);
+        }
+        Node.MaxSoundSpeed = std::max(Left.MaxSoundSpeed, Right.MaxSoundSpeed);
+        Node.MaxRemainingSleep = std::max(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
+    }
 }
 
 void RefitWakeBvh(std::vector<IndividualSignalSource> const& Sources,
-                  std::vector<double> const& RemainingSleep,
+                  std::vector<double> const& EffectiveSleep,
                   Simulation::IndividualWakeFastCache& Cache)
 {
     using BvhNode = Simulation::IndividualWakeFastCache::BvhNode;
@@ -1328,150 +1648,139 @@ void RefitWakeBvh(std::vector<IndividualSignalSource> const& Sources,
     {
         BvhNode& Node = Cache.BvhNodes[NodeIdx];
         if(Node.IsLeaf != 0)
-        {
-            std::uint8_t HasPassive = 0;
-            double MinPos[3] = {0.0, 0.0, 0.0};
-            double MaxPos[3] = {0.0, 0.0, 0.0};
-            double MinVel[3] = {0.0, 0.0, 0.0};
-            double MaxVel[3] = {0.0, 0.0, 0.0};
-            double MaxSoundSpeed = 0.0;
-            double MaxSleep = 0.0;
-            for(std::uint32_t k = 0; k < Node.RightOrCount; ++k)
-            {
-                std::uint32_t const TargetIdx = Cache.BvhPermutation[Node.LeftOrStart + k];
-                double const Sleep = RemainingSleep[TargetIdx];
-                if(Sleep <= 0.0)
-                    continue;
-                IndividualSignalSource const& Target = Sources[TargetIdx];
-                if(HasPassive == 0)
-                {
-                    MinPos[0] = MaxPos[0] = Target.position.x;
-                    MinPos[1] = MaxPos[1] = Target.position.y;
-                    MinPos[2] = MaxPos[2] = Target.position.z;
-                    MinVel[0] = MaxVel[0] = Target.velocity.x;
-                    MinVel[1] = MaxVel[1] = Target.velocity.y;
-                    MinVel[2] = MaxVel[2] = Target.velocity.z;
-                    MaxSoundSpeed = Target.sound_speed;
-                    MaxSleep = Sleep;
-                    HasPassive = 1;
-                }
-                else
-                {
-                    MinPos[0] = std::min(MinPos[0], Target.position.x);
-                    MinPos[1] = std::min(MinPos[1], Target.position.y);
-                    MinPos[2] = std::min(MinPos[2], Target.position.z);
-                    MaxPos[0] = std::max(MaxPos[0], Target.position.x);
-                    MaxPos[1] = std::max(MaxPos[1], Target.position.y);
-                    MaxPos[2] = std::max(MaxPos[2], Target.position.z);
-                    MinVel[0] = std::min(MinVel[0], Target.velocity.x);
-                    MinVel[1] = std::min(MinVel[1], Target.velocity.y);
-                    MinVel[2] = std::min(MinVel[2], Target.velocity.z);
-                    MaxVel[0] = std::max(MaxVel[0], Target.velocity.x);
-                    MaxVel[1] = std::max(MaxVel[1], Target.velocity.y);
-                    MaxVel[2] = std::max(MaxVel[2], Target.velocity.z);
-                    MaxSoundSpeed = std::max(MaxSoundSpeed, Target.sound_speed);
-                    MaxSleep = std::max(MaxSleep, Sleep);
-                }
-            }
-            Node.HasPassive = HasPassive;
-            for(std::size_t d = 0; d < 3; ++d)
-            {
-                Node.MinPos[d] = MinPos[d];
-                Node.MaxPos[d] = MaxPos[d];
-                Node.MinVel[d] = MinVel[d];
-                Node.MaxVel[d] = MaxVel[d];
-            }
-            Node.MaxSoundSpeed = MaxSoundSpeed;
-            Node.MaxRemainingSleep = HasPassive != 0 ? MaxSleep : 0.0;
-        }
+            RefitWakeBvhLeaf(Node, Sources, EffectiveSleep, Cache.BvhPermutation);
         else
-        {
-            BvhNode const& Left = Cache.BvhNodes[Node.LeftOrStart];
-            BvhNode const& Right = Cache.BvhNodes[Node.RightOrCount];
-            if(Left.HasPassive == 0 && Right.HasPassive == 0)
-            {
-                Node.HasPassive = 0;
-                Node.MaxRemainingSleep = 0.0;
-            }
-            else if(Left.HasPassive != 0 && Right.HasPassive == 0)
-            {
-                Node.HasPassive = 1;
-                for(std::size_t d = 0; d < 3; ++d)
-                {
-                    Node.MinPos[d] = Left.MinPos[d];
-                    Node.MaxPos[d] = Left.MaxPos[d];
-                    Node.MinVel[d] = Left.MinVel[d];
-                    Node.MaxVel[d] = Left.MaxVel[d];
-                }
-                Node.MaxSoundSpeed = Left.MaxSoundSpeed;
-                Node.MaxRemainingSleep = Left.MaxRemainingSleep;
-            }
-            else if(Left.HasPassive == 0 && Right.HasPassive != 0)
-            {
-                Node.HasPassive = 1;
-                for(std::size_t d = 0; d < 3; ++d)
-                {
-                    Node.MinPos[d] = Right.MinPos[d];
-                    Node.MaxPos[d] = Right.MaxPos[d];
-                    Node.MinVel[d] = Right.MinVel[d];
-                    Node.MaxVel[d] = Right.MaxVel[d];
-                }
-                Node.MaxSoundSpeed = Right.MaxSoundSpeed;
-                Node.MaxRemainingSleep = Right.MaxRemainingSleep;
-            }
-            else
-            {
-                Node.HasPassive = 1;
-                for(std::size_t d = 0; d < 3; ++d)
-                {
-                    Node.MinPos[d] = std::min(Left.MinPos[d], Right.MinPos[d]);
-                    Node.MaxPos[d] = std::max(Left.MaxPos[d], Right.MaxPos[d]);
-                    Node.MinVel[d] = std::min(Left.MinVel[d], Right.MinVel[d]);
-                    Node.MaxVel[d] = std::max(Left.MaxVel[d], Right.MaxVel[d]);
-                }
-                Node.MaxSoundSpeed = std::max(Left.MaxSoundSpeed, Right.MaxSoundSpeed);
-                Node.MaxRemainingSleep = std::max(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
-            }
-        }
+            RefitWakeBvhInternalNode(Node, Cache.BvhNodes[Node.LeftOrStart], Cache.BvhNodes[Node.RightOrCount]);
     }
 }
 
-void EvaluateWakeBvh(IndividualWakeSource const& Source,
-                     Simulation::IndividualWakeFastCache const& Cache,
-                     std::vector<IndividualSignalSource> const& Targets,
-                     std::vector<double> const& RemainingSleep,
-                     double const MinimumWakeTime,
-                     std::vector<double>& SignalWakeDeadlines)
+void RefreshWakeBvhInternalBounds(Simulation::IndividualWakeFastCache& Cache)
 {
-    if(Cache.BvhNodes.empty() || Cache.BvhNodes[0].HasPassive == 0)
+    using BvhNode = Simulation::IndividualWakeFastCache::BvhNode;
+    for(std::size_t NodeIdx = Cache.BvhNodes.size(); NodeIdx-- > 0; )
+    {
+        BvhNode& Node = Cache.BvhNodes[NodeIdx];
+        if(Node.IsLeaf == 0)
+            RefitWakeBvhInternalNode(Node, Cache.BvhNodes[Node.LeftOrStart], Cache.BvhNodes[Node.RightOrCount]);
+    }
+}
+
+// Reorder local signal sources into spatially compact leaf-32 clusters (reusing spatial-midpoint partitioning).
+void ClusterWakeSourcesRecursive(std::size_t const Start, std::size_t const End,
+                                 std::vector<IndividualWakeSource>& WakeSources,
+                                 std::uint32_t const Depth)
+{
+    std::size_t const Count = End - Start;
+    if(Count <= WakeBvhLeafCapacity)
         return;
-    IndividualSignalSource const SourceState = individualWakeSourceState(Source);
+    double Lo[3] = {WakeSources[Start].position[0], WakeSources[Start].position[1], WakeSources[Start].position[2]};
+    double Hi[3] = {Lo[0], Lo[1], Lo[2]};
+    for(std::size_t i = Start + 1; i < End; ++i)
+    {
+        for(std::size_t d = 0; d < 3; ++d)
+        {
+            Lo[d] = std::min(Lo[d], WakeSources[i].position[d]);
+            Hi[d] = std::max(Hi[d], WakeSources[i].position[d]);
+        }
+    }
+    std::size_t Axis = 0;
+    double BestExtent = Hi[0] - Lo[0];
+    for(std::size_t d = 1; d < 3; ++d)
+    {
+        double const Extent = Hi[d] - Lo[d];
+        if(Extent > BestExtent)
+        {
+            BestExtent = Extent;
+            Axis = d;
+        }
+    }
+    if(!(BestExtent > 0.0))
+        return;
+
+    std::size_t Mid = Start;
+    if(Depth < WakeBvhMaxSpatialDepth && std::isfinite(BestExtent))
+    {
+        double const SplitCoord = Lo[Axis] + 0.5 * BestExtent;
+        auto const MidIt = std::partition(
+            WakeSources.begin() + static_cast<std::ptrdiff_t>(Start),
+            WakeSources.begin() + static_cast<std::ptrdiff_t>(End),
+            [Axis, SplitCoord](IndividualWakeSource const& Src)
+            { return Src.position[Axis] < SplitCoord; });
+        Mid = static_cast<std::size_t>(MidIt - WakeSources.begin());
+    }
+    if(Mid == Start || Mid == End)
+    {
+        Mid = Start + Count / 2;
+        std::nth_element(WakeSources.begin() + static_cast<std::ptrdiff_t>(Start),
+                         WakeSources.begin() + static_cast<std::ptrdiff_t>(Mid),
+                         WakeSources.begin() + static_cast<std::ptrdiff_t>(End),
+                         [Axis](IndividualWakeSource const& Left, IndividualWakeSource const& Right)
+                         { return Left.position[Axis] < Right.position[Axis]; });
+    }
+    ClusterWakeSourcesRecursive(Start, Mid, WakeSources, Depth + 1);
+    ClusterWakeSourcesRecursive(Mid, End, WakeSources, Depth + 1);
+}
+
+// Evaluate a spatially clustered batch of <= 32 wake sources against the local target BVH,
+// dynamically tightening leaf bounds whenever any target deadline shrinks.
+bool EvaluateWakeBvhBatch(IndividualWakeSource const* const BatchSources,
+                          std::size_t const BatchCount,
+                          Simulation::IndividualWakeFastCache& Cache,
+                          std::vector<IndividualSignalSource> const& Targets,
+                          std::vector<double>& EffectiveSleep,
+                          double const MinimumWakeTime,
+                          std::vector<double>& SignalWakeDeadlines)
+{
+    if(BatchCount == 0 || Cache.BvhNodes.empty() || Cache.BvhNodes[0].HasPassive == 0)
+        return false;
+    WakeSourceBox const BatchBox = MakeWakeSourceBox(BatchSources, BatchCount);
+    if(!WakeBoxCanReachBox(BatchBox, Cache.BvhNodes[0]))
+        return false;
+
     using BvhNode = Simulation::IndividualWakeFastCache::BvhNode;
     std::array<std::uint32_t, 128> Stack{};
     std::size_t Top = 0;
     Stack[Top++] = 0;
+    bool AnyTightened = false;
     while(Top > 0)
     {
-        BvhNode const& Node = Cache.BvhNodes[Stack[--Top]];
-        if(Node.HasPassive == 0 || !WakeBoundsCanBeReached(Source, Node))
+        BvhNode& Node = Cache.BvhNodes[Stack[--Top]];
+        if(Node.HasPassive == 0 || !WakeBoxCanReachBox(BatchBox, Node))
             continue;
         if(Node.IsLeaf != 0)
         {
-            for(std::uint32_t k = 0; k < Node.RightOrCount; ++k)
+            bool LeafTightened = false;
+            for(std::size_t s = 0; s < BatchCount; ++s)
             {
-                std::size_t const TargetIdx = Cache.BvhPermutation[Node.LeftOrStart + k];
-                if(RemainingSleep[TargetIdx] <= 0.0)
+                if(Node.HasPassive == 0 || !WakeBoundsCanBeReached(BatchSources[s], Node))
                     continue;
-                if(Targets[TargetIdx].cell_id == Source.cell_id)
-                    continue;
-                double TargetDeadline = RemainingSleep[TargetIdx];
-                if(std::isfinite(SignalWakeDeadlines[TargetIdx]))
-                    TargetDeadline = std::min(TargetDeadline, SignalWakeDeadlines[TargetIdx]);
-                IndividualSignalQuery const Target = makeIndividualSignalQuery(Targets[TargetIdx], TargetDeadline);
-                double const ArrivalTime = individualPairSignalTimeStep(Target, SourceState, MinimumWakeTime);
-                if(ArrivalTime < TargetDeadline)
-                    SignalWakeDeadlines[TargetIdx] = std::min(SignalWakeDeadlines[TargetIdx], ArrivalTime);
+                IndividualSignalSource const SourceState = individualWakeSourceState(BatchSources[s]);
+                bool SourceTightened = false;
+                for(std::uint32_t k = 0; k < Node.RightOrCount; ++k)
+                {
+                    std::size_t const TargetIdx = Cache.BvhPermutation[Node.LeftOrStart + k];
+                    double const TargetDeadline = EffectiveSleep[TargetIdx];
+                    if(!(TargetDeadline > 0.0))
+                        continue;
+                    if(Targets[TargetIdx].cell_id == BatchSources[s].cell_id)
+                        continue;
+                    IndividualSignalQuery const Target = makeIndividualSignalQuery(Targets[TargetIdx], TargetDeadline);
+                    double const ArrivalTime = individualPairSignalTimeStep(Target, SourceState, MinimumWakeTime);
+                    if(ArrivalTime < TargetDeadline)
+                    {
+                        SignalWakeDeadlines[TargetIdx] = std::min(SignalWakeDeadlines[TargetIdx], ArrivalTime);
+                        EffectiveSleep[TargetIdx] = ArrivalTime <= MinimumWakeTime ? 0.0 : ArrivalTime;
+                        SourceTightened = true;
+                    }
+                }
+                if(SourceTightened)
+                {
+                    RefitWakeBvhLeaf(Node, Targets, EffectiveSleep, Cache.BvhPermutation);
+                    LeafTightened = true;
+                }
             }
+            if(LeafTightened)
+                AnyTightened = true;
         }
         else
         {
@@ -1481,14 +1790,43 @@ void EvaluateWakeBvh(IndividualWakeSource const& Source,
                 Stack[Top++] = Node.LeftOrStart;
         }
     }
+    return AnyTightened;
 }
 
 #ifdef RICH_MPI
-WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastCache const& Cache)
+double WakeNodeRoutingScore(Simulation::IndividualWakeFastCache::BvhNode const& Node)
+{
+    if(Node.HasPassive == 0 || !(Node.MaxRemainingSleep > 0.0))
+        return 0.0;
+    double const Dx = Node.MaxPos[0] - Node.MinPos[0];
+    double const Dy = Node.MaxPos[1] - Node.MinPos[1];
+    double const Dz = Node.MaxPos[2] - Node.MinPos[2];
+    double const DvX = Node.MaxVel[0] - Node.MinVel[0];
+    double const DvY = Node.MaxVel[1] - Node.MinVel[1];
+    double const DvZ = Node.MaxVel[2] - Node.MinVel[2];
+    constexpr double Guard = 1e140;
+    if(!std::isfinite(Dx) || !std::isfinite(Dy) || !std::isfinite(Dz) ||
+       !std::isfinite(DvX) || !std::isfinite(DvY) || !std::isfinite(DvZ) ||
+       !std::isfinite(Node.MaxSoundSpeed) || !std::isfinite(Node.MaxRemainingSleep) ||
+       DvX > Guard || DvY > Guard || DvZ > Guard)
+        return std::numeric_limits<double>::max();
+    double const VelSpread = std::sqrt(DvX * DvX + DvY * DvY + DvZ * DvZ);
+    double const SpeedScale = Node.MaxSoundSpeed + VelSpread;
+    double const SafeLimit = std::numeric_limits<double>::max() / std::max(SpeedScale, 1.0);
+    double const Reach = Node.MaxRemainingSleep >= SafeLimit * 0.125 ?
+        std::numeric_limits<double>::max() * 0.125 : Node.MaxRemainingSleep * SpeedScale;
+    double const Spatial = Dx + Dy + Dz;
+    return Spatial > std::numeric_limits<double>::max() - 6.0 * Reach ?
+        std::numeric_limits<double>::max() : Spatial + 6.0 * Reach;
+}
+
+WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastCache const& Cache,
+                                                 std::uint64_t const LocalSourceCount)
 {
     WakeRankRouteSummary Summary;
     Summary.Valid = 1;
     Summary.SubBoxCount = 0;
+    Summary.LocalSourceCount = LocalSourceCount;
     if(Cache.BvhNodes.empty() || Cache.BvhNodes[0].HasPassive == 0)
         return Summary;
     Summary.Root = MakeWakeRouteBox(Cache.BvhNodes[0]);
@@ -1515,18 +1853,23 @@ WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastC
     while(FrontierCount < WakeRouteMaxSubBoxes)
     {
         std::size_t BestSlot = FrontierCount;
-        double BestScore = -1.0;
+        double BestGain = -1.0;
+        double BestParentScore = -1.0;
         for(std::size_t Slot = 0; Slot < FrontierCount; ++Slot)
         {
             auto const& Node = Cache.BvhNodes[Frontier[Slot]];
             if(Node.IsLeaf != 0)
                 continue;
-            double const Score = (Node.MaxPos[0] - Node.MinPos[0]) +
-                                 (Node.MaxPos[1] - Node.MinPos[1]) +
-                                 (Node.MaxPos[2] - Node.MinPos[2]);
-            if(Score > BestScore)
+            std::uint32_t const LeftIdx = DescendSinglePassive(Node.LeftOrStart);
+            std::uint32_t const RightIdx = DescendSinglePassive(Node.RightOrCount);
+            double const ParentScore = WakeNodeRoutingScore(Node);
+            double const ChildAvg = 0.5 * WakeNodeRoutingScore(Cache.BvhNodes[LeftIdx]) +
+                                    0.5 * WakeNodeRoutingScore(Cache.BvhNodes[RightIdx]);
+            double const Gain = std::max(0.0, ParentScore - ChildAvg);
+            if(Gain > BestGain || (Gain == BestGain && ParentScore > BestParentScore))
             {
-                BestScore = Score;
+                BestGain = Gain;
+                BestParentScore = ParentScore;
                 BestSlot = Slot;
             }
         }
@@ -1541,11 +1884,206 @@ WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastC
         Summary.SubBoxes[k] = MakeWakeRouteBox(Cache.BvhNodes[Frontier[k]]);
     return Summary;
 }
+
+struct WakeRemoteRouteEntry
+{
+    WakeRouteBox Box;
+    int Rank = 0;
+};
+
+struct WakeRemoteBvhNode
+{
+    double MinPos[3] = {0.0, 0.0, 0.0};
+    double MaxPos[3] = {0.0, 0.0, 0.0};
+    double MinVel[3] = {0.0, 0.0, 0.0};
+    double MaxVel[3] = {0.0, 0.0, 0.0};
+    double MaxSoundSpeed = 0.0;
+    double MaxRemainingSleep = 0.0;
+    std::uint32_t LeftOrStart = 0;
+    std::uint32_t RightOrCount = 0;
+    std::uint8_t IsLeaf = 0;
+};
+
+double WakeRemoteEntryCenter(WakeRouteBox const& Box, std::size_t const Axis)
+{
+    double const Lo = static_cast<double>(Box.MinPos[Axis]);
+    double const Hi = static_cast<double>(Box.MaxPos[Axis]);
+    if(!std::isfinite(Lo) || !std::isfinite(Hi))
+        return 0.0;
+    return Lo + 0.5 * (Hi - Lo);
+}
+
+std::uint32_t BuildRemoteRouteBvhRecursive(std::uint32_t const Start, std::uint32_t const End,
+                                           std::vector<WakeRemoteRouteEntry>& Entries,
+                                           std::vector<WakeRemoteBvhNode>& Nodes,
+                                           std::uint32_t const Depth)
+{
+    std::uint32_t const NodeIdx = static_cast<std::uint32_t>(Nodes.size());
+    Nodes.emplace_back();
+    std::uint32_t const Count = End - Start;
+    if(Count <= WakeRemoteBvhLeafCapacity)
+    {
+        WakeRemoteBvhNode& Leaf = Nodes[NodeIdx];
+        Leaf.IsLeaf = 1;
+        Leaf.LeftOrStart = Start;
+        Leaf.RightOrCount = Count;
+        WakeRouteBox const& First = Entries[Start].Box;
+        for(std::size_t d = 0; d < 3; ++d)
+        {
+            Leaf.MinPos[d] = static_cast<double>(First.MinPos[d]);
+            Leaf.MaxPos[d] = static_cast<double>(First.MaxPos[d]);
+            Leaf.MinVel[d] = static_cast<double>(First.MinVel[d]);
+            Leaf.MaxVel[d] = static_cast<double>(First.MaxVel[d]);
+        }
+        Leaf.MaxSoundSpeed = static_cast<double>(First.MaxSoundSpeed);
+        Leaf.MaxRemainingSleep = static_cast<double>(First.MaxRemainingSleep);
+        for(std::uint32_t i = Start + 1; i < End; ++i)
+        {
+            WakeRouteBox const& B = Entries[i].Box;
+            for(std::size_t d = 0; d < 3; ++d)
+            {
+                Leaf.MinPos[d] = std::min(Leaf.MinPos[d], static_cast<double>(B.MinPos[d]));
+                Leaf.MaxPos[d] = std::max(Leaf.MaxPos[d], static_cast<double>(B.MaxPos[d]));
+                Leaf.MinVel[d] = std::min(Leaf.MinVel[d], static_cast<double>(B.MinVel[d]));
+                Leaf.MaxVel[d] = std::max(Leaf.MaxVel[d], static_cast<double>(B.MaxVel[d]));
+            }
+            Leaf.MaxSoundSpeed = std::max(Leaf.MaxSoundSpeed, static_cast<double>(B.MaxSoundSpeed));
+            Leaf.MaxRemainingSleep = std::max(Leaf.MaxRemainingSleep, static_cast<double>(B.MaxRemainingSleep));
+        }
+        return NodeIdx;
+    }
+
+    double Lo[3] = {WakeRemoteEntryCenter(Entries[Start].Box, 0),
+                    WakeRemoteEntryCenter(Entries[Start].Box, 1),
+                    WakeRemoteEntryCenter(Entries[Start].Box, 2)};
+    double Hi[3] = {Lo[0], Lo[1], Lo[2]};
+    for(std::uint32_t i = Start + 1; i < End; ++i)
+    {
+        for(std::size_t d = 0; d < 3; ++d)
+        {
+            double const C = WakeRemoteEntryCenter(Entries[i].Box, d);
+            Lo[d] = std::min(Lo[d], C);
+            Hi[d] = std::max(Hi[d], C);
+        }
+    }
+    std::size_t Axis = 0;
+    double BestExtent = Hi[0] - Lo[0];
+    for(std::size_t d = 1; d < 3; ++d)
+    {
+        double const Extent = Hi[d] - Lo[d];
+        if(Extent > BestExtent)
+        {
+            BestExtent = Extent;
+            Axis = d;
+        }
+    }
+
+    std::uint32_t Mid = Start;
+    if(Depth < WakeBvhMaxSpatialDepth && BestExtent > 0.0 && std::isfinite(BestExtent))
+    {
+        double const SplitCoord = Lo[Axis] + 0.5 * BestExtent;
+        auto const MidIt = std::partition(
+            Entries.begin() + static_cast<std::ptrdiff_t>(Start),
+            Entries.begin() + static_cast<std::ptrdiff_t>(End),
+            [Axis, SplitCoord](WakeRemoteRouteEntry const& Entry)
+            { return WakeRemoteEntryCenter(Entry.Box, Axis) < SplitCoord; });
+        Mid = static_cast<std::uint32_t>(MidIt - Entries.begin());
+    }
+    if(Mid == Start || Mid == End)
+    {
+        Mid = Start + Count / 2;
+        std::nth_element(Entries.begin() + static_cast<std::ptrdiff_t>(Start),
+                         Entries.begin() + static_cast<std::ptrdiff_t>(Mid),
+                         Entries.begin() + static_cast<std::ptrdiff_t>(End),
+                         [Axis](WakeRemoteRouteEntry const& L, WakeRemoteRouteEntry const& R)
+                         { return WakeRemoteEntryCenter(L.Box, Axis) < WakeRemoteEntryCenter(R.Box, Axis); });
+    }
+
+    std::uint32_t const LeftIdx = BuildRemoteRouteBvhRecursive(Start, Mid, Entries, Nodes, Depth + 1);
+    std::uint32_t const RightIdx = BuildRemoteRouteBvhRecursive(Mid, End, Entries, Nodes, Depth + 1);
+    WakeRemoteBvhNode& Node = Nodes[NodeIdx];
+    WakeRemoteBvhNode const& Left = Nodes[LeftIdx];
+    WakeRemoteBvhNode const& Right = Nodes[RightIdx];
+    Node.IsLeaf = 0;
+    Node.LeftOrStart = LeftIdx;
+    Node.RightOrCount = RightIdx;
+    for(std::size_t d = 0; d < 3; ++d)
+    {
+        Node.MinPos[d] = std::min(Left.MinPos[d], Right.MinPos[d]);
+        Node.MaxPos[d] = std::max(Left.MaxPos[d], Right.MaxPos[d]);
+        Node.MinVel[d] = std::min(Left.MinVel[d], Right.MinVel[d]);
+        Node.MaxVel[d] = std::max(Left.MaxVel[d], Right.MaxVel[d]);
+    }
+    Node.MaxSoundSpeed = std::max(Left.MaxSoundSpeed, Right.MaxSoundSpeed);
+    Node.MaxRemainingSleep = std::max(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
+    return NodeIdx;
+}
+
+void QueryRemoteRouteBvh(WakeSourceBox const& QueryBox,
+                         std::vector<WakeRemoteBvhNode> const& Nodes,
+                         std::vector<std::uint32_t>& CandidateEntries)
+{
+    CandidateEntries.clear();
+    if(Nodes.empty() || !WakeBoxCanReachBox(QueryBox, Nodes[0]))
+        return;
+    std::array<std::uint32_t, 128> Stack{};
+    std::size_t Top = 0;
+    Stack[Top++] = 0;
+    while(Top > 0)
+    {
+        WakeRemoteBvhNode const& Node = Nodes[Stack[--Top]];
+        if(!WakeBoxCanReachBox(QueryBox, Node))
+            continue;
+        if(Node.IsLeaf != 0)
+        {
+            for(std::uint32_t k = 0; k < Node.RightOrCount; ++k)
+                CandidateEntries.push_back(Node.LeftOrStart + k);
+        }
+        else
+        {
+            Stack[Top++] = Node.RightOrCount;
+            Stack[Top++] = Node.LeftOrStart;
+        }
+    }
+}
+
+void PostChunkedBytesIrecv(char* const Buffer, std::size_t const TotalBytes,
+                           int const SourceRank, int const Tag, MPI_Comm const Comm,
+                           std::vector<MPI_Request>& Requests)
+{
+    constexpr std::size_t MaxChunk = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    std::size_t Offset = 0;
+    while(Offset < TotalBytes)
+    {
+        int const Chunk = static_cast<int>(std::min(TotalBytes - Offset, MaxChunk));
+        MPI_Request Req;
+        MPI_Irecv(Buffer + Offset, Chunk, MPI_BYTE, SourceRank, Tag, Comm, &Req);
+        Requests.push_back(Req);
+        Offset += static_cast<std::size_t>(Chunk);
+    }
+}
+
+void PostChunkedBytesIsend(char const* const Buffer, std::size_t const TotalBytes,
+                           int const DestRank, int const Tag, MPI_Comm const Comm,
+                           std::vector<MPI_Request>& Requests)
+{
+    constexpr std::size_t MaxChunk = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    std::size_t Offset = 0;
+    while(Offset < TotalBytes)
+    {
+        int const Chunk = static_cast<int>(std::min(TotalBytes - Offset, MaxChunk));
+        MPI_Request Req;
+        MPI_Isend(Buffer + Offset, Chunk, MPI_BYTE, DestRank, Tag, Comm, &Req);
+        Requests.push_back(Req);
+        Offset += static_cast<std::size_t>(Chunk);
+    }
+}
 #endif
 
-// Fast individual wake limiter using fused prepare reductions, self-verifying
-// sound-speed caching, a persistent leaf-32 passive-target BVH with O(N) refit, and a single MPI_Allgather of
-// per-rank multi-box routing summaries (falling back to DistributedOctTree on periodic full-source sweeps).
+// Fast individual wake limiter using fused prepare reductions, self-verifying sound-speed caching,
+// spatial-midpoint leaf-32 passive-target BVH with O(N) refit + dynamic sleep tightening, pre-exchange local
+// evaluation, 32-sub-box reach-scored float routing summaries with dual-tree source/remote BVH routing, and
+// flat-buffer concurrent non-blocking MPI exchange (falling back to DistributedOctTree on periodic full sweeps).
 IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     IndividualStepContext const& context,
     Tessellation3D const& tess,
@@ -1838,27 +2376,95 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         std::chrono::steady_clock::now() - wake_phase_start).count();
     wake_phase_start = std::chrono::steady_clock::now();
 
+    std::vector<double> effective_sleep;
+    std::vector<IndividualWakeSource> local_wake_sources;
     if(local_failure.empty())
     {
-        std::size_t const CellCount = cells.size();
-        bool CanReuseTopology =
-            context.active_indices.size() < CellCount &&
-            Cache.BvhOwnershipEpoch == OwnershipEpoch &&
-            Cache.BvhEventsSinceRebuild < WakeBvhRebuildInterval &&
-            !Cache.BvhNodes.empty() &&
-            Cache.BvhCellIds.size() == CellCount &&
-            Cache.BvhPermutation.size() == CellCount;
-        for(std::size_t i = 0; CanReuseTopology && i < CellCount; ++i)
-            if(Cache.BvhCellIds[i] != cells[i].ID)
-                CanReuseTopology = false;
-        if(CanReuseTopology)
-            ++Cache.BvhEventsSinceRebuild;
-        else
-            BuildWakeBvh(sources, cells, Cache, OwnershipEpoch);
-        RefitWakeBvh(sources, remaining_sleep, Cache);
+        try
+        {
+            std::size_t const CellCount = cells.size();
+            effective_sleep.resize(CellCount, 0.0);
+            for(std::size_t target = 0; target < CellCount; ++target)
+            {
+                double Sleep = remaining_sleep[target];
+                if(Sleep > 0.0)
+                {
+                    if(std::isfinite(signal_wake_deadlines[target]))
+                        Sleep = std::min(Sleep, signal_wake_deadlines[target]);
+                    effective_sleep[target] = Sleep <= context.time_quantum ? 0.0 : Sleep;
+                }
+            }
+            bool CanReuseTopology =
+                context.active_indices.size() < CellCount &&
+                Cache.BvhOwnershipEpoch == OwnershipEpoch &&
+                Cache.BvhEventsSinceRebuild < WakeBvhRebuildInterval &&
+                !Cache.BvhNodes.empty() &&
+                Cache.BvhCellIds.size() == CellCount &&
+                Cache.BvhPermutation.size() == CellCount;
+            for(std::size_t i = 0; CanReuseTopology && i < CellCount; ++i)
+                if(Cache.BvhCellIds[i] != cells[i].ID)
+                    CanReuseTopology = false;
+            if(CanReuseTopology)
+                ++Cache.BvhEventsSinceRebuild;
+            else
+                BuildWakeBvh(sources, cells, Cache, OwnershipEpoch);
+            RefitWakeBvh(sources, effective_sleep, Cache);
+        }
+        catch(std::exception const& error)
+        {
+            local_failure = error.what();
+        }
+        catch(...)
+        {
+            local_failure = "unknown failure building individual wake BVH";
+        }
     }
     report.tree_local_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - wake_phase_start).count();
+
+    // Pre-cluster local sources and evaluate them locally BEFORE broadcasting routing summaries so
+    // any passive cell woken by a local neighbor already carries its tightened effective sleep.
+    auto const local_eval_start = std::chrono::steady_clock::now();
+    if(local_failure.empty() && !signal_source_indices.empty())
+    {
+        try
+        {
+            local_wake_sources.resize(signal_source_indices.size());
+            for(std::size_t i = 0; i < signal_source_indices.size(); ++i)
+                local_wake_sources[i] = makeIndividualWakeSource(sources[signal_source_indices[i]]);
+            ClusterWakeSourcesRecursive(0, local_wake_sources.size(), local_wake_sources, 0);
+
+            bool AnyLocalTightened = false;
+            std::size_t BatchesSinceRefresh = 0;
+            for(std::size_t Offset = 0; Offset < local_wake_sources.size(); Offset += WakeBvhLeafCapacity)
+            {
+                std::size_t const BatchCount = std::min<std::size_t>(
+                    WakeBvhLeafCapacity, local_wake_sources.size() - Offset);
+                if(EvaluateWakeBvhBatch(local_wake_sources.data() + Offset, BatchCount, Cache, sources,
+                                        effective_sleep, context.time_quantum, signal_wake_deadlines))
+                    AnyLocalTightened = true;
+                if(AnyLocalTightened && ++BatchesSinceRefresh >= 16)
+                {
+                    RefreshWakeBvhInternalBounds(Cache);
+                    AnyLocalTightened = false;
+                    BatchesSinceRefresh = 0;
+                }
+            }
+            if(AnyLocalTightened)
+                RefreshWakeBvhInternalBounds(Cache);
+        }
+        catch(std::exception const& error)
+        {
+            local_failure = error.what();
+        }
+        catch(...)
+        {
+            local_failure = "unknown failure evaluating local individual wake sources";
+        }
+    }
+    report.local_eval_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - local_eval_start).count();
+    report.local_route_seconds = report.local_eval_seconds;
 
 #ifdef RICH_MPI
     int rank_count = 1;
@@ -1869,20 +2475,26 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     auto const distributed_start = std::chrono::steady_clock::now();
     WakeRankRouteSummary LocalSummary;
     if(local_failure.empty())
-        LocalSummary = ExtractWakeRankRouteSummary(Cache);
+        LocalSummary = ExtractWakeRankRouteSummary(Cache, static_cast<std::uint64_t>(local_wake_sources.size()));
     else
         LocalSummary.Valid = 0;
     std::vector<WakeRankRouteSummary> AllSummaries(static_cast<std::size_t>(rank_count));
     MPI_Allgather(&LocalSummary, static_cast<int>(sizeof(WakeRankRouteSummary)), MPI_BYTE,
                   AllSummaries.data(), static_cast<int>(sizeof(WakeRankRouteSummary)), MPI_BYTE,
                   MPI_COMM_WORLD);
-    report.tree_distributed_seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - distributed_start).count();
 
     bool CollectiveValid = true;
+    std::uint64_t global_signal_sources = 0;
+    bool AnyRankHasPassive = false;
     for(int r = 0; r < rank_count; ++r)
-        if(AllSummaries[static_cast<std::size_t>(r)].Valid == 0)
+    {
+        WakeRankRouteSummary const& S = AllSummaries[static_cast<std::size_t>(r)];
+        if(S.Valid == 0)
             CollectiveValid = false;
+        global_signal_sources += S.LocalSourceCount;
+        if(S.SubBoxCount > 0)
+            AnyRankHasPassive = true;
+    }
     if(!CollectiveValid)
     {
         if(local_failure.empty())
@@ -1890,93 +2502,234 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
         throw std::runtime_error(local_failure);
     }
 
-    std::uint64_t const local_source_count = static_cast<std::uint64_t>(signal_source_indices.size());
-    constexpr std::uint64_t exchange_payload_budget = std::uint64_t(16) * 1024 * 1024;
-    std::uint64_t const payload_per_source_across_ranks = std::max<std::uint64_t>(
-        1, static_cast<std::uint64_t>(rank_count) * sizeof(IndividualWakeSource));
-    std::uint64_t const sources_per_round = std::max<std::uint64_t>(
-        1, exchange_payload_budget / payload_per_source_across_ranks);
-    std::uint64_t const exchange_rounds =
-        (maximum_local_source_count + sources_per_round - 1) / sources_per_round;
-    report.tree_seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - wake_phase_start).count();
-
-    for(std::uint64_t round = 0; round < exchange_rounds; ++round)
+    if(rank_count <= 1 || !AnyRankHasPassive || global_signal_sources == 0)
     {
-        auto round_phase_start = std::chrono::steady_clock::now();
-        std::uint64_t const first_source = round * sources_per_round;
-        std::uint64_t const last_source = std::min(local_source_count, first_source + sources_per_round);
-        std::vector<std::vector<IndividualWakeSource>> outgoing_wake_sources(
-            static_cast<std::size_t>(rank_count));
-        std::uint64_t outgoing_record_count = 0;
-        for(std::uint64_t ordinal = first_source; ordinal < last_source; ++ordinal)
-        {
-            std::size_t const source_index = signal_source_indices[static_cast<std::size_t>(ordinal)];
-            IndividualWakeSource const wake_source = makeIndividualWakeSource(sources[source_index]);
-            auto const eval_start = std::chrono::steady_clock::now();
-            EvaluateWakeBvh(wake_source, Cache, sources, remaining_sleep, context.time_quantum, signal_wake_deadlines);
-            auto const route_start = std::chrono::steady_clock::now();
-            report.local_eval_seconds += std::chrono::duration<double>(route_start - eval_start).count();
+        report.tree_distributed_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - distributed_start).count();
+        report.tree_seconds = report.tree_local_seconds + report.tree_distributed_seconds;
+        return report;
+    }
 
-            for(int destination = 0; destination < rank_count; ++destination)
+    std::vector<WakeRemoteRouteEntry> RemoteEntries;
+    RemoteEntries.reserve(static_cast<std::size_t>(rank_count) * 8);
+    for(int r = 0; r < rank_count; ++r)
+    {
+        if(r == local_rank)
+            continue;
+        WakeRankRouteSummary const& Remote = AllSummaries[static_cast<std::size_t>(r)];
+        if(Remote.SubBoxCount == 0 || !(Remote.Root.MaxRemainingSleep > 0.0f))
+            continue;
+        for(std::uint64_t BoxIdx = 0; BoxIdx < Remote.SubBoxCount; ++BoxIdx)
+        {
+            if(Remote.SubBoxes[BoxIdx].MaxRemainingSleep > 0.0f)
+                RemoteEntries.push_back(WakeRemoteRouteEntry{Remote.SubBoxes[BoxIdx], r});
+        }
+    }
+    std::vector<WakeRemoteBvhNode> RemoteBvhNodes;
+    if(!RemoteEntries.empty())
+    {
+        RemoteBvhNodes.reserve((2 * RemoteEntries.size()) / WakeRemoteBvhLeafCapacity + 16);
+        BuildRemoteRouteBvhRecursive(0, static_cast<std::uint32_t>(RemoteEntries.size()),
+                                     RemoteEntries, RemoteBvhNodes, 0);
+    }
+    report.tree_distributed_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - distributed_start).count();
+    report.tree_seconds = report.tree_local_seconds + report.tree_distributed_seconds;
+
+    // Bound per-round incoming and outgoing payload to ~32 MiB/rank while collapsing low/moderate-source events
+    // to a single round and slicing big events proportionally across all ranks.
+    constexpr std::uint64_t WakeExchangeMemoryBudgetBytes = std::uint64_t(32) * 1024 * 1024;
+    constexpr std::uint64_t MaxRecordsPerRound = std::max<std::uint64_t>(
+        1, WakeExchangeMemoryBudgetBytes / sizeof(IndividualWakeSource));
+    std::uint64_t const local_source_count = static_cast<std::uint64_t>(local_wake_sources.size());
+    std::uint64_t const IncomingWaves = std::max<std::uint64_t>(
+        1, (global_signal_sources + MaxRecordsPerRound - 1) / MaxRecordsPerRound);
+
+    struct RoutedPair
+    {
+        int DestRank;
+        std::uint32_t SourceOrdinal;
+    };
+    std::vector<RoutedPair> RoutedPairs;
+    std::vector<std::uint32_t> CandidateEntries;
+    std::vector<std::uint32_t> RankStamp(static_cast<std::size_t>(rank_count), 0);
+    std::uint32_t Stamp = 0;
+    std::vector<int> sendCounts(static_cast<std::size_t>(rank_count), 0);
+    std::vector<int> recvCounts(static_cast<std::size_t>(rank_count), 0);
+    std::vector<std::size_t> sendDispls(static_cast<std::size_t>(rank_count), 0);
+    std::vector<std::size_t> recvDispls(static_cast<std::size_t>(rank_count), 0);
+    std::vector<std::size_t> writePos(static_cast<std::size_t>(rank_count), 0);
+    std::vector<IndividualWakeSource> SendBuffer;
+    std::vector<IndividualWakeSource> RecvBuffer;
+    std::vector<MPI_Request> Requests;
+    constexpr int WakeExchangeTag = 1047;
+
+    std::uint64_t NextSourceOrdinal = 0;
+    for(std::uint64_t Wave = 0; Wave < IncomingWaves; ++Wave)
+    {
+        std::uint64_t const WaveEnd = ((Wave + 1) * local_source_count) / IncomingWaves;
+        for(;;)
+        {
+            auto round_phase_start = std::chrono::steady_clock::now();
+            RoutedPairs.clear();
+            std::fill(sendCounts.begin(), sendCounts.end(), 0);
+
+            if(!RemoteBvhNodes.empty())
             {
-                if(destination == local_rank)
-                    continue;
-                WakeRankRouteSummary const& Remote = AllSummaries[static_cast<std::size_t>(destination)];
-                if(Remote.SubBoxCount == 0 || !WakeBoundsCanBeReached(wake_source, Remote.Root))
-                    continue;
-                bool Reached = false;
-                for(std::uint64_t BoxIdx = 0; BoxIdx < Remote.SubBoxCount; ++BoxIdx)
+                while(NextSourceOrdinal < WaveEnd && RoutedPairs.size() < MaxRecordsPerRound)
                 {
-                    if(WakeBoundsCanBeReached(wake_source, Remote.SubBoxes[BoxIdx]))
+                    std::uint64_t const ChunkEnd = std::min<std::uint64_t>(
+                        WaveEnd, NextSourceOrdinal + WakeBvhLeafCapacity);
+                    std::size_t const ChunkCount = static_cast<std::size_t>(ChunkEnd - NextSourceOrdinal);
+                    WakeSourceBox const ChunkBox = MakeWakeSourceBox(
+                        local_wake_sources.data() + NextSourceOrdinal, ChunkCount);
+                    QueryRemoteRouteBvh(ChunkBox, RemoteBvhNodes, CandidateEntries);
+                    if(CandidateEntries.empty())
                     {
-                        Reached = true;
-                        break;
+                        NextSourceOrdinal = ChunkEnd;
+                        continue;
                     }
-                }
-                if(Reached)
-                {
-                    outgoing_wake_sources[static_cast<std::size_t>(destination)].push_back(wake_source);
-                    ++outgoing_record_count;
+                    std::uint64_t Ordinal = NextSourceOrdinal;
+                    for(; Ordinal < ChunkEnd; ++Ordinal)
+                    {
+                        IndividualWakeSource const& WakeSource =
+                            local_wake_sources[static_cast<std::size_t>(Ordinal)];
+                        ++Stamp;
+                        if(Stamp == 0)
+                        {
+                            std::fill(RankStamp.begin(), RankStamp.end(), 0);
+                            Stamp = 1;
+                        }
+                        for(std::uint32_t const EntryIdx : CandidateEntries)
+                        {
+                            WakeRemoteRouteEntry const& Entry = RemoteEntries[EntryIdx];
+                            std::size_t const DestIdx = static_cast<std::size_t>(Entry.Rank);
+                            if(RankStamp[DestIdx] == Stamp)
+                                continue;
+                            if(WakeBoundsCanBeReached(WakeSource, Entry.Box))
+                            {
+                                RankStamp[DestIdx] = Stamp;
+                                RoutedPairs.push_back(RoutedPair{Entry.Rank, static_cast<std::uint32_t>(Ordinal)});
+                                ++sendCounts[DestIdx];
+                            }
+                        }
+                        if(RoutedPairs.size() >= MaxRecordsPerRound)
+                        {
+                            ++Ordinal;
+                            break;
+                        }
+                    }
+                    NextSourceOrdinal = Ordinal;
                 }
             }
-            report.route_seconds += std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - route_start).count();
-        }
-        report.local_route_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - round_phase_start).count();
+            else
+            {
+                NextSourceOrdinal = WaveEnd;
+            }
 
-        round_phase_start = std::chrono::steady_clock::now();
-        std::vector<std::vector<IndividualWakeSource>> const incoming_wake_sources =
-            MPI_Exchange_all_to_all_sparse(outgoing_wake_sources, MPI_COMM_WORLD);
-        report.exchange_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - round_phase_start).count();
+            std::size_t const TotalSend = RoutedPairs.size();
+            {
+                std::size_t Offset = 0;
+                for(int r = 0; r < rank_count; ++r)
+                {
+                    sendDispls[static_cast<std::size_t>(r)] = Offset;
+                    writePos[static_cast<std::size_t>(r)] = Offset;
+                    Offset += static_cast<std::size_t>(sendCounts[static_cast<std::size_t>(r)]);
+                }
+                SendBuffer.resize(TotalSend);
+                for(RoutedPair const& Pair : RoutedPairs)
+                {
+                    std::size_t const DestIdx = static_cast<std::size_t>(Pair.DestRank);
+                    SendBuffer[writePos[DestIdx]++] = local_wake_sources[Pair.SourceOrdinal];
+                }
+            }
 
-        round_phase_start = std::chrono::steady_clock::now();
-        std::uint64_t incoming_record_count = 0;
-        for(std::vector<IndividualWakeSource> const& rank_sources : incoming_wake_sources)
-        {
-            incoming_record_count += rank_sources.size();
-            for(IndividualWakeSource const& wake_source : rank_sources)
-                EvaluateWakeBvh(wake_source, Cache, sources, remaining_sleep, context.time_quantum,
-                                signal_wake_deadlines);
+            double const RoundRouteSeconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - round_phase_start).count();
+            report.route_seconds += RoundRouteSeconds;
+            report.local_route_seconds += RoundRouteSeconds;
+
+            round_phase_start = std::chrono::steady_clock::now();
+            int AnyHasMore = NextSourceOrdinal < WaveEnd ? 1 : 0;
+            MPI_Allreduce(MPI_IN_PLACE, &AnyHasMore, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            MPI_Alltoall(sendCounts.data(), 1, MPI_INT, recvCounts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+
+            std::size_t TotalRecv = 0;
+            for(int r = 0; r < rank_count; ++r)
+            {
+                recvDispls[static_cast<std::size_t>(r)] = TotalRecv;
+                TotalRecv += static_cast<std::size_t>(recvCounts[static_cast<std::size_t>(r)]);
+            }
+            RecvBuffer.resize(TotalRecv);
+            Requests.clear();
+            for(int Step = 1; Step < rank_count; ++Step)
+            {
+                int const Peer = (local_rank - Step + rank_count) % rank_count;
+                int const Count = recvCounts[static_cast<std::size_t>(Peer)];
+                if(Count > 0)
+                    PostChunkedBytesIrecv(
+                        reinterpret_cast<char*>(RecvBuffer.data() + recvDispls[static_cast<std::size_t>(Peer)]),
+                        static_cast<std::size_t>(Count) * sizeof(IndividualWakeSource),
+                        Peer, WakeExchangeTag, MPI_COMM_WORLD, Requests);
+            }
+            for(int Step = 1; Step < rank_count; ++Step)
+            {
+                int const Peer = (local_rank + Step) % rank_count;
+                int const Count = sendCounts[static_cast<std::size_t>(Peer)];
+                if(Count > 0)
+                    PostChunkedBytesIsend(
+                        reinterpret_cast<char const*>(SendBuffer.data() + sendDispls[static_cast<std::size_t>(Peer)]),
+                        static_cast<std::size_t>(Count) * sizeof(IndividualWakeSource),
+                        Peer, WakeExchangeTag, MPI_COMM_WORLD, Requests);
+            }
+            if(!Requests.empty())
+                MPI_Waitall(static_cast<int>(Requests.size()), Requests.data(), MPI_STATUSES_IGNORE);
+            report.exchange_seconds += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - round_phase_start).count();
+
+            round_phase_start = std::chrono::steady_clock::now();
+            if(TotalRecv > 0 && !Cache.BvhNodes.empty() && Cache.BvhNodes[0].HasPassive != 0)
+            {
+                bool PendingRefresh = false;
+                std::size_t BatchesSinceRefresh = 0;
+                for(int Peer = 0; Peer < rank_count; ++Peer)
+                {
+                    std::size_t const PeerCount = static_cast<std::size_t>(recvCounts[static_cast<std::size_t>(Peer)]);
+                    if(PeerCount == 0)
+                        continue;
+                    IndividualWakeSource const* const PeerData =
+                        RecvBuffer.data() + recvDispls[static_cast<std::size_t>(Peer)];
+                    for(std::size_t Offset = 0; Offset < PeerCount; Offset += WakeBvhLeafCapacity)
+                    {
+                        std::size_t const BatchCount = std::min<std::size_t>(
+                            WakeBvhLeafCapacity, PeerCount - Offset);
+                        if(EvaluateWakeBvhBatch(PeerData + Offset, BatchCount, Cache, sources,
+                                                effective_sleep, context.time_quantum, signal_wake_deadlines))
+                            PendingRefresh = true;
+                        if(PendingRefresh && ++BatchesSinceRefresh >= 16)
+                        {
+                            RefreshWakeBvhInternalBounds(Cache);
+                            PendingRefresh = false;
+                            BatchesSinceRefresh = 0;
+                        }
+                    }
+                }
+                if(PendingRefresh)
+                    RefreshWakeBvhInternalBounds(Cache);
+            }
+            report.remote_seconds += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - round_phase_start).count();
+            report.local_outgoing_records += static_cast<std::uint64_t>(TotalSend);
+            report.local_incoming_records += static_cast<std::uint64_t>(TotalRecv);
+
+            if(AnyHasMore == 0)
+                break;
         }
-        report.remote_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - round_phase_start).count();
-        report.local_outgoing_records += outgoing_record_count;
-        report.local_incoming_records += incoming_record_count;
     }
 #else
     if(!local_failure.empty())
         throw std::runtime_error(local_failure);
     report.tree_seconds = report.tree_local_seconds;
-    auto const eval_start = std::chrono::steady_clock::now();
-    for(std::size_t const source_index : signal_source_indices)
-        EvaluateWakeBvh(makeIndividualWakeSource(sources[source_index]), Cache, sources, remaining_sleep,
-                        context.time_quantum, signal_wake_deadlines);
-    report.local_eval_seconds = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - eval_start).count();
-    report.local_route_seconds = report.local_eval_seconds;
 #endif
 
     return report;

@@ -73,6 +73,26 @@ void SourceTerm3D::ApplyIndividualFirstHalfFromCache(
 		"Source term cannot apply its first individual half without geometry");
 }
 
+bool SourceTerm3D::IndividualFirstHalfCanRunOnEventMesh(
+	const IndividualStepContext& /*context*/) const
+{
+	return false;
+}
+
+void SourceTerm3D::ApplyIndividualFirstHalfOnEventMesh(
+	const Tessellation3D& /*tess*/,
+	const vector<ComputationalCell3D>& /*cells*/,
+	const vector<Conserved3D>& /*fluxes*/,
+	const vector<Vector3D>& /*point_velocities*/,
+	double /*time*/,
+	const IndividualStepContext& /*context*/,
+	vector<Conserved3D>& /*extensives*/) const
+{
+	// Cache-applied sources already ran in ApplyIndividualFirstHalfFromCache;
+	// only sources returning IndividualFirstHalfCanRunOnEventMesh() == true
+	// override this to apply their deferred first half on event_mesh.
+}
+
 void ZeroForce3D::ApplyIndividual(const Tessellation3D& /*tess*/,
 	const vector<ComputationalCell3D>& /*cells*/,
 	const vector<Conserved3D>& /*fluxes*/,

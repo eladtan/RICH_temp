@@ -135,9 +135,12 @@ namespace
 				{
 					Vector3D const diff = tess.GetMeshPoint(neighbor) - point;
 					double const R_diff = fastabs(diff);
-					double const v_diff = ScalarProd(v[i] * dt, diff) / R_diff;
-					if(v_diff > 0.3 * R_diff)
-						v[i] *= R_diff * 0.3 / v_diff;
+					if(R_diff > 0.0)
+					{
+						double const v_diff = ScalarProd(v[i] * dt, diff) / R_diff;
+						if(v_diff > 0.3 * R_diff)
+							v[i] *= R_diff * 0.3 / v_diff;
+					}
 				}
 			}
 		}
@@ -191,7 +194,7 @@ double RoundCells3D::LookupSoundSpeed(size_t CellIndex,
         cells[CellIndex].tracers, ComputationalCell3D::tracerNames);
 }
 
-void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& tess, const vector<ComputationalCell3D>& cells, const vector<Vector3D> & velocities, vector<char> const& nomove, vector<size_t> &neigh) const
+void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& tess, const vector<ComputationalCell3D>& cells, const vector<Vector3D> & velocities, vector<char> const& nomove, vector<size_t> &neigh, double cap_dt) const
 {
 	const Vector3D r = tess.GetMeshPoint(i);
 	const Vector3D s = tess.GetCellCM(i);
@@ -273,14 +276,24 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 #endif
 	Vector3D dw = chi_ * cs * (s - r) / std::max(R, d);
 	const double dw_mag = fastabs(dw);
-	if (dw_mag > max_velocity_)
-		dw *= max_velocity_ / dw_mag;
+	double effective_max_velocity = max_velocity_;
+	if (cap_dt > 0.0 && std::isfinite(cap_dt))
+	{
+		// Bound centroid-rounding displacement over this cell's individual
+		// interval: |dw| * cap_dt <= 0.55 * d < d (monotone contraction without
+		// multi-bin overshoot), applied before SlowDownAll & CorrectPointOverShoot.
+		double const max_disp = 0.55 * d;
+		if (cap_dt >= 1.0 || max_disp < std::numeric_limits<double>::max() * cap_dt)
+			effective_max_velocity = std::min(effective_max_velocity, max_disp / cap_dt);
+	}
+	if (dw_mag > effective_max_velocity && dw_mag > 0.0)
+		dw *= effective_max_velocity / dw_mag;
 	velocity += dw;
 	// SlowDown(velocity, tess, R, i, velocities, nomove, slowdown_neigh_buf_);
 }
 
 void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& tess, double dt, vector<ComputationalCell3D> const& cells,
- vector<Vector3D> const& velocities, vector<char> const& nomove, vector<size_t> &neigh)const
+ vector<Vector3D> const& velocities, vector<char> const& nomove, vector<size_t> &neigh, bool cap_dw_by_dt)const
 {
 	const Vector3D r = tess.GetMeshPoint(i);
 	const Vector3D s = tess.GetCellCM(i);
@@ -362,8 +375,15 @@ void RoundCells3D::calc_dw(Vector3D &velocity, size_t i, const Tessellation3D& t
 	const double c_dt = std::max(std::max(dt_speed_*std::min(d, min_R) / dt, cs), min_dw_);
 	Vector3D dw = chi_ * c_dt*(s - r) / std::max(R, d);
 	const double dw_mag = fastabs(dw);
-	if (dw_mag > max_velocity_)
-		dw *= max_velocity_ / dw_mag;
+	double effective_max_velocity = max_velocity_;
+	if (cap_dw_by_dt && dt > 0.0 && std::isfinite(dt))
+	{
+		double const max_disp = 0.55 * d;
+		if (dt >= 1.0 || max_disp < std::numeric_limits<double>::max() * dt)
+			effective_max_velocity = std::min(effective_max_velocity, max_disp / dt);
+	}
+	if (dw_mag > effective_max_velocity && dw_mag > 0.0)
+		dw *= effective_max_velocity / dw_mag;
 	velocity += dw;
 	// SlowDown(velocity, tess, R, i, velocities, nomove, slowdown_neigh_buf_);
 }
@@ -440,7 +460,7 @@ void RoundCells3D::SlowDownAll(Tessellation3D const& tess, vector<Vector3D> &vel
 void RoundCells3D::ApplyFix(Tessellation3D const& tess, vector<ComputationalCell3D> const& cells, double time,
 	double dt, vector<Vector3D> &velocities)const
 {
-	ApplyFixImpl(tess, cells, nullptr, time, dt, velocities, nullptr);
+	ApplyFixImpl(tess, cells, nullptr, time, dt, velocities, nullptr, nullptr);
 }
 
 void RoundCells3D::ApplyFixIndividual(
@@ -451,7 +471,27 @@ void RoundCells3D::ApplyFixIndividual(
 	vector<Vector3D>& all_velocities) const
 {
 	ApplyFixImpl(tess, cells, &all_cells, time, dt, velocities,
-		&all_velocities);
+		&all_velocities, nullptr);
+}
+
+void RoundCells3D::ApplyFixWithCellTimeSteps(
+	Tessellation3D const& tess,
+	vector<ComputationalCell3D> const& cells, double time, double dt,
+	vector<double> const& cell_dts, vector<Vector3D>& velocities) const
+{
+	ApplyFixImpl(tess, cells, nullptr, time, dt, velocities, nullptr, &cell_dts);
+}
+
+void RoundCells3D::ApplyFixIndividualWithCellTimeSteps(
+	Tessellation3D const& tess,
+	vector<ComputationalCell3D> const& cells,
+	vector<ComputationalCell3D> const& all_cells, double time, double dt,
+	vector<double> const& cell_dts,
+	vector<Vector3D>& velocities,
+	vector<Vector3D>& all_velocities) const
+{
+	ApplyFixImpl(tess, cells, &all_cells, time, dt, velocities,
+		&all_velocities, &cell_dts);
 }
 
 bool RoundCells3D::NoMoveStickerOnNoRank(size_t LocalStickerCount) const
@@ -475,7 +515,8 @@ void RoundCells3D::ApplyFixImpl(
 	vector<ComputationalCell3D> const& cells,
 	vector<ComputationalCell3D> const* all_cells, double time, double dt,
 	vector<Vector3D>& velocities,
-	vector<Vector3D>* all_velocities) const
+	vector<Vector3D>* all_velocities,
+	vector<double> const* cell_dts) const
 {
 	std::vector<size_t> const* Active = ActiveTargets_;
 	if(all_cells != nullptr)
@@ -489,6 +530,18 @@ void RoundCells3D::ApplyFixImpl(
 #endif
 	}
 	const size_t n = tess.GetPointNo();
+	if(cell_dts != nullptr && cell_dts->size() < n)
+		throw std::invalid_argument("RoundCells3D: cell_dts size is smaller than local point count");
+	auto const effective_cell_dt = [&](size_t i) -> double
+	{
+		if(cell_dts != nullptr && i < cell_dts->size())
+		{
+			double const candidate = (*cell_dts)[i];
+			if(candidate > 0.0 && std::isfinite(candidate))
+				return std::max(dt, candidate);
+		}
+		return dt;
+	};
 	vector<char> nomove(n, 0);
 	size_t Nstick = ComputationalCell3D::stickerNames.size();
 	vector<size_t> no_move_indeces;
@@ -705,9 +758,12 @@ void RoundCells3D::ApplyFixImpl(
 		if (nomove[i] == 0)
 		{
 			if (cold_)
-				calc_dw(velocities.at(i), i, tess, dt, cells, base_velocities, nomove, neigh);
+				calc_dw(velocities.at(i), i, tess,
+					cell_dts != nullptr ? effective_cell_dt(i) : dt,
+					cells, base_velocities, nomove, neigh, cell_dts != nullptr);
 			else
-				calc_dw(velocities.at(i), i, tess, cells, base_velocities, nomove, neigh);
+				calc_dw(velocities.at(i), i, tess, cells, base_velocities, nomove, neigh,
+					cell_dts != nullptr ? effective_cell_dt(i) : 0.0);
 		}
 		else
 			velocities.at(i) = Vector3D();
@@ -732,12 +788,24 @@ void RoundCells3D::ApplyFixImpl(
 #endif
 	velocities.resize(n);
     if(Active == nullptr)
-	    CorrectPointsOverShoot(velocities, dt, tess);
+    {
+        if(cell_dts == nullptr)
+            CorrectPointsOverShoot(velocities, dt, tess);
+        else
+        {
+            VOLT::HostParallelFor("rich.hydro.motion", n, [&](size_t i)
+            {
+                thread_local std::vector<size_t> neighbors;
+                CorrectPointOverShoot(velocities, effective_cell_dt(i), tess, n, i, neighbors);
+            });
+        }
+    }
     else {
         VOLT::HostParallelFor("rich.hydro.motion", SlowedCells.size(), [&](size_t k)
         {
             thread_local std::vector<size_t> neighbors;
-            CorrectPointOverShoot(velocities, dt, tess, n, SlowedCells[k], neighbors);
+            size_t const idx = SlowedCells[k];
+            CorrectPointOverShoot(velocities, effective_cell_dt(idx), tess, n, idx, neighbors);
         });
     }
 }

@@ -45,6 +45,25 @@ public:
 		vector<Vector3D>& velocities,
 		vector<Vector3D>& all_velocities) const override;
 
+	/*! \brief ApplyFix variant using per-cell time steps for individual-time-step
+	  centroid-rounding kick capping (|dw| * dt_i <= 0.55 * d) before SlowDown and
+	  box-boundary overshoot protection over dt_i.
+	*/
+	void ApplyFixWithCellTimeSteps(Tessellation3D const& tess,
+		vector<ComputationalCell3D> const& cells, double time, double dt,
+		vector<double> const& cell_dts, vector<Vector3D>& velocities) const;
+
+	/*! \brief ApplyFixIndividual variant using per-cell time steps for
+	  individual-time-step centroid-rounding kick capping before SlowDown and
+	  box-boundary overshoot protection over dt_i.
+	*/
+	void ApplyFixIndividualWithCellTimeSteps(Tessellation3D const& tess,
+		vector<ComputationalCell3D> const& cells,
+		vector<ComputationalCell3D> const& all_cells, double time, double dt,
+		vector<double> const& cell_dts,
+		vector<Vector3D>& velocities,
+		vector<Vector3D>& all_velocities) const;
+
     /*! \brief The active targets (mesh-local indices, ascending) of the next individual event's ApplyFix or
       ApplyFixIndividual call; nullptr (the default) fixes every target.  With a list, the RoundCells kick, SlowDown
       and overshoot passes run only where they can reach an active target's velocity on this rank or, through the
@@ -80,16 +99,19 @@ private:
 		vector<ComputationalCell3D> const& cells,
 		vector<ComputationalCell3D> const* all_cells, double time, double dt,
 		vector<Vector3D>& velocities,
-		vector<Vector3D>* all_velocities) const;
+		vector<Vector3D>* all_velocities,
+		vector<double> const* cell_dts = nullptr) const;
 
 	double LookupSoundSpeed(size_t CellIndex, vector<ComputationalCell3D> const& cells) const;
 
 	// neigh: a buffer for the cell's neighbors (one per thread)
 	void calc_dw(Vector3D &velocty, size_t i, const Tessellation3D& tess, const vector<ComputationalCell3D>& cells,
-		const vector<Vector3D> & velocities, vector<char> const& nomove, vector<size_t> &neigh) const;
+		const vector<Vector3D> & velocities, vector<char> const& nomove, vector<size_t> &neigh,
+		double cap_dt = 0.0) const;
 
 	void calc_dw(Vector3D &velocty, size_t i, const Tessellation3D& tess, double dt, vector<ComputationalCell3D> const& cells,
-		vector<Vector3D> const& velocities, vector<char> const& nomove, vector<size_t> &neigh)const;
+		vector<Vector3D> const& velocities, vector<char> const& nomove, vector<size_t> &neigh,
+		bool cap_dw_by_dt = false)const;
 
     // True when no rank configures a no-move sticker.  Agreed in one reduction on its first call, which must be
     // collective; the sticker configuration is fixed at setup.

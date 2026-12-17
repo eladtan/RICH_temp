@@ -422,10 +422,27 @@ bool FmmLetPlan::m2pAdmissible(const FmmNode& target,
                                const std::vector<Vector3D>& positions,
                                double thetaCritical)
 {
-    if(target.particleCount() == 0)
+    if(!target.isLeaf())
         return false;
     const Vector3D sourceCenter = source.centerVector();
     const double sourceRadius = source.geometricRadius();
+    if(target.particleCount() == 0)
+    {
+        // A persistent empty leaf can receive particles on warm solves. Bound
+        // the closest possible point anywhere inside the leaf cube so the M2P
+        // terminal remains strictly admissible for any future occupant instead
+        // of forcing empty outer leaves to descend remote dense subtrees to
+        // leaf-level P2P.
+        const double dx = std::max(0.0,
+            std::abs(target.center.x - sourceCenter.x) - target.halfSize);
+        const double dy = std::max(0.0,
+            std::abs(target.center.y - sourceCenter.y) - target.halfSize);
+        const double dz = std::max(0.0,
+            std::abs(target.center.z - sourceCenter.z) - target.halfSize);
+        const double distanceSquared = dx * dx + dy * dy + dz * dz;
+        const double limit = thetaCritical * std::sqrt(distanceSquared);
+        return distanceSquared > 0.0 && sourceRadius <= limit;
+    }
     // The expansion is evaluated at each particle, so the binding distance is
     // that of the closest particle rather than of the enclosing cell.
     for(std::size_t k = target.particleBegin; k < target.particleEnd; ++k)
@@ -620,6 +637,7 @@ void FmmLetPlan::build(const FmmTree& localTree,
         work.clear();
         work.swap(pending);
 
+        auto lastPatchIt = remoteDescriptors_.end();
         while(!work.empty())
         {
             const PendingPair pair = work.back();
@@ -627,9 +645,14 @@ void FmmLetPlan::build(const FmmTree& localTree,
             if(pair.targetNode >= localTree.nodes().size())
                 throw UniversalError("FmmLetPlan::build: invalid target node");
             const FmmNode& target = localTree.nodes()[pair.targetNode];
-            const auto patchIt = remoteDescriptors_.find(pair.sourcePatch);
-            if(patchIt == remoteDescriptors_.end())
-                throw UniversalError("FmmLetPlan::build: missing remote patch cache");
+            if(lastPatchIt == remoteDescriptors_.end() ||
+               !(lastPatchIt->first == pair.sourcePatch))
+            {
+                lastPatchIt = remoteDescriptors_.find(pair.sourcePatch);
+                if(lastPatchIt == remoteDescriptors_.end())
+                    throw UniversalError("FmmLetPlan::build: missing remote patch cache");
+            }
+            const auto patchIt = lastPatchIt;
             const auto nodeIt = patchIt->second.find(pair.sourceKey);
             if(nodeIt == patchIt->second.end())
                 throw UniversalError("FmmLetPlan::build: missing remote node descriptor");
@@ -686,7 +709,10 @@ void FmmLetPlan::build(const FmmTree& localTree,
                 const std::uint64_t childKey =
                     (source.spatialKey << 3u) | static_cast<std::uint64_t>(octant);
                 if(patchIt->second.find(childKey) == patchIt->second.end())
+                {
                     haveAllChildren = false;
+                    break;
+                }
             }
             if(!haveAllChildren)
             {
@@ -1146,13 +1172,6 @@ void FmmLetPlan::build(const FmmTree& localTree,
         p2pInteractions_.push_back(FmmLetP2PInteraction{
             static_cast<std::uint32_t>(interaction.targetNode), found->second});
     }
-    std::sort(p2pInteractions_.begin(), p2pInteractions_.end(),
-        [](const FmmLetP2PInteraction& first,
-           const FmmLetP2PInteraction& second)
-        {
-            return std::tie(first.sourceIndex, first.targetNode) <
-                   std::tie(second.sourceIndex, second.targetNode);
-        });
 
     // A (target, source) pair must reach exactly one terminal kind.  The three
     // pending lists are each sorted by (target, patch, key) and free of
@@ -1368,33 +1387,48 @@ void FmmLetPlan::build(const FmmTree& localTree,
             if(wave == unassignedWave)
                 throw UniversalError(
                     "FmmLetPlan::build: particle source without an assigned wave");
-        std::stable_sort(m2lInteractions_.begin(), m2lInteractions_.end(),
-            [&m2lSourceWave](const FmmLetM2LInteraction& a,
-                             const FmmLetM2LInteraction& b)
-            {
-                return std::make_pair(m2lSourceWave[a.sourceIndex],
-                                      a.targetNode) <
-                       std::make_pair(m2lSourceWave[b.sourceIndex],
-                                      b.targetNode);
-            });
-        std::stable_sort(m2pInteractions_.begin(), m2pInteractions_.end(),
-            [&m2lSourceWave](const FmmLetM2PInteraction& a,
-                             const FmmLetM2PInteraction& b)
-            {
-                return std::make_pair(m2lSourceWave[a.sourceIndex],
-                                      a.targetNode) <
-                       std::make_pair(m2lSourceWave[b.sourceIndex],
-                                      b.targetNode);
-            });
-        std::stable_sort(p2pInteractions_.begin(), p2pInteractions_.end(),
-            [&p2pSourceWave](const FmmLetP2PInteraction& a,
-                             const FmmLetP2PInteraction& b)
-            {
-                return std::make_pair(p2pSourceWave[a.sourceIndex],
-                                      a.targetNode) <
-                       std::make_pair(p2pSourceWave[b.sourceIndex],
-                                      b.targetNode);
-            });
+        if(waveCount_ == 1)
+        {
+            std::stable_sort(m2lInteractions_.begin(), m2lInteractions_.end(),
+                [](const FmmLetM2LInteraction& a,
+                   const FmmLetM2LInteraction& b)
+                {
+                    return a.targetNode < b.targetNode;
+                });
+            // With one wave, m2pInteractions_ and p2pInteractions_ are already
+            // in exact ascending (targetNode, sourceIndex) order from their
+            // sorted pending lists.
+        }
+        else
+        {
+            std::stable_sort(m2lInteractions_.begin(), m2lInteractions_.end(),
+                [&m2lSourceWave](const FmmLetM2LInteraction& a,
+                                 const FmmLetM2LInteraction& b)
+                {
+                    return std::make_pair(m2lSourceWave[a.sourceIndex],
+                                          a.targetNode) <
+                           std::make_pair(m2lSourceWave[b.sourceIndex],
+                                          b.targetNode);
+                });
+            std::stable_sort(m2pInteractions_.begin(), m2pInteractions_.end(),
+                [&m2lSourceWave](const FmmLetM2PInteraction& a,
+                                 const FmmLetM2PInteraction& b)
+                {
+                    return std::make_pair(m2lSourceWave[a.sourceIndex],
+                                          a.targetNode) <
+                           std::make_pair(m2lSourceWave[b.sourceIndex],
+                                          b.targetNode);
+                });
+            std::sort(p2pInteractions_.begin(), p2pInteractions_.end(),
+                [&p2pSourceWave](const FmmLetP2PInteraction& a,
+                                 const FmmLetP2PInteraction& b)
+                {
+                    return std::tie(p2pSourceWave[a.sourceIndex],
+                                    a.targetNode, a.sourceIndex) <
+                           std::tie(p2pSourceWave[b.sourceIndex],
+                                    b.targetNode, b.sourceIndex);
+                });
+        }
 
         const auto buildRanges = [](std::size_t count,
                                     const std::vector<std::size_t>& waveOf,
@@ -1569,14 +1603,28 @@ void FmmLetPlan::build(const FmmTree& localTree,
         patchIt != remoteDescriptors_.end();)
     {
         auto& descriptors = patchIt->second;
-        for(auto nodeIt = descriptors.begin(); nodeIt != descriptors.end();)
+        const FmmPatchKey& patchKey = patchIt->first;
+        const auto patchBegin = std::lower_bound(
+            retainedDescriptorKeys.begin(), retainedDescriptorKeys.end(),
+            FmmRemoteNodeKey{patchKey, 0ull});
+        auto patchEnd = patchBegin;
+        while(patchEnd != retainedDescriptorKeys.end() &&
+              patchEnd->patch == patchKey)
+            ++patchEnd;
+        if(patchBegin == patchEnd)
         {
-            if(!std::binary_search(retainedDescriptorKeys.begin(),
-                                   retainedDescriptorKeys.end(),
-                                   FmmRemoteNodeKey{patchIt->first, nodeIt->first}))
-                nodeIt = descriptors.erase(nodeIt);
-            else
-                ++nodeIt;
+            descriptors.clear();
+        }
+        else
+        {
+            for(auto nodeIt = descriptors.begin(); nodeIt != descriptors.end();)
+            {
+                if(!std::binary_search(patchBegin, patchEnd,
+                                       FmmRemoteNodeKey{patchKey, nodeIt->first}))
+                    nodeIt = descriptors.erase(nodeIt);
+                else
+                    ++nodeIt;
+            }
         }
         if(descriptors.empty() && !reuseBuildStorage)
             patchIt = remoteDescriptors_.erase(patchIt);
@@ -1912,6 +1960,8 @@ void FmmLetPlan::beginExecute(
     // four bytes and are exchanged before the much larger particle payload,
     // avoiding wire, decode, and packing work for inactive target branches.
     std::unordered_map<int, std::vector<char>> activeRequestBuffers;
+    int lastRequestOwner = -1;
+    std::vector<char>* lastRequestBuffer = nullptr;
     const auto appendActiveRequest = [&](int ownerRank,
                                          std::uint32_t ownerSubscriptionIndex)
     {
@@ -1920,7 +1970,12 @@ void FmmLetPlan::beginExecute(
                std::numeric_limits<std::uint32_t>::max())
             throw UniversalError(
                 "FmmLetPlan::beginExecute: invalid active subscription slot");
-        FmmPacketIO::appendPod(activeRequestBuffers[ownerRank],
+        if(ownerRank != lastRequestOwner || lastRequestBuffer == nullptr)
+        {
+            lastRequestOwner = ownerRank;
+            lastRequestBuffer = &activeRequestBuffers[ownerRank];
+        }
+        FmmPacketIO::appendPod(*lastRequestBuffer,
                                ownerSubscriptionIndex);
     };
     for(std::size_t i = 0; i < activeM2LSourceFlags_.size(); ++i)
@@ -1945,6 +2000,7 @@ void FmmLetPlan::beginExecute(
         maxRemoteBytes);
     std::unordered_map<int, std::vector<std::uint32_t>>
         activeSubscriptionsByRank;
+    std::vector<unsigned char> seen;
     for(const FmmReceivedMessage& message :
         receivedActiveRequests.messages())
     {
@@ -1959,7 +2015,8 @@ void FmmLetPlan::beginExecute(
         std::vector<std::uint32_t>& activeSlots =
             activeSubscriptionsByRank[message.source];
         activeSlots.reserve(view.size / sizeof(std::uint32_t));
-        std::vector<unsigned char> seen(retainedIt->second.size(), 0u);
+        if(seen.size() < retainedIt->second.size())
+            seen.resize(retainedIt->second.size(), 0u);
         std::size_t offset = 0;
         while(offset < view.size)
         {
@@ -1977,6 +2034,8 @@ void FmmLetPlan::beginExecute(
             seen[slot] = 1u;
             activeSlots.push_back(slot);
         }
+        for(std::uint32_t slot : activeSlots)
+            seen[slot] = 0u;
     }
     std::unordered_map<int, std::vector<char>>().swap(activeRequestBuffers);
     receivedActiveRequests.releaseStorage();

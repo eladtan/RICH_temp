@@ -28,6 +28,25 @@ public:
 	      IndividualSourcePhase phase,
 	      vector<Conserved3D>& extensives) const override;
 
+	    bool IndividualFirstHalfCanRunOnEventMesh(
+	      const IndividualStepContext& context) const override;
+
+	    void ApplyIndividualFirstHalfFromCache(
+	      const vector<ComputationalCell3D>& cells,
+	      const vector<Vector3D>& point_velocities,
+	      double time,
+	      const IndividualStepContext& context,
+	      vector<Conserved3D>& extensives) const override;
+
+	    void ApplyIndividualFirstHalfOnEventMesh(
+	      const Tessellation3D& tess,
+	      const vector<ComputationalCell3D>& cells,
+	      const vector<Conserved3D>& fluxes,
+	      const vector<Vector3D>& point_velocities,
+	      double time,
+	      const IndividualStepContext& context,
+	      vector<Conserved3D>& extensives) const override;
+
 	    void SuggestIndividualTimeSteps(const Tessellation3D& tess,
 	      const vector<ComputationalCell3D>& cells,
 	      const IndividualStepContext& context,

@@ -133,6 +133,30 @@ void SeveralSources3D::ApplyIndividualFirstHalfFromCache(
 			time, context, extensives);
 }
 
+bool SeveralSources3D::IndividualFirstHalfCanRunOnEventMesh(
+	const IndividualStepContext& context) const
+{
+	for(auto const& source : sources_)
+		if(source->IndividualFirstHalfNeedsGeometry(context) &&
+		   !source->IndividualFirstHalfCanRunOnEventMesh(context))
+			return false;
+	return true;
+}
+
+void SeveralSources3D::ApplyIndividualFirstHalfOnEventMesh(
+	const Tessellation3D& tess,
+	const vector<ComputationalCell3D>& cells,
+	const vector<Conserved3D>& fluxes,
+	const vector<Vector3D>& point_velocities,
+	double time,
+	const IndividualStepContext& context,
+	vector<Conserved3D>& extensives) const
+{
+	for(auto const& source : sources_)
+		source->ApplyIndividualFirstHalfOnEventMesh(tess, cells, fluxes,
+			point_velocities, time, context, extensives);
+}
+
 bool SeveralSources3D::HasStageEnergyExcess(void) const
 {
 	for(auto const& source : sources_)

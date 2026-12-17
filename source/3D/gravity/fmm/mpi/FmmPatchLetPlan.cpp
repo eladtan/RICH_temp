@@ -565,10 +565,22 @@ bool FmmPatchLetPlan::m2pAdmissible(
     const std::vector<Vector3D>& positions,
     double thetaCritical)
 {
-    if(!target.isLeaf() || target.particleCount() == 0)
+    if(!target.isLeaf())
         return false;
     const Vector3D sourceCenter = source.centerVector();
     const double sourceRadius = descriptorRadius(source);
+    if(target.particleCount() == 0)
+    {
+        const double dx = std::max(0.0,
+            std::abs(target.center.x - sourceCenter.x) - target.halfSize);
+        const double dy = std::max(0.0,
+            std::abs(target.center.y - sourceCenter.y) - target.halfSize);
+        const double dz = std::max(0.0,
+            std::abs(target.center.z - sourceCenter.z) - target.halfSize);
+        const double distanceSquared = dx * dx + dy * dy + dz * dz;
+        return distanceSquared > 0.0 &&
+            sourceRadius <= thetaCritical * std::sqrt(distanceSquared);
+    }
     for(std::size_t k = target.particleBegin; k < target.particleEnd; ++k)
     {
         const Vector3D delta = positions[particleOrder[k]] - sourceCenter;
