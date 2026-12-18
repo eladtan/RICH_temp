@@ -556,9 +556,13 @@ void FmmDualTreeTraversal::runLocalPlan(
                 {
                     if(operatorCache.entries() >= operatorCache.maxEntries())
                         break;
-                    operatorCache.getPrepared(plan.geometries[g], layout,
-                                              derivativeScratch, uncachedOperator);
-                    prePopulated[g] = 1u;
+                    const FmmM2LOperatorCache::Lookup lookup =
+                        operatorCache.getPrepared(plan.geometries[g], layout,
+                                                  derivativeScratch, uncachedOperator);
+                    // 1 = cached during prepopulation (0 bypasses recorded),
+                    // 2 = bypassed during prepopulation (1 bypass recorded).
+                    prePopulated[g] =
+                        (lookup.coefficients == &uncachedOperator) ? 2u : 1u;
                     AdvanceProgress(1);
                 }
             }
@@ -572,8 +576,8 @@ void FmmDualTreeTraversal::runLocalPlan(
                 const FmmM2LOperatorCache::PreparedGeometry& geometry = plan.geometries[g];
                 const std::vector<double>* cached = operatorCache.findPrepared(geometry);
                 resolvedOperators[g] = cached;
-                const std::uint64_t remaining =
-                    useCount - static_cast<std::uint64_t>(prePopulated[g]);
+                const std::uint64_t preLookup = prePopulated[g] != 0u ? 1u : 0u;
+                const std::uint64_t remaining = useCount - preLookup;
                 if(cached != nullptr)
                 {
                     extraCacheHits += remaining;
@@ -583,7 +587,8 @@ void FmmDualTreeTraversal::runLocalPlan(
                 else
                 {
                     extraCacheMisses += remaining;
-                    extraCacheBypasses += remaining;
+                    extraCacheBypasses +=
+                        useCount - (prePopulated[g] == 2u ? 1u : 0u);
                     if(geometry.integerKey)
                         extraIntegerKeyMisses += remaining;
                 }

@@ -94,6 +94,11 @@ public:
 	{
 		return relative_velocity_speed_;
 	}
+
+	bool MovedPoints(void) const override
+	{
+		return pm_.MovedPoints();
+	}
 private:
 	void ApplyFixImpl(Tessellation3D const& tess,
 		vector<ComputationalCell3D> const& cells,

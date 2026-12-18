@@ -51,7 +51,9 @@ double min(vector<double> const& v)
   double res = v[0];
   const size_t N = v.size();
   const double* __restrict__ ptr = v.data();
-#if defined(__INTEL_COMPILER) || defined(__INTEL_LLVM_COMPILER)
+// icpx 2024.2.0 ICEs in VPlan parseMinMaxReduction under -fp-speculation=safe
+// on "#pragma omp simd reduction(min/max)"; skip the pragma on Intel LLVM.
+#if defined(__INTEL_COMPILER) && !defined(__INTEL_LLVM_COMPILER)
 #pragma omp simd reduction(min:res)
 #endif
   for(size_t i=1;i<N;++i)
@@ -64,7 +66,7 @@ double max(vector<double> const& v)
   double res = v[0];
   const size_t N = v.size();
   const double* __restrict__ ptr = v.data();
-#if defined(__INTEL_COMPILER) || defined(__INTEL_LLVM_COMPILER)
+#if defined(__INTEL_COMPILER) && !defined(__INTEL_LLVM_COMPILER)
 #pragma omp simd reduction(max:res)
 #endif
   for(size_t i=1;i<N;++i)

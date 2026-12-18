@@ -14,11 +14,13 @@
 #include <limits>
 #include <stack>
 #include <map>
+#include <typeinfo>
 #include <unordered_set>
 #include <unordered_map>
 #include "3D/tessellation/utils/PolyClip.hpp"
 #include "misc/universal_error.hpp"
 #include "misc/utils.hpp"
+#include "newtonian/three_dimensional/Ghost3D.hpp"
 #include "newtonian/three_dimensional/LinearGauss3D.hpp"
 #include "newtonian/three_dimensional/SpatialReconstruction3D.hpp"
 #include "newtonian/three_dimensional/conserved_3d.hpp"
@@ -805,6 +807,10 @@ namespace
 			}
 
 			size_t GetPointNo() const { return n_org_; }
+			bool IsPartial() const
+			{
+				return empty_stencil_ ? (n_org_ > 0) : !cell_to_slot_.empty();
+			}
 			bool HasCell(size_t i) const
 			{
 				if (i >= n_org_ || empty_stencil_)
@@ -954,24 +960,24 @@ namespace
 		{
 		public:
 			SlopeLookup(std::vector<Slope3D> const& slopes, std::vector<size_t> const* cell_to_sub)
-				: slopes_(slopes), cell_to_sub_(cell_to_sub), zero_slope_()
+				: slopes_(&slopes), cell_to_sub_(cell_to_sub), zero_slope_()
 			{}
 
 			Slope3D const& operator[](size_t cell_index) const
 			{
 				if (cell_to_sub_ == nullptr)
-					return slopes_[cell_index];
+					return (*slopes_)[cell_index];
 				if (cell_index < cell_to_sub_->size())
 				{
 					size_t const sub = (*cell_to_sub_)[cell_index];
-					if (sub < slopes_.size())
-						return slopes_[sub];
+					if (sub < slopes_->size())
+						return (*slopes_)[sub];
 				}
 				return zero_slope_;
 			}
 
 		private:
-			std::vector<Slope3D> const& slopes_;
+			std::vector<Slope3D> const* slopes_;
 			std::vector<size_t> const* cell_to_sub_;
 			Slope3D zero_slope_;
 		};
@@ -1770,11 +1776,23 @@ namespace
             merit_by_index[Proposed.first[i]] = Proposed.second[i];
 
         const size_t norg_serial = tess.GetPointNo();
+        bool const has_periodic_serial = tess.HasPeriodic();
+        auto resolve_serial_neighbor = [&](size_t other) -> size_t {
+            if(other < norg_serial)
+                return other;
+            if(has_periodic_serial && tess.IsPeriodicImage(other)) {
+                size_t const physical = tess.ResolvePeriodicImageIndex(other);
+                if(physical < norg_serial)
+                    return physical;
+            }
+            return std::numeric_limits<size_t>::max();
+        };
         std::vector<char> selected(norg_serial, 0);
         for(size_t source : Proposed.first)
             selected[source] = 1;
 
         std::vector<double> pair_ext_cond(norg_serial, 0.0);
+        std::vector<size_t> added_selected;
         while(true) {
             for(size_t source : Proposed.first) {
                 if(!selected[source])
@@ -1784,9 +1802,10 @@ namespace
                 for(size_t face : faces) {
                     const std::pair<size_t, size_t>& neighbors = tess.GetFaceNeighbors(face);
                     const size_t other = neighbors.first == source ? neighbors.second : neighbors.first;
-                    if(other >= norg_serial || tess.IsPointOutsideBox(other))
+                    const size_t physical = resolve_serial_neighbor(other);
+                    if(physical >= norg_serial || physical == source)
                         continue;
-                    if(!selected[other]) {
+                    if(!selected[physical]) {
                         const double g = RemovalFaceConductance(tess, face, source, other);
                         if(g > 0.0)
                             ext_cond += g;
@@ -1802,33 +1821,38 @@ namespace
                 double comp_vol = tess.GetVolume(source);
                 double comp_cond = pair_ext_cond[source];
                 const face_vec& faces = tess.GetCellFaces(source);
+                added_selected.clear();
                 for(size_t face : faces) {
                     const std::pair<size_t, size_t>& neighbors = tess.GetFaceNeighbors(face);
                     const size_t other = neighbors.first == source ? neighbors.second : neighbors.first;
-                    if(other >= norg_serial || tess.IsPointOutsideBox(other))
+                    const size_t physical = resolve_serial_neighbor(other);
+                    if(physical >= norg_serial || physical == source)
                         continue;
-                    if(selected[other]) {
-                        comp_vol += tess.GetVolume(other);
-                        comp_cond += pair_ext_cond[other];
+                    if(selected[physical] &&
+                       std::find(added_selected.begin(), added_selected.end(), physical) == added_selected.end()) {
+                        added_selected.push_back(physical);
+                        comp_vol += tess.GetVolume(physical);
+                        comp_cond += pair_ext_cond[physical];
                     }
                 }
                 for(size_t face : faces) {
                     const std::pair<size_t, size_t>& neighbors = tess.GetFaceNeighbors(face);
                     const size_t other = neighbors.first == source ? neighbors.second : neighbors.first;
-                    if(other >= norg_serial || tess.IsPointOutsideBox(other) || selected[other])
+                    const size_t physical = resolve_serial_neighbor(other);
+                    if(physical >= norg_serial || physical == source || selected[physical])
                         continue;
                     const double g = RemovalFaceConductance(tess, face, source, other);
                     const double claimed = WeightedRemovalClaim(comp_vol, g, comp_cond);
                     if(!(claimed > 0.0))
                         continue;
                     RemovalVolumeClaim claim;
-                    claim.target_index = other;
+                    claim.target_index = physical;
                     claim.source_rank = 0;
                     claim.source_index = source;
                     claim.source_id = cells[source].ID;
                     claim.source_volume = claimed;
                     claim.source_merit = merit_by_index[source];
-                    claims_by_target[other].push_back(claim);
+                    claims_by_target[physical].push_back(claim);
                 }
             }
 
@@ -1942,23 +1966,49 @@ namespace
             }
         }
         std::vector<std::vector<size_t> > const OwnerLocalIn = MPI_Exchange_all_to_all_sparse(OwnerLocalOut, MPI_COMM_WORLD);
+        bool const HasPeriodicMpi = tess.HasPeriodic();
         auto Name = [&](size_t Point, std::pair<int, size_t>& Result) -> bool {
             if(Point < Norg) {
                 Result = std::make_pair(Rank, Point);
                 return true;
             }
             auto const Found = GhostLookup.find(Point);
-            if(Found == GhostLookup.end() || Found->second.first >= DupProcs.size())
+            if(Found == GhostLookup.end()) {
+                if(HasPeriodicMpi && tess.IsPeriodicImage(Point)) {
+                    size_t const Resolved = tess.ResolvePeriodicImageIndex(Point);
+                    if(Resolved < Norg) {
+                        Result = std::make_pair(Rank, Resolved);
+                        return true;
+                    }
+                }
                 return false;
-            int const Owner = DupProcs[Found->second.first];
+            }
+            if(Found->second.first >= DupProcs.size())
+                return false;
+            size_t const Peer = Found->second.first;
+            int const Owner = DupProcs[Peer];
             size_t const Position = Found->second.second;
             if(Owner < 0 || Owner >= WorldSize)
                 return false;
             if(Owner == Rank) {
-                if(Position >= Norg)
-                    return false;
-                Result = std::make_pair(Rank, Position);
-                return true;
+                if(Peer < DupPoints.size() && Position < DupPoints[Peer].size()) {
+                    size_t const Compact = DupPoints[Peer][Position];
+                    if(Compact < AllPointCount) {
+                        auto const LocalFound = InputToLocal.find(tess.GetInputIndexForAllPoint(Compact));
+                        if(LocalFound != InputToLocal.end()) {
+                            Result = std::make_pair(Rank, LocalFound->second);
+                            return true;
+                        }
+                    }
+                }
+                if(HasPeriodicMpi && tess.IsPeriodicImage(Point)) {
+                    size_t const Resolved = tess.ResolvePeriodicImageIndex(Point);
+                    if(Resolved < Norg) {
+                        Result = std::make_pair(Rank, Resolved);
+                        return true;
+                    }
+                }
+                return false;
             }
             std::vector<size_t> const& Resolved = OwnerLocalIn[static_cast<size_t>(Owner)];
             if(Position >= Resolved.size() || Resolved[Position] == None)
@@ -1996,10 +2046,24 @@ namespace
         std::vector<RemovalVolumeClaim> TargetClaims;
         std::vector<char> SelectedSync;
         std::vector<double> PairExtCond;
+        std::vector<std::pair<int, size_t> > AddedSelectedMpi;
         char const NotSelected = 0;
         while(true) {
             SelectedSync.assign(Selected.begin(), Selected.end());
             MPI_exchange_data(tess, SelectedSync, true, 1, &NotSelected);
+            auto ResolveMpiNeighborData = [&](size_t Other) -> size_t {
+                if(Other < Norg)
+                    return Other;
+                if(tess.IsPointOutsideBox(Other)) {
+                    if(!(HasPeriodicMpi && tess.IsPeriodicImage(Other)))
+                        return None;
+                    if(Other < SelectedSync.size() && GhostLookup.find(Other) != GhostLookup.end())
+                        return Other;
+                    size_t const Resolved = tess.ResolvePeriodicImageIndex(Other);
+                    return Resolved < Norg ? Resolved : None;
+                }
+                return Other < SelectedSync.size() ? Other : None;
+            };
 
             PairExtCond.assign(Norg, 0.0);
             for(size_t i = 0; i < Count; ++i) {
@@ -2011,9 +2075,15 @@ namespace
                 for(size_t Face : Faces) {
                     std::pair<size_t, size_t> const& Neighbors = tess.GetFaceNeighbors(Face);
                     size_t const Other = Neighbors.first == Source ? Neighbors.second : Neighbors.first;
-                    if(Other >= SelectedSync.size() || tess.IsPointOutsideBox(Other))
+                    size_t const DataIdx = ResolveMpiNeighborData(Other);
+                    if(DataIdx == None || DataIdx >= SelectedSync.size())
                         continue;
-                    if(!SelectedSync[Other]) {
+                    if(HasPeriodicMpi && Other >= Norg) {
+                        std::pair<int, size_t> NamedCheck;
+                        if(Name(Other, NamedCheck) && NamedCheck.first == Rank && NamedCheck.second == Source)
+                            continue;
+                    }
+                    if(!SelectedSync[DataIdx]) {
                         double const G = RemovalFaceConductance(tess, Face, Source, Other);
                         if(G > 0.0)
                             ExtCond += G;
@@ -2033,31 +2103,49 @@ namespace
                 double CompVol = Volumes[Source];
                 double CompCond = PairExtCond[Source];
                 face_vec const& Faces = tess.GetCellFaces(Source);
+                if(HasPeriodicMpi)
+                    AddedSelectedMpi.clear();
                 for(size_t Face : Faces) {
                     std::pair<size_t, size_t> const& Neighbors = tess.GetFaceNeighbors(Face);
                     size_t const Other = Neighbors.first == Source ? Neighbors.second : Neighbors.first;
-                    if(Other >= SelectedSync.size() || Other >= Volumes.size() ||
-                       Other >= PairExtCond.size() || tess.IsPointOutsideBox(Other))
+                    size_t const DataIdx = ResolveMpiNeighborData(Other);
+                    if(DataIdx == None || DataIdx >= SelectedSync.size() ||
+                       DataIdx >= Volumes.size() || DataIdx >= PairExtCond.size())
                         continue;
-                    if(SelectedSync[Other]) {
-                        CompVol += Volumes[Other];
-                        CompCond += PairExtCond[Other];
+                    if(SelectedSync[DataIdx]) {
+                        if(HasPeriodicMpi) {
+                            std::pair<int, size_t> NamedSel;
+                            if(!Name(Other, NamedSel)) {
+                                NameError = 1;
+                                continue;
+                            }
+                            if(NamedSel.first == Rank && NamedSel.second == Source)
+                                continue;
+                            if(std::find(AddedSelectedMpi.begin(), AddedSelectedMpi.end(), NamedSel) != AddedSelectedMpi.end())
+                                continue;
+                            AddedSelectedMpi.push_back(NamedSel);
+                        }
+                        CompVol += Volumes[DataIdx];
+                        CompCond += PairExtCond[DataIdx];
                     }
                 }
                 for(size_t Face : Faces) {
                     std::pair<size_t, size_t> const& Neighbors = tess.GetFaceNeighbors(Face);
                     size_t const Other = Neighbors.first == Source ? Neighbors.second : Neighbors.first;
-                    if(Other >= SelectedSync.size() || tess.IsPointOutsideBox(Other) || SelectedSync[Other])
-                        continue;
-                    double const G = RemovalFaceConductance(tess, Face, Source, Other);
-                    double const Claimed = WeightedRemovalClaim(CompVol, G, CompCond);
-                    if(!(Claimed > 0.0))
+                    size_t const DataIdx = ResolveMpiNeighborData(Other);
+                    if(DataIdx == None || DataIdx >= SelectedSync.size() || SelectedSync[DataIdx])
                         continue;
                     std::pair<int, size_t> Named;
                     if(!Name(Other, Named)) {
                         NameError = 1;
                         continue;
                     }
+                    if(Named.first == Rank && Named.second == Source)
+                        continue;
+                    double const G = RemovalFaceConductance(tess, Face, Source, Other);
+                    double const Claimed = WeightedRemovalClaim(CompVol, G, CompCond);
+                    if(!(Claimed > 0.0))
+                        continue;
                     RemovalVolumeClaim Claim;
                     Claim.target_index = Named.second;
                     Claim.source_rank = Rank;
@@ -3788,12 +3876,10 @@ namespace
 	void LocalRefine(OldGeometrySnapshot const& oldtess, Tessellation3D const& tess, std::vector<size_t> const& ToRefine,
 		std::vector<ComputationalCell3D> const& cells, EquationOfState const& eos, AMRExtensiveUpdater3D const&eu,
 		std::vector<Conserved3D> &extensives, SlopeLookup const& slopes,
-		std::vector<unsigned char> &dirty_extensive)
+		std::vector<unsigned char> &dirty_extensive,
+		bool &missing_old_cell,
+		std::vector<std::pair<size_t, Conserved3D> > *undo_saved)
 	{
-		int rank = 0;
-#ifdef RICH_MPI
-		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-#endif // RICH_MPI
 		size_t Nrefine = ToRefine.size();
 		std::vector<size_t> neigh, temp2;
 		point_vec temp;
@@ -3806,7 +3892,7 @@ namespace
 			ClipWorkspace clip_workspace;
 			std::unordered_map<size_t, std::vector<Plane> > plane_cache;
 			std::unordered_map<size_t, ClipBounds> bounds_cache;
-			for (size_t i = 0; i < Nrefine; ++i)
+			for (size_t i = 0; i < Nrefine && !missing_old_cell; ++i)
 			{
 			checked.clear();
 				// Get new cell poly
@@ -3821,6 +3907,11 @@ namespace
 			double new_volume = tess.GetVolume(Norg + i);
 			double total_dv = 0, total_dv2 = 0;
 			// Get neigh to check
+			if (!oldtess.HasCell(ToRefine[i]))
+			{
+				missing_old_cell = true;
+				break;
+			}
 			oldtess.GetNeighbors(ToRefine[i], neigh);
 			size_t Nneigh = neigh.size();
 			for (size_t j = 0; j < Nneigh; ++j)
@@ -3835,8 +3926,15 @@ namespace
 					continue;
 				else // keep track of visted cells
 					checked.insert(cur_check);
-				if (!oldtess.HasCell(cur_check))
+				if (cur_check >= Norg2)
 					continue;
+				if (!oldtess.HasCell(cur_check))
+				{
+					missing_old_cell = true;
+					while (!tocheck.empty())
+						tocheck.pop();
+					break;
+				}
 				const ClipBounds &target_bounds = CachedOldPolyBounds(oldtess, cur_check, bounds_cache);
 				if (ClipBoundsDisjoint(source_bounds, target_bounds))
 					continue;
@@ -3857,6 +3955,8 @@ namespace
 #endif
                         Conserved3D toadd = eu.ConvertPrimitveToExtensive3D(cells[cur_check], eos, dv, slopes[cur_check],
                             oldtess.GetCellCM(cur_check), clip_CM);
+						if (undo_saved != nullptr && dirty_extensive[cur_check] == 0)
+							undo_saved->emplace_back(cur_check, extensives[cur_check]);
 						extensives[cur_check] -= toadd;
 						dirty_extensive[cur_check] = 1;
 						//extensives[Norg2 + i].tracers.resize(toadd.tracers.size());
@@ -3883,8 +3983,10 @@ namespace
 			#endif
 		}
 	}
-			if(total_dv < std::numeric_limits<double>::min() * 100)
+			if(!missing_old_cell && total_dv < std::numeric_limits<double>::min() * 100)
 			{
+				if (undo_saved != nullptr && dirty_extensive[ToRefine[i]] == 0)
+					undo_saved->emplace_back(ToRefine[i], extensives[ToRefine[i]]);
 				extensives[Norg2 + i] = eu.ConvertPrimitveToExtensive3D(cells[ToRefine[i]], eos, tess.GetVolume(Norg + i), Slope3D(), 
 					Vector3D(), Vector3D());
 				extensives[ToRefine[i]] -= extensives[Norg2 + i];
@@ -3899,7 +4001,9 @@ namespace
 		std::vector<size_t> const& ToRefine, std::vector<ComputationalCell3D> const& cells,
 		EquationOfState const& eos, AMRExtensiveUpdater3D const& eu,
 		std::vector<Conserved3D> &extensives, SlopeLookup const& slopes,
-		std::vector<unsigned char> &dirty_extensive)
+		std::vector<unsigned char> &dirty_extensive,
+		bool &missing_old_cell,
+		std::vector<std::pair<size_t, Conserved3D> > *undo_saved)
 	{
 		size_t Nrefine = ToRefine.size();
 		size_t Norg = tess.GetPointNo() - Nrefine;
@@ -3933,6 +4037,11 @@ namespace
 			source_bounds_list[i] = source_bounds;
 			double const org_volume = tess.GetVolume(Norg + i);
 
+			if (!oldtess.HasCell(ToRefine[i]))
+			{
+				missing_old_cell = true;
+				continue;
+			}
 			auto &ring = checked[i];
 			ring.insert(ToRefine[i]);
 			oldtess.GetNeighbors(ToRefine[i], neigh);
@@ -3942,6 +4051,13 @@ namespace
 
 			for (size_t old_cell : ring)
 			{
+				if (old_cell >= Norg2)
+					continue;
+				if (!oldtess.HasCell(old_cell))
+				{
+					missing_old_cell = true;
+					continue;
+				}
 				const ClipBounds &target_bounds = CachedOldPolyBounds(oldtess, old_cell, bounds_cache);
 				if (ClipBoundsDisjoint(source_bounds, target_bounds))
 					continue;
@@ -4011,6 +4127,8 @@ namespace
 			total_dv[ri] += e.dv;
 			Conserved3D toadd = eu.ConvertPrimitveToExtensive3D(cells[old_cell], eos, e.dv,
 				slopes[old_cell], oldtess.GetCellCM(old_cell), e.clip_CM);
+			if (undo_saved != nullptr && dirty_extensive[old_cell] == 0)
+				undo_saved->emplace_back(old_cell, extensives[old_cell]);
 			extensives[old_cell] -= toadd;
 			dirty_extensive[old_cell] = 1;
 			extensives[Norg2 + ri] += toadd;
@@ -4023,7 +4141,7 @@ namespace
 
 		// Local flood-fill beyond the 1-ring for each refined cell
 		ClipWorkspace clip_workspace;
-		for (size_t i = 0; i < Nrefine; ++i)
+		for (size_t i = 0; i < Nrefine && !missing_old_cell; ++i)
 		{
 			if (tocheck[i].empty())
 				continue;
@@ -4038,8 +4156,15 @@ namespace
 				if (checked[i].count(cur_check))
 					continue;
 				checked[i].insert(cur_check);
-				if (!oldtess.HasCell(cur_check))
+				if (cur_check >= Norg2)
 					continue;
+				if (!oldtess.HasCell(cur_check))
+				{
+					missing_old_cell = true;
+					while (!tocheck[i].empty())
+						tocheck[i].pop();
+					break;
+				}
 
 				const ClipBounds &target_bounds = CachedOldPolyBounds(oldtess, cur_check, bounds_cache);
 				if (ClipBoundsDisjoint(source_bounds, target_bounds))
@@ -4053,6 +4178,8 @@ namespace
 					total_dv[i] += dv;
 					Conserved3D toadd = eu.ConvertPrimitveToExtensive3D(cells[cur_check], eos, dv,
 						slopes[cur_check], oldtess.GetCellCM(cur_check), clip_CM);
+					if (undo_saved != nullptr && dirty_extensive[cur_check] == 0)
+						undo_saved->emplace_back(cur_check, extensives[cur_check]);
 					extensives[cur_check] -= toadd;
 					dirty_extensive[cur_check] = 1;
 					extensives[Norg2 + i] += toadd;
@@ -4063,16 +4190,21 @@ namespace
 			}
 		}
 
-		for (size_t i = 0; i < Nrefine; ++i)
+		if (!missing_old_cell)
 		{
-			if (total_dv[i] < std::numeric_limits<double>::min() * 100)
+			for (size_t i = 0; i < Nrefine; ++i)
 			{
-				extensives[Norg2 + i] = eu.ConvertPrimitveToExtensive3D(cells[ToRefine[i]], eos,
-					tess.GetVolume(Norg + i), Slope3D(), Vector3D(), Vector3D());
-				extensives[ToRefine[i]] -= extensives[Norg2 + i];
-				dirty_extensive[ToRefine[i]] = 1;
-				std::cout << "Warning no good poly localrefine loc " << oldtess.GetMeshPoint(ToRefine[i])
-					<< " volume " << oldtess.GetVolume(ToRefine[i]) << " old ID " << cells[ToRefine[i]].ID << std::endl;
+				if (total_dv[i] < std::numeric_limits<double>::min() * 100)
+				{
+					if (undo_saved != nullptr && dirty_extensive[ToRefine[i]] == 0)
+						undo_saved->emplace_back(ToRefine[i], extensives[ToRefine[i]]);
+					extensives[Norg2 + i] = eu.ConvertPrimitveToExtensive3D(cells[ToRefine[i]], eos,
+						tess.GetVolume(Norg + i), Slope3D(), Vector3D(), Vector3D());
+					extensives[ToRefine[i]] -= extensives[Norg2 + i];
+					dirty_extensive[ToRefine[i]] = 1;
+					std::cout << "Warning no good poly localrefine loc " << oldtess.GetMeshPoint(ToRefine[i])
+						<< " volume " << oldtess.GetVolume(ToRefine[i]) << " old ID " << cells[ToRefine[i]].ID << std::endl;
+				}
 			}
 		}
 	}
@@ -4084,7 +4216,9 @@ namespace
 		AMRExtensiveUpdater3D const& eu,
 		EquationOfState const& eos, std::vector<ComputationalCell3D> const& cells,
 		std::vector<Conserved3D> &extensives, SlopeLookup const& slopes,
-		std::vector<unsigned char> &dirty_extensive)
+		std::vector<unsigned char> &dirty_extensive,
+		bool &missing_old_cell,
+		std::vector<std::pair<size_t, Conserved3D> > *undo_saved)
 	{
 		int myrank = 0, world_size = 1;
 		MPI_Comm_rank(MPI_COMM_WORLD, &myrank);
@@ -4151,7 +4285,12 @@ namespace
 				for (size_t ki = 0; ki < neigh_index[i][j].size(); ++ki)
 				{
 					size_t local_cell = neigh_index[i][j][ki];
-					if (!oldtess.HasCell(local_cell)) continue;
+					if (local_cell >= oldtess.GetPointNo()) continue;
+					if (!oldtess.HasCell(local_cell))
+					{
+						missing_old_cell = true;
+						continue;
+					}
 					const ClipBounds &source_bounds = CachedOldPolyBounds(oldtess, local_cell, bounds_cache);
 					if (ClipBoundsDisjoint(source_bounds, target_bounds))
 						continue;
@@ -4250,6 +4389,8 @@ namespace
 			size_t local_cell = ti.local_cell;
 			Conserved3D toadd = eu.ConvertPrimitveToExtensive3D(cells[local_cell], eos, e.dv,
 				slopes[local_cell], oldtess.GetCellCM(local_cell), e.clip_CM);
+			if (undo_saved != nullptr && dirty_extensive[local_cell] == 0)
+				undo_saved->emplace_back(local_cell, extensives[local_cell]);
 			extensives[local_cell] -= toadd;
 			dirty_extensive[local_cell] = 1;
 			extensive_tosend[ri][ej] += toadd;
@@ -4269,7 +4410,9 @@ namespace
 		PointsToNeighborsMap const& k2_neighbors,
 		AMRExtensiveUpdater3D const& eu, EquationOfState const& eos, 
 		std::vector<ComputationalCell3D> const& cells, std::vector<Conserved3D> &extensives,
-		SlopeLookup const& slopes, std::vector<unsigned char> &dirty_extensive)
+		SlopeLookup const& slopes, std::vector<unsigned char> &dirty_extensive,
+		bool &missing_old_cell,
+		std::vector<std::pair<size_t, Conserved3D> > *undo_saved)
 	{
 		int myrank = 0, world_size = 1;
 		MPI_Comm_rank(MPI_COMM_WORLD, &myrank);
@@ -4323,10 +4466,11 @@ namespace
 			ClipWorkspace clip_workspace;
 			std::unordered_map<size_t, ClipBounds> bounds_cache;
 			for (size_t i = 0; i < ws; ++i)
+				extensive_tosend[i].resize(neigh_index[i].size());
+			for (size_t i = 0; i < ws && !missing_old_cell; ++i)
 		{
-			extensive_tosend[i].resize(neigh_index[i].size());
 			size_t counter = 0;
-			for (size_t j = 0; j < neigh_index[i].size(); ++j)
+			for (size_t j = 0; j < neigh_index[i].size() && !missing_old_cell; ++j)
 			{
 				checked.clear();
 				ClipBounds target_bounds;
@@ -4346,8 +4490,15 @@ namespace
 						continue;
 					else // keep track of visted cells
 						checked.insert(cur_check);
-					if (!oldtess.HasCell(cur_check))
+					if (cur_check >= oldtess.GetPointNo())
 						continue;
+					if (!oldtess.HasCell(cur_check))
+					{
+						missing_old_cell = true;
+						while (!tocheck.empty())
+							tocheck.pop();
+						break;
+					}
 					const ClipBounds &source_bounds = CachedOldPolyBounds(oldtess, cur_check, bounds_cache);
 					if (ClipBoundsDisjoint(source_bounds, target_bounds))
 						continue;
@@ -4392,6 +4543,8 @@ namespace
 #endif
 						Conserved3D toadd = eu.ConvertPrimitveToExtensive3D(cells[cur_check], eos, dv, slopes[cur_check],
 							oldtess.GetCellCM(cur_check), clip_CM);
+							if (undo_saved != nullptr && dirty_extensive[cur_check] == 0)
+								undo_saved->emplace_back(cur_check, extensives[cur_check]);
 							extensives[cur_check] -= toadd;
 							dirty_extensive[cur_check] = 1;
 							extensive_tosend[i][j] += toadd;
@@ -5061,50 +5214,9 @@ IndividualAMRChangeSet AMR3D::Apply(
 	stage_sec[2] = amrElapsed(t_stage);
 	t_stage = AmrClock::now();
 
-	// Build slopes only on the AMR-affected stencil (stencil_mask != 0 above)
-	// when LinearGauss3D is in use on a non-periodic mesh; fall back to full
-	// BuildSlopes otherwise.
-	std::vector<size_t> cell_to_sub_slope;
-	bool const use_subset_slopes =
-		!tess.HasPeriodic() && dynamic_cast<LinearGauss3D*>(&interp_) != nullptr;
-	if (use_subset_slopes)
-	{
-		std::vector<size_t> needed_cells;
-		needed_cells.reserve(ToRemove.first.size() + ToRefine.first.size() * 16 + 16);
-		cell_to_sub_slope.assign(Norg, std::numeric_limits<size_t>::max());
-		for (size_t c = 0; c < Norg; ++c)
-		{
-			if (stencil_mask[c] != 0)
-			{
-				cell_to_sub_slope[c] = needed_cells.size();
-				needed_cells.push_back(c);
-			}
-		}
-		std::vector<ComputationalCell3D> sub_cells;
-		SubsetSlopeTessellation sub_tess(tess, needed_cells, cells, sub_cells);
-		interp_.BuildSlopes(sub_tess, sub_cells, time);
-	}
-	else
-	{
-		interp_.BuildSlopes(tess, cells, time);
-	}
-	SlopeLookup const slopes(interp_.GetSlopes(),
-		use_subset_slopes ? &cell_to_sub_slope : nullptr);
-	stage_sec[3] = amrElapsed(t_stage);
-	t_stage = AmrClock::now();
-
-	std::vector<double> old_volumes;
-	if (active_indices != nullptr)
-	{
-		old_volumes.resize(Norg);
-		for (size_t i = 0; i < Norg; ++i)
-			old_volumes[i] = tess.GetVolume(i);
-	}
-	std::vector<unsigned char> dirty_extensive(Norg, 0);
-
 	// Expand snap_mask by one extra hop from ring2_frontier (and k2_ring1_frontier
-	// when !distribute_clips_) so OldGeometrySnapshot covers full 3-hop refine
-	// flood-fill without inflating SubsetSlopeTessellation.
+	// when !distribute_clips_) so BOTH SubsetSlopeTessellation and OldGeometrySnapshot
+	// share the exact same 3-hop mask and 3-hop cells never silently get zero slopes.
 	std::vector<unsigned char> snap_mask;
 	if (!absolute_refine_positions_)
 	{
@@ -5131,14 +5243,82 @@ IndividualAMRChangeSet AMR3D::Apply(
 #endif
 	}
 
+	// Build slopes only on the AMR-affected 3-hop stencil (snap_mask != 0)
+	// when exact LinearGauss3D with a built-in safe Ghost3D and no limiter
+	// face skip is in use on a non-periodic mesh without absolute refine
+	// positions; fall back to full BuildSlopes otherwise.
+	auto const isBuiltInSafeGhost = [](Ghost3D const& ghost) -> bool
+	{
+		std::type_info const& ti = typeid(ghost);
+		return ti == typeid(RigidWallGenerator3D) ||
+		       ti == typeid(FreeFlowGenerator3D) ||
+		       ti == typeid(ConstantPrimitiveGenerator3D);
+	};
+	LinearGauss3D const* const linear_gauss =
+		(typeid(interp_) == typeid(LinearGauss3D))
+			? static_cast<LinearGauss3D const*>(&interp_)
+			: nullptr;
+	std::vector<size_t> cell_to_sub_slope;
+	bool use_subset_slopes =
+		!tess.HasPeriodic() &&
+		!absolute_refine_positions_ &&
+		linear_gauss != nullptr &&
+		!linear_gauss->HasLimiterFaceSkip() &&
+		isBuiltInSafeGhost(linear_gauss->GetGhost());
+	if (use_subset_slopes)
+	{
+		std::vector<size_t> needed_cells;
+		needed_cells.reserve(ToRemove.first.size() + ToRefine.first.size() * 24 + 16);
+		cell_to_sub_slope.assign(Norg, std::numeric_limits<size_t>::max());
+		for (size_t c = 0; c < Norg; ++c)
+		{
+			if (snap_mask[c] != 0)
+			{
+				cell_to_sub_slope[c] = needed_cells.size();
+				needed_cells.push_back(c);
+			}
+		}
+		std::vector<ComputationalCell3D> sub_cells;
+		SubsetSlopeTessellation sub_tess(tess, needed_cells, cells, sub_cells);
+		interp_.BuildSlopes(sub_tess, sub_cells, time);
+	}
+	else
+	{
+		interp_.BuildSlopes(tess, cells, time);
+	}
+	SlopeLookup slopes(interp_.GetSlopes(),
+		use_subset_slopes ? &cell_to_sub_slope : nullptr);
+	stage_sec[3] = amrElapsed(t_stage);
+	t_stage = AmrClock::now();
+
+	std::vector<double> old_volumes;
+	if (active_indices != nullptr)
+	{
+		old_volumes.resize(Norg);
+		for (size_t i = 0; i < Norg; ++i)
+			old_volumes[i] = tess.GetVolume(i);
+	}
+	std::vector<unsigned char> dirty_extensive(Norg, 0);
+
 	// Capture compact 3-hop stencil-only pre-AMR cell geometry instead of
 	// tess.clone() (~1.5 GB and keeping DistributedOctTree shared_ptr refcount > 1).
+	// If any refine flood-fill reaches a 4+-hop owned cell missing from the
+	// partial snapshot, detect it collectively, roll back touched extensives
+	// bit-exactly, rebuild a full snapshot (and full slopes if subset-built),
+	// and retry so conservation is always 100% exact on stretched meshes.
 	{
 		OldGeometrySnapshot old_geom(tess,
 			absolute_refine_positions_ ? nullptr : &snap_mask);
+		int any_partial = old_geom.IsPartial() ? 1 : 0;
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, &any_partial, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
 		// Build new tess
 		vector<Vector3D> new_mesh = tess.getMeshPoints();
 		new_mesh.resize(Norg);
+		vector<Vector3D> old_owned_points;
+		if (any_partial != 0)
+			old_owned_points = new_mesh;
 		RemoveVector(new_mesh, ToRemove.first);
 		new_mesh.insert(new_mesh.end(), new_points.begin(), new_points.end());
 #ifdef RICH_MPI
@@ -5167,22 +5347,90 @@ IndividualAMRChangeSet AMR3D::Apply(
 		t_stage = AmrClock::now();
 		// Fix extensives for refine
 		extensives.resize(old_geom.GetPointNo() + ToRefine.first.size());
+		bool missing_old_cell = false;
+		std::vector<std::pair<size_t, Conserved3D> > undo_saved;
+		auto *undo_ptr = (any_partial != 0) ? &undo_saved : nullptr;
 #ifdef RICH_MPI
 		if (distribute_clips_)
 		{
-			DistributedLocalRefine(old_geom, tess, ToRefine.first, cells, eos, *eu_, extensives, slopes, dirty_extensive);
+			DistributedLocalRefine(old_geom, tess, ToRefine.first, cells, eos, *eu_, extensives, slopes, dirty_extensive, missing_old_cell, undo_ptr);
 			DistributedMPIRefine(old_geom, tess, ToRefine.first, boundary_refine_indices,
-				refine_k2_neighbors, *eu_, eos, cells, extensives, slopes, dirty_extensive);
+				refine_k2_neighbors, *eu_, eos, cells, extensives, slopes, dirty_extensive, missing_old_cell, undo_ptr);
 		}
 		else
 		{
-			LocalRefine(old_geom, tess, ToRefine.first, cells, eos, *eu_, extensives, slopes, dirty_extensive);
+			LocalRefine(old_geom, tess, ToRefine.first, cells, eos, *eu_, extensives, slopes, dirty_extensive, missing_old_cell, undo_ptr);
 			MPIRefine(old_geom, tess, ToRefine.first, boundary_refine_indices,
-				refine_k2_neighbors, *eu_, eos, cells, extensives, slopes, dirty_extensive);
+				refine_k2_neighbors, *eu_, eos, cells, extensives, slopes, dirty_extensive, missing_old_cell, undo_ptr);
 		}
 #else
-		LocalRefine(old_geom, tess, ToRefine.first, cells, eos, *eu_, extensives, slopes, dirty_extensive);
+		LocalRefine(old_geom, tess, ToRefine.first, cells, eos, *eu_, extensives, slopes, dirty_extensive, missing_old_cell, undo_ptr);
 #endif
+		int retry_full_snapshot = missing_old_cell ? 1 : 0;
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, &retry_full_snapshot, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+		if (retry_full_snapshot != 0)
+		{
+			for (auto const& saved : undo_saved)
+				extensives[saved.first] = saved.second;
+			extensives.resize(Norg);
+			dirty_extensive.assign(Norg, 0);
+			{
+				MeshBuildTimer mesh_build_timer(mesh_build_timing);
+				++mesh_build_timing.full_builds;
+#ifdef RICH_MPI
+				tess.BuildParallel(old_owned_points, true /* no rebalance */, true /* no exchange */);
+#else
+				tess.Build(old_owned_points);
+#endif
+			}
+			if (use_subset_slopes)
+			{
+#ifdef RICH_MPI
+				cells.resize(Norg);
+				MPI_exchange_data(tess, cells, true);
+#endif
+				interp_.BuildSlopes(tess, cells, time);
+				use_subset_slopes = false;
+			}
+			old_geom = OldGeometrySnapshot(tess, nullptr);
+			{
+				MeshBuildTimer mesh_build_timer(mesh_build_timing);
+				++mesh_build_timing.full_builds;
+#ifdef RICH_MPI
+				tess.PreparePoints(new_mesh, mask);
+				tess.BuildParallel(new_mesh, true /* no rebalance */, true /* no exchange */);
+#else
+				tess.Build(new_mesh);
+#endif
+			}
+			slopes = SlopeLookup(interp_.GetSlopes(), nullptr);
+			extensives.resize(old_geom.GetPointNo() + ToRefine.first.size());
+			bool retry_missing = false;
+#ifdef RICH_MPI
+			if (distribute_clips_)
+			{
+				DistributedLocalRefine(old_geom, tess, ToRefine.first, cells, eos, *eu_, extensives, slopes, dirty_extensive, retry_missing, nullptr);
+				DistributedMPIRefine(old_geom, tess, ToRefine.first, boundary_refine_indices,
+					refine_k2_neighbors, *eu_, eos, cells, extensives, slopes, dirty_extensive, retry_missing, nullptr);
+			}
+			else
+			{
+				LocalRefine(old_geom, tess, ToRefine.first, cells, eos, *eu_, extensives, slopes, dirty_extensive, retry_missing, nullptr);
+				MPIRefine(old_geom, tess, ToRefine.first, boundary_refine_indices,
+					refine_k2_neighbors, *eu_, eos, cells, extensives, slopes, dirty_extensive, retry_missing, nullptr);
+			}
+#else
+			LocalRefine(old_geom, tess, ToRefine.first, cells, eos, *eu_, extensives, slopes, dirty_extensive, retry_missing, nullptr);
+#endif
+			int retry_missing_global = retry_missing ? 1 : 0;
+#ifdef RICH_MPI
+			MPI_Allreduce(MPI_IN_PLACE, &retry_missing_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+			if (retry_missing_global != 0)
+				throw UniversalError("AMR3D: missing owned cell in full pre-AMR geometry snapshot");
+		}
 		CheckRefineRemap(old_geom, tess, ToRefine.first, ToRemove.first, cells, extensives);
 		stage_sec[6] = amrElapsed(t_stage);
 		t_stage = AmrClock::now();
@@ -5217,6 +5465,9 @@ IndividualAMRChangeSet AMR3D::Apply(
 	std::vector<unsigned char> survivor_updated;
 	if (active_indices != nullptr)
 		survivor_updated.assign(NSurvivors, 0);
+	bool const allow_eos_skip =
+		typeid(*cu_) == typeid(SimpleAMRCellUpdater3D) ||
+		typeid(*cu_) == typeid(SimpleAMRCellUpdaterSR3D);
 	for (size_t i = 0; i < NSurvivors; ++i)
 	{
 		try
@@ -5234,7 +5485,7 @@ IndividualAMRChangeSet AMR3D::Apply(
 					!(old_vol > 0.0 && new_vol > 0.0 &&
 					  std::isfinite(old_vol) && std::isfinite(new_vol) &&
 					  std::abs(new_vol - old_vol) <= 1e-13 * old_vol);
-				if (dirty_extensive[i] != 0 || vol_changed)
+				if (!allow_eos_skip || dirty_extensive[i] != 0 || vol_changed)
 				{
 					cells[i] = cu_->ConvertExtensiveToPrimitve3D(extensives[i], eos,
 						new_vol, cells[i]);
@@ -5328,37 +5579,53 @@ IndividualAMRChangeSet AMR3D::Apply(
 #endif
 	stage_sec[8] = amrElapsed(t_stage);
 	double total_sec = amrElapsed(t_amr_start);
-#ifdef RICH_MPI
-	double max_stage_sec[10] = {
-		stage_sec[0], stage_sec[1], stage_sec[2], stage_sec[3], stage_sec[4],
-		stage_sec[5], stage_sec[6], stage_sec[7], stage_sec[8], total_sec};
-	double reduced_stage_sec[10] = {};
-	MPI_Reduce(max_stage_sec, reduced_stage_sec, 10, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
-	if (rank == 0)
+	static bool const amr_stage_timing_enabled = []()
 	{
-		std::cout << "AMR_STAGE_TIMING pre=" << reduced_stage_sec[0]
-			<< " select=" << reduced_stage_sec[1]
-			<< " k2=" << reduced_stage_sec[2]
-			<< " slopes=" << reduced_stage_sec[3]
-			<< " snapshot=" << reduced_stage_sec[4]
-			<< " build=" << reduced_stage_sec[5]
-			<< " refine=" << reduced_stage_sec[6]
-			<< " remove=" << reduced_stage_sec[7]
-			<< " update=" << reduced_stage_sec[8]
-			<< " total=" << reduced_stage_sec[9] << std::endl;
-	}
-#else
-	std::cout << "AMR_STAGE_TIMING pre=" << stage_sec[0]
-		<< " select=" << stage_sec[1]
-		<< " k2=" << stage_sec[2]
-		<< " slopes=" << stage_sec[3]
-		<< " snapshot=" << stage_sec[4]
-		<< " build=" << stage_sec[5]
-		<< " refine=" << stage_sec[6]
-		<< " remove=" << stage_sec[7]
-		<< " update=" << stage_sec[8]
-		<< " total=" << total_sec << std::endl;
+		char const* const val = std::getenv("RICH_AMR_STAGE_TIMING");
+		int local = (val != nullptr && val[0] != '\0' &&
+		             std::strcmp(val, "0") != 0 &&
+		             std::strcmp(val, "false") != 0 &&
+		             std::strcmp(val, "off") != 0 &&
+		             std::strcmp(val, "no") != 0) ? 1 : 0;
+#ifdef RICH_MPI
+		MPI_Allreduce(MPI_IN_PLACE, &local, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 #endif
+		return local != 0;
+	}();
+	if (amr_stage_timing_enabled)
+	{
+#ifdef RICH_MPI
+		double max_stage_sec[10] = {
+			stage_sec[0], stage_sec[1], stage_sec[2], stage_sec[3], stage_sec[4],
+			stage_sec[5], stage_sec[6], stage_sec[7], stage_sec[8], total_sec};
+		double reduced_stage_sec[10] = {};
+		MPI_Reduce(max_stage_sec, reduced_stage_sec, 10, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+		if (rank == 0)
+		{
+			std::cout << "AMR_STAGE_TIMING pre=" << reduced_stage_sec[0]
+				<< " select=" << reduced_stage_sec[1]
+				<< " k2=" << reduced_stage_sec[2]
+				<< " slopes=" << reduced_stage_sec[3]
+				<< " snapshot=" << reduced_stage_sec[4]
+				<< " build=" << reduced_stage_sec[5]
+				<< " refine=" << reduced_stage_sec[6]
+				<< " remove=" << reduced_stage_sec[7]
+				<< " update=" << reduced_stage_sec[8]
+				<< " total=" << reduced_stage_sec[9] << std::endl;
+		}
+#else
+		std::cout << "AMR_STAGE_TIMING pre=" << stage_sec[0]
+			<< " select=" << stage_sec[1]
+			<< " k2=" << stage_sec[2]
+			<< " slopes=" << stage_sec[3]
+			<< " snapshot=" << stage_sec[4]
+			<< " build=" << stage_sec[5]
+			<< " refine=" << stage_sec[6]
+			<< " remove=" << stage_sec[7]
+			<< " update=" << stage_sec[8]
+			<< " total=" << total_sec << std::endl;
+#endif
+	}
 	changes.mesh_build_timing = mesh_build_timing;
 	return changes;
 }

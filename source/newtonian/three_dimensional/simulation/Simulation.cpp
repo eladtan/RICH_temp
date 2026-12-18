@@ -1,4 +1,5 @@
 #include "Simulation.hpp"
+#include "newtonian/three_dimensional/CourantFriedrichsLewy.hpp"
 #include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include "misc/universal_error.hpp"
 #include "misc/memory_debug.hpp"
@@ -744,8 +745,11 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
         throw std::logic_error(
             "individual full-source sweep found no occupied time bin");
 
+    std::uint64_t const cadence_floor = std::min<std::uint64_t>(
+        static_cast<std::uint64_t>(sweep_anchor_bin),
+        minimum_occupied_bin + 1);
     std::uint64_t const cadence_bin = std::max(
-        minimum_occupied_bin, static_cast<std::uint64_t>(sweep_anchor_bin));
+        minimum_occupied_bin, cadence_floor);
     std::uint64_t const elapsed_ticks =
         context.event_tick - last_full_source_sweep_tick;
     std::uint64_t const minimum_bin_ticks =
@@ -3042,10 +3046,18 @@ WakeHierarchicalCommTopology const* GetWakeHierarchicalCommTopology(MPI_Comm con
     auto* const Topo = new WakeHierarchicalCommTopology();
     MPI_Comm_size(Comm, &Topo->WorldSize);
     MPI_Comm_rank(Comm, &Topo->WorldRank);
+    int LocalNodeSplitOk = 0;
     if(Topo->WorldSize > 1 &&
        MPI_Comm_split_type(Comm, MPI_COMM_TYPE_SHARED, Topo->WorldRank,
                            MPI_INFO_NULL, &Topo->NodeComm) == MPI_SUCCESS &&
        Topo->NodeComm != MPI_COMM_NULL)
+    {
+        LocalNodeSplitOk = 1;
+    }
+    int GlobalNodeSplitOk = LocalNodeSplitOk;
+    if(Topo->WorldSize > 1)
+        MPI_Allreduce(MPI_IN_PLACE, &GlobalNodeSplitOk, 1, MPI_INT, MPI_LAND, Comm);
+    if(GlobalNodeSplitOk != 0)
     {
         MPI_Comm_size(Topo->NodeComm, &Topo->NodeSize);
         MPI_Comm_rank(Topo->NodeComm, &Topo->NodeRank);
@@ -3116,9 +3128,30 @@ WakeHierarchicalCommTopology const* GetWakeHierarchicalCommTopology(MPI_Comm con
         }
     }
 
-    if(MPI_Comm_set_attr(AttrHost, Keyval, Topo) != MPI_SUCCESS)
+    int ValidAll = Topo->Valid ? 1 : 0;
+    if(Topo->WorldSize > 1)
+        MPI_Allreduce(MPI_IN_PLACE, &ValidAll, 1, MPI_INT, MPI_LAND, Comm);
+    Topo->Valid = (ValidAll != 0);
+    if(!Topo->Valid)
     {
-        WakeHierarchicalCommDeleteFn(AttrHost, Keyval, Topo, nullptr);
+        if(Topo->LeaderComm != MPI_COMM_NULL)
+            MPI_Comm_free(&Topo->LeaderComm);
+        if(Topo->NodeComm != MPI_COMM_NULL)
+            MPI_Comm_free(&Topo->NodeComm);
+        Topo->LeaderComm = MPI_COMM_NULL;
+        Topo->NodeComm = MPI_COMM_NULL;
+        Topo->ContiguousWorldOrder = false;
+    }
+    int LocalAttrOk = (MPI_Comm_set_attr(AttrHost, Keyval, Topo) == MPI_SUCCESS) ? 1 : 0;
+    int GlobalAttrOk = LocalAttrOk;
+    if(Topo->WorldSize > 1)
+        MPI_Allreduce(MPI_IN_PLACE, &GlobalAttrOk, 1, MPI_INT, MPI_LAND, Comm);
+    if(GlobalAttrOk == 0)
+    {
+        if(LocalAttrOk != 0)
+            MPI_Comm_delete_attr(AttrHost, Keyval);
+        else
+            WakeHierarchicalCommDeleteFn(AttrHost, Keyval, Topo, nullptr);
         return nullptr;
     }
     return Topo;
@@ -3146,6 +3179,15 @@ void WakeHierarchicalAllgatherBytes(void const* const SendBuf, void* const RecvB
     std::size_t const UnitBytes = static_cast<std::size_t>(CountBytes);
     std::size_t const TotalBytes = static_cast<std::size_t>(Topo->WorldSize) * UnitBytes;
     thread_local std::vector<char> Scratch;
+    struct ScratchCapGuard
+    {
+        std::vector<char>& Buf;
+        ~ScratchCapGuard()
+        {
+            if(Buf.capacity() > 8u * 1024u * 1024u)
+                std::vector<char>().swap(Buf);
+        }
+    } const ScratchGuard{Scratch};
     char* const GatherDest = Topo->ContiguousWorldOrder ?
         static_cast<char*>(RecvBuf) :
         (Scratch.resize(TotalBytes), Scratch.data());
@@ -3272,6 +3314,15 @@ void WakeHierarchicalAllgathervDirtySummaries(
     }
 
     thread_local std::vector<char> Scratch;
+    struct DirtyScratchCapGuard
+    {
+        std::vector<char>& Buf;
+        ~DirtyScratchCapGuard()
+        {
+            if(Buf.capacity() > 8u * 1024u * 1024u)
+                std::vector<char>().swap(Buf);
+        }
+    } const DirtyScratchGuard{Scratch};
     char* const GatherDest = Topo->ContiguousWorldOrder ?
         reinterpret_cast<char*>(DirtySummaries) :
         (Scratch.resize(static_cast<std::size_t>(TotalGroupedBytes)), Scratch.data());
@@ -3487,7 +3538,9 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     minimum_occupied_bin = MaxU64 - PrepareFlags[3];
     if(minimum_occupied_bin > 62)
         throw std::logic_error("individual full-source sweep found no occupied time bin");
-    std::uint64_t const cadence_bin = std::max(minimum_occupied_bin, anchor_bin_u64);
+    std::uint64_t const cadence_floor =
+        std::min<std::uint64_t>(anchor_bin_u64, minimum_occupied_bin + 1);
+    std::uint64_t const cadence_bin = std::max(minimum_occupied_bin, cadence_floor);
     std::uint64_t const elapsed_ticks = context.event_tick - last_full_source_sweep_tick;
     std::uint64_t const minimum_bin_ticks = std::uint64_t(1) << cadence_bin;
     elapsed_minimum_steps = elapsed_ticks / minimum_bin_ticks;
@@ -3505,8 +3558,10 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
     }
     if(minimum_occupied_bin > 62)
         throw std::logic_error("individual full-source sweep found no occupied time bin");
-    std::uint64_t const cadence_bin =
-        std::max(minimum_occupied_bin, static_cast<std::uint64_t>(sweep_anchor_bin));
+    std::uint64_t const cadence_floor = std::min<std::uint64_t>(
+        static_cast<std::uint64_t>(sweep_anchor_bin),
+        minimum_occupied_bin + 1);
+    std::uint64_t const cadence_bin = std::max(minimum_occupied_bin, cadence_floor);
     std::uint64_t const elapsed_ticks = context.event_tick - last_full_source_sweep_tick;
     std::uint64_t const minimum_bin_ticks = std::uint64_t(1) << cadence_bin;
     elapsed_minimum_steps = elapsed_ticks / minimum_bin_ticks;
@@ -9524,10 +9579,13 @@ void Simulation::stepIndividual(void)
         std::vector<std::vector<std::pair<std::size_t, Vector3D> > > saved_entry_velocities;
         std::vector<Vector3D> seed_point_velocities;
         std::vector<double> seed_limits;
+        std::vector<unsigned char> seed_hydro_only;
+        std::vector<unsigned char> step_seeded_synchronized(this->physics.size(), 0);
         std::vector<Vector3D> seed_accelerations;
         bool local_have_seed_limits = false;
         int has_entry_velocities = 0;
         double entry_bound = 0;
+        double uniform_non_sync_bound = 0;
         if(direct_seed_enabled)
         {
             saved_entry_velocities.reserve(this->physics.size());
@@ -9556,8 +9614,10 @@ void Simulation::stepIndividual(void)
                     seed_point_velocities[i] = found->second;
             }
             seed_limits.assign(owned_count, std::numeric_limits<double>::infinity());
-            for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
+            seed_hydro_only.assign(owned_count, 0);
+            for(std::size_t step_idx = 0; step_idx < this->physics.size(); ++step_idx)
             {
+                std::shared_ptr<PhysicsStep> const& physicsStep = this->physics[step_idx];
                 std::vector<double> step_limits;
                 std::vector<Vector3D> step_accelerations;
                 if(physicsStep->synchronizedCellTimeStepLimits(
@@ -9568,17 +9628,41 @@ void Simulation::stepIndividual(void)
                     for(std::size_t i = 0; i < lim_n; ++i)
                         if(std::isfinite(step_limits[i]) && step_limits[i] > 0.0)
                             local_min = std::min(local_min, step_limits[i]);
+                    int sync_size_ok = (step_limits.size() >= owned_count) ? 1 : 0;
 #ifdef RICH_MPI
                     MPI_Allreduce(MPI_IN_PLACE, &local_min, 1, MPI_DOUBLE, MPI_MIN,
+                                  MPI_COMM_WORLD);
+                    MPI_Allreduce(MPI_IN_PLACE, &sync_size_ok, 1, MPI_INT, MPI_MIN,
                                   MPI_COMM_WORLD);
 #endif
                     if(std::isfinite(local_min) && local_min > 0.0)
                         entry_bound = entry_bound > 0 ? std::min(entry_bound, local_min) : local_min;
-                    if(step_limits.size() >= owned_count)
+                    if(sync_size_ok != 0)
                     {
+                        step_seeded_synchronized[step_idx] = 1;
                         local_have_seed_limits = true;
+                        bool const is_hydro = physicsStep->contributesIndividualHydrodynamicSignal();
+                        std::vector<unsigned char> reasons;
+                        bool const has_reasons = is_hydro &&
+                            physicsStep->getIndividualLimitReasons(reasons) &&
+                            reasons.size() >= owned_count;
                         for(std::size_t i = 0; i < owned_count; ++i)
-                            seed_limits[i] = std::min(seed_limits[i], step_limits[i]);
+                        {
+                            double const lim = step_limits[i];
+                            bool const cell_is_hydro_cfl = is_hydro && has_reasons && reasons[i] == 1;
+                            bool const already_blocked =
+                                (seed_limits[i] < anchor_dt && seed_hydro_only[i] == 0);
+                            if(lim < seed_limits[i])
+                            {
+                                seed_limits[i] = lim;
+                                seed_hydro_only[i] =
+                                    (cell_is_hydro_cfl && !already_blocked) ? 1 : 0;
+                            }
+                            else if(lim < anchor_dt && !cell_is_hydro_cfl)
+                            {
+                                seed_hydro_only[i] = 0;
+                            }
+                        }
                         if(!step_accelerations.empty())
                             seed_accelerations.swap(step_accelerations);
                     }
@@ -9587,7 +9671,15 @@ void Simulation::stepIndividual(void)
                 {
                     double const candidate = physicsStep->individualEntryIntervalBound();
                     if(candidate > 0)
+                    {
                         entry_bound = entry_bound > 0 ? std::min(entry_bound, candidate) : candidate;
+                        uniform_non_sync_bound = uniform_non_sync_bound > 0 ?
+                            std::min(uniform_non_sync_bound, candidate) : candidate;
+                    }
+                    double const step_ref = physicsStep->individualEntryReferenceStep();
+                    if(step_ref > 0)
+                        uniform_non_sync_bound = uniform_non_sync_bound > 0 ?
+                            std::min(uniform_non_sync_bound, step_ref) : step_ref;
                 }
             }
         }
@@ -9640,30 +9732,57 @@ void Simulation::stepIndividual(void)
 #endif
                 if(all_have_limits != 0)
                 {
-                    // Fold in any non-hydro per-cell limits (e.g. RadiationStep),
+                    // Fold in any non-synchronized per-cell limits (e.g. RadiationStep),
                     // respecting radiation_anchor_band (and recording
                     // radiation_accuracy_limit so Event 1 subcycles identically to
-                    // RadiationStep::suggestIndividualTimeSteps).
+                    // RadiationStep::suggestIndividualTimeSteps). If any such step is
+                    // stale, unavailable (cold start / post-checkpoint / custom step
+                    // without per-cell limits), or has unresolved fallback cells
+                    // (post-AMR / migrated), fall back cleanly to !direct_seeded.
                     std::vector<double> seed_rad_accuracy(owned_count, 0.0);
-                    for(std::shared_ptr<PhysicsStep> const& physicsStep : this->physics)
+                    int all_non_sync_ok = 1;
+                    for(std::size_t step_idx = 0; step_idx < this->physics.size(); ++step_idx)
                     {
-                        if(physicsStep->contributesIndividualHydrodynamicSignal())
+                        if(step_seeded_synchronized[step_idx] != 0)
                             continue;
+                        std::shared_ptr<PhysicsStep> const& physicsStep = this->physics[step_idx];
                         std::vector<double> step_limits;
                         int ok = (owned_count == 0 ||
                                   (!physicsStep->cellTimeStepLimitsStale() &&
                                    physicsStep->collectCellTimeStepLimits(step_limits) &&
                                    step_limits.size() >= owned_count)) ? 1 : 0;
+                        int has_fallbacks = (owned_count > 0 &&
+                                             physicsStep->cellTimeStepLimitFallbacks() > 0) ? 1 : 0;
                         int any_collected = (owned_count > 0 && !step_limits.empty()) ? 1 : 0;
+                        int any_owned = owned_count > 0 ? 1 : 0;
+                        if(ok != 0 && owned_count > 0)
+                        {
+                            for(std::size_t i = 0; i < owned_count; ++i)
+                            {
+                                double const lim = step_limits[i];
+                                if(!((std::isfinite(lim) && lim > 0.0) ||
+                                     (std::isinf(lim) && lim > 0.0)))
+                                {
+                                    ok = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        int step_flags[4] = {
+                            ok == 0 ? 1 : 0, has_fallbacks, any_collected, any_owned};
 #ifdef RICH_MPI
-                        MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN,
-                                      MPI_COMM_WORLD);
-                        MPI_Allreduce(MPI_IN_PLACE, &any_collected, 1, MPI_INT, MPI_MAX,
+                        MPI_Allreduce(MPI_IN_PLACE, step_flags, 4, MPI_INT, MPI_MAX,
                                       MPI_COMM_WORLD);
 #endif
-                        if(ok == 0 || any_collected == 0)
-                            continue;
-                        bool const relax_band = sched_opts.radiation_anchor_band > 0.0 &&
+                        if(step_flags[0] != 0 || step_flags[1] != 0 ||
+                           (step_flags[3] != 0 && step_flags[2] == 0))
+                        {
+                            all_non_sync_ok = 0;
+                            break;
+                        }
+                        bool const is_non_hydro = !physicsStep->contributesIndividualHydrodynamicSignal();
+                        bool const relax_band = is_non_hydro &&
+                            sched_opts.radiation_anchor_band > 0.0 &&
                             sched_opts.radiation_anchor_band < 1.0;
                         for(std::size_t i = 0; i < owned_count; ++i)
                         {
@@ -9678,7 +9797,20 @@ void Simulation::stepIndividual(void)
                                     seed_rad_accuracy[i] = lim;
                                 lim = anchor_dt;
                             }
+                            if(lim < anchor_dt)
+                                seed_hydro_only[i] = 0;
                             seed_limits[i] = std::min(seed_limits[i], lim);
+                        }
+                    }
+                    if(all_non_sync_ok != 0)
+                    {
+                    if(uniform_non_sync_bound > 0.0 && std::isfinite(uniform_non_sync_bound))
+                    {
+                        for(std::size_t i = 0; i < owned_count; ++i)
+                        {
+                            if(uniform_non_sync_bound < anchor_dt)
+                                seed_hydro_only[i] = 0;
+                            seed_limits[i] = std::min(seed_limits[i], uniform_non_sync_bound);
                         }
                     }
                     // Verify canonical identity mesh before using index-aligned geometry.
@@ -9696,49 +9828,62 @@ void Simulation::stepIndividual(void)
                             }
                         }
                     }
-                    // Guard against box-wall exit over multi-bin seeded intervals
-                    // (FPE-safe against FE_OVERFLOW when v_out is tiny).
-                    if(have_canonical_mesh && owned_count > 0)
+                    // Guard against box-wall exit over multi-bin seeded intervals on
+                    // non-periodic domains (FPE-safe against FE_OVERFLOW when v_out is tiny).
+                    if(!this->tess.HasPeriodic() && have_canonical_mesh && owned_count > 0)
                     {
                         auto const box = this->tess.GetBoxCoordinates();
-                        auto const clamp_wall = [](double& lim, double const dist, double const v_out)
+                        auto const clamp_wall = [&](std::size_t const idx, double const dist, double const v_out)
                         {
                             if(!(v_out > 0.0 && dist > 0.0 &&
                                  std::isfinite(v_out) && std::isfinite(dist)))
                                 return;
                             constexpr double Guard = 1e140;
                             if(dist < Guard && v_out > dist * 1e-140)
-                                lim = std::min(lim, 0.5 * dist / v_out);
+                            {
+                                double const wall_lim = 0.5 * dist / v_out;
+                                if(wall_lim < anchor_dt)
+                                    seed_hydro_only[idx] = 0;
+                                seed_limits[idx] = std::min(seed_limits[idx], wall_lim);
+                            }
                         };
                         for(std::size_t i = 0; i < owned_count; ++i)
                         {
                             Vector3D const& p = this->tess.GetMeshPoint(i);
                             Vector3D const& v = seed_point_velocities[i];
                             if(v.x > 0.0)
-                                clamp_wall(seed_limits[i], box.second.x - p.x, v.x);
+                                clamp_wall(i, box.second.x - p.x, v.x);
                             else if(v.x < 0.0)
-                                clamp_wall(seed_limits[i], p.x - box.first.x, -v.x);
+                                clamp_wall(i, p.x - box.first.x, -v.x);
                             if(v.y > 0.0)
-                                clamp_wall(seed_limits[i], box.second.y - p.y, v.y);
+                                clamp_wall(i, box.second.y - p.y, v.y);
                             else if(v.y < 0.0)
-                                clamp_wall(seed_limits[i], p.y - box.first.y, -v.y);
+                                clamp_wall(i, p.y - box.first.y, -v.y);
                             if(v.z > 0.0)
-                                clamp_wall(seed_limits[i], box.second.z - p.z, v.z);
+                                clamp_wall(i, box.second.z - p.z, v.z);
                             else if(v.z < 0.0)
-                                clamp_wall(seed_limits[i], p.z - box.first.z, -v.z);
+                                clamp_wall(i, p.z - box.first.z, -v.z);
                         }
                     }
-                    // Apply the same anchor-boundary tiny-count hysteresis as commitEvent.
-                    if(sched_opts.initial_bin > 0)
+                    // Apply the same hydro-only, CFL-headroom-gated anchor-boundary
+                    // tiny-count hysteresis as commitEvent.
+                    auto const* seed_cfl_fn =
+                        dynamic_cast<CourantFriedrichsLewy const*>(this->tsc.get());
+                    bool const seed_cfl_headroom = seed_cfl_fn != nullptr &&
+                        std::isfinite(seed_cfl_fn->GetCFL()) &&
+                        seed_cfl_fn->GetCFL() > 0.0 &&
+                        seed_cfl_fn->GetCFL() < 0.82;
+                    if(sched_opts.initial_bin > 0 && seed_cfl_headroom)
                     {
                         double const hyst_floor = 0.82 * anchor_dt;
                         std::uint64_t counts[3] = {
                             static_cast<std::uint64_t>(owned_count), 0, 0};
-                        for(double const lim : seed_limits)
+                        for(std::size_t i = 0; i < owned_count; ++i)
                         {
+                            double const lim = seed_limits[i];
                             if(std::isfinite(lim) && lim > 0.0 && lim < anchor_dt)
                             {
-                                if(lim < hyst_floor)
+                                if(lim < hyst_floor || seed_hydro_only[i] == 0)
                                     ++counts[1];
                                 else
                                     ++counts[2];
@@ -9751,9 +9896,12 @@ void Simulation::stepIndividual(void)
                         if(counts[0] >= 10000 && counts[1] == 0 &&
                            counts[2] > 0 && counts[2] <= counts[0] / 10000)
                         {
-                            for(double& lim : seed_limits)
-                                if(std::isfinite(lim) && lim >= hyst_floor && lim < anchor_dt)
-                                    lim = anchor_dt;
+                            for(std::size_t i = 0; i < owned_count; ++i)
+                                if(seed_hydro_only[i] != 0 &&
+                                   std::isfinite(seed_limits[i]) &&
+                                   seed_limits[i] >= hyst_floor &&
+                                   seed_limits[i] < anchor_dt)
+                                    seed_limits[i] = anchor_dt;
                         }
                     }
                     double min_seed_limit = std::numeric_limits<double>::infinity();
@@ -9793,6 +9941,7 @@ void Simulation::stepIndividual(void)
                         if(has_entry_velocities != 0 && have_canonical_mesh && owned_count > 0)
                         {
                             constexpr double Guard = 1e140;
+                            bool const check_walls = !this->tess.HasPeriodic();
                             auto const box = this->tess.GetBoxCoordinates();
                             auto const wall_ok = [](double const w_new_c, double const w_old_c,
                                                     double const dist, double const dt_s)
@@ -9841,12 +9990,13 @@ void Simulation::stepIndividual(void)
                                     continue;
                                 Vector3D const w_new = v_cell + dw * (max_dw / dw_mag);
                                 Vector3D const& p = this->tess.GetMeshPoint(i);
-                                if(wall_ok(w_new.x, w_old.x, box.second.x - p.x, dt_seeded) &&
-                                   wall_ok(-w_new.x, -w_old.x, p.x - box.first.x, dt_seeded) &&
-                                   wall_ok(w_new.y, w_old.y, box.second.y - p.y, dt_seeded) &&
-                                   wall_ok(-w_new.y, -w_old.y, p.y - box.first.y, dt_seeded) &&
-                                   wall_ok(w_new.z, w_old.z, box.second.z - p.z, dt_seeded) &&
-                                   wall_ok(-w_new.z, -w_old.z, p.z - box.first.z, dt_seeded))
+                                if(!check_walls ||
+                                   (wall_ok(w_new.x, w_old.x, box.second.x - p.x, dt_seeded) &&
+                                    wall_ok(-w_new.x, -w_old.x, p.x - box.first.x, dt_seeded) &&
+                                    wall_ok(w_new.y, w_old.y, box.second.y - p.y, dt_seeded) &&
+                                    wall_ok(-w_new.y, -w_old.y, p.y - box.first.y, dt_seeded) &&
+                                    wall_ok(w_new.z, w_old.z, box.second.z - p.z, dt_seeded) &&
+                                    wall_ok(-w_new.z, -w_old.z, p.z - box.first.z, dt_seeded)))
                                 {
                                     states[i].point_velocity = w_new;
                                 }
@@ -9895,6 +10045,7 @@ void Simulation::stepIndividual(void)
                                 }
                             std::cout << "]" << std::setprecision(6) << std::endl;
                         }
+                    }
                     }
                 }
             }
@@ -10224,10 +10375,102 @@ void Simulation::stepIndividual(void)
         this->lastLocalPhysicsTimes["individual-post-physics"] = elapsed;
     }
 
+    IndividualTimeStepOptions const& commit_sched_opts =
+        this->individualScheduler->options();
+    double const commit_anchor_dt = context.anchor_time_step;
+    auto const* commit_cfl_fn =
+        dynamic_cast<CourantFriedrichsLewy const*>(this->tsc.get());
+    bool const commit_cfl_headroom = commit_cfl_fn != nullptr &&
+        std::isfinite(commit_cfl_fn->GetCFL()) &&
+        commit_cfl_fn->GetCFL() > 0.0 &&
+        commit_cfl_fn->GetCFL() < 0.82;
+    bool const track_hysteresis_hydro_only =
+        commit_sched_opts.initial_bin > 0 &&
+        !commit_sched_opts.force_synchronized &&
+        std::isfinite(commit_anchor_dt) && commit_anchor_dt > 0.0 &&
+        commit_cfl_headroom;
+    std::vector<unsigned char> hysteresis_hydro_only;
+    std::vector<unsigned char> hysteresis_non_hydro_blocked;
+    std::vector<double> prev_active_limits;
+    std::vector<unsigned char> step_reasons;
+    if(track_hysteresis_hydro_only)
+    {
+        hysteresis_hydro_only.assign(timeStepLimits.size(), 0);
+        hysteresis_non_hydro_blocked.assign(timeStepLimits.size(), 0);
+        prev_active_limits.resize(context.active_indices.size());
+    }
     for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
     {
         const auto start = std::chrono::high_resolution_clock::now();
-        physicsStep->suggestIndividualTimeSteps(context, timeStepLimits);
+        if(track_hysteresis_hydro_only)
+        {
+            bool const is_hydro = physicsStep->contributesIndividualHydrodynamicSignal();
+            if(is_hydro)
+            {
+                for(std::size_t k = 0; k < context.active_indices.size(); ++k)
+                    prev_active_limits[k] = timeStepLimits[context.active_indices[k]];
+                physicsStep->suggestIndividualTimeSteps(context, timeStepLimits);
+                bool const has_reasons =
+                    physicsStep->getIndividualLimitReasons(step_reasons) &&
+                    step_reasons.size() >= timeStepLimits.size();
+                for(std::size_t k = 0; k < context.active_indices.size(); ++k)
+                {
+                    std::size_t const idx = context.active_indices[k];
+                    double const now_lim = timeStepLimits[idx];
+                    if(now_lim < prev_active_limits[k])
+                    {
+                        bool const cfl_only = has_reasons && step_reasons[idx] == 1 &&
+                            hysteresis_non_hydro_blocked[idx] == 0;
+                        hysteresis_hydro_only[idx] = cfl_only ? 1 : 0;
+                        if(!(has_reasons && step_reasons[idx] == 1) && now_lim < commit_anchor_dt)
+                            hysteresis_non_hydro_blocked[idx] = 1;
+                    }
+                    else if(has_reasons && step_reasons[idx] != 1 && now_lim < commit_anchor_dt)
+                    {
+                        hysteresis_hydro_only[idx] = 0;
+                        hysteresis_non_hydro_blocked[idx] = 1;
+                    }
+                }
+            }
+            else
+            {
+                thread_local std::vector<double> non_hydro_limits;
+                struct NonHydroLimitsCapGuard
+                {
+                    std::vector<double>& buf;
+                    std::size_t max_cap;
+                    ~NonHydroLimitsCapGuard()
+                    {
+                        if(buf.capacity() > max_cap)
+                            std::vector<double>().swap(buf);
+                    }
+                } const non_hydro_cap_guard{
+                    non_hydro_limits,
+                    4 * std::max<std::size_t>(timeStepLimits.size(), 4096)
+                };
+                non_hydro_limits.assign(
+                    timeStepLimits.size(), std::numeric_limits<double>::infinity());
+                physicsStep->suggestIndividualTimeSteps(context, non_hydro_limits);
+                for(std::size_t i = 0; i < timeStepLimits.size(); ++i)
+                {
+                    double const nh_lim = non_hydro_limits[i];
+                    if(nh_lim < std::numeric_limits<double>::infinity())
+                    {
+                        if(nh_lim < timeStepLimits[i])
+                            timeStepLimits[i] = nh_lim;
+                        if(nh_lim < commit_anchor_dt)
+                        {
+                            hysteresis_hydro_only[i] = 0;
+                            hysteresis_non_hydro_blocked[i] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            physicsStep->suggestIndividualTimeSteps(context, timeStepLimits);
+        }
         physicsStep->suggestIndividualWakeDeadlines(
             context, signalWakeDeadlines);
         physicsStep->suggestIndividualChangeWakes(context, changeWakeRatios);
@@ -10291,30 +10534,29 @@ void Simulation::stepIndividual(void)
     this->lastLocalPhysicsTimes["individual-wake-remote"] =
         full_source_sweep.remote_seconds;
     auto const commit_start = std::chrono::high_resolution_clock::now();
-    // Anchor-boundary marginal hysteresis: when no cell in the domain genuinely
-    // drops below 0.82 * anchor_dt (effective CFL <= 0.43 for CFL=0.35) and no
-    // passive cell is already below anchor_bin, absorb tiny (<= 0.01% of mesh)
-    // marginal dips just below anchor_dt onto anchor_bin so 1-13 cells cannot
-    // force the entire 960-rank simulation onto sub-anchor half-tick events.
+    // Anchor-boundary marginal hysteresis: when CFL has headroom (cfl < 0.82,
+    // ensuring effective CFL < 1), no cell in the domain genuinely drops below
+    // 0.82 * anchor_dt or is bound by a strict radiation/positivity/drift limit,
+    // and no passive cell is already below anchor_bin, absorb tiny (<= 0.01% of
+    // mesh) marginal hydro dips just below anchor_dt onto anchor_bin so 1-13
+    // cells cannot force the entire simulation onto sub-anchor half-tick events.
     {
-        IndividualTimeStepOptions const& sched_opts =
-            this->individualScheduler->options();
-        double const anchor_dt = context.anchor_time_step;
-        if(sched_opts.initial_bin > 0 && !sched_opts.force_synchronized &&
-           std::isfinite(anchor_dt) && anchor_dt > 0.0)
+        if(track_hysteresis_hydro_only)
         {
-            double const hysteresis_floor = 0.82 * anchor_dt;
+            double const hysteresis_floor = 0.82 * commit_anchor_dt;
             std::uint64_t counts[4] = {
                 static_cast<std::uint64_t>(this->cells.size()), 0, 0, 0};
             for(std::size_t i = 0; i < timeStepLimits.size(); ++i)
             {
                 if(!context.isActive(i) &&
-                   scheduler_states[i].time_bin < sched_opts.initial_bin)
+                   scheduler_states[i].time_bin < commit_sched_opts.initial_bin)
                     ++counts[3];
                 double const lim = timeStepLimits[i];
-                if(std::isfinite(lim) && lim > 0.0 && lim < anchor_dt)
+                if(std::isfinite(lim) && lim > 0.0 && lim < commit_anchor_dt)
                 {
-                    if(lim < hysteresis_floor)
+                    if(lim < hysteresis_floor ||
+                       hysteresis_hydro_only[i] == 0 ||
+                       hysteresis_non_hydro_blocked[i] != 0)
                         ++counts[1];
                     else
                         ++counts[2];
@@ -10332,9 +10574,13 @@ void Simulation::stepIndividual(void)
                passive_already_below == 0 && marginal_below > 0 &&
                marginal_below <= total_cells / 10000)
             {
-                for(double& lim : timeStepLimits)
-                    if(std::isfinite(lim) && lim >= hysteresis_floor && lim < anchor_dt)
-                        lim = anchor_dt;
+                for(std::size_t i = 0; i < timeStepLimits.size(); ++i)
+                    if(hysteresis_hydro_only[i] != 0 &&
+                       hysteresis_non_hydro_blocked[i] == 0 &&
+                       std::isfinite(timeStepLimits[i]) &&
+                       timeStepLimits[i] >= hysteresis_floor &&
+                       timeStepLimits[i] < commit_anchor_dt)
+                        timeStepLimits[i] = commit_anchor_dt;
             }
         }
     }

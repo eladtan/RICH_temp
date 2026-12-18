@@ -1,6 +1,7 @@
 #include "MonopoleSelfGravity3D.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include "VOLT/Host.hpp"
 #ifdef RICH_MPI
 #include <mpi.h>
@@ -93,6 +94,7 @@ void MonopoleSelfGravity3D::operator()(const Tessellation3D& tess, const vector<
 	double const h = std::max(smoothlength_, 0.0);
 	double const h3 = h * h * h;
 	double const dr3 = dr * dr * dr;
+	constexpr double min_normal = std::numeric_limits<double>::min();
 	VOLT::HostParallelFor("rich.gravity.walk", N, [&](size_t i)
 	{
 		Vector3D const point = tess.GetCellCM(i) - CMtot;
@@ -107,13 +109,13 @@ void MonopoleSelfGravity3D::operator()(const Tessellation3D& tess, const vector<
 		{
 			double const frac = r / dr;
 			double const dm1 = m_radius[1] - m_radius[0];
-			if (r > h && r3 > 0.0)
+			if (r > h && r3 >= min_normal)
 			{
 				double const m_over_r3 = (m_radius[0] != 0.0 ? (m_radius[0] / r3) : 0.0)
-					+ (dr3 > 0.0 ? (dm1 / dr3) : 0.0);
+					+ (dr3 >= min_normal ? (dm1 / dr3) : 0.0);
 				acc[i] = point * (-m_over_r3);
 			}
-			else if (h > 0.0 && h3 > 0.0)
+			else if (h > 0.0 && h3 >= min_normal)
 			{
 				double const m = m_radius[0] + (frac * frac * frac) * dm1;
 				acc[i] = point * (m * (-1.0 / h3));
@@ -130,9 +132,9 @@ void MonopoleSelfGravity3D::operator()(const Tessellation3D& tess, const vector<
 			double const frac = pos - static_cast<double>(idx);
 			m = m_radius[idx] + frac * (m_radius[idx + 1] - m_radius[idx]);
 		}
-		if (r > h && r3 > 0.0)
+		if (r > h && r3 >= min_normal)
 			acc[i] = point * (m * (-1.0 / r3));
-		else if (h > 0.0 && h3 > 0.0)
+		else if (h > 0.0 && h3 >= min_normal)
 			acc[i] = point * (m * (-1.0 / h3));
 		else
 			acc[i] = Vector3D(0.0, 0.0, 0.0);

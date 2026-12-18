@@ -2369,8 +2369,9 @@ namespace
 	{
 		size_t const Norg = tess.GetPointNo();
 		size_t const sizeOfMeshPoints = tess.getMeshPoints().size();
-		if(slopes.size() < sizeOfMeshPoints)
-			slopes.resize(sizeOfMeshPoints);
+		if(slopes.size() > Norg)
+			slopes.resize(Norg);
+		slopes.resize(sizeOfMeshPoints);
 		Tessellation3D::AllPointsMap const& indicesInAll = tess.GetIndicesInAllPoints();
 		if(indicesInAll.size() > Norg)
 		{
@@ -2387,12 +2388,30 @@ namespace
 			dupProcs, slopes, duplicatedAllPoints);
 		vector<vector<size_t> > const& Nghost = tess.GetGhostIndeces();
 		size_t const incomingSize = incoming.size();
-		assert(dupProcs.size() == Nghost.size());
-		assert(incomingSize == Nghost.size());
+		bool sizes_valid = dupProcs.size() == Nghost.size() && incomingSize == Nghost.size();
+		for(size_t i = 0; sizes_valid && i < incomingSize; ++i)
+		{
+			if(incoming[i].size() != Nghost[i].size())
+			{
+				sizes_valid = false;
+				break;
+			}
+			for(size_t g : Nghost[i])
+			{
+				if(g >= slopes.size())
+				{
+					sizes_valid = false;
+					break;
+				}
+			}
+		}
+		int sizes_valid_int = sizes_valid ? 1 : 0;
+		MPI_Allreduce(MPI_IN_PLACE, &sizes_valid_int, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+		if(sizes_valid_int == 0)
+			throw UniversalError("LinearGauss3D: ghost slope exchange size or index mismatch");
 		for(size_t i = 0; i < incomingSize; ++i)
 		{
 			size_t const count = incoming[i].size();
-			assert(count == Nghost[i].size());
 			for(size_t j = 0; j < count; ++j)
 			{
 				slopes[Nghost[i][j]] = incoming[i][j];
@@ -2431,8 +2450,9 @@ namespace
 		bool metadata_valid = peers.size() == source_cells.size() &&
 			slopes.size() >= owned_cell_count &&
 			cells.size() >= total_point_count && RequestValid;
-		if(slopes.size() < total_point_count)
-			slopes.resize(total_point_count);
+		if(slopes.size() > owned_cell_count)
+			slopes.resize(owned_cell_count);
+		slopes.resize(total_point_count);
 
 		expected.clear();
 		if(!boundary_faces.empty())
@@ -2510,6 +2530,13 @@ namespace
 				tagged.emplace_back(entry.first, slopes[entry.second]);
 			}
 		}
+
+		int metadata_valid_int = metadata_valid ? 1 : 0;
+		MPI_Allreduce(MPI_IN_PLACE, &metadata_valid_int, 1, MPI_INT, MPI_MIN,
+			MPI_COMM_WORLD);
+		if(metadata_valid_int == 0)
+			throw UniversalError(
+				"LinearGauss3D: invalid active ghost-slope exchange metadata");
 
 		vector<vector<TaggedSlope> > const incoming =
 			MPI_exchange_data(peers, outgoing);
@@ -2904,21 +2931,8 @@ void LinearGauss3D::InterpolateImpl(
 					ApplySRVelocityScale(new_cells_);
 			}
 			vector<ComputationalCell3D> const& CellSource = CellsInPlace ? cells : new_cells_;
-#ifdef RICH_MPI
-			if(!hasPeriodic)
-			{
-				if(rslopes_.size() < CellNumber)
-					rslopes_.resize(CellNumber);
-			}
-			else
-			{
-				rslopes_.resize(CellNumber);
-			}
-#else
 			rslopes_.resize(CellNumber);
-#endif
-			if(naive_rslopes_.size() < CellNumber)
-				naive_rslopes_.resize(CellNumber);
+			naive_rslopes_.resize(CellNumber);
 
 			for(size_t c = 0; c < CellNumber; ++c)
 			{
@@ -2930,10 +2944,9 @@ void LinearGauss3D::InterpolateImpl(
 #endif //RICH_MPI
 
 			if(CellNumber > 0)
-			{
-				if(res.size() < FacesNumber)
-					res.resize(FacesNumber);
-			}
+				res.resize(FacesNumber);
+			else
+				res.clear();
 			auto const& all_face_neighbors = tess.GetAllFaceNeighbors();
 			bool const use_bulk_neighbors = all_face_neighbors.size() >= FacesNumber;
 			ComputationalCell3D wallCellBuf;
@@ -2944,7 +2957,14 @@ void LinearGauss3D::InterpolateImpl(
 				const std::pair<size_t, size_t> &neighbors =
 					use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
 				if(neighbors.first >= CellNumber && neighbors.second >= CellNumber)
+				{
+					if(CellNumber > 0)
+					{
+						res[face].first = cells[0];
+						res[face].second = cells[0];
+					}
 					continue;
+				}
 				const std::uint8_t s0 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
 					config, time, SR_, hasPeriodic, mpiGhostMask, face, 0, res[face].first, wallCellBuf, wallSlopeBuf,
 					validSlopeBound);
@@ -3063,21 +3083,8 @@ void LinearGauss3D::InterpolateImpl(
 			for(size_t Local : PeerSources)
 				markReconstruct(Local);
 #endif
-#ifdef RICH_MPI
-		if(!hasPeriodic)
-		{
-			if(rslopes_.size() < CellNumber)
-				rslopes_.resize(CellNumber);
-		}
-		else
-		{
-			rslopes_.resize(CellNumber);
-		}
-#else
 		rslopes_.resize(CellNumber);
-#endif
-		if(naive_rslopes_.size() < CellNumber)
-			naive_rslopes_.resize(CellNumber);
+		naive_rslopes_.resize(CellNumber);
 
 		if(reconstructCells.size() > 1)
 			std::sort(reconstructCells.begin(), reconstructCells.end());
@@ -3093,48 +3100,54 @@ void LinearGauss3D::InterpolateImpl(
 			indScratch.expected, indScratch.peerIdLocal);
 #endif //RICH_MPI
 
-		if(!activeFaces.empty())
+		if(CellNumber > 0)
 		{
-			if(res.size() < FacesNumber)
-				res.resize(FacesNumber);
-			ComputationalCell3D wallCellBuf;
-			Slope3D wallSlopeBuf;
-			std::vector<SerialFailedFaceSide> failed;
-			for(size_t face : activeFaces)
+			res.resize(FacesNumber);
+			if(!activeFaces.empty())
 			{
-				const std::pair<size_t, size_t> &neighbors =
-					use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
-				const std::uint8_t s0 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
-					config, time, SR_, hasPeriodic, mpiGhostMask, face, 0, res[face].first, wallCellBuf, wallSlopeBuf,
-					validSlopeBound);
-				if(s0 == gauss::BadEos || s0 == gauss::BadFace)
-					failed.push_back(SerialFailedFaceSide{face, 0, neighbors.first, s0});
-				const std::uint8_t s1 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
-					config, time, SR_, hasPeriodic, mpiGhostMask, face, 1, res[face].second, wallCellBuf, wallSlopeBuf,
-					validSlopeBound);
-				if(s1 == gauss::BadEos || s1 == gauss::BadFace)
-					failed.push_back(SerialFailedFaceSide{face, 1, neighbors.second, s1});
-			}
-			if(!failed.empty())
-			{
-				ReportSerialFaceErrors(tess, eos_, ghost_, pressure_calc_, SR_, hasPeriodic, mpiGhostMask,
-					CellSource, cells, rslopes_, time, res, failed, true);
-			}
-			if(SR_)
-			{
+				ComputationalCell3D wallCellBuf;
+				Slope3D wallSlopeBuf;
+				std::vector<SerialFailedFaceSide> failed;
 				for(size_t face : activeFaces)
 				{
 					const std::pair<size_t, size_t> &neighbors =
 						use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
-					if(neighbors.first < CellNumber || neighbors.second < CellNumber)
+					const std::uint8_t s0 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
+						config, time, SR_, hasPeriodic, mpiGhostMask, face, 0, res[face].first, wallCellBuf, wallSlopeBuf,
+						validSlopeBound);
+					if(s0 == gauss::BadEos || s0 == gauss::BadFace)
+						failed.push_back(SerialFailedFaceSide{face, 0, neighbors.first, s0});
+					const std::uint8_t s1 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
+						config, time, SR_, hasPeriodic, mpiGhostMask, face, 1, res[face].second, wallCellBuf, wallSlopeBuf,
+						validSlopeBound);
+					if(s1 == gauss::BadEos || s1 == gauss::BadFace)
+						failed.push_back(SerialFailedFaceSide{face, 1, neighbors.second, s1});
+				}
+				if(!failed.empty())
+				{
+					ReportSerialFaceErrors(tess, eos_, ghost_, pressure_calc_, SR_, hasPeriodic, mpiGhostMask,
+						CellSource, cells, rslopes_, time, res, failed, true);
+				}
+				if(SR_)
+				{
+					for(size_t face : activeFaces)
 					{
-						double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].first.velocity, res[face].first.velocity));
-						res[face].first.velocity *= factor;
-						factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].second.velocity, res[face].second.velocity));
-						res[face].second.velocity *= factor;
+						const std::pair<size_t, size_t> &neighbors =
+							use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
+						if(neighbors.first < CellNumber || neighbors.second < CellNumber)
+						{
+							double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].first.velocity, res[face].first.velocity));
+							res[face].first.velocity *= factor;
+							factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].second.velocity, res[face].second.velocity));
+							res[face].second.velocity *= factor;
+						}
 					}
 				}
 			}
+		}
+		else
+		{
+			res.clear();
 		}
 		return;
 	}
@@ -3217,21 +3230,8 @@ void LinearGauss3D::InterpolateImpl(
 			FillLocalPeriodicImagePrimitives(tess, CellNumber, mpiGhostMask, new_cells_);
 		if(SR_)
 			ApplySRVelocityScale(new_cells_);
-#ifdef RICH_MPI
-		if(!hasPeriodic)
-		{
-			if(rslopes_.size() < CellNumber)
-				rslopes_.resize(CellNumber);
-		}
-		else
-		{
-			rslopes_.resize(CellNumber);
-		}
-#else
 		rslopes_.resize(CellNumber);
-#endif
-		if(naive_rslopes_.size() < CellNumber)
-			naive_rslopes_.resize(CellNumber);
+		naive_rslopes_.resize(CellNumber);
 
 		data.activeSubset = false;
 		data.sr = SR_;
@@ -3251,8 +3251,7 @@ void LinearGauss3D::InterpolateImpl(
 
 		if(CellNumber > 0)
 		{
-			if(res.size() < FacesNumber)
-				res.resize(FacesNumber);
+			res.resize(FacesNumber);
 			const LinearGaussArrays &flat = data;
 			VOLT::HostParallelFor("rich.hydro.slopes", data.facesNum, [&](size_t face)
 			{
@@ -3275,6 +3274,10 @@ void LinearGauss3D::InterpolateImpl(
 					res[i].second.velocity *= factor;
 				});
 			}
+		}
+		else
+		{
+			res.clear();
 		}
 		return;
 	}
@@ -3385,21 +3388,8 @@ void LinearGauss3D::InterpolateImpl(
 		}
 	}
 
-#ifdef RICH_MPI
-	if(!hasPeriodic)
-	{
-		if(rslopes_.size() < CellNumber)
-			rslopes_.resize(CellNumber);
-	}
-	else
-	{
-		rslopes_.resize(CellNumber);
-	}
-#else
 	rslopes_.resize(CellNumber);
-#endif
-	if(naive_rslopes_.size() < CellNumber)
-		naive_rslopes_.resize(CellNumber);
+	naive_rslopes_.resize(CellNumber);
 
 	PackActiveStatesAndWalls(data, tess, CellSource, cells, ghost_, time, SR_, skip_key_);
 	ComputeSlopes(data, tess, eos_, CellSource, true);
@@ -3417,38 +3407,44 @@ void LinearGauss3D::InterpolateImpl(
 
 	const LinearGaussArrays &flat = data;
 	const size_t activeFacesNum = flat.activeFaces.size();
-	if(activeFacesNum > 0 && res.size() < FacesNumber)
+	if(CellNumber > 0)
+	{
 		res.resize(FacesNumber);
-	VOLT::HostParallelFor("rich.hydro.slopes", activeFacesNum, [&](size_t m)
-	{
-		const size_t face = flat.activeFaces[m];
-		for (size_t side = 0; side < 2; ++side)
-		{
-			ComputationalCell3D &value = side == 0 ? res[face].first : res[face].second;
-			if (flat.activeFaceStatus[2 * m + side] != gauss::NoSide)
-				SetSideFromBuffer(flat, CellSource, face, side,
-					flat.activeFaceValues.data() + (2 * m + side) * flat.config.fields, value);
-			else if (CellNumber > 0)
-				value = cells[0];
-		}
-	});
-	// In SR convert back to velocities
-	if (SR_)
-	{
 		VOLT::HostParallelFor("rich.hydro.slopes", activeFacesNum, [&](size_t m)
 		{
 			const size_t face = flat.activeFaces[m];
-			if (flat.activeFaceStatus[2 * m] != gauss::NoSide)
+			for (size_t side = 0; side < 2; ++side)
 			{
-				const double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].first.velocity, res[face].first.velocity));
-				res[face].first.velocity *= factor;
-			}
-			if (flat.activeFaceStatus[2 * m + 1] != gauss::NoSide)
-			{
-				const double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].second.velocity, res[face].second.velocity));
-				res[face].second.velocity *= factor;
+				ComputationalCell3D &value = side == 0 ? res[face].first : res[face].second;
+				if (flat.activeFaceStatus[2 * m + side] != gauss::NoSide)
+					SetSideFromBuffer(flat, CellSource, face, side,
+						flat.activeFaceValues.data() + (2 * m + side) * flat.config.fields, value);
+				else
+					value = cells[0];
 			}
 		});
+		// In SR convert back to velocities
+		if (SR_)
+		{
+			VOLT::HostParallelFor("rich.hydro.slopes", activeFacesNum, [&](size_t m)
+			{
+				const size_t face = flat.activeFaces[m];
+				if (flat.activeFaceStatus[2 * m] != gauss::NoSide)
+				{
+					const double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].first.velocity, res[face].first.velocity));
+					res[face].first.velocity *= factor;
+				}
+				if (flat.activeFaceStatus[2 * m + 1] != gauss::NoSide)
+				{
+					const double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].second.velocity, res[face].second.velocity));
+					res[face].second.velocity *= factor;
+				}
+			});
+		}
+	}
+	else
+	{
+		res.clear();
 	}
 }
 

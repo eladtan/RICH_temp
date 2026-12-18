@@ -67,6 +67,11 @@ typedef std::chrono::steady_clock Clock;
 // requested LET payload reported by the FMMLET diagnostic.
 constexpr std::size_t kMaxNodesPerParticle = 64;
 
+// Sentinel shared with FmmLetPlan::executeDeferredTargets for a collective
+// clean fallback from single-wave micro-LET to multi-wave rebuildTopology().
+constexpr char kMicroLetBudgetFallbackError[] =
+    "FmmLetPlan::executeDeferredTargets: micro-LET memory budget exceeded; fallback to topology rebuild required";
+
 struct GravityOwnerParticle
 {
     double position[3] = {0.0, 0.0, 0.0};
@@ -1970,6 +1975,8 @@ void DistributedFmmGravityCalculator::updateLetReuseDiagnostics(
     // they read "not measured" (let_plan_age_solves is then 0).
     if(letRebuilt)
     {
+        for(int e = 0; e < 4; ++e)
+            stats_.planningRadiusGrowthBeyond[e] = false;
         letBuildPlanningRadius_.resize(nodes.size());
         for(std::size_t i = 0; i < nodes.size(); ++i)
             letBuildPlanningRadius_[i] = planningRadius(nodes[i]);
@@ -2451,10 +2458,14 @@ void DistributedFmmGravityCalculator::solveRedistributed(
                     throw UniversalError(
                         "DistributedFmmGravityCalculator incremental gravity-owner exchange: invalid receive byte counts");
                 deltaReceived.resize(TotalReceiveBytes / sizeof(IncrementalGravityDelta));
+                unsigned char dummySendByte = 0;
+                unsigned char dummyRecvByte = 0;
                 MPI_Alltoallv(
-                    deltaSend.empty() ? nullptr : deltaSend.data(),
+                    deltaSend.empty() ? static_cast<const void*>(&dummySendByte)
+                                      : static_cast<const void*>(deltaSend.data()),
                     Buffers.SendCounts.data(), Buffers.SendDisplacements.data(), MPI_BYTE,
-                    deltaReceived.empty() ? nullptr : deltaReceived.data(),
+                    deltaReceived.empty() ? static_cast<void*>(&dummyRecvByte)
+                                          : static_cast<void*>(deltaReceived.data()),
                     Buffers.ReceiveCounts.data(), Buffers.ReceiveDisplacements.data(), MPI_BYTE,
                     comm_);
             }
@@ -3691,8 +3702,8 @@ void DistributedFmmGravityCalculator::solveOwned(
     // instead of triggering a full 960-rank LET topology rebuild. If any rank
     // exceeds these caps, has an invalid deferred index, disables leaf M2P
     // (where a coarse deferred leaf would descend dense remote cores to P2P),
-    // or configures a tight wave budget (< 16 MiB), fall back cleanly to
-    // multi-wave rebuildTopology().
+    // or configures a tight wave/remote budget (< 16 MiB / < 32 MiB), fall
+    // back cleanly to multi-wave rebuildTopology().
     constexpr std::size_t kMicroLetMaxDeferredLeavesPerRank = 32;
     constexpr std::size_t kMicroLetMaxDeferredParticlesPerRank = 256;
     constexpr std::size_t kMicroLetMinWaveBudgetBytes =
@@ -3709,6 +3720,7 @@ void DistributedFmmGravityCalculator::solveOwned(
     }
     const bool microLetDisabledByOptions =
         !distributedOptions_.enableLeafM2P ||
+        distributedOptions_.maxRemoteBytes < 2 * kMicroLetMinWaveBudgetBytes ||
         (distributedOptions_.maxLetWaveBytes > 0 &&
          distributedOptions_.maxLetWaveBytes < kMicroLetMinWaveBudgetBytes);
     const bool localDeferredOverflow =
@@ -4099,133 +4111,217 @@ void DistributedFmmGravityCalculator::solveOwned(
     processLocals.release();
     std::vector<double>().swap(translatedProcessLocal);
 
-    const Clock::time_point interactionStart = Clock::now();
-    const LetTargetMaskScope letTargetMaskScope(
-        letPlan_, nodeTargets, ParticleTargets);
-    // Pack and start the large LET payload before local work. The count
-    // exchange is already complete, so progress calls advance the payload.
-    const Clock::time_point letBeginStart = Clock::now();
-    letPlan_.beginExecute(0, localTree_, positions, masses, cellIds, layout,
-                          localMultipoles_, localLocals_, acceleration,
-                          positiveKernelPotential,
-                          distributedOptions_.maxRemoteBytes, stats_);
-    const double letBeginSeconds = elapsed(letBeginStart);
-
-    // Populate the shared operator cache with the small, balanced local M2L
-    // operator set before rank-dependent LET interactions consume the remaining
-    // byte budget.  This ordering is intentional: when the cache is saturated,
-    // local misses otherwise become repeated uncached operator generations.
-    const Clock::time_point localTraversalStart = Clock::now();
-    if(!localTree_.nodes().empty())
-    {
-        const bool localPlanMustRebuild = localTreeTopologyChanged ||
-            distributedOptions_.rebuildTopologyEverySolve;
-        const bool ZeroTargetsOnRank =
-            nodeTargets != nullptr && stats_.targetNodeCount == 0;
-        const bool PlanReusable = !localPlanMustRebuild &&
-            FmmDualTreeTraversal::localPlanReusable(localTree_, localInteractionPlan_);
-
-        if(ZeroTargetsOnRank) {
-            if(localPlanMustRebuild)
-                localInteractionPlan_.clear();
-            letPlan_.progressExecute();
-            stats_.diagLocalP2PPairCount = 0;
-            stats_.diagLocalM2LCount = 0;
-            stats_.diagLocalP2PBlockCount = 0;
-            stats_.localInteractionPlanReused = PlanReusable;
-            stats_.localPlannedM2LCount =
-                static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
-            stats_.localPlannedP2PBlockCount =
-                static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
-        } else if(!currentSolveFullTargets_ && !PlanReusable) {
-            if(localPlanMustRebuild)
-                localInteractionPlan_.clear();
-            const std::uint64_t diagPairsBefore = stats_.p2pPairCount;
-            const std::uint64_t diagM2LBefore = stats_.m2lCount;
-            const std::uint64_t diagBlocksBefore = stats_.p2pBlockCount;
-            FmmDualTreeTraversal::runDirectLocal(
-                localTree_, positions, masses, layout, localMultipoles_,
-                localLocals_, options_.thetaCritical, acceleration,
-                positiveKernelPotential, operatorCache_,
-                options_.maxOperatorCacheBytes, stats_,
-                progressLetExchange, &letPlan_, nodeTargets, ParticleTargets);
-            stats_.diagLocalP2PPairCount = stats_.p2pPairCount - diagPairsBefore;
-            stats_.diagLocalM2LCount = stats_.m2lCount - diagM2LBefore;
-            stats_.diagLocalP2PBlockCount = stats_.p2pBlockCount - diagBlocksBefore;
-            stats_.localInteractionPlanReused = false;
-            stats_.localPlannedM2LCount =
-                static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
-            stats_.localPlannedP2PBlockCount =
-                static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
-        } else {
-            bool planReused = false;
-            if(PlanReusable) {
-                planReused = true;
-            } else {
-                FmmDualTreeTraversal::buildLocalPlan(
-                    localTree_, options_.thetaCritical, localInteractionPlan_);
-            }
-            const std::uint64_t diagPairsBefore = stats_.p2pPairCount;
-            const std::uint64_t diagM2LBefore = stats_.m2lCount;
-            const std::uint64_t diagBlocksBefore = stats_.p2pBlockCount;
-            FmmDualTreeTraversal::runLocalPlan(
-                localTree_, localInteractionPlan_, positions, masses, layout,
-                localMultipoles_, localLocals_, acceleration,
-                positiveKernelPotential, operatorCache_,
-                options_.maxOperatorCacheBytes, stats_,
-                progressLetExchange, &letPlan_, nodeTargets, ParticleTargets);
-            stats_.diagLocalP2PPairCount = stats_.p2pPairCount - diagPairsBefore;
-            stats_.diagLocalM2LCount = stats_.m2lCount - diagM2LBefore;
-            stats_.diagLocalP2PBlockCount =
-                stats_.p2pBlockCount - diagBlocksBefore;
-            stats_.localInteractionPlanReused = planReused;
-            stats_.localPlannedM2LCount =
-                static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
-            stats_.localPlannedP2PBlockCount =
-                static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
-        }
-    }
-    else
-    {
-        localInteractionPlan_.clear();
-        letPlan_.progressExecute();
-    }
-    stats_.localInteractionPlanBytes = localInteractionPlan_.bytesOwned();
-    stats_.localTraversalSeconds = elapsed(localTraversalStart);
-
-    const Clock::time_point letFinishStart = Clock::now();
-    letPlan_.finishExecute(0, localTree_, positions, layout, localLocals_,
-                           acceleration, positiveKernelPotential,
-                           operatorCache_, distributedOptions_.maxRemoteBytes,
-                           options_.maxOperatorCacheBytes, stats_);
-    // Only wave 0 can be overlapped with local traversal. Remaining waves run
-    // back to back; every rank must participate because the payload exchange is
-    // a neighborhood collective, even when its own groups are empty.
-    for(std::size_t wave = 1; wave < letPlan_.waveCount(); ++wave)
-    {
-        letPlan_.beginExecute(wave, localTree_, positions, masses, cellIds,
-                              layout, localMultipoles_, localLocals_,
-                              acceleration, positiveKernelPotential,
-                              distributedOptions_.maxRemoteBytes, stats_);
-        letPlan_.finishExecute(wave, localTree_, positions, layout,
-                               localLocals_, acceleration,
-                               positiveKernelPotential, operatorCache_,
-                               distributedOptions_.maxRemoteBytes,
-                               options_.maxOperatorCacheBytes, stats_);
-    }
+    Clock::time_point interactionStart = Clock::now();
+    FmmSolveStats statsBeforeInteractions;
+    std::vector<double> rootLocalSnapshot;
     if(runMicroDeferredLet)
     {
-        letPlan_.executeDeferredTargets(
-            localTree_, positions, masses, cellIds, rootDescriptors_,
-            processPlan_, layout, localMultipoles_, localLocals_,
-            acceleration, positiveKernelPotential, operatorCache_,
-            localDeferredNodes, distributedOptions_.enableLeafM2P,
-            distributedOptions_.maxRemoteBytes,
-            distributedOptions_.maxLetWaveBytes, stats_);
+        statsBeforeInteractions = stats_;
+        if(!localTree_.nodes().empty())
+        {
+            const std::size_t localOffset = localTree_.nodes()[0].localOffset;
+            rootLocalSnapshot.assign(
+                localLocals_.begin() + static_cast<std::ptrdiff_t>(localOffset),
+                localLocals_.begin() + static_cast<std::ptrdiff_t>(
+                    localOffset + layout.coefficientCount()));
+        }
     }
-    stats_.letExecuteSeconds = letBeginSeconds + elapsed(letFinishStart);
-    stats_.diagLetP2PPairCount = stats_.p2pPairCount -
-        stats_.diagLocalP2PPairCount;
+
+    bool attemptMicroDeferredLet = runMicroDeferredLet;
+    while(true)
+    {
+        bool microBudgetFallback = false;
+        double letBeginSeconds = 0.0;
+        Clock::time_point letFinishStart = Clock::now();
+        {
+            const LetTargetMaskScope letTargetMaskScope(
+                letPlan_, nodeTargets, ParticleTargets);
+            // Pack and start the large LET payload before local work. The count
+            // exchange is already complete, so progress calls advance the payload.
+            const Clock::time_point letBeginStart = Clock::now();
+            letPlan_.beginExecute(0, localTree_, positions, masses, cellIds, layout,
+                                  localMultipoles_, localLocals_, acceleration,
+                                  positiveKernelPotential,
+                                  distributedOptions_.maxRemoteBytes, stats_);
+            letBeginSeconds = elapsed(letBeginStart);
+
+            // Populate the shared operator cache with the small, balanced local M2L
+            // operator set before rank-dependent LET interactions consume the remaining
+            // byte budget.  This ordering is intentional: when the cache is saturated,
+            // local misses otherwise become repeated uncached operator generations.
+            const Clock::time_point localTraversalStart = Clock::now();
+            if(!localTree_.nodes().empty())
+            {
+                const bool localPlanMustRebuild = localTreeTopologyChanged ||
+                    distributedOptions_.rebuildTopologyEverySolve;
+                const bool ZeroTargetsOnRank =
+                    nodeTargets != nullptr && stats_.targetNodeCount == 0;
+                const bool PlanReusable = !localPlanMustRebuild &&
+                    FmmDualTreeTraversal::localPlanReusable(localTree_, localInteractionPlan_);
+
+                if(ZeroTargetsOnRank) {
+                    if(localPlanMustRebuild)
+                        localInteractionPlan_.clear();
+                    letPlan_.progressExecute();
+                    stats_.diagLocalP2PPairCount = 0;
+                    stats_.diagLocalM2LCount = 0;
+                    stats_.diagLocalP2PBlockCount = 0;
+                    stats_.localInteractionPlanReused = PlanReusable;
+                    stats_.localPlannedM2LCount =
+                        static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
+                    stats_.localPlannedP2PBlockCount =
+                        static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
+                } else if(!currentSolveFullTargets_ && !PlanReusable) {
+                    if(localPlanMustRebuild)
+                        localInteractionPlan_.clear();
+                    const std::uint64_t diagPairsBefore = stats_.p2pPairCount;
+                    const std::uint64_t diagM2LBefore = stats_.m2lCount;
+                    const std::uint64_t diagBlocksBefore = stats_.p2pBlockCount;
+                    FmmDualTreeTraversal::runDirectLocal(
+                        localTree_, positions, masses, layout, localMultipoles_,
+                        localLocals_, options_.thetaCritical, acceleration,
+                        positiveKernelPotential, operatorCache_,
+                        options_.maxOperatorCacheBytes, stats_,
+                        progressLetExchange, &letPlan_, nodeTargets, ParticleTargets);
+                    stats_.diagLocalP2PPairCount = stats_.p2pPairCount - diagPairsBefore;
+                    stats_.diagLocalM2LCount = stats_.m2lCount - diagM2LBefore;
+                    stats_.diagLocalP2PBlockCount = stats_.p2pBlockCount - diagBlocksBefore;
+                    stats_.localInteractionPlanReused = false;
+                    stats_.localPlannedM2LCount =
+                        static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
+                    stats_.localPlannedP2PBlockCount =
+                        static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
+                } else {
+                    bool planReused = false;
+                    if(PlanReusable) {
+                        planReused = true;
+                    } else {
+                        FmmDualTreeTraversal::buildLocalPlan(
+                            localTree_, options_.thetaCritical, localInteractionPlan_);
+                    }
+                    const std::uint64_t diagPairsBefore = stats_.p2pPairCount;
+                    const std::uint64_t diagM2LBefore = stats_.m2lCount;
+                    const std::uint64_t diagBlocksBefore = stats_.p2pBlockCount;
+                    FmmDualTreeTraversal::runLocalPlan(
+                        localTree_, localInteractionPlan_, positions, masses, layout,
+                        localMultipoles_, localLocals_, acceleration,
+                        positiveKernelPotential, operatorCache_,
+                        options_.maxOperatorCacheBytes, stats_,
+                        progressLetExchange, &letPlan_, nodeTargets, ParticleTargets);
+                    stats_.diagLocalP2PPairCount = stats_.p2pPairCount - diagPairsBefore;
+                    stats_.diagLocalM2LCount = stats_.m2lCount - diagM2LBefore;
+                    stats_.diagLocalP2PBlockCount =
+                        stats_.p2pBlockCount - diagBlocksBefore;
+                    stats_.localInteractionPlanReused = planReused;
+                    stats_.localPlannedM2LCount =
+                        static_cast<std::uint64_t>(localInteractionPlan_.m2lPairs.size());
+                    stats_.localPlannedP2PBlockCount =
+                        static_cast<std::uint64_t>(localInteractionPlan_.p2pPairs.size());
+                }
+            }
+            else
+            {
+                localInteractionPlan_.clear();
+                letPlan_.progressExecute();
+            }
+            stats_.localInteractionPlanBytes = localInteractionPlan_.bytesOwned();
+            stats_.localTraversalSeconds = elapsed(localTraversalStart);
+
+            letFinishStart = Clock::now();
+            letPlan_.finishExecute(0, localTree_, positions, layout, localLocals_,
+                                   acceleration, positiveKernelPotential,
+                                   operatorCache_, distributedOptions_.maxRemoteBytes,
+                                   options_.maxOperatorCacheBytes, stats_);
+            // Only wave 0 can be overlapped with local traversal. Remaining waves run
+            // back to back; every rank must participate because the payload exchange is
+            // a neighborhood collective, even when its own groups are empty.
+            for(std::size_t wave = 1; wave < letPlan_.waveCount(); ++wave)
+            {
+                letPlan_.beginExecute(wave, localTree_, positions, masses, cellIds,
+                                      layout, localMultipoles_, localLocals_,
+                                      acceleration, positiveKernelPotential,
+                                      distributedOptions_.maxRemoteBytes, stats_);
+                letPlan_.finishExecute(wave, localTree_, positions, layout,
+                                       localLocals_, acceleration,
+                                       positiveKernelPotential, operatorCache_,
+                                       distributedOptions_.maxRemoteBytes,
+                                       options_.maxOperatorCacheBytes, stats_);
+            }
+            if(attemptMicroDeferredLet)
+            {
+                try
+                {
+                    letPlan_.executeDeferredTargets(
+                        localTree_, positions, masses, cellIds, rootDescriptors_,
+                        processPlan_, layout, localMultipoles_, localLocals_,
+                        acceleration, positiveKernelPotential, operatorCache_,
+                        localDeferredNodes, distributedOptions_.enableLeafM2P,
+                        distributedOptions_.maxRemoteBytes,
+                        distributedOptions_.maxLetWaveBytes, stats_);
+                }
+                catch(const UniversalError& err)
+                {
+                    if(err.getErrorMessage() == kMicroLetBudgetFallbackError)
+                        microBudgetFallback = true;
+                    else
+                        throw;
+                }
+            }
+        }
+        if(!microBudgetFallback)
+        {
+            stats_.letExecuteSeconds = letBeginSeconds + elapsed(letFinishStart);
+            stats_.diagLetP2PPairCount = stats_.p2pPairCount -
+                stats_.diagLocalP2PPairCount;
+            break;
+        }
+
+        // Single-wave micro-LET exceeded the memory/wave budget on at least one
+        // rank. Collectively fall back to a multi-wave LET rebuild and replay
+        // the interaction phase from the post-process-downward snapshot.
+        const std::uint64_t attemptBytesSent =
+            stats_.bytesSent - statsBeforeInteractions.bytesSent;
+        const std::uint64_t attemptBytesReceived =
+            stats_.bytesReceived - statsBeforeInteractions.bytesReceived;
+        const std::size_t attemptPeakRemoteBytes = stats_.peakRemoteBytes;
+        stats_ = statsBeforeInteractions;
+        stats_.bytesSent += attemptBytesSent;
+        stats_.bytesReceived += attemptBytesReceived;
+        stats_.peakRemoteBytes = std::max(
+            stats_.peakRemoteBytes, attemptPeakRemoteBytes);
+        stats_.letCommunicatorReused = false;
+        stats_.countOnlyTopologyReused = false;
+        localDeferredNodes.clear();
+        rebuildTopology(positions, false);
+        if(WindowOpen)
+            lastAllActiveStructuralChangeSolve_ = allActiveSolveCount_;
+        letPlanAgeSolves_ = 0;
+        stats_.letPlanAgeSolves = 0;
+        stats_.letM2LSourceCount = letPlan_.m2lSourceCount();
+        stats_.letP2PSourceCount = letPlan_.p2pSourceCount();
+        if(distributedOptions_.letStalenessDiagnostics)
+            updateLetReuseDiagnostics(true, false);
+        stats_.topologyEpoch = topologyEpoch_;
+        stats_.topologyRebuildCount = topologyRebuildCount_;
+        stats_.letTopologyRebuildCount = letTopologyRebuildCount_;
+        stats_.letPlannedM2LCount =
+            static_cast<std::uint64_t>(letPlan_.m2lInteractions().size());
+        stats_.letPlannedP2PBlockCount =
+            static_cast<std::uint64_t>(letPlan_.p2pInteractions().size());
+
+        acceleration.assign(positions.size(), Vector3D());
+        if(positiveKernelPotential != nullptr)
+            positiveKernelPotential->assign(positions.size(), 0.0);
+        std::fill(localLocals_.begin(), localLocals_.end(), 0.0);
+        if(!localTree_.nodes().empty())
+        {
+            const std::size_t localOffset = localTree_.nodes()[0].localOffset;
+            std::copy(rootLocalSnapshot.begin(), rootLocalSnapshot.end(),
+                      localLocals_.begin() + static_cast<std::ptrdiff_t>(localOffset));
+        }
+        interactionStart = Clock::now();
+        attemptMicroDeferredLet = false;
+    }
     if(stats_.peakRemoteBytes > distributedOptions_.maxRemoteBytes)
         throw UniversalError("DistributedFmmGravityCalculator::solve: LET memory budget exceeded");
 

@@ -13,7 +13,11 @@
 #include "newtonian/three_dimensional/default_extensive_updater.hpp"
 #include "newtonian/three_dimensional/default_cell_updater.hpp"
 #include "newtonian/three_dimensional/ConditionActionFlux1.hpp"
+#include "newtonian/three_dimensional/ConditionExtensiveUpdater3D.hpp"
+#include "newtonian/three_dimensional/ConservativeForce3D.hpp"
+#include "newtonian/three_dimensional/SeveralSources3D.hpp"
 #include "newtonian/three_dimensional/RoundCells3D.hpp"
+#include "Radiation/DiffusionForce.hpp"
 #include "spherical_symmetry/SphericalShellProjector3D.hpp"
 #include "VOLT/Host.hpp"
 #include <algorithm>
@@ -41,6 +45,36 @@
 
 namespace
 {
+	template <typename Vec>
+	struct ThreadLocalCapacityCapGuard
+	{
+		Vec& vec;
+		std::size_t max_capacity;
+		~ThreadLocalCapacityCapGuard()
+		{
+			if(vec.capacity() > max_capacity)
+				Vec().swap(vec);
+		}
+	};
+
+	bool IsKnownSafeIndividualSource(SourceTerm3D const& src)
+	{
+		std::type_info const& ti = typeid(src);
+		if(ti == typeid(ZeroForce3D) ||
+		   ti == typeid(ConservativeForce3D) ||
+		   ti == typeid(DiffusionForce))
+			return true;
+		if(ti == typeid(SeveralSources3D))
+		{
+			auto const& several = static_cast<SeveralSources3D const&>(src);
+			for(std::shared_ptr<SourceTerm3D> const& child : several.GetSources())
+				if(child == nullptr || !IsKnownSafeIndividualSource(*child))
+					return false;
+			return true;
+		}
+		return false;
+	}
+
 	struct StrictBooleanEnvironment
 	{
 		bool value;
@@ -1748,15 +1782,42 @@ MPI_exchange_data(tess_, cells_, true);
 			double excess = stage1_energy_excess[i] + stage2_energy_excess[i];
 			if (clamp_to_jensen)
 			{
+				constexpr double kDblMax = std::numeric_limits<double>::max();
+				constexpr double kHalfMax = 0.5 * kDblMax;
+				constexpr double kSafeVel = 1e150;
+				constexpr double kSafeMass = 1e150;
 				double const m0 = extensive_[i].mass;
 				double const m2 = mid_extensives[i].mass;
-				if (m0 > 0.0 && m2 > 0.0)
+				Vector3D const& p0 = extensive_[i].momentum;
+				Vector3D const& p2 = mid_extensives[i].momentum;
+				if (m0 > 0.0 && m2 > 0.0 && std::isfinite(m0) && std::isfinite(m2) &&
+					std::isfinite(p0.x) && std::isfinite(p0.y) && std::isfinite(p0.z) &&
+					std::isfinite(p2.x) && std::isfinite(p2.y) && std::isfinite(p2.z) &&
+					(m0 >= 1.0 || (std::abs(p0.x) < kHalfMax * m0 &&
+					               std::abs(p0.y) < kHalfMax * m0 &&
+					               std::abs(p0.z) < kHalfMax * m0)) &&
+					(m2 >= 1.0 || (std::abs(p2.x) < kHalfMax * m2 &&
+					               std::abs(p2.y) < kHalfMax * m2 &&
+					               std::abs(p2.z) < kHalfMax * m2)))
 				{
-					Vector3D const dv = (mid_extensives[i].momentum / m2) - (extensive_[i].momentum / m0);
-					double const jensen_excess =
-						(0.5 * m0 * m2 / (m0 + m2)) * ScalarProd(dv, dv);
-					if (excess > jensen_excess)
-						excess = jensen_excess;
+					Vector3D const v2 = p2 / m2;
+					Vector3D const v0 = p0 / m0;
+					if (std::abs(v2.x) < kSafeVel && std::abs(v2.y) < kSafeVel && std::abs(v2.z) < kSafeVel &&
+						std::abs(v0.x) < kSafeVel && std::abs(v0.y) < kSafeVel && std::abs(v0.z) < kSafeVel)
+					{
+						Vector3D const dv = v2 - v0;
+						double const dv2 = ScalarProd(dv, dv);
+						if (std::isfinite(dv2) && m0 < kSafeMass && m2 < kSafeMass)
+						{
+							double const mu = 0.5 * m0 * m2 / (m0 + m2);
+							if (std::isfinite(mu) && (dv2 <= 1.0 || mu < kDblMax / dv2))
+							{
+								double const jensen_excess = mu * dv2;
+								if (std::isfinite(jensen_excess) && excess > jensen_excess)
+									excess = jensen_excess;
+							}
+						}
+					}
 				}
 			}
 			if (excess != 0.0)
@@ -1992,13 +2053,16 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		individual_mesh_restore_pending_ = false;
 	}
 
-	// Optional collective env override RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION in (0, 1].
-	// When unset, promotes the legacy 0.88 per-rank default to 0.95 while keeping the
-	// 0.55 global-target gate unchanged (and honoring any explicit non-default value
-	// such as 1.0 in tests or an env override).
-	static double const env_partial_build_fraction = []()
+	// Optional collective env overrides in (0, 1]:
+	//   RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION (per-rank, and global when unset below)
+	//   RICH_INDIVIDUAL_GLOBAL_PARTIAL_BUILD_FRACTION (global-target gate)
+	// With defaults (context.partial_build_fraction == 0.95 and both envs unset),
+	// keep the 0.95 per-rank gate and 0.55 global-target gate; explicit non-default
+	// user/env partial_build_fraction values apply transparently to both gates
+	// unless RICH_INDIVIDUAL_GLOBAL_PARTIAL_BUILD_FRACTION overrides the global gate.
+	auto const parse_env_partial_fraction = [](char const* name) -> double
 	{
-		char const* const value = std::getenv("RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION");
+		char const* const value = std::getenv(name);
 		double parsed = -1.0;
 		bool valid = true;
 		if(value != nullptr && value[0] != '\0')
@@ -2012,23 +2076,33 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				parsed = -2.0;
 			}
 		}
-		double const agreed = AgreedIndividualValue(parsed,
-			"RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION");
+		double const agreed = AgreedIndividualValue(parsed, name);
 		if(!valid || agreed < -1.5)
 			throw std::invalid_argument(
-				"RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION must be a number in (0, 1]");
+				std::string(name) + " must be a number in (0, 1]");
 		return agreed;
-	}();
-	double const default_adjusted_partial_fraction =
-		(context.partial_build_fraction == 0.88) ? 0.95 : context.partial_build_fraction;
+	};
+	static double const env_partial_build_fraction =
+		parse_env_partial_fraction("RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION");
+	static double const env_global_partial_build_fraction =
+		parse_env_partial_fraction("RICH_INDIVIDUAL_GLOBAL_PARTIAL_BUILD_FRACTION");
 	double const effective_partial_build_fraction =
 		env_partial_build_fraction > 0.0 ? env_partial_build_fraction :
-		default_adjusted_partial_fraction;
+		context.partial_build_fraction;
+	bool const using_default_partial_fraction =
+		env_partial_build_fraction <= 0.0 && context.partial_build_fraction == 0.95;
+	double const effective_global_partial_build_fraction =
+		env_global_partial_build_fraction > 0.0 ? env_global_partial_build_fraction :
+		(using_default_partial_fraction ? 0.55 : effective_partial_build_fraction);
+	bool const per_rank_threshold_active = effective_partial_build_fraction < 1.0;
+	bool const global_threshold_active = effective_global_partial_build_fraction < 1.0;
+	bool const any_partial_threshold_active =
+		per_rank_threshold_active || global_threshold_active;
 	size_t const partial_threshold_base = std::max(canonical_count, mean_canonical_count);
 	size_t const partial_full_threshold = static_cast<size_t>(
 		effective_partial_build_fraction * static_cast<double>(partial_threshold_base));
 	unsigned long long const global_partial_full_threshold = static_cast<unsigned long long>(
-		std::min(0.55, effective_partial_build_fraction) *
+		effective_global_partial_build_fraction *
 		static_cast<double>(global_canonical_count));
 	// On large-scale partial events (>=500k global cells), speculative Shell 3
 	// inflates the partial target substantially (up to 2.7x on b30 and ~1.5x on
@@ -2038,21 +2112,22 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	bool const skip_speculative_shell3 =
 		individual_closure_probe_ == nullptr &&
 		!globally_d2_patch_disabled &&
-		effective_partial_build_fraction < 1.0 &&
+		any_partial_threshold_active &&
 		global_canonical_count >= 500000ULL;
 	auto exceeds_partial_threshold = [&](size_t local_target) -> bool
 	{
-		if(effective_partial_build_fraction >= 1.0)
+		if(!any_partial_threshold_active)
 			return false;
 		unsigned long long counts[2] = {
 			static_cast<unsigned long long>(local_target),
-			local_target > partial_full_threshold ? 1ULL : 0ULL
+			(per_rank_threshold_active && local_target > partial_full_threshold) ? 1ULL : 0ULL
 		};
 #ifdef RICH_MPI
 		MPI_Allreduce(MPI_IN_PLACE, counts, 2, MPI_UNSIGNED_LONG_LONG,
 			MPI_SUM, MPI_COMM_WORLD);
 #endif
-		return counts[1] > 0 || counts[0] > global_partial_full_threshold;
+		return counts[1] > 0 ||
+			(global_threshold_active && counts[0] > global_partial_full_threshold);
 	};
 
 	vector<size_t> seed;
@@ -2264,7 +2339,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			size_t const two_shell_count = seed.size() + seed_depth_two.size();
 			unsigned long long s3_counts[3] = {
 				static_cast<unsigned long long>(two_shell_count),
-				(effective_partial_build_fraction < 1.0 &&
+				(per_rank_threshold_active &&
 				 two_shell_count > partial_full_threshold) ? 1ULL : 0ULL,
 				seed_depth_two.empty() ? 0ULL : 1ULL
 			};
@@ -2273,8 +2348,8 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				MPI_SUM, MPI_COMM_WORLD);
 #endif
 			bool const two_shell_exceeds =
-				effective_partial_build_fraction < 1.0 &&
-				(s3_counts[1] > 0ULL || s3_counts[0] > global_partial_full_threshold);
+				(per_rank_threshold_active && s3_counts[1] > 0ULL) ||
+				(global_threshold_active && s3_counts[0] > global_partial_full_threshold);
 			bool const try_shell_three = !two_shell_exceeds && (s3_counts[2] > 0ULL);
 			if(try_shell_three)
 			{
@@ -2286,17 +2361,20 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #endif
 				bool local_fits_s3 = true;
 				bool global_fits_s3 = true;
-				if(effective_partial_build_fraction < 1.0)
+				if(any_partial_threshold_active)
 				{
-					local_fits_s3 =
-						two_shell_count + depth_three.size() <= partial_full_threshold;
-					unsigned long long global_with_s3 = static_cast<unsigned long long>(
-						two_shell_count + (local_fits_s3 ? depth_three.size() : 0));
+					local_fits_s3 = !per_rank_threshold_active ||
+						(two_shell_count + depth_three.size() <= partial_full_threshold);
+					if(global_threshold_active)
+					{
+						unsigned long long global_with_s3 = static_cast<unsigned long long>(
+							two_shell_count + (local_fits_s3 ? depth_three.size() : 0));
 #ifdef RICH_MPI
-					MPI_Allreduce(MPI_IN_PLACE, &global_with_s3, 1,
-						MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+						MPI_Allreduce(MPI_IN_PLACE, &global_with_s3, 1,
+							MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 #endif
-					global_fits_s3 = global_with_s3 <= global_partial_full_threshold;
+						global_fits_s3 = global_with_s3 <= global_partial_full_threshold;
+					}
 				}
 				if(local_fits_s3 && global_fits_s3)
 					seed_depth_two.insert(seed_depth_two.end(),
@@ -2377,6 +2455,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				points.size() == canonical_count;
 			bool const external_canonical_ok =
 				!cached_canonical_ok &&
+				spherical_shell_projector_ == nullptr &&
 				individual_mesh_target_ids_.empty() &&
 				tess_.GetPointNo() == canonical_count &&
 				points.size() == canonical_count &&
@@ -2498,8 +2577,10 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			bool partial_build_failed = false;
 			string partial_build_error;
 			++mesh_record.attempts;
+#ifdef RICH_MPI
 			// The re-expansion check applies to this attempt's closure only.
 			size_t const reexpansions_at_attempt = mesh_record.reexpansions;
+#endif
 			double const partial_start = mesh_timing ? IndividualHydroWallTime() : 0;
 			try
 			{
@@ -3655,10 +3736,18 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	IndividualCanonicalWriteLog const* const WriteLog =
 		dynamic_cast<IndividualCanonicalWriteLog const*>(&eu_);
 	bool const LogForwardable = WriteLog != nullptr && WriteLog->ForwardsCanonicalWrites();
+	FluxCalculator3D const& FullStateFluxCalc = GetFullStateFluxCalculator();
 	bool const UseActiveIncidentFaceVel =
-		dynamic_cast<ConditionActionFlux1 const*>(&GetFullStateFluxCalculator()) != nullptr;
+		typeid(FullStateFluxCalc) == typeid(ConditionActionFlux1);
 #ifdef RICH_MPI
-	bool const need_pre_flux_extensives_sync = !(UseActiveIncidentFaceVel && LogForwardable);
+	bool const SafePreFluxExtensivesSkip =
+		UseActiveIncidentFaceVel &&
+		LogForwardable &&
+		(typeid(eu_) == typeid(DefaultExtensiveUpdater) ||
+		 typeid(eu_) == typeid(ConditionExtensiveUpdater3D)) &&
+		typeid(cu_) == typeid(DefaultCellUpdater) &&
+		IsKnownSafeIndividualSource(source_);
+	bool const need_pre_flux_extensives_sync = !SafePreFluxExtensivesSkip;
 #else
 	bool const need_pre_flux_extensives_sync = true;
 #endif
@@ -3677,7 +3766,10 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				IndividualAdjacencyRecord());
 		size_t const owned_count = event_view.localSize();
 		size_t const mesh_size = tess_.getMeshPoints().size();
+		size_t const scratch_soft_cap = 4 * std::max<size_t>(canonical_count, 4096);
 		thread_local vector<int> ghost_owner;
+		ThreadLocalCapacityCapGuard<vector<int> > const ghost_owner_cap_guard{
+			ghost_owner, scratch_soft_cap};
 		ghost_owner.assign(mesh_size, -1);
 		int rank = 0;
 #ifdef RICH_MPI
@@ -3693,6 +3785,8 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		}
 #endif
 		thread_local vector<unsigned char> ghost_outside;
+		ThreadLocalCapacityCapGuard<vector<unsigned char> > const ghost_outside_cap_guard{
+			ghost_outside, scratch_soft_cap};
 		size_t const ghost_span = mesh_size > owned_count ? (mesh_size - owned_count) : 0;
 		ghost_outside.resize(ghost_span);
 		for(size_t g = 0; g < ghost_span; ++g)
@@ -3878,7 +3972,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	// from the flux-updated extensive state before source evaluation.
 #ifdef RICH_MPI
 	bool const is_default_cell_updater =
-		dynamic_cast<DefaultCellUpdater const*>(&cu_) != nullptr;
+		typeid(cu_) == typeid(DefaultCellUpdater);
 	bool const entropy_dup_mapping_ok = partial_dup_mapping_ok;
 	auto const sync_entropy_ghost_extensives = [&]()
 	{
@@ -3980,7 +4074,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 										if(!(std::isfinite(Ek) && std::isfinite(E_check) &&
 										     Ek < 0.25 * kDblMax && E_check < 0.25 * kDblMax) ||
 										   E_check < 0.0051 * (E_check + Ek) ||
-										   (!scale_entropy_gate && ext.internal_energy < 0.0051 * ext.energy))
+										   ext.internal_energy < 0.0051 * ext.energy)
 											may_enter_hrke = true;
 									}
 								}
@@ -4028,6 +4122,8 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		if(direct_full_identity_mesh)
 		{
 			thread_local vector<double> mm_flat;
+			ThreadLocalCapacityCapGuard<vector<double> > const mm_flat_cap_guard{
+				mm_flat, 16 * std::max<size_t>(canonical_count, 4096)};
 			mm_flat.resize(owned_n * 4);
 			for(size_t local = 0; local < owned_n; ++local)
 			{
@@ -4182,8 +4278,11 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	{
 		vector<Vector3D> next_point_velocities;
 		pm_(tess_, local_cells, context.event_time, next_point_velocities);
-        RoundCells3D const* const RoundCellsMotion = dynamic_cast<RoundCells3D const*>(&pm_);
-        if(pm_.MovedPoints() && RoundCellsMotion != nullptr)
+        RoundCells3D const* const RoundCellsMotion =
+            (typeid(pm_) == typeid(RoundCells3D))
+                ? static_cast<RoundCells3D const*>(&pm_)
+                : nullptr;
+        if(RoundCellsMotion != nullptr && pm_.MovedPoints())
         {
             // Hydrostatic-gated leapfrog midpoint gravity velocity shift:
             // in ballistic gravity-dominated cells (2*P < |g|*R*rho), shifts
@@ -4594,103 +4693,114 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 		suggest_l2g.size() == owned_n);
 	for(size_t local = 0; local_suggest_identity && local < owned_n; ++local)
 		local_suggest_identity = (suggest_l2g[local] == local);
+	size_t const suggest_soft_cap = 4 * std::max<size_t>(cells_.size(), 4096);
 	thread_local vector<double> local_limits;
+	ThreadLocalCapacityCapGuard<vector<double> > const local_limits_cap_guard{
+		local_limits, suggest_soft_cap};
+	double const anchor_dt = (context.anchor_time_step > 0.0 &&
+		std::isfinite(context.anchor_time_step)) ? context.anchor_time_step : 0.0;
 	local_limits.assign(owned_n, std::numeric_limits<double>::infinity());
 	{
-		// Sync only 24 B Vector3D velocities (8.3x smaller MPI payload than
-		// ~200 B ComputationalCell3D) for passive owned + MPI ghost neighbors
-		// needed by CourantFriedrichsLewy's shear guard, reusing thread-local
-		// scratch vectors to avoid per-event mmap/munmap page-fault overhead.
-		thread_local vector<Vector3D> local_velocities;
-		bool direct_vel_exchange = false;
-#ifdef RICH_MPI
-		{
-			size_t const total_points = tess_.GetTotalPointNumber();
-			bool local_direct_vel_ok = local_suggest_identity &&
-				!tess_.HasPeriodic() &&
-				owned_n == tess_.GetAllPointsNo() &&
-				total_points >= owned_n &&
-				total_points == tess_.getMeshPoints().size();
-			if(local_direct_vel_ok)
-			{
-				auto const peers = tess_.GetDuplicatedProcs();
-				auto const& dup_pts = tess_.GetDuplicatedPoints();
-				auto const& dup_all = tess_.GetDuplicatedAllPointIndices();
-				auto const& ghost_indices = tess_.GetGhostIndeces();
-				if(peers.size() != dup_pts.size() ||
-				   peers.size() != dup_all.size() ||
-				   peers.size() != ghost_indices.size())
-					local_direct_vel_ok = false;
-				vector<unsigned char> ghost_covered(
-					local_direct_vel_ok ? (total_points - owned_n) : 0, 0);
-				for(size_t p = 0; local_direct_vel_ok && p < peers.size(); ++p)
-				{
-					if(dup_pts[p].size() != dup_all[p].size())
-					{
-						local_direct_vel_ok = false;
-						break;
-					}
-					for(size_t k = 0; k < dup_pts[p].size(); ++k)
-					{
-						size_t const idx = dup_pts[p][k];
-						if(idx >= owned_n || dup_all[p][k] != idx ||
-						   tess_.GetInputIndexForAllPoint(idx) != idx)
-						{
-							local_direct_vel_ok = false;
-							break;
-						}
-					}
-					for(size_t g : ghost_indices[p])
-					{
-						if(g < owned_n || g >= total_points)
-						{
-							local_direct_vel_ok = false;
-							break;
-						}
-						ghost_covered[g - owned_n] = 1;
-					}
-				}
-				for(size_t g = owned_n; local_direct_vel_ok && g < total_points; ++g)
-					if(ghost_covered[g - owned_n] == 0 && !tess_.IsPointOutsideBox(g))
-						local_direct_vel_ok = false;
-			}
-			int ok_int = local_direct_vel_ok ? 1 : 0;
-			MPI_Allreduce(MPI_IN_PLACE, &ok_int, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-			direct_vel_exchange = (ok_int != 0);
-		}
-#endif
-		if(direct_vel_exchange)
-		{
-#ifdef RICH_MPI
-			local_velocities.resize(owned_n);
-			for(size_t local = 0; local < owned_n; ++local)
-				local_velocities[local] = cells_[local].velocity;
-			MPI_exchange_data(tess_, local_velocities, true);
-#endif
-		}
-		else
-		{
-			thread_local vector<Vector3D> canonical_velocities;
-			canonical_velocities.resize(cells_.size());
-			for(size_t global = 0; global < cells_.size(); ++global)
-				canonical_velocities[global] = cells_[global].velocity;
-			view.gatherOwnedInto(canonical_velocities, local_velocities);
-			tess_.SyncPartialBuildDataReadOnly(local_velocities, canonical_velocities);
-		}
 		thread_local vector<ComputationalCell3D> local_cells;
-		bool const is_cfl = dynamic_cast<CourantFriedrichsLewy const*>(&tsc_) != nullptr;
-		if(!is_cfl)
+		ThreadLocalCapacityCapGuard<vector<ComputationalCell3D> > const local_cells_cap_guard{
+			local_cells, suggest_soft_cap};
+		bool const is_exact_cfl = (typeid(tsc_) == typeid(CourantFriedrichsLewy));
+		bool const safe_sparse_local_cells = is_exact_cfl &&
+			IsKnownSafeIndividualSource(
+				static_cast<CourantFriedrichsLewy const&>(tsc_).GetSource());
+		if(!safe_sparse_local_cells)
 		{
-			// Reset passive slots for any hypothetical custom TimeStepFunction3D
-			// that reads non-velocity fields on passive cells.
-			local_cells.assign(local_velocities.size(), ComputationalCell3D());
-			for(size_t idx = 0; idx < local_velocities.size(); ++idx)
-				local_cells[idx].velocity = local_velocities[idx];
-			for(size_t const local : local_context.active_indices)
-				local_cells[local] = cells_.at(view.localToGlobal(local));
+			// Custom TimeStepFunction3D or custom SourceTerm3D may read full
+			// primitive fields on passive owned or ghost cells.
+			view.gatherOwnedInto(cells_, local_cells);
+			tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
 		}
 		else
 		{
+			// Sync only 24 B Vector3D velocities (8.3x smaller MPI payload than
+			// ~200 B ComputationalCell3D) for passive owned + MPI ghost neighbors
+			// needed by CourantFriedrichsLewy's shear guard, reusing thread-local
+			// scratch vectors to avoid per-event mmap/munmap page-fault overhead.
+			thread_local vector<Vector3D> local_velocities;
+			ThreadLocalCapacityCapGuard<vector<Vector3D> > const local_velocities_cap_guard{
+				local_velocities, suggest_soft_cap};
+			bool direct_vel_exchange = false;
+#ifdef RICH_MPI
+			{
+				size_t const total_points = tess_.GetTotalPointNumber();
+				bool local_direct_vel_ok = local_suggest_identity &&
+					!tess_.HasPeriodic() &&
+					owned_n == tess_.GetAllPointsNo() &&
+					total_points >= owned_n &&
+					total_points == tess_.getMeshPoints().size();
+				if(local_direct_vel_ok)
+				{
+					auto const peers = tess_.GetDuplicatedProcs();
+					auto const& dup_pts = tess_.GetDuplicatedPoints();
+					auto const& dup_all = tess_.GetDuplicatedAllPointIndices();
+					auto const& ghost_indices = tess_.GetGhostIndeces();
+					if(peers.size() != dup_pts.size() ||
+					   peers.size() != dup_all.size() ||
+					   peers.size() != ghost_indices.size())
+						local_direct_vel_ok = false;
+					vector<unsigned char> ghost_covered(
+						local_direct_vel_ok ? (total_points - owned_n) : 0, 0);
+					for(size_t p = 0; local_direct_vel_ok && p < peers.size(); ++p)
+					{
+						if(dup_pts[p].size() != dup_all[p].size())
+						{
+							local_direct_vel_ok = false;
+							break;
+						}
+						for(size_t k = 0; k < dup_pts[p].size(); ++k)
+						{
+							size_t const idx = dup_pts[p][k];
+							if(idx >= owned_n || dup_all[p][k] != idx ||
+							   tess_.GetInputIndexForAllPoint(idx) != idx)
+							{
+								local_direct_vel_ok = false;
+								break;
+							}
+						}
+						for(size_t g : ghost_indices[p])
+						{
+							if(g < owned_n || g >= total_points)
+							{
+								local_direct_vel_ok = false;
+								break;
+							}
+							ghost_covered[g - owned_n] = 1;
+						}
+					}
+					for(size_t g = owned_n; local_direct_vel_ok && g < total_points; ++g)
+						if(ghost_covered[g - owned_n] == 0 && !tess_.IsPointOutsideBox(g))
+							local_direct_vel_ok = false;
+				}
+				int ok_int = local_direct_vel_ok ? 1 : 0;
+				MPI_Allreduce(MPI_IN_PLACE, &ok_int, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+				direct_vel_exchange = (ok_int != 0);
+			}
+#endif
+			if(direct_vel_exchange)
+			{
+#ifdef RICH_MPI
+				local_velocities.resize(owned_n);
+				for(size_t local = 0; local < owned_n; ++local)
+					local_velocities[local] = cells_[local].velocity;
+				MPI_exchange_data(tess_, local_velocities, true);
+#endif
+			}
+			else
+			{
+				thread_local vector<Vector3D> canonical_velocities;
+				ThreadLocalCapacityCapGuard<vector<Vector3D> > const canonical_velocities_cap_guard{
+					canonical_velocities, suggest_soft_cap};
+				canonical_velocities.resize(cells_.size());
+				for(size_t global = 0; global < cells_.size(); ++global)
+					canonical_velocities[global] = cells_[global].velocity;
+				view.gatherOwnedInto(canonical_velocities, local_velocities);
+				tess_.SyncPartialBuildDataReadOnly(local_velocities, canonical_velocities);
+			}
 			local_cells.resize(local_velocities.size());
 			if(local_context.active_indices.empty())
 			{
@@ -4709,7 +4819,8 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 				for(size_t idx = owned_n; idx < local_velocities.size(); ++idx)
 					local_cells[idx].velocity = local_velocities[idx];
 			}
-			else if(local_context.active_indices.size() < local_velocities.size() / 16)
+			else if(!tess_.HasPeriodic() &&
+			        local_context.active_indices.size() < local_velocities.size() / 16)
 			{
 				auto const& all_face_neighbors = tess_.GetAllFaceNeighbors();
 				bool const use_bulk_faces = all_face_neighbors.size() >= tess_.GetTotalFacesNumber();
@@ -4742,17 +4853,75 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 		}
 		tsc_.SuggestIndividualTimeSteps(tess_, local_cells, eos_, face_vel_scratch_,
 			context.event_time, local_context, local_limits);
-	}
-	if(individual_limit_reason_.size() != extensive_.size())
-		individual_limit_reason_.assign(extensive_.size(), 0);
-	for(size_t const local : local_context.active_indices)
-	{
-		size_t const global = local_suggest_identity ? local : view.localToGlobal(local);
-		individual_limit_reason_.at(global) = 0;
-		if(local_limits.at(local) < time_step_limits.at(global))
-			individual_limit_reason_.at(global) = 1;
-		time_step_limits.at(global) = std::min(
-			time_step_limits.at(global), local_limits.at(local));
+		if(individual_limit_reason_.size() != extensive_.size())
+			individual_limit_reason_.assign(extensive_.size(), 0);
+		bool has_sub_anchor_hydro = false;
+		for(size_t const local : local_context.active_indices)
+		{
+			size_t const global = local_suggest_identity ? local : view.localToGlobal(local);
+			individual_limit_reason_.at(global) = 0;
+			if(local_limits.at(local) < time_step_limits.at(global))
+			{
+				individual_limit_reason_.at(global) = 1;
+				if(anchor_dt > 0.0 && local_limits.at(local) < anchor_dt)
+					has_sub_anchor_hydro = true;
+			}
+			time_step_limits.at(global) = std::min(
+				time_step_limits.at(global), local_limits.at(local));
+		}
+		if(has_sub_anchor_hydro)
+		{
+			if(safe_sparse_local_cells)
+			{
+				// Distinguish pure wave-speed hydro CFL (reason 1) from source limits
+				// (reason 5) via the pure read-only cached source query so anchor
+				// hysteresis never relaxes a cell constrained by SourceTerm3D below
+				// anchor_dt (even when SourceCFL >= 0.82 or source_limit lies in
+				// (hydro_limit, anchor_dt)).
+				auto const& cfl_ref = static_cast<CourantFriedrichsLewy const&>(tsc_);
+				double const source_cfl = cfl_ref.GetSourceCFL();
+				thread_local vector<double> source_check_limits;
+				ThreadLocalCapacityCapGuard<vector<double> > const source_check_cap_guard{
+					source_check_limits, suggest_soft_cap};
+				source_check_limits.assign(local_cells.size(),
+					std::numeric_limits<double>::infinity());
+				cfl_ref.GetSource().SuggestIndividualTimeSteps(
+					tess_, local_cells, local_context, source_check_limits);
+				for(size_t const local : local_context.active_indices)
+				{
+					size_t const global = local_suggest_identity ? local : view.localToGlobal(local);
+					if(individual_limit_reason_.at(global) != 1 ||
+					   !(local_limits.at(local) < anchor_dt))
+						continue;
+					double const raw_src = local < source_check_limits.size() ?
+						source_check_limits[local] : std::numeric_limits<double>::infinity();
+					double src_lim = std::numeric_limits<double>::infinity();
+					if(std::isnan(raw_src) || std::isnan(source_cfl))
+						src_lim = std::numeric_limits<double>::quiet_NaN();
+					else if(std::isfinite(raw_src) && std::isfinite(source_cfl))
+					{
+						if(raw_src <= 0.0 || source_cfl <= 0.0)
+							src_lim = raw_src * source_cfl;
+						else if(raw_src < std::numeric_limits<double>::max() / std::max(1.0, source_cfl))
+							src_lim = raw_src * source_cfl;
+					}
+					if(!(src_lim >= anchor_dt))
+						individual_limit_reason_.at(global) = 5;
+				}
+			}
+			else
+			{
+				// Custom TimeStepFunction3D or custom SourceTerm3D: avoid invoking
+				// SuggestIndividualTimeSteps twice and never relax unknown limits.
+				for(size_t const local : local_context.active_indices)
+				{
+					size_t const global = local_suggest_identity ? local : view.localToGlobal(local);
+					if(individual_limit_reason_.at(global) == 1 &&
+					   local_limits.at(local) < anchor_dt)
+						individual_limit_reason_.at(global) = 5;
+				}
+			}
+		}
 	}
 	// Guard floor: the smallest cached hydro/source limit over the owned cells.
 	double guard_floor = std::numeric_limits<double>::infinity();
@@ -4967,6 +5136,11 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 				drift_id = cells_[global].ID;
 			}
 		}
+		else if(anchor_dt > 0.0 && std::isfinite(limit) && limit < anchor_dt &&
+		        individual_limit_reason_.at(global) == 1)
+		{
+			individual_limit_reason_.at(global) = 2;
+		}
 	}
 	}
 	// Step audit: an interval must never outlast the limit in force when it
@@ -5047,6 +5221,11 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 						tightest_id = cells_[global].ID;
 					}
 				}
+				else if(anchor_dt > 0.0 && std::isfinite(limit) && limit < anchor_dt &&
+				        individual_limit_reason_.at(global) == 1)
+				{
+					individual_limit_reason_.at(global) = 3;
+				}
 			}
 			double const thermal = extensive_[global].internal_energy;
 			if(change.thermal_loss > 0 && interval > 0 && thermal > 0 &&
@@ -5066,6 +5245,11 @@ void HDSim3D::suggestIndividualTimeSteps(const IndividualStepContext& context,
 						thermal_tightest = ratio;
 						thermal_id = cells_[global].ID;
 					}
+				}
+				else if(anchor_dt > 0.0 && std::isfinite(limit) && limit < anchor_dt &&
+				        individual_limit_reason_.at(global) == 1)
+				{
+					individual_limit_reason_.at(global) = 4;
 				}
 			}
 			change.mass_at_activation = mass;
@@ -5159,9 +5343,35 @@ bool HDSim3D::SynchronizedTimeStepLimits(
 	accelerations.clear();
 	source_.SynchronizedIndividualLimits(tess_, cells_, extensive_, getTime(),
 		source_limits, accelerations);
+	individual_limit_reason_.assign(N, 0);
+	double const source_cfl = cfl->GetSourceCFL();
 	for(size_t local = 0; local < N; ++local)
-		limits[local] = std::min(limits[local],
-			source_limits[local] * cfl->GetSourceCFL());
+	{
+		double const hydro_cfl_only = limits[local];
+		double const raw_src = source_limits[local];
+		double src_lim = std::numeric_limits<double>::infinity();
+		if(std::isnan(raw_src) || std::isnan(source_cfl))
+			src_lim = std::numeric_limits<double>::quiet_NaN();
+		else if(std::isfinite(raw_src) && std::isfinite(source_cfl))
+		{
+			if(raw_src <= 0.0 || source_cfl <= 0.0)
+				src_lim = raw_src * source_cfl;
+			else if(raw_src < std::numeric_limits<double>::max() / std::max(1.0, source_cfl))
+				src_lim = raw_src * source_cfl;
+		}
+		limits[local] = std::min(hydro_cfl_only, src_lim);
+		if(std::isfinite(limits[local]) && limits[local] > 0.0)
+		{
+			// Anchor hysteresis only relaxes cells with limit >= 0.82 * anchor_dt
+			// up to anchor_dt <= limit / 0.82. Mark reason 5 whenever src_lim binds
+			// or could lie below anchor_dt (src_lim * 0.82 < hydro_cfl_only).
+			bool const source_constrains_hysteresis =
+				!(std::isfinite(hydro_cfl_only) && hydro_cfl_only > 0.0) ||
+				(std::isfinite(src_lim) &&
+				 (src_lim <= hydro_cfl_only || src_lim * 0.82 < hydro_cfl_only));
+			individual_limit_reason_[local] = source_constrains_hysteresis ? 5 : 1;
+		}
+	}
 	// As suggestIndividualTimeSteps: a generator may close at most a fraction
 	// of the distance to a face neighbour, with the same floor of four bins
 	// below the cell's own limit.  New neighbours (at rest) change this bound.
@@ -5217,7 +5427,16 @@ bool HDSim3D::SynchronizedTimeStepLimits(
 				++sync_below_floor;
 				limit = guard_floor;
 			}
-			limits[local] = std::min(limits[local], limit);
+			if(limit < limits[local])
+			{
+				limits[local] = limit;
+				individual_limit_reason_[local] = 2;
+			}
+			else if(individual_limit_reason_[local] == 1 &&
+			        std::isfinite(limit) && limit * 0.82 < own_limit)
+			{
+				individual_limit_reason_[local] = 2;
+			}
 		}
 	{
 		unsigned long long below = sync_below_floor;

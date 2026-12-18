@@ -753,6 +753,7 @@ void DistributedGravityCalculator::getSendListHelper(const LocalNode *localNode,
     boost::container::flat_set<int> ranksToOpen;
     typename EnvironmentAgent<Vector3D>::RanksSet tempRanks;
     bool tempRanksReady = false;
+    bool tempRanksOverflow = false;
 
     for(int _rank : targetRanks)
     {
@@ -773,12 +774,23 @@ void DistributedGravityCalculator::getSendListHelper(const LocalNode *localNode,
                 if(!tempRanksReady)
                 {
                     double const localWidth = localNode->boundingBox.getWidth();
-                    double const radius = std::max(localWidth / this->theta,
-                                                   1.73205080756887729353 * localWidth);
-                    tempRanks = this->environmentAgent->getIntersectingRanks(localNode->value.CM, radius);
+                    if(this->theta <= localWidth / std::numeric_limits<double>::max())
+                    {
+                        tempRanksOverflow = true;
+                    }
+                    else
+                    {
+                        double const radius = std::max(localWidth / this->theta,
+                                                       1.73205080756887729353 * localWidth);
+                        tempRanks = this->environmentAgent->getIntersectingRanks(localNode->value.CM, radius);
+                    }
                     tempRanksReady = true;
                 }
-                if(tempRanks.find(_rank) != tempRanks.end())
+                if(tempRanksOverflow)
+                {
+                    shouldOpen = true;
+                }
+                else if(tempRanks.find(_rank) != tempRanks.end())
                 {
                     shouldOpen = this->remoteRequiresOpeningNode(localNode, remoteNodes);
                 }

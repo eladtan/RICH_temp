@@ -408,14 +408,6 @@ message(STATUS "RICH files that run VOLT stages: ${RICH_STAGE_SRC}")
 
 add_executable(${EXE_NAME} ${TEST_SRC} ${RICH_SRC})
 
-# icpx 2024.2.0 segfaults in VPlan parseMinMaxReduction under -fp-speculation=safe
-# on Intel-guarded "#pragma omp simd reduction(min/max)" loops (misc/utils.cpp).
-if(DEFINED INTEL)
-    set_source_files_properties(
-        "${PROJECT_SOURCE_DIR}/misc/utils.cpp"
-        PROPERTIES COMPILE_OPTIONS "-fp-speculation=fast")
-endif()
-
 if(${MIXED_BUILD})
     message(STATUS "Mixed build: marking some files for debug")
     mark_debug_sources("${EXE_NAME}")

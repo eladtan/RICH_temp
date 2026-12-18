@@ -4,6 +4,7 @@
 #include "ExtensiveUpdaterKernels.hpp"
 #include "VOLT/VOLT.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -239,13 +240,19 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
     // DefaultExtensiveUpdater::UpdateIndividual cannot inject spurious quadratic heating into cold
     // hypersonic cells and bypass DefaultCellUpdater::EntropyFix.
     const std::size_t owned_count = tess.GetPointNo();
-    auto const set_conservative_internal_energy = [](Conserved3D& ext)
+    std::atomic<unsigned char> touched_invalid{0};
+    auto const set_conservative_internal_energy = [&](Conserved3D& ext)
     {
         if(!(ext.mass > 0.0))
+        {
+            touched_invalid.store(1, std::memory_order_relaxed);
             return;
+        }
         const double Eknew = 0.5 * (ext.momentum.x * ext.momentum.x +
             ext.momentum.y * ext.momentum.y + ext.momentum.z * ext.momentum.z) / ext.mass;
         ext.internal_energy = ext.energy - Eknew;
+        if(IndividualHydroInvalidComponentMask(ext) != 0)
+            touched_invalid.store(1, std::memory_order_relaxed);
     };
     if(canonical_extensives != nullptr && RegularUpdate_.LastCanonicalWritesComplete())
     {
@@ -271,20 +278,29 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
                 {
                     std::size_t const idx = context.active_indices[k];
                     if(idx < owned_count && idx < extensives.size())
+                    {
                         set_conservative_internal_energy(extensives[idx]);
+                        if(idx < canonical_count)
+                        {
+                            (*canonical_extensives)[idx].internal_energy = extensives[idx].internal_energy;
+                            if(IndividualHydroInvalidComponentMask((*canonical_extensives)[idx]) != 0)
+                                touched_invalid.store(1, std::memory_order_relaxed);
+                        }
+                    }
                 });
             }
         }
         else
         {
+            std::vector<std::uint8_t> local_written;
+            Tessellation3D::AllPointsMap const& all_points_map = tess.GetIndicesInAllPoints();
             if(!writes.empty())
             {
                 std::vector<std::uint8_t> canonical_written(canonical_count, 0);
                 for(IndividualCanonicalWrite const& write : writes)
                     if(write.CanonicalIndex < canonical_count)
                         canonical_written[write.CanonicalIndex] = 1;
-
-                Tessellation3D::AllPointsMap const& all_points_map = tess.GetIndicesInAllPoints();
+                local_written.assign(owned_count, 0);
                 auto map_it = all_points_map.begin();
                 auto const map_end = all_points_map.end();
                 std::unordered_map<std::size_t, std::size_t> written_id_to_canonical;
@@ -325,16 +341,52 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
                             canonical_index = found->second;
                     }
                     if(canonical_index < canonical_count && canonical_written[canonical_index] != 0)
+                    {
                         extensives[i].internal_energy =
                             (*canonical_extensives)[canonical_index].internal_energy;
+                        local_written[i] = 1;
+                    }
                 }
             }
-            VOLT::HostParallelFor("rich.hydro.update", context.active_indices.size(), [&](std::size_t k)
+            std::unordered_map<std::size_t, std::size_t> all_id_to_canonical;
+            bool built_all_id_map = false;
+            for(std::size_t const idx : context.active_indices)
             {
-                std::size_t const idx = context.active_indices[k];
-                if(idx < owned_count && idx < extensives.size())
-                    set_conservative_internal_energy(extensives[idx]);
-            });
+                if(idx >= owned_count || idx >= extensives.size() ||
+                   (idx < local_written.size() && local_written[idx] != 0))
+                    continue;
+                set_conservative_internal_energy(extensives[idx]);
+                std::size_t canonical_index = canonical_count;
+                auto const map_it = all_points_map.find(idx);
+                if(map_it != all_points_map.end() &&
+                   map_it->second < canonical_count &&
+                   (canonical_cells == nullptr ||
+                    (idx < cells.size() && (*canonical_cells)[map_it->second].ID == cells[idx].ID)))
+                {
+                    canonical_index = map_it->second;
+                }
+                else if(idx < canonical_count &&
+                   (canonical_cells == nullptr ||
+                    (idx < cells.size() && (*canonical_cells)[idx].ID == cells[idx].ID)))
+                {
+                    canonical_index = idx;
+                }
+                else if(canonical_cells != nullptr && idx < cells.size())
+                {
+                    if(!built_all_id_map)
+                    {
+                        all_id_to_canonical.reserve(canonical_count);
+                        for(std::size_t c = 0; c < canonical_count; ++c)
+                            all_id_to_canonical.emplace((*canonical_cells)[c].ID, c);
+                        built_all_id_map = true;
+                    }
+                    auto const found = all_id_to_canonical.find(cells[idx].ID);
+                    if(found != all_id_to_canonical.end())
+                        canonical_index = found->second;
+                }
+                if(canonical_index < canonical_count)
+                    set_conservative_internal_energy((*canonical_extensives)[canonical_index]);
+            }
         }
     }
     else
@@ -361,16 +413,6 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
         });
     }
 
-    if(SequenceEmpty)
-    {
-        // No action can run; the inner updater has already validated owned work and canonical states collectively.
-        for(std::size_t index : context.active_indices)
-            if(index >= owned_count || index >= cells.size() || index >= extensives.size())
-                throw std::out_of_range("Condition extensive individual cell is out of range");
-        LastCallForwarded_ = RegularUpdate_.LastCanonicalWritesComplete();
-        return;
-    }
-
 	std::exception_ptr action_exception;
 	std::size_t action_index = std::numeric_limits<std::size_t>::max();
 	try
@@ -378,15 +420,18 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
 		for(std::size_t index : context.active_indices)
 		{
 			action_index = index;
-			if(index >= tess.GetPointNo() || index >= cells.size() || index >= extensives.size())
+			if(index >= owned_count || index >= cells.size() || index >= extensives.size())
 				throw std::out_of_range("Condition extensive individual cell is out of range");
-			for(const auto& item : sequence_)
-				if((*item.first)(index, tess, cells, time))
-				{
-					(*item.second)(fluxes, tess, context.cellTimeStep(index), cells,
-						extensives, index, time);
-					break;
-				}
+			if(!SequenceEmpty)
+			{
+				for(const auto& item : sequence_)
+					if((*item.first)(index, tess, cells, time))
+					{
+						(*item.second)(fluxes, tess, context.cellTimeStep(index), cells,
+							extensives, index, time);
+						break;
+					}
+			}
 		}
 	}
 	catch(...)
@@ -397,36 +442,39 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
 	std::size_t invalid_index = owned_count;
 	std::uint64_t invalid_component_mask = 0;
 	bool invalid_canonical = false;
-	std::vector<std::uint64_t> owned_masks(owned_count, 0);
-	VOLT::HostParallelFor("rich.hydro.update", owned_count, [&](std::size_t index)
+	if(!SequenceEmpty || touched_invalid.load(std::memory_order_relaxed) != 0)
 	{
-		owned_masks[index] = IndividualHydroInvalidComponentMask(extensives[index]);
-	});
-	for(std::size_t index = 0; index < owned_count; ++index)
-	{
-		if(owned_masks[index] != 0)
+		std::vector<std::uint64_t> owned_masks(owned_count, 0);
+		VOLT::HostParallelFor("rich.hydro.update", owned_count, [&](std::size_t index)
 		{
-			invalid_component_mask = owned_masks[index];
-			invalid_index = index;
-			break;
-		}
-	}
-	if(invalid_component_mask == 0 && canonical_extensives != nullptr)
-	{
-		const std::size_t canonical_count = canonical_extensives->size();
-		std::vector<std::uint64_t> canonical_masks(canonical_count, 0);
-		VOLT::HostParallelFor("rich.hydro.update", canonical_count, [&](std::size_t index)
-		{
-			canonical_masks[index] = IndividualHydroInvalidComponentMask((*canonical_extensives)[index]);
+			owned_masks[index] = IndividualHydroInvalidComponentMask(extensives[index]);
 		});
-		for(std::size_t index = 0; index < canonical_count; ++index)
+		for(std::size_t index = 0; index < owned_count; ++index)
 		{
-			if(canonical_masks[index] != 0)
+			if(owned_masks[index] != 0)
 			{
-				invalid_component_mask = canonical_masks[index];
+				invalid_component_mask = owned_masks[index];
 				invalid_index = index;
-				invalid_canonical = true;
 				break;
+			}
+		}
+		if(invalid_component_mask == 0 && canonical_extensives != nullptr)
+		{
+			const std::size_t canonical_count = canonical_extensives->size();
+			std::vector<std::uint64_t> canonical_masks(canonical_count, 0);
+			VOLT::HostParallelFor("rich.hydro.update", canonical_count, [&](std::size_t index)
+			{
+				canonical_masks[index] = IndividualHydroInvalidComponentMask((*canonical_extensives)[index]);
+			});
+			for(std::size_t index = 0; index < canonical_count; ++index)
+			{
+				if(canonical_masks[index] != 0)
+				{
+					invalid_component_mask = canonical_masks[index];
+					invalid_index = index;
+					invalid_canonical = true;
+					break;
+				}
 			}
 		}
 	}
@@ -442,7 +490,11 @@ void ConditionExtensiveUpdater3D::UpdateIndividual(
 		MPI_COMM_WORLD);
 #endif
 	if(first_failing_rank == std::numeric_limits<int>::max())
+	{
+		if(SequenceEmpty)
+			LastCallForwarded_ = RegularUpdate_.LastCanonicalWritesComplete();
 		return;
+	}
 
 	std::string failure_message = action_exception ?
 		"Individual condition action failed" :

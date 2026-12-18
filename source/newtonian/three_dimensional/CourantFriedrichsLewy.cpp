@@ -244,6 +244,45 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 		? context.anchor_time_step
 		: 0.0;
 
+	bool const has_periodic = tess.HasPeriodic();
+	std::size_t const owned_n = tess.GetPointNo();
+	std::vector<std::size_t> periodic_state_index;
+	if(has_periodic)
+	{
+		std::size_t const total_points = tess.GetTotalPointNumber();
+		std::vector<unsigned char> filled_ghost(total_points, 0);
+		for(auto const& entry : tess.GetIndicesInAllPoints())
+			if(entry.first < total_points)
+				filled_ghost[entry.first] = 1;
+#ifdef RICH_MPI
+		for(auto const& ghost_list : tess.GetGhostIndeces())
+			for(std::size_t g : ghost_list)
+				if(g < total_points)
+					filled_ghost[g] = 1;
+#endif
+		periodic_state_index.assign(total_points, std::numeric_limits<std::size_t>::max());
+		for(std::size_t p = 0; p < total_points; ++p)
+		{
+			if(p < owned_n || !tess.IsPointOutsideBox(p))
+			{
+				periodic_state_index[p] = p;
+			}
+			else if(tess.IsPeriodicImage(p))
+			{
+				if(filled_ghost[p] != 0 && p < cells.size())
+				{
+					periodic_state_index[p] = p;
+				}
+				else
+				{
+					std::size_t const physical = tess.ResolvePeriodicImageIndex(p);
+					if(physical < owned_n)
+						periodic_state_index[p] = physical;
+				}
+			}
+		}
+	}
+
 	VOLT::HostParallelFor("rich.hydro.timestep", active_count, [&](std::size_t k)
 	{
 		std::size_t const index = context.active_indices[k];
@@ -268,9 +307,19 @@ void CourantFriedrichsLewy::SuggestIndividualTimeSteps(
 			{
 				auto const neighbors = tess.GetFaceNeighbors(face);
 				std::size_t const other = neighbors.first == index ? neighbors.second : neighbors.first;
-				if(other < cells.size() && !tess.IsPointOutsideBox(other))
+				std::size_t state_index = std::numeric_limits<std::size_t>::max();
+				if(has_periodic)
 				{
-					Vector3D const dv = cells[other].velocity - cell.velocity;
+					if(other < periodic_state_index.size())
+						state_index = periodic_state_index[other];
+				}
+				else if(other < cells.size() && !tess.IsPointOutsideBox(other))
+				{
+					state_index = other;
+				}
+				if(state_index < cells.size())
+				{
+					Vector3D const dv = cells[state_index].velocity - cell.velocity;
 					double const outward_sign = neighbors.first == index ? 1.0 : -1.0;
 					double const dv_n = outward_sign * ScalarProd(normal, dv);
 					double const dv_sq = ScalarProd(dv, dv);

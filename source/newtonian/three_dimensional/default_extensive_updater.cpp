@@ -664,14 +664,16 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		throw std::invalid_argument(
 			"Individual hydro canonical cell and extent counts differ");
 
-	// All-active identity full-mesh fast path: when every rank agrees via
-	// SetAllActiveIdentity(true) and passes pre-mutation validation, accumulate
-	// face fluxes directly in place with zero MPI boundary-delta exchange, zero
-	// ActiveFaceDelta / PendingIndividualHydroDelta buffers, zero unordered_map
-	// lookups, and zero CSR build.  Falls through untouched to the general
-	// transactional engine if any rank fails a precondition or has an invalid
-	// pre-flux input / mixed-direction radiation flux.
-	if(AllActiveIdentity_)
+	// All-active identity full-mesh serial fast path: when every rank agrees via
+	// SetAllActiveIdentity(true), the update backend is Serial (preserving GPU/OpenMP
+	// execution and persistent device buffers otherwise), and pre-mutation validation
+	// succeeds, accumulate face fluxes directly in place (matching Global-dt operator()
+	// per-rank face integration rather than single-owner boundary-delta exchange) with
+	// zero MPI boundary-delta exchange, zero ActiveFaceDelta / PendingIndividualHydroDelta
+	// buffers, zero unordered_map lookups, and zero CSR build.  Falls through untouched
+	// to the general transactional engine if any rank fails a precondition or has an
+	// invalid pre-flux input / mixed-direction radiation flux.
+	if(AllActiveIdentity_ && ExtensiveUpdateRunsSerial())
 	{
 		constexpr std::size_t radiation_group_count = ENERGY_GROUPS_NUM;
 		static_assert(radiation_group_count > 0,
@@ -3526,9 +3528,7 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		const std::uint64_t* masks_ptr = serial_update
 			? serial_invalid_mask.data()
 			: std::as_const(data_ptr->indInvalidMask).data();
-		const double* flat_ext_ptr = serial_update
-			? nullptr
-			: std::as_const(data_ptr->indExtensives).data();
+		const double* flat_ext_ptr = nullptr;
 		for(std::size_t t = 0; t < touched_count; ++t)
 		{
 			std::uint64_t const component_mask = masks_ptr[t];
@@ -3551,6 +3551,8 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				}
 				else
 				{
+					if(flat_ext_ptr == nullptr)
+						flat_ext_ptr = std::as_const(data_ptr->indExtensives).data();
 					const double* e = flat_ext_ptr + t * extensive::fields;
 					for(std::size_t group = 0; group < radiation_group_count; ++group)
 						if(!std::isfinite(e[extensive::FirstGroup + group]) ||

@@ -342,6 +342,7 @@ IndividualStepContext MinimalRadiationContext(ActiveMeshView const& View, Tessel
     Local.previous_event_time = Global.previous_event_time;
     Local.event_time = Global.event_time;
     Local.time_quantum = Global.time_quantum;
+    Local.anchor_time_step = Global.anchor_time_step;
     Local.mesh_build_policy = Global.mesh_build_policy;
     Local.partial_build_fraction = Global.partial_build_fraction;
     Local.verify_partial_build = Global.verify_partial_build;
@@ -413,6 +414,7 @@ IndividualStepContext MinimalRadiationContextPacked(ActiveMeshView const& View, 
     Local.previous_event_time = Global.previous_event_time;
     Local.event_time = Global.event_time;
     Local.time_quantum = Global.time_quantum;
+    Local.anchor_time_step = Global.anchor_time_step;
     Local.mesh_build_policy = Global.mesh_build_policy;
     Local.partial_build_fraction = Global.partial_build_fraction;
     Local.verify_partial_build = Global.verify_partial_build;

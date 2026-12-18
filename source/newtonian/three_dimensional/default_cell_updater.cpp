@@ -1,6 +1,7 @@
 #include "default_cell_updater.hpp"
 #include "../../misc/utils.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -93,9 +94,8 @@ namespace
 		maxDV = 0;
 		size_t Norg = tess.GetPointNo();
 		Vector3D Vcell = cell.momentum / cell.mass;
-		double const Et = e_equiv_override != nullptr
-			? *e_equiv_override
-			: (cell.energy / cell.mass - 0.5*ScalarProd(Vcell, Vcell));
+		double const Et_true = cell.energy / cell.mass - 0.5*ScalarProd(Vcell, Vcell);
+		double const Et = e_equiv_override != nullptr ? *e_equiv_override : Et_true;
 		double div_V = 0;
 		Vector3D const r_i = tess.GetMeshPoint(index);
 		for (size_t i = 0; i < N; ++i)
@@ -113,6 +113,8 @@ namespace
 		}
 		div_V /= tess.GetVolume(index);
 		if(div_V < 0 && (div_V * tess.GetWidth(index) < -fastabs(Vcell) * 0.05))
+			return false;
+		if(e_equiv_override != nullptr && Et_true >= 0.05*maxDV*maxDV)
 			return false;
 		return 0.005*maxDV*maxDV > Et;
 	}
@@ -198,22 +200,25 @@ namespace
 					else
 					{
 						double maxDV = 0;
-						bool const scale_entropy_gate =
-							(dt_ref > 0.0 && dt_i > dt_ref &&
-							 std::isfinite(dt_ref) && std::isfinite(dt_i) &&
-							 std::isfinite(old_etherm) && old_etherm >= 0.0 &&
-							 std::isfinite(energy) && energy > old_etherm);
-						double const e_equiv = scale_entropy_gate
-							? (old_etherm + (dt_ref / dt_i) * (energy - old_etherm))
-							: energy;
+						bool scale_entropy_gate = false;
+						double e_equiv = energy;
 						bool low_thermal_fraction = false;
-						if (scale_entropy_gate)
+						if (dt_ref > 0.0 && dt_i > dt_ref &&
+							std::isfinite(dt_ref) && std::isfinite(dt_i) &&
+							std::isfinite(old_etherm) && old_etherm >= 0.0 &&
+							std::isfinite(energy) && energy > old_etherm)
 						{
-							double const Ek = 0.5 * extensive.mass * ScalarProd(res[i].velocity, res[i].velocity);
-							double const E_equiv = e_equiv * extensive.mass;
-							low_thermal_fraction = (E_equiv < 0.005 * (E_equiv + Ek));
+							double const ek = 0.5 * ScalarProd(res[i].velocity, res[i].velocity);
+							if (std::isfinite(ek) && energy < 0.05 * ek)
+							{
+								scale_entropy_gate = true;
+								e_equiv = old_etherm + (dt_ref / dt_i) * (energy - old_etherm);
+								double const Ek = ek * extensive.mass;
+								double const E_equiv = e_equiv * extensive.mass;
+								low_thermal_fraction = (E_equiv < 0.005 * (E_equiv + Ek));
+							}
 						}
-						else
+						if (!scale_entropy_gate)
 							low_thermal_fraction = (energy * extensive.mass < 0.005 * extensive.energy);
 						// Is the kinetic energy small?
 						if (low_thermal_fraction &&
@@ -346,10 +351,15 @@ namespace
 
 	void regular_update(std::vector<ComputationalCell3D> &res, std::vector<Conserved3D> & extensives,
 		Tessellation3D const& tess, size_t entropy_index,
-		EquationOfState const& eos, bool const includes_temperature, const RadiationDriver* diffusion, double const min_temperature)
+		EquationOfState const& eos, bool const includes_temperature, const RadiationDriver* diffusion, double const min_temperature,
+		IndividualStepContext const* context = nullptr)
 	{
 		size_t Nloop = tess.GetPointNo();
 		size_t Ntracers = ComputationalCell3D::tracerNames.size();
+		double const dt_ref = (context != nullptr && context->anchor_time_step > 0.0 &&
+			std::isfinite(context->anchor_time_step))
+			? context->anchor_time_step
+			: 0.0;
 		// Pass 1: apply the density floor of every cell first (the cells' updates below may then run on host threads)
 		Unfloored unfloored;
 		if (entropy_index < Ntracers)
@@ -371,8 +381,11 @@ namespace
 					unfloored.momentum[neighbor_j] / unfloored.mass[neighbor_j] :
 					extensives.at(neighbor_j).momentum / extensives[neighbor_j].mass;
 			};
+			double const dt_i = (dt_ref > 0.0 && i < context->cell_time_steps.size())
+				? context->cell_time_steps[i]
+				: 0.0;
 			RecoverRegularCell(i, res, extensives, tess, entropy_index, eos, includes_temperature, diffusion,
-				min_temperature, Ntracers, NeighborVelocity);
+				min_temperature, Ntracers, NeighborVelocity, dt_i, dt_ref);
 		}, eos.ThreadSafe());
 	}
 
@@ -483,11 +496,22 @@ namespace
         double temperature;
         double vx, vy, vz;
         double erad;
-        double eg[ENERGY_GROUPS_NUM];
-        double cell_tracers[MAX_TRACERS];
+        std::array<double, ENERGY_GROUPS_NUM> eg;
+        std::array<double, MAX_TRACERS> cell_tracers;
         double ext_energy;
         double ext_internal_energy;
         double ext_entropy;
+    };
+
+    struct SavedScratchSoftCapGuard
+    {
+        std::vector<SavedActiveState>& buf;
+        ~SavedScratchSoftCapGuard()
+        {
+            constexpr size_t kSoftCapBytes = 16u * 1024u * 1024u;
+            if (buf.capacity() * sizeof(SavedActiveState) > kSoftCapBytes)
+                std::vector<SavedActiveState>().swap(buf);
+        }
     };
 
     void UpdateActiveCellsImpl(vector<ComputationalCell3D>& Cells, EquationOfState const& Eos,
@@ -525,6 +549,7 @@ namespace
         // The full path leaves both arrays untouched when it throws, so the mutated fields of
         // active targets are saved in a reusable thread-local POD buffer (zero mmap/small_vector overhead).
         thread_local std::vector<SavedActiveState> saved_scratch;
+        SavedScratchSoftCapGuard saved_scratch_guard{saved_scratch};
         saved_scratch.resize(Nactive);
         VOLT::HostParallelFor("rich.hydro.update", Nactive, [&](size_t Position) {
             size_t const Index = ActiveIndices[Position];
@@ -708,7 +733,24 @@ void DefaultCellUpdater::UpdateIndividual(
 	// recover on copies and write back only the active targets.
 	vector<ComputationalCell3D> candidate_cells = res;
 	vector<Conserved3D> candidate_extensives = extensives;
-	UpdateCells(candidate_cells, eos, tess, candidate_extensives, false);
+	if(!SR_)
+	{
+		entropy_index_ = ComputationalCell3D::tracerNames.size();
+		vector<string>::const_iterator it = binary_find(ComputationalCell3D::tracerNames.begin(),
+			ComputationalCell3D::tracerNames.end(), string("Entropy"));
+		if(it != ComputationalCell3D::tracerNames.end())
+			entropy_index_ = static_cast<size_t>(it - ComputationalCell3D::tracerNames.begin());
+		regular_update(candidate_cells, candidate_extensives, tess, entropy_index_, eos,
+			includes_temperature_, diffusion_, min_temperature_, &context);
+#ifdef RICH_MPI
+		if(entropy_index_ < ComputationalCell3D::tracerNames.size())
+			candidate_extensives.resize(tess.GetPointNo());
+#endif
+	}
+	else
+	{
+		UpdateCells(candidate_cells, eos, tess, candidate_extensives, false);
+	}
 	for(size_t index : context.active_indices)
 	{
 		if(index >= res.size() || index >= candidate_cells.size() ||

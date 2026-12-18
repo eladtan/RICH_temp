@@ -91,6 +91,9 @@ public:
 		vector<Conserved3D>& extensives,
 		vector<double>& stage_energy_excess) const override;
 
+	//! Constituent source terms.
+	vector<std::shared_ptr<SourceTerm3D>> const& GetSources(void) const { return sources_; }
+
 private:
 	vector<std::shared_ptr<SourceTerm3D>> sources_;
 };

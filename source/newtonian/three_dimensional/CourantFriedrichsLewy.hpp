@@ -62,8 +62,14 @@ public:
 		vector<double>& limits,
 		bool include_source_limit = true) const;
 
+	//! CFL number applied to hydro wave-speed limits.
+	double GetCFL(void) const {return cfl_;}
+
 	//! Factor applied to source-term limits (individual and global rules).
 	double GetSourceCFL(void) const {return sourcecfl_;}
+
+	//! Source term queried by this timestep function.
+	SourceTerm3D const& GetSource(void) const {return source_;}
 
 private:
 	const double cfl_, sourcecfl_;

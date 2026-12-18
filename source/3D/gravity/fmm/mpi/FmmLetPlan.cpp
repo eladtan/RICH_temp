@@ -465,6 +465,10 @@ constexpr int kMicroLetTagDescRequest = 2047;
 constexpr int kMicroLetTagDescReply = 2048;
 constexpr int kMicroLetTagPayloadRequest = 2049;
 constexpr int kMicroLetTagPayloadReply = 2050;
+// Sentinel shared with DistributedFmmGravityCalculator::solveOwned for a
+// collective clean fallback from single-wave micro-LET to multi-wave rebuild.
+constexpr char kMicroLetBudgetFallbackError[] =
+    "FmmLetPlan::executeDeferredTargets: micro-LET memory budget exceeded; fallback to topology rebuild required";
 
 struct MicroLetPayloadRequest
 {
@@ -497,9 +501,11 @@ std::pair<std::size_t, std::size_t> exchangeSparseBytes(
     int tag,
     std::uint64_t* bytesSent,
     std::uint64_t* bytesReceived,
-    std::vector<std::pair<int, std::vector<char>>>& receivedMessages)
+    std::vector<std::pair<int, std::vector<char>>>& receivedMessages,
+    bool& budgetExceeded)
 {
     receivedMessages.clear();
+    budgetExceeded = false;
     int commSize = 0;
     MPI_Comm_size(comm, &commSize);
     if(commSize <= 1)
@@ -520,16 +526,7 @@ std::pair<std::size_t, std::size_t> exchangeSparseBytes(
             static_cast<unsigned long long>(size);
         totalSendBytes = saturatingAdd(totalSendBytes, size);
     }
-    if(totalSendBytes > maxSendBytes)
-    {
-        char detail[256];
-        std::snprintf(detail, sizeof(detail),
-            "totalSendBytes=%zu maxSendBytes=%zu tag=%d",
-            totalSendBytes, maxSendBytes, tag);
-        abortLetInvariant(comm,
-            "FmmLetPlan::executeDeferredTargets: sparse send exceeds memory budget",
-            detail);
-    }
+    bool localBudgetExceeded = totalSendBytes > maxSendBytes;
 
     std::vector<unsigned long long> recvCounts(
         static_cast<std::size_t>(commSize), 0ull);
@@ -567,14 +564,14 @@ std::pair<std::size_t, std::size_t> exchangeSparseBytes(
         }
     }
     if(totalRecvBytes > maxReceiveBytes)
+        localBudgetExceeded = true;
+    int localExceeded = localBudgetExceeded ? 1 : 0;
+    int globalExceeded = 0;
+    MPI_Allreduce(&localExceeded, &globalExceeded, 1, MPI_INT, MPI_LOR, comm);
+    if(globalExceeded != 0)
     {
-        char detail[256];
-        std::snprintf(detail, sizeof(detail),
-            "totalRecvBytes=%zu maxReceiveBytes=%zu tag=%d",
-            totalRecvBytes, maxReceiveBytes, tag);
-        abortLetInvariant(comm,
-            "FmmLetPlan::executeDeferredTargets: sparse receive exceeds memory budget",
-            detail);
+        budgetExceeded = true;
+        return std::make_pair(std::size_t(0), std::size_t(0));
     }
     if(totalRequests > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         abortLetInvariant(comm,
@@ -2932,11 +2929,15 @@ void FmmLetPlan::executeDeferredTargets(
         }
 
         std::vector<std::pair<int, std::vector<char>>> receivedRequests;
+        bool descReqBudgetExceeded = false;
         const std::pair<std::size_t, std::size_t> reqBytes =
             exchangeSparseBytes(
                 comm_, rank_, requestBuffers, maxRemoteBytes / 2,
                 maxRemoteBytes / 2, kMicroLetTagDescRequest,
-                &stats.bytesSent, &stats.bytesReceived, receivedRequests);
+                &stats.bytesSent, &stats.bytesReceived, receivedRequests,
+                descReqBudgetExceeded);
+        if(descReqBudgetExceeded)
+            throw UniversalError(kMicroLetBudgetFallbackError);
         stats.peakRemoteBytes = std::max(
             stats.peakRemoteBytes,
             saturatingAdd(reqBytes.first, reqBytes.second));
@@ -2955,11 +2956,15 @@ void FmmLetPlan::executeDeferredTargets(
         std::vector<std::pair<int, std::vector<char>>>().swap(receivedRequests);
 
         std::vector<std::pair<int, std::vector<char>>> receivedReplies;
+        bool descRepBudgetExceeded = false;
         const std::pair<std::size_t, std::size_t> repBytes =
             exchangeSparseBytes(
                 comm_, rank_, replyBuffers, maxRemoteBytes / 2,
                 maxRemoteBytes / 2, kMicroLetTagDescReply,
-                &stats.bytesSent, &stats.bytesReceived, receivedReplies);
+                &stats.bytesSent, &stats.bytesReceived, receivedReplies,
+                descRepBudgetExceeded);
+        if(descRepBudgetExceeded)
+            throw UniversalError(kMicroLetBudgetFallbackError);
         stats.peakRemoteBytes = std::max(
             stats.peakRemoteBytes,
             saturatingAdd(repBytes.first, repBytes.second));
@@ -3054,11 +3059,15 @@ void FmmLetPlan::executeDeferredTargets(
     }
 
     std::vector<std::pair<int, std::vector<char>>> receivedPayloadRequests;
+    bool payReqBudgetExceeded = false;
     const std::pair<std::size_t, std::size_t> payReqBytes =
         exchangeSparseBytes(
             comm_, rank_, payloadRequestBuffers, maxRemoteBytes / 2,
             maxRemoteBytes / 2, kMicroLetTagPayloadRequest,
-            &stats.bytesSent, &stats.bytesReceived, receivedPayloadRequests);
+            &stats.bytesSent, &stats.bytesReceived, receivedPayloadRequests,
+            payReqBudgetExceeded);
+    if(payReqBudgetExceeded)
+        throw UniversalError(kMicroLetBudgetFallbackError);
     stats.peakRemoteBytes = std::max(
         stats.peakRemoteBytes,
         saturatingAdd(payReqBytes.first, payReqBytes.second));
@@ -3133,16 +3142,12 @@ void FmmLetPlan::executeDeferredTargets(
         plannedPeerBytes[msgIdx] = peerBytes;
         outgoingBytes = saturatingAdd(outgoingBytes, peerBytes);
     }
-    if(outgoingBytes > maxRemoteBytes / 2)
-    {
-        char detail[256];
-        std::snprintf(detail, sizeof(detail),
-            "outgoingBytes=%zu maxRemoteBytes=%zu outgoingLimit=%zu",
-            outgoingBytes, maxRemoteBytes, maxRemoteBytes / 2);
-        abortLetInvariant(comm_,
-            "FmmLetPlan::executeDeferredTargets: outgoing payload exceeds memory budget",
-            detail);
-    }
+    int localOutgoingExceeded = (outgoingBytes > maxRemoteBytes / 2) ? 1 : 0;
+    int globalOutgoingExceeded = 0;
+    MPI_Allreduce(&localOutgoingExceeded, &globalOutgoingExceeded, 1,
+                  MPI_INT, MPI_LOR, comm_);
+    if(globalOutgoingExceeded != 0)
+        throw UniversalError(kMicroLetBudgetFallbackError);
     stats.letMaxOutgoingBytes = std::max(
         stats.letMaxOutgoingBytes, outgoingBytes);
 
@@ -3233,10 +3238,13 @@ void FmmLetPlan::executeDeferredTargets(
     if(maxLetWaveBytes > 0)
         receiveLimit = std::min(receiveLimit, maxLetWaveBytes);
     std::vector<std::pair<int, std::vector<char>>> receivedPayloads;
+    bool payRepBudgetExceeded = false;
     const std::pair<std::size_t, std::size_t> payBytes = exchangeSparseBytes(
         comm_, rank_, payloadReplyBuffers, maxRemoteBytes / 2, receiveLimit,
         kMicroLetTagPayloadReply, &stats.bytesSent, &stats.bytesReceived,
-        receivedPayloads);
+        receivedPayloads, payRepBudgetExceeded);
+    if(payRepBudgetExceeded)
+        throw UniversalError(kMicroLetBudgetFallbackError);
     const std::size_t payRecvBytes = payBytes.second;
     stats.letMaxIncomingBytes = std::max(stats.letMaxIncomingBytes, payRecvBytes);
     stats.peakRemoteBytes = std::max(
@@ -3251,32 +3259,27 @@ void FmmLetPlan::executeDeferredTargets(
             requestedMultipoleKeys.size(), layout.coefficientCount());
         const std::size_t neededDecodedBytes = saturatingMultiply(
             coeffSlots, sizeof(double));
-        if(coeffSlots == std::numeric_limits<std::size_t>::max() ||
-           neededDecodedBytes == std::numeric_limits<std::size_t>::max() ||
-           neededDecodedBytes > maxRemoteBytes - payRecvBytes)
+        bool localDecodeExceeded =
+            coeffSlots == std::numeric_limits<std::size_t>::max() ||
+            neededDecodedBytes == std::numeric_limits<std::size_t>::max() ||
+            neededDecodedBytes > maxRemoteBytes - payRecvBytes;
+        if(!localDecodeExceeded)
         {
-            char detail[256];
-            std::snprintf(detail, sizeof(detail),
-                "neededDecodedBytes=%zu payRecvBytes=%zu maxRemoteBytes=%zu",
-                neededDecodedBytes, payRecvBytes, maxRemoteBytes);
-            abortLetInvariant(comm_,
-                "FmmLetPlan::executeDeferredTargets: decoded multipole exceeds memory budget",
-                detail);
+            decodedMultipoleCoefficients.reserve(coeffSlots);
+            const std::size_t allocatedDecodedBytes = saturatingMultiply(
+                decodedMultipoleCoefficients.capacity(), sizeof(double));
+            if(allocatedDecodedBytes == std::numeric_limits<std::size_t>::max() ||
+               allocatedDecodedBytes > maxRemoteBytes - payRecvBytes)
+            {
+                localDecodeExceeded = true;
+            }
         }
-        decodedMultipoleCoefficients.reserve(coeffSlots);
-        const std::size_t allocatedDecodedBytes = saturatingMultiply(
-            decodedMultipoleCoefficients.capacity(), sizeof(double));
-        if(allocatedDecodedBytes == std::numeric_limits<std::size_t>::max() ||
-           allocatedDecodedBytes > maxRemoteBytes - payRecvBytes)
-        {
-            char detail[256];
-            std::snprintf(detail, sizeof(detail),
-                "allocatedDecodedBytes=%zu payRecvBytes=%zu maxRemoteBytes=%zu",
-                allocatedDecodedBytes, payRecvBytes, maxRemoteBytes);
-            abortLetInvariant(comm_,
-                "FmmLetPlan::executeDeferredTargets: allocated multipole exceeds memory budget",
-                detail);
-        }
+        int localExceeded = localDecodeExceeded ? 1 : 0;
+        int globalExceeded = 0;
+        MPI_Allreduce(&localExceeded, &globalExceeded, 1,
+                      MPI_INT, MPI_LOR, comm_);
+        if(globalExceeded != 0)
+            throw UniversalError(kMicroLetBudgetFallbackError);
     }
     std::unordered_map<FmmRemoteNodeKey, const double*, FmmRemoteNodeKeyHash>
         remoteMultipoleMap;

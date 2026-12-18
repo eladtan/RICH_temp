@@ -97,6 +97,16 @@ public:
 		++limiter_skip_generation_;
 	}
 
+	bool HasLimiterFaceSkip(void) const
+	{
+		return static_cast<bool>(limiter_face_skip_);
+	}
+
+	Ghost3D const& GetGhost(void) const
+	{
+		return ghost_;
+	}
+
 	/*! \brief Compute per-cell dissipation without materializing face pairs.
 	    Precondition: BuildSlopes(tess, cells, time) must have been called
 	    for the same tessellation/cells/time before this method.

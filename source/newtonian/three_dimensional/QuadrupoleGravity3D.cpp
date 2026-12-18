@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include "../../misc/simple_io.hpp"
 #include "VOLT/Host.hpp"
 #ifdef RICH_MPI
@@ -51,6 +52,12 @@ namespace
 		return y[index - 1] + (x_clamped - x_lo) * (y[index] - y[index - 1]) / denom;
 	}
 
+	double SafeInvR5(double r)
+	{
+		double const r5 = r * r * r * r * r;
+		return (r5 >= std::numeric_limits<double>::min()) ? (1.0 / r5) : 0.0;
+	}
+
 	Vector3D CalcQuadGrad(vector<double> const& r_list, vector<double> const& Q20In, vector<double> const& Q21InR,
 		vector<double> const& Q22InR, vector<double> const& Q20Out, vector<double> const& Q21OutR, vector<double> const& Q22OutR,
 		vector<double> const& Q21InI, vector<double> const& Q22InI, vector<double> const& Q21OutI, vector<double> const& Q22OutI,
@@ -68,10 +75,10 @@ namespace
 			return acc;
 		point.x += 0.5*dx;
 		r = abs(point);
-		double Phi = -LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x*point.x - point.y*point.y) / (r*r*r*r*r);
+		double Phi = -LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x*point.x - point.y*point.y) * SafeInvR5(r);
 		point.x -= dx;
 		r = abs(point);
-		Phi += LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x *point.x - point.y * point.y) / (r*r*r*r*r);
+		Phi += LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x *point.x - point.y * point.y) * SafeInvR5(r);
 		point.x += dx;
 		r = abs(point);
 		Phi -= LinearInterp2(r_list, Q20Out, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y);
@@ -80,16 +87,16 @@ namespace
 		Phi += LinearInterp2(r_list, Q20Out, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y);
 		point.x += dx;
 		r = abs(point);
-		Phi += 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z / (r*r*r*r*r);
+		Phi += 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z * SafeInvR5(r);
 		point.x -= dx;
 		r = abs(point);
-		Phi -= 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z / (r*r*r*r*r);
+		Phi -= 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z * SafeInvR5(r);
 		point.x += dx;
 		r = abs(point);
-		Phi += 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z / (r*r*r*r*r);
+		Phi += 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z * SafeInvR5(r);
 		point.x -= dx;
 		r = abs(point);
-		Phi -= 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z / (r*r*r*r*r);
+		Phi -= 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z * SafeInvR5(r);
 		point.x += dx;
 		r = abs(point);
 		Phi += 2 * LinearInterp2(r_list, Q21OutR, r, index)*point.x*point.z;
@@ -104,16 +111,16 @@ namespace
 		Phi -= 2 * LinearInterp2(r_list, Q21OutI, r, index)*point.y*point.z;
 		point.x += dx;
 		r = abs(point);
-		Phi -= 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) / (r*r*r*r*r);
+		Phi -= 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) * SafeInvR5(r);
 		point.x -= dx;
 		r = abs(point);
-		Phi += 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) / (r*r*r*r*r);
+		Phi += 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) * SafeInvR5(r);
 		point.x += dx;
 		r = abs(point);
-		Phi -= 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x / (r*r*r*r*r);
+		Phi -= 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x * SafeInvR5(r);
 		point.x -= dx;
 		r = abs(point);
-		Phi += 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x / (r*r*r*r*r);
+		Phi += 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x * SafeInvR5(r);
 		point.x += dx;
 		r = abs(point);
 		Phi -= 2 * LinearInterp2(r_list, Q22OutR, r, index)*(point.x*point.x - point.y*point.y);
@@ -132,28 +139,30 @@ namespace
 
 		point.y += 0.5*dx;
 		r = abs(point);
-		Phi = -LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y) / (r*r*r*r*r);
+		double inv_r5 = SafeInvR5(r);
+		Phi = -LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y) * inv_r5;
 		Phi -= LinearInterp2(r_list, Q20Out, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y);
-		Phi += 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z / (r*r*r*r*r);
-		Phi += 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z / (r*r*r*r*r);
+		Phi += 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z * inv_r5;
+		Phi += 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z * inv_r5;
 		Phi += 2 * LinearInterp2(r_list, Q21OutR, r, index)*point.x*point.z;
 		Phi += 2 * LinearInterp2(r_list, Q21OutI, r, index)*point.y*point.z;
-		Phi -= 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) / (r*r*r*r*r);
-		Phi -= 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x / (r*r*r*r*r);
+		Phi -= 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) * inv_r5;
+		Phi -= 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x * inv_r5;
 		Phi -= 2 * LinearInterp2(r_list, Q22OutR, r, index)*(point.x*point.x - point.y*point.y);
 		Phi -= 4 * LinearInterp2(r_list, Q22OutI, r, index)*point.y*point.x;
 
 		point.y -= dx;
 		r = abs(point);
+		inv_r5 = SafeInvR5(r);
 
-		Phi += LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y) / (r*r*r*r*r);
+		Phi += LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y) * inv_r5;
 		Phi += LinearInterp2(r_list, Q20Out, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y);
-		Phi -= 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z / (r*r*r*r*r);
-		Phi -= 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z / (r*r*r*r*r);
+		Phi -= 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z * inv_r5;
+		Phi -= 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z * inv_r5;
 		Phi -= 2 * LinearInterp2(r_list, Q21OutR, r, index)*point.x*point.z;
 		Phi -= 2 * LinearInterp2(r_list, Q21OutI, r, index)*point.y*point.z;
-		Phi += 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) / (r*r*r*r*r);
-		Phi += 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x / (r*r*r*r*r);
+		Phi += 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) * inv_r5;
+		Phi += 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x * inv_r5;
 		Phi += 2 * LinearInterp2(r_list, Q22OutR, r, index)*(point.x*point.x - point.y*point.y);
 		Phi += 4 * LinearInterp2(r_list, Q22OutI, r, index)*point.y*point.x;
 		acc.y = Phi / dx;
@@ -161,28 +170,30 @@ namespace
 
 		point.z += 0.5*dx;
 		r = abs(point);
-		Phi = -LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y) / (r*r*r*r*r);
+		inv_r5 = SafeInvR5(r);
+		Phi = -LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y) * inv_r5;
 		Phi -= LinearInterp2(r_list, Q20Out, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y);
-		Phi += 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z / (r*r*r*r*r);
-		Phi += 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z / (r*r*r*r*r);
+		Phi += 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z * inv_r5;
+		Phi += 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z * inv_r5;
 		Phi += 2 * LinearInterp2(r_list, Q21OutR, r, index)*point.x*point.z;
 		Phi += 2 * LinearInterp2(r_list, Q21OutI, r, index)*point.y*point.z;
-		Phi -= 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) / (r*r*r*r*r);
-		Phi -= 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x / (r*r*r*r*r);
+		Phi -= 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) * inv_r5;
+		Phi -= 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x * inv_r5;
 		Phi -= 2 * LinearInterp2(r_list, Q22OutR, r, index)*(point.x*point.x - point.y*point.y);
 		Phi -= 4 * LinearInterp2(r_list, Q22OutI, r, index)*point.y*point.x;
 
 		point.z -= dx;
 		r = abs(point);
+		inv_r5 = SafeInvR5(r);
 
-		Phi += LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y) / (r*r*r*r*r);
+		Phi += LinearInterp2(r_list, Q20In, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y) * inv_r5;
 		Phi += LinearInterp2(r_list, Q20Out, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y);
-		Phi -= 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z / (r*r*r*r*r);
-		Phi -= 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z / (r*r*r*r*r);
+		Phi -= 2 * LinearInterp2(r_list, Q21InR, r, index)*point.x*point.z * inv_r5;
+		Phi -= 2 * LinearInterp2(r_list, Q21InI, r, index)*point.y*point.z * inv_r5;
 		Phi -= 2 * LinearInterp2(r_list, Q21OutR, r, index)*point.x*point.z;
 		Phi -= 2 * LinearInterp2(r_list, Q21OutI, r, index)*point.y*point.z;
-		Phi += 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) / (r*r*r*r*r);
-		Phi += 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x / (r*r*r*r*r);
+		Phi += 2 * LinearInterp2(r_list, Q22InR, r, index)*(point.x*point.x - point.y*point.y) * inv_r5;
+		Phi += 4 * LinearInterp2(r_list, Q22InI, r, index)*point.y*point.x * inv_r5;
 		Phi += 2 * LinearInterp2(r_list, Q22OutR, r, index)*(point.x*point.x - point.y*point.y);
 		Phi += 4 * LinearInterp2(r_list, Q22OutI, r, index)*point.y*point.x;
 		acc.z = Phi / dx;
@@ -321,7 +332,7 @@ void QuadrupoleGravity3D::operator()(const Tessellation3D& tess, const vector<Co
 		if (whole > 0)
 		{
 			double const denom = r*r*r*r*r + h5;
-			double const r_inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+			double const r_inv = (denom >= std::numeric_limits<double>::min()) ? (1.0 / denom) : 0.0;
 			QIn20[whole] += 0.25*m*(2 * diff.z*diff.z - diff.x*diff.x - diff.y*diff.y);
 			QIn21_I[whole] -= m*A21*diff.y*diff.z;
 			QIn21_real[whole] -= m*A21*diff.z*diff.x;
@@ -399,7 +410,7 @@ void QuadrupoleGravity3D::operator()(const Tessellation3D& tess, const vector<Co
 		}
 		double const r3 = r * r * r;
 		double const denom = (r > 2.0 * h) ? r3 : (r3 + h3);
-		if (denom > 0.0)
+		if (denom >= std::numeric_limits<double>::min())
 			acc[i] = point * (m * (-1.0 / denom));
 		else
 			acc[i] = Vector3D(0.0, 0.0, 0.0);
@@ -425,7 +436,7 @@ void QuadrupoleGravity3D::operator()(const Tessellation3D& tess, const vector<Co
 			double const phi_m = LinearInterp(edges_, phis, r, index);
 			double Phi = 0.0;
 			double const r5 = r * r * r * r * r;
-			if (r5 > 0.0)
+			if (r5 >= std::numeric_limits<double>::min())
 			{
 				double const inv_r5 = 1.0 / r5;
 				Phi -= LinearInterp2(edges_, QIn20, r, index)*(2 * point.z*point.z - point.x * point.x - point.y * point.y) * inv_r5;
