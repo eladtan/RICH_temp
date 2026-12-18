@@ -17,10 +17,10 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
-#include "../../mpi/IndividualGhostSources.hpp"
 #endif
 
 
@@ -1011,7 +1011,8 @@ namespace
 	}
 
 	// O(M_f) ghost slope packing for ITS: packs only the non-wall ghost endpoints of activeFaces
-	void PackActiveGhostSlopes(LinearGaussArrays &data, vector<Slope3D> const& rslopes)
+	void PackActiveGhostSlopes(LinearGaussArrays &data, vector<Slope3D> const& rslopes,
+		size_t validSlopeBound = std::numeric_limits<size_t>::max())
 	{
 		const size_t size = 3 * data.config.fields;
 		const size_t ghostsNum = data.pointsNum - data.cellsNum;
@@ -1069,7 +1070,7 @@ namespace
 		{
 			const size_t src = ghostSources[idx];
 			double *dst = ghostSlopes.data() + (src - cellsNum) * size;
-			if(src < rslopes.size())
+			if(src < validSlopeBound && src < rslopes.size())
 			{
 				GetSlope(rslopes[src], dst, data.config.fields, data.config.tracers);
 			}
@@ -1769,7 +1770,8 @@ namespace
 		vector<ComputationalCell3D> const& raw_cells, vector<Slope3D> const& rslopes, Ghost3D const& ghost,
 		EquationOfState const& eos, gauss::Config const& config, double time, bool sr, bool hasPeriodic,
 		vector<bool> const& mpiGhostMask, size_t face, size_t side, ComputationalCell3D &out,
-		ComputationalCell3D &wallCellBuf, Slope3D &wallSlopeBuf)
+		ComputationalCell3D &wallCellBuf, Slope3D &wallSlopeBuf,
+		size_t validSlopeBound = std::numeric_limits<size_t>::max())
 	{
 		const size_t CellNumber = tess.GetPointNo();
 		const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
@@ -1803,7 +1805,7 @@ namespace
 			const size_t source = point < CellNumber ? point :
 				ResolveStateIndex(tess, point, CellNumber, hasPeriodic, mpiGhostMask);
 			sourceCell = &cell_source[source];
-			slopePtr = source < rslopes.size() ? &rslopes[source] : nullptr;
+			slopePtr = (source < validSlopeBound && source < rslopes.size()) ? &rslopes[source] : nullptr;
 		}
 
 		const Vector3D &cm = tess.GetCellCM(point);
@@ -2195,7 +2197,164 @@ namespace
 #endif
 	}
 
+	struct LinearGaussIndScratch
+	{
+		static constexpr size_t kSoftCap = 262144;
+		std::vector<size_t> activeFaces;
+		std::vector<unsigned char> reconstruct;
+		std::vector<size_t> reconstructCells;
+		std::vector<size_t> boundaryedges;
+		std::vector<std::uint8_t> faceActive;
+		SerialCellScratch cellScratch;
 #ifdef RICH_MPI
+		std::vector<size_t> readGhosts;
+		std::vector<size_t> readIds;
+		std::vector<size_t> canonicalToLocal;
+		std::vector<std::pair<size_t, size_t> > expected;
+		std::vector<std::pair<size_t, size_t> > peerIdLocal;
+#endif
+	};
+
+	template<class Vec>
+	void CapScratchVector(Vec& v, size_t maxElements)
+	{
+		if(v.capacity() > maxElements)
+		{
+			Vec empty;
+			v.swap(empty);
+		}
+		else
+		{
+			v.clear();
+		}
+	}
+
+	struct LinearGaussIndScratchGuard
+	{
+		LinearGaussIndScratch& s;
+		~LinearGaussIndScratchGuard()
+		{
+			CapScratchVector(s.activeFaces, LinearGaussIndScratch::kSoftCap);
+			CapScratchVector(s.reconstruct, LinearGaussIndScratch::kSoftCap);
+			CapScratchVector(s.reconstructCells, LinearGaussIndScratch::kSoftCap);
+			CapScratchVector(s.boundaryedges, LinearGaussIndScratch::kSoftCap);
+			CapScratchVector(s.faceActive, LinearGaussIndScratch::kSoftCap);
+#ifdef RICH_MPI
+			CapScratchVector(s.readGhosts, LinearGaussIndScratch::kSoftCap);
+			CapScratchVector(s.readIds, LinearGaussIndScratch::kSoftCap);
+			CapScratchVector(s.canonicalToLocal, LinearGaussIndScratch::kSoftCap);
+			CapScratchVector(s.expected, LinearGaussIndScratch::kSoftCap);
+			CapScratchVector(s.peerIdLocal, LinearGaussIndScratch::kSoftCap);
+#endif
+		}
+	};
+
+#ifdef RICH_MPI
+
+	// Flat-vector replacement for CollectIndividualGhostSourceIndices: avoids
+	// allocating one std::map RB-tree node per owned cell and folds metadata_valid
+	// into exchange_active_ghost_slopes's single collective validation reduction.
+	void CollectLinearGaussGhostSources(
+		Tessellation3D const& tess,
+		std::vector<size_t>& canonical_to_local,
+		vector<vector<size_t> >& sources,
+		bool& metadata_valid)
+	{
+		const size_t owned_count = tess.GetPointNo();
+		auto const peers = tess.GetDuplicatedProcs();
+		auto const& duplicated_all_points = tess.GetDuplicatedAllPointIndices();
+		auto const& local_to_canonical = tess.GetIndicesInAllPoints();
+		metadata_valid = peers.size() == duplicated_all_points.size() &&
+			local_to_canonical.size() >= owned_count;
+		constexpr size_t kInvalid = std::numeric_limits<size_t>::max();
+		size_t max_canonical = 0;
+		bool has_canonical = false;
+		for(auto const& mapping : local_to_canonical)
+		{
+			if(mapping.first >= owned_count)
+				continue;
+			if(mapping.second == kInvalid)
+			{
+				metadata_valid = false;
+				continue;
+			}
+			if(!has_canonical || mapping.second > max_canonical)
+			{
+				max_canonical = mapping.second;
+				has_canonical = true;
+			}
+		}
+		size_t const all_points_no = tess.GetAllPointsNo();
+		size_t const flat_limit =
+			std::max(all_points_no, owned_count) <= std::numeric_limits<size_t>::max() - 1048576
+			? std::max(all_points_no, owned_count) + 1048576
+			: std::numeric_limits<size_t>::max();
+		bool const use_flat_table = has_canonical && max_canonical < flat_limit;
+		std::unordered_map<size_t, size_t> sparse_canonical_to_local;
+		if(use_flat_table)
+		{
+			canonical_to_local.assign(max_canonical + 1, kInvalid);
+			for(auto const& mapping : local_to_canonical)
+			{
+				if(mapping.first >= owned_count || mapping.second == kInvalid)
+					continue;
+				size_t& slot = canonical_to_local[mapping.second];
+				if(slot != kInvalid && slot != mapping.first)
+					metadata_valid = false;
+				else
+					slot = mapping.first;
+			}
+		}
+		else if(has_canonical)
+		{
+			sparse_canonical_to_local.reserve(owned_count);
+			for(auto const& mapping : local_to_canonical)
+			{
+				if(mapping.first >= owned_count || mapping.second == kInvalid)
+					continue;
+				auto const inserted = sparse_canonical_to_local.emplace(mapping.second, mapping.first);
+				if(!inserted.second && inserted.first->second != mapping.first)
+					metadata_valid = false;
+			}
+		}
+
+		sources.assign(peers.size(), vector<size_t>());
+		for(size_t peer = 0; peer < duplicated_all_points.size() && peer < sources.size(); ++peer)
+		{
+			auto const& peer_points = duplicated_all_points[peer];
+			if(peer_points.empty())
+				continue;
+			auto& peer_sources = sources[peer];
+			peer_sources.reserve(peer_points.size());
+			for(size_t all_point : peer_points)
+			{
+				if(all_point >= all_points_no)
+				{
+					metadata_valid = false;
+					continue;
+				}
+				size_t const canonical = tess.GetInputIndexForAllPoint(all_point);
+				if(use_flat_table)
+				{
+					if(canonical < canonical_to_local.size() &&
+					   canonical_to_local[canonical] != kInvalid)
+						peer_sources.push_back(canonical_to_local[canonical]);
+				}
+				else if(has_canonical)
+				{
+					auto const found = sparse_canonical_to_local.find(canonical);
+					if(found != sparse_canonical_to_local.end())
+						peer_sources.push_back(found->second);
+				}
+			}
+			if(peer_sources.size() > 1)
+			{
+				std::sort(peer_sources.begin(), peer_sources.end());
+				peer_sources.erase(std::unique(peer_sources.begin(), peer_sources.end()),
+					peer_sources.end());
+			}
+		}
+	}
 
 	void exchange_ghost_slopes(Tessellation3D const& tess, vector<Slope3D> & slopes)
 	{
@@ -2210,7 +2369,8 @@ namespace
 	{
 		size_t const Norg = tess.GetPointNo();
 		size_t const sizeOfMeshPoints = tess.getMeshPoints().size();
-		slopes.resize(sizeOfMeshPoints);
+		if(slopes.size() < sizeOfMeshPoints)
+			slopes.resize(sizeOfMeshPoints);
 		Tessellation3D::AllPointsMap const& indicesInAll = tess.GetIndicesInAllPoints();
 		if(indicesInAll.size() > Norg)
 		{
@@ -2243,7 +2403,8 @@ namespace
 	// Use the tessellation's canonical duplicated-point map for sends.  Partial
 	// boundary-face topology is rank-local and cannot safely infer the remote
 	// owner of every ghost slope after a restart or partial rebuild.
-	// RequestValid carries the local checks of RequestGhostSlopeSources into the metadata reduction (true otherwise).
+	// RequestValid carries the local checks of CollectLinearGaussGhostSources and
+	// RequestGhostSlopeSources into the single fused post-exchange metadata reduction.
 	void exchange_active_ghost_slopes(
 		Tessellation3D const& tess,
 		vector<ComputationalCell3D> const& cells,
@@ -2252,7 +2413,9 @@ namespace
 		vector<vector<size_t> > const& source_cells,
 		bool RequestValid,
 		bool hasPeriodic,
-		vector<bool> const& mpiGhostMask)
+		vector<bool> const& mpiGhostMask,
+		std::vector<std::pair<size_t, size_t> >& expected,
+		std::vector<std::pair<size_t, size_t> >& peer_id_local)
 	{
 		using TaggedSlope = std::pair<size_t, Slope3D>;
 		struct ReceivedSlopeRef
@@ -2263,7 +2426,7 @@ namespace
 		};
 		const size_t owned_cell_count = tess.GetPointNo();
 		const size_t total_point_count = tess.GetTotalPointNumber();
-		auto const& peers = tess.GetDuplicatedProcs();
+		auto const peers = tess.GetDuplicatedProcs();
 
 		bool metadata_valid = peers.size() == source_cells.size() &&
 			slopes.size() >= owned_cell_count &&
@@ -2271,40 +2434,50 @@ namespace
 		if(slopes.size() < total_point_count)
 			slopes.resize(total_point_count);
 
-		vector<std::pair<size_t, size_t> > expected;
-		expected.reserve(boundary_faces.size());
-		for(size_t face : boundary_faces)
+		expected.clear();
+		if(!boundary_faces.empty())
 		{
-			if(tess.BoundaryFace(face))
-				continue;
-			auto const neighbors = tess.GetFaceNeighbors(face);
-			bool const first_owned = neighbors.first < owned_cell_count;
-			bool const second_owned = neighbors.second < owned_cell_count;
-			if(first_owned == second_owned)
+			expected.reserve(boundary_faces.size());
+			auto const& all_face_neighbors = tess.GetAllFaceNeighbors();
+			bool const use_bulk_neighbors = all_face_neighbors.size() >= tess.GetTotalFacesNumber();
+			for(size_t face : boundary_faces)
 			{
-				metadata_valid = false;
-				continue;
+				if(tess.BoundaryFace(face))
+					continue;
+				auto const neighbors = use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
+				bool const first_owned = neighbors.first < owned_cell_count;
+				bool const second_owned = neighbors.second < owned_cell_count;
+				if(first_owned == second_owned)
+				{
+					metadata_valid = false;
+					continue;
+				}
+				size_t const ghost = first_owned ? neighbors.second : neighbors.first;
+				if(hasPeriodic && !(ghost < mpiGhostMask.size() && mpiGhostMask[ghost]))
+					continue;
+				if(ghost >= cells.size())
+				{
+					metadata_valid = false;
+					continue;
+				}
+				expected.emplace_back(cells[ghost].ID, ghost);
 			}
-			size_t const ghost = first_owned ? neighbors.second : neighbors.first;
-			if(hasPeriodic && !(ghost < mpiGhostMask.size() && mpiGhostMask[ghost]))
-				continue;
-			if(ghost >= cells.size())
+			if(expected.size() > 1)
 			{
-				metadata_valid = false;
-				continue;
+				std::sort(expected.begin(), expected.end());
+				expected.erase(std::unique(expected.begin(), expected.end()),
+					expected.end());
 			}
-			expected.emplace_back(cells[ghost].ID, ghost);
 		}
-		std::sort(expected.begin(), expected.end());
-		expected.erase(std::unique(expected.begin(), expected.end()),
-			expected.end());
 
 		// Sort and deduplicate lightweight (id, local_index) pairs before
 		// copying 600B Slope3D objects into outgoing peer buffers.
 		vector<vector<TaggedSlope> > outgoing(peers.size());
-		vector<std::pair<size_t, size_t> > peer_id_local;
-		for(size_t peer = 0; peer < source_cells.size(); ++peer)
+		size_t const send_peer_count = std::min(source_cells.size(), outgoing.size());
+		for(size_t peer = 0; peer < send_peer_count; ++peer)
 		{
+			if(source_cells[peer].empty())
+				continue;
 			peer_id_local.clear();
 			peer_id_local.reserve(source_cells[peer].size());
 			for(size_t local : source_cells[peer])
@@ -2317,16 +2490,19 @@ namespace
 				}
 				peer_id_local.emplace_back(cells[local].ID, local);
 			}
-			std::sort(peer_id_local.begin(), peer_id_local.end(),
-				[](std::pair<size_t, size_t> const& left, std::pair<size_t, size_t> const& right)
-				{
-					return left.first < right.first;
-				});
-			peer_id_local.erase(std::unique(peer_id_local.begin(), peer_id_local.end(),
-				[](std::pair<size_t, size_t> const& left, std::pair<size_t, size_t> const& right)
-				{
-					return left.first == right.first;
-				}), peer_id_local.end());
+			if(peer_id_local.size() > 1)
+			{
+				std::sort(peer_id_local.begin(), peer_id_local.end(),
+					[](std::pair<size_t, size_t> const& left, std::pair<size_t, size_t> const& right)
+					{
+						return left.first < right.first;
+					});
+				peer_id_local.erase(std::unique(peer_id_local.begin(), peer_id_local.end(),
+					[](std::pair<size_t, size_t> const& left, std::pair<size_t, size_t> const& right)
+					{
+						return left.first == right.first;
+					}), peer_id_local.end());
+			}
 			auto& tagged = outgoing[peer];
 			tagged.reserve(peer_id_local.size());
 			for(auto const& entry : peer_id_local)
@@ -2335,27 +2511,22 @@ namespace
 			}
 		}
 
-		int metadata_valid_int = metadata_valid ? 1 : 0;
-		MPI_Allreduce(MPI_IN_PLACE, &metadata_valid_int, 1, MPI_INT, MPI_MIN,
-			MPI_COMM_WORLD);
-		if(metadata_valid_int == 0)
-			throw UniversalError(
-				"LinearGauss3D: invalid active ghost-slope exchange metadata");
-
 		vector<vector<TaggedSlope> > const incoming =
 			MPI_exchange_data(peers, outgoing);
 		if(incoming.size() != peers.size())
-			throw UniversalError(
-				"LinearGauss3D: active ghost-slope peer count mismatch");
+			metadata_valid = false;
 
 		bool incoming_valid = true;
 		size_t total_received = 0;
-		for(auto const& received : incoming)
+		if(metadata_valid)
 		{
-			total_received += received.size();
-			for(size_t i = 1; i < received.size(); ++i)
-				if(received[i - 1].first >= received[i].first)
-					incoming_valid = false;
+			for(auto const& received : incoming)
+			{
+				total_received += received.size();
+				for(size_t i = 1; i < received.size(); ++i)
+					if(received[i - 1].first >= received[i].first)
+						incoming_valid = false;
+			}
 		}
 
 		// Match SyncPartialBuildData when several communication paths provide
@@ -2365,7 +2536,7 @@ namespace
 		bool ids_match = true;
 		size_t missing_id = 0;
 		size_t unique_received = 0;
-		if(incoming_valid)
+		if(metadata_valid && incoming_valid && !expected.empty())
 		{
 			vector<ReceivedSlopeRef> received_refs;
 			received_refs.reserve(total_received);
@@ -2416,13 +2587,22 @@ namespace
 			}
 		}
 
-		int valid_flags[2] = {incoming_valid ? 1 : 0, ids_match ? 1 : 0};
-		MPI_Allreduce(MPI_IN_PLACE, valid_flags, 2, MPI_INT, MPI_MIN,
+		// Single fused collective check covering source metadata, request validity,
+		// incoming ordering, and expected-ID matching.
+		int valid_flags[3] = {
+			metadata_valid ? 1 : 0,
+			incoming_valid ? 1 : 0,
+			ids_match ? 1 : 0
+		};
+		MPI_Allreduce(MPI_IN_PLACE, valid_flags, 3, MPI_INT, MPI_MIN,
 			MPI_COMM_WORLD);
 		if(valid_flags[0] == 0)
 			throw UniversalError(
-				"LinearGauss3D: active ghost-slope IDs are not strictly increasing");
+				"LinearGauss3D: invalid active ghost-slope exchange metadata");
 		if(valid_flags[1] == 0)
+			throw UniversalError(
+				"LinearGauss3D: active ghost-slope IDs are not strictly increasing");
+		if(valid_flags[2] == 0)
 		{
 			UniversalError error(
 				"LinearGauss3D: active ghost-slope cell ID mismatch");
@@ -2442,45 +2622,64 @@ namespace
     // duplicated-point peer the stable IDs of those ghosts held in that peer's ghost slots, then keeps the entries of
     // its own ghost-slope sources that a peer named.  Collective; every rank enters it (empty requests if none).
     vector<vector<size_t> > RequestGhostSlopeSources(Tessellation3D const& Tess, vector<ComputationalCell3D> const& Cells,
-        vector<size_t> const& ReadGhosts, vector<vector<size_t> > const& Sources, bool& RequestValid)
+        vector<size_t> const& ReadGhosts, vector<vector<size_t> > const& Sources,
+        std::vector<size_t>& ReadIds, bool& RequestValid)
     {
         vector<int> const Peers = Tess.GetDuplicatedProcs();
         vector<vector<size_t> > const& GhostSlots = Tess.GetGhostIndeces();
-        RequestValid = GhostSlots.size() == Peers.size() && Sources.size() == Peers.size();
-        vector<size_t> ReadIds;
-        ReadIds.reserve(ReadGhosts.size());
-        for(size_t Ghost : ReadGhosts) {
-            if(Ghost < Cells.size())
-                ReadIds.push_back(Cells[Ghost].ID);
-            else
-                RequestValid = false;
-        }
-        std::sort(ReadIds.begin(), ReadIds.end());
-        ReadIds.erase(std::unique(ReadIds.begin(), ReadIds.end()), ReadIds.end());
-        vector<vector<size_t> > Requests(Peers.size());
-        for(size_t Peer = 0; Peer < Peers.size() && Peer < GhostSlots.size(); ++Peer) {
-            for(size_t Slot : GhostSlots[Peer]) {
-                if(Slot >= Cells.size()) {
+        if(GhostSlots.size() != Peers.size() || Sources.size() != Peers.size())
+            RequestValid = false;
+        ReadIds.clear();
+        if(!ReadGhosts.empty())
+        {
+            ReadIds.reserve(ReadGhosts.size());
+            for(size_t Ghost : ReadGhosts) {
+                if(Ghost < Cells.size())
+                    ReadIds.push_back(Cells[Ghost].ID);
+                else
                     RequestValid = false;
-                    continue;
-                }
-                if(std::binary_search(ReadIds.begin(), ReadIds.end(), Cells[Slot].ID))
-                    Requests[Peer].push_back(Cells[Slot].ID);
             }
-            std::sort(Requests[Peer].begin(), Requests[Peer].end());
-            Requests[Peer].erase(std::unique(Requests[Peer].begin(), Requests[Peer].end()), Requests[Peer].end());
+            if(ReadIds.size() > 1)
+            {
+                std::sort(ReadIds.begin(), ReadIds.end());
+                ReadIds.erase(std::unique(ReadIds.begin(), ReadIds.end()), ReadIds.end());
+            }
+        }
+        vector<vector<size_t> > Requests(Peers.size());
+        if(!ReadIds.empty())
+        {
+            for(size_t Peer = 0; Peer < Peers.size() && Peer < GhostSlots.size(); ++Peer) {
+                auto& PeerReqs = Requests[Peer];
+                for(size_t Slot : GhostSlots[Peer]) {
+                    if(Slot >= Cells.size()) {
+                        RequestValid = false;
+                        continue;
+                    }
+                    if(std::binary_search(ReadIds.begin(), ReadIds.end(), Cells[Slot].ID))
+                        PeerReqs.push_back(Cells[Slot].ID);
+                }
+                if(PeerReqs.size() > 1)
+                {
+                    std::sort(PeerReqs.begin(), PeerReqs.end());
+                    PeerReqs.erase(std::unique(PeerReqs.begin(), PeerReqs.end()), PeerReqs.end());
+                }
+            }
         }
         vector<vector<size_t> > Named = MPI_exchange_data(Peers, Requests);
         vector<vector<size_t> > Requested(Sources.size());
         for(size_t Peer = 0; Peer < Sources.size() && Peer < Named.size(); ++Peer) {
-            std::sort(Named[Peer].begin(), Named[Peer].end());
+            if(Named[Peer].empty() || Sources[Peer].empty())
+                continue;
+            if(!std::is_sorted(Named[Peer].begin(), Named[Peer].end()))
+                std::sort(Named[Peer].begin(), Named[Peer].end());
+            auto& PeerRequested = Requested[Peer];
             for(size_t Local : Sources[Peer]) {
                 if(Local >= Cells.size()) {
                     RequestValid = false;
                     continue;
                 }
                 if(std::binary_search(Named[Peer].begin(), Named[Peer].end(), Cells[Local].ID))
-                    Requested[Peer].push_back(Local);
+                    PeerRequested.push_back(Local);
             }
         }
         return Requested;
@@ -2682,15 +2881,16 @@ void LinearGauss3D::InterpolateImpl(
 		const gauss::Config config = MakeConfig(calc_tracers_, slf_, shockratio_, diffusecoeff_, pressure_ratio_,
 			skip_key_, pressure_calc_, apply_principal_limit_, true);
 		const size_t skip_idx = config.skip ? FindSkipStickerIndex(skip_key_) : MAX_STICKERS;
-
-		bool const KeepFaces = !SR_ && CellNumber > 0;
-		if(KeepFaces)
-			res.resize(FacesNumber, pair<ComputationalCell3D, ComputationalCell3D>(cells[0], cells[0]));
-		else
-			res.clear();
+		thread_local LinearGaussIndScratch indScratch;
+		LinearGaussIndScratchGuard scratchGuard{indScratch};
+#ifdef RICH_MPI
+		const size_t validSlopeBound = TotalPoints;
+#else
+		const size_t validSlopeBound = CellNumber;
+#endif
 
 		// All-active identity full-mesh fast path: skip activeFaces/reconstruct/boundaryedges
-		// collection, CollectIndividualGhostSourceIndices, RequestGhostSlopeSources, and
+		// collection, CollectLinearGaussGhostSources, RequestGhostSlopeSources, and
 		// tagged ID-matched exchange in favor of direct indexed ghost-slope exchange.
 		if(CheckAllActiveIdentityFullMesh(tess, *active_mask))
 		{
@@ -2704,45 +2904,55 @@ void LinearGauss3D::InterpolateImpl(
 					ApplySRVelocityScale(new_cells_);
 			}
 			vector<ComputationalCell3D> const& CellSource = CellsInPlace ? cells : new_cells_;
-			if(CellNumber > 0)
-				rslopes_.resize(CellNumber, Slope3D(cells[0], cells[0], cells[0]));
+#ifdef RICH_MPI
+			if(!hasPeriodic)
+			{
+				if(rslopes_.size() < CellNumber)
+					rslopes_.resize(CellNumber);
+			}
 			else
-				rslopes_.clear();
-			conditional_shrink(rslopes_);
-			naive_rslopes_.resize(CellNumber);
-			conditional_shrink(naive_rslopes_);
+			{
+				rslopes_.resize(CellNumber);
+			}
+#else
+			rslopes_.resize(CellNumber);
+#endif
+			if(naive_rslopes_.size() < CellNumber)
+				naive_rslopes_.resize(CellNumber);
 
-			SerialCellScratch scratch;
 			for(size_t c = 0; c < CellNumber; ++c)
 			{
 				ComputeCellSlopeSerial(tess, CellSource, cells, ghost_, eos_, config, time, SR_, hasPeriodic,
-					mpiGhostMask, skip_idx, limiter_face_skip_, c, scratch, rslopes_[c], naive_rslopes_[c]);
+					mpiGhostMask, skip_idx, limiter_face_skip_, c, indScratch.cellScratch, rslopes_[c], naive_rslopes_[c]);
 			}
 #ifdef RICH_MPI
 			exchange_ghost_slopes_identity(tess, rslopes_);
 #endif //RICH_MPI
 
-			if(!KeepFaces)
+			if(CellNumber > 0)
 			{
-				if(CellNumber > 0)
-					res.resize(FacesNumber, pair<ComputationalCell3D, ComputationalCell3D>(cells[0], cells[0]));
-				else
-					res.clear();
+				if(res.size() < FacesNumber)
+					res.resize(FacesNumber);
 			}
+			auto const& all_face_neighbors = tess.GetAllFaceNeighbors();
+			bool const use_bulk_neighbors = all_face_neighbors.size() >= FacesNumber;
 			ComputationalCell3D wallCellBuf;
 			Slope3D wallSlopeBuf;
 			std::vector<SerialFailedFaceSide> failed;
 			for(size_t face = 0; face < FacesNumber; ++face)
 			{
-				const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
+				const std::pair<size_t, size_t> &neighbors =
+					use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
 				if(neighbors.first >= CellNumber && neighbors.second >= CellNumber)
 					continue;
 				const std::uint8_t s0 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
-					config, time, SR_, hasPeriodic, mpiGhostMask, face, 0, res[face].first, wallCellBuf, wallSlopeBuf);
+					config, time, SR_, hasPeriodic, mpiGhostMask, face, 0, res[face].first, wallCellBuf, wallSlopeBuf,
+					validSlopeBound);
 				if(s0 == gauss::BadEos || s0 == gauss::BadFace)
 					failed.push_back(SerialFailedFaceSide{face, 0, neighbors.first, s0});
 				const std::uint8_t s1 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
-					config, time, SR_, hasPeriodic, mpiGhostMask, face, 1, res[face].second, wallCellBuf, wallSlopeBuf);
+					config, time, SR_, hasPeriodic, mpiGhostMask, face, 1, res[face].second, wallCellBuf, wallSlopeBuf,
+					validSlopeBound);
 				if(s1 == gauss::BadEos || s1 == gauss::BadFace)
 					failed.push_back(SerialFailedFaceSide{face, 1, neighbors.second, s1});
 			}
@@ -2755,7 +2965,8 @@ void LinearGauss3D::InterpolateImpl(
 			{
 				for(size_t face = 0; face < FacesNumber; ++face)
 				{
-					const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
+					const std::pair<size_t, size_t> &neighbors =
+						use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
 					if(neighbors.first < CellNumber || neighbors.second < CellNumber)
 					{
 						double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].first.velocity, res[face].first.velocity));
@@ -2768,17 +2979,34 @@ void LinearGauss3D::InterpolateImpl(
 			return;
 		}
 
-		std::vector<size_t> activeFaces;
-		vector<unsigned char> reconstruct(CellNumber, 0);
-		vector<size_t> boundaryedges;
+		std::vector<size_t>& activeFaces = indScratch.activeFaces;
+		std::vector<unsigned char>& reconstruct = indScratch.reconstruct;
+		std::vector<size_t>& reconstructCells = indScratch.reconstructCells;
+		std::vector<size_t>& boundaryedges = indScratch.boundaryedges;
+		activeFaces.clear();
+		reconstruct.assign(CellNumber, 0);
+		reconstructCells.clear();
+		boundaryedges.clear();
 #ifdef RICH_MPI
-		vector<size_t> ReadGhosts;
+		std::vector<size_t>& ReadGhosts = indScratch.readGhosts;
+		ReadGhosts.clear();
 #endif
+		auto const markReconstruct = [&](size_t idx)
+		{
+			if(idx < CellNumber && reconstruct[idx] == 0)
+			{
+				reconstruct[idx] = 1;
+				reconstructCells.push_back(idx);
+			}
+		};
+		auto const& all_face_neighbors = tess.GetAllFaceNeighbors();
+		bool const use_bulk_neighbors = all_face_neighbors.size() >= FacesNumber;
 		const size_t maskSize = active_mask->size();
 		const unsigned char *maskData = active_mask->data();
 		for(size_t face = 0; face < FacesNumber; ++face)
 		{
-			const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
+			const std::pair<size_t, size_t> &neighbors =
+				use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
 			const size_t n0 = neighbors.first;
 			const size_t n1 = neighbors.second;
 			size_t first_state = n0;
@@ -2795,10 +3023,8 @@ void LinearGauss3D::InterpolateImpl(
 				continue;
 			}
 			activeFaces.push_back(face);
-			if(first_state < CellNumber)
-				reconstruct[first_state] = 1;
-			if(second_state < CellNumber)
-				reconstruct[second_state] = 1;
+			markReconstruct(first_state);
+			markReconstruct(second_state);
 			if((n0 < CellNumber) != (n1 < CellNumber))
 			{
 				boundaryedges.push_back(face);
@@ -2816,7 +3042,9 @@ void LinearGauss3D::InterpolateImpl(
 		}
 
 #ifdef RICH_MPI
-		vector<vector<size_t> > const ghost_slope_sources = CollectIndividualGhostSourceIndices(tess);
+		bool RequestValid = true;
+		vector<vector<size_t> > ghost_slope_sources;
+		CollectLinearGaussGhostSources(tess, indScratch.canonicalToLocal, ghost_slope_sources, RequestValid);
 #endif
 		bool const CellsInPlace = !SR_ && !hasPeriodic && cells.size() == TotalPoints;
 		if(!CellsInPlace)
@@ -2829,75 +3057,82 @@ void LinearGauss3D::InterpolateImpl(
 		}
 		vector<ComputationalCell3D> const& CellSource = CellsInPlace ? cells : new_cells_;
 #ifdef RICH_MPI
-		bool RequestValid = true;
 		vector<vector<size_t> > const RequestedSources =
-			RequestGhostSlopeSources(tess, CellSource, ReadGhosts, ghost_slope_sources, RequestValid);
+			RequestGhostSlopeSources(tess, CellSource, ReadGhosts, ghost_slope_sources, indScratch.readIds, RequestValid);
 		for(auto const& PeerSources : RequestedSources)
 			for(size_t Local : PeerSources)
-				if(Local < CellNumber)
-					reconstruct[Local] = 1;
+				markReconstruct(Local);
 #endif
-		if(CellNumber > 0)
-			rslopes_.resize(CellNumber, Slope3D(cells[0], cells[0], cells[0]));
-		else
-			rslopes_.clear();
-		conditional_shrink(rslopes_);
-		naive_rslopes_.resize(CellNumber);
-		conditional_shrink(naive_rslopes_);
-
-		SerialCellScratch scratch;
-		for(size_t c = 0; c < CellNumber; ++c)
+#ifdef RICH_MPI
+		if(!hasPeriodic)
 		{
-			if(reconstruct[c] != 0)
-			{
-				ComputeCellSlopeSerial(tess, CellSource, cells, ghost_, eos_, config, time, SR_, hasPeriodic,
-					mpiGhostMask, skip_idx, limiter_face_skip_, c, scratch, rslopes_[c], naive_rslopes_[c]);
-			}
+			if(rslopes_.size() < CellNumber)
+				rslopes_.resize(CellNumber);
+		}
+		else
+		{
+			rslopes_.resize(CellNumber);
+		}
+#else
+		rslopes_.resize(CellNumber);
+#endif
+		if(naive_rslopes_.size() < CellNumber)
+			naive_rslopes_.resize(CellNumber);
+
+		if(reconstructCells.size() > 1)
+			std::sort(reconstructCells.begin(), reconstructCells.end());
+		for(size_t c : reconstructCells)
+		{
+			ComputeCellSlopeSerial(tess, CellSource, cells, ghost_, eos_, config, time, SR_, hasPeriodic,
+				mpiGhostMask, skip_idx, limiter_face_skip_, c, indScratch.cellScratch, rslopes_[c], naive_rslopes_[c]);
 		}
 #ifdef RICH_MPI
 		exchange_active_ghost_slopes(
 			tess, CellSource, rslopes_, boundaryedges,
-			RequestedSources, RequestValid, hasPeriodic, mpiGhostMask);
+			RequestedSources, RequestValid, hasPeriodic, mpiGhostMask,
+			indScratch.expected, indScratch.peerIdLocal);
 #endif //RICH_MPI
 
-		if(!KeepFaces)
+		if(!activeFaces.empty())
 		{
-			if(CellNumber > 0)
-				res.resize(FacesNumber, pair<ComputationalCell3D, ComputationalCell3D>(cells[0], cells[0]));
-			else
-				res.clear();
-		}
-		ComputationalCell3D wallCellBuf;
-		Slope3D wallSlopeBuf;
-		std::vector<SerialFailedFaceSide> failed;
-		for(size_t face : activeFaces)
-		{
-			const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
-			const std::uint8_t s0 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
-				config, time, SR_, hasPeriodic, mpiGhostMask, face, 0, res[face].first, wallCellBuf, wallSlopeBuf);
-			if(s0 == gauss::BadEos || s0 == gauss::BadFace)
-				failed.push_back(SerialFailedFaceSide{face, 0, neighbors.first, s0});
-			const std::uint8_t s1 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
-				config, time, SR_, hasPeriodic, mpiGhostMask, face, 1, res[face].second, wallCellBuf, wallSlopeBuf);
-			if(s1 == gauss::BadEos || s1 == gauss::BadFace)
-				failed.push_back(SerialFailedFaceSide{face, 1, neighbors.second, s1});
-		}
-		if(!failed.empty())
-		{
-			ReportSerialFaceErrors(tess, eos_, ghost_, pressure_calc_, SR_, hasPeriodic, mpiGhostMask,
-				CellSource, cells, rslopes_, time, res, failed, true);
-		}
-		if(SR_)
-		{
+			if(res.size() < FacesNumber)
+				res.resize(FacesNumber);
+			ComputationalCell3D wallCellBuf;
+			Slope3D wallSlopeBuf;
+			std::vector<SerialFailedFaceSide> failed;
 			for(size_t face : activeFaces)
 			{
-				const std::pair<size_t, size_t> &neighbors = tess.GetFaceNeighbors(face);
-				if(neighbors.first < CellNumber || neighbors.second < CellNumber)
+				const std::pair<size_t, size_t> &neighbors =
+					use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
+				const std::uint8_t s0 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
+					config, time, SR_, hasPeriodic, mpiGhostMask, face, 0, res[face].first, wallCellBuf, wallSlopeBuf,
+					validSlopeBound);
+				if(s0 == gauss::BadEos || s0 == gauss::BadFace)
+					failed.push_back(SerialFailedFaceSide{face, 0, neighbors.first, s0});
+				const std::uint8_t s1 = InterpolateFaceSideSerial(tess, CellSource, cells, rslopes_, ghost_, eos_,
+					config, time, SR_, hasPeriodic, mpiGhostMask, face, 1, res[face].second, wallCellBuf, wallSlopeBuf,
+					validSlopeBound);
+				if(s1 == gauss::BadEos || s1 == gauss::BadFace)
+					failed.push_back(SerialFailedFaceSide{face, 1, neighbors.second, s1});
+			}
+			if(!failed.empty())
+			{
+				ReportSerialFaceErrors(tess, eos_, ghost_, pressure_calc_, SR_, hasPeriodic, mpiGhostMask,
+					CellSource, cells, rslopes_, time, res, failed, true);
+			}
+			if(SR_)
+			{
+				for(size_t face : activeFaces)
 				{
-					double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].first.velocity, res[face].first.velocity));
-					res[face].first.velocity *= factor;
-					factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].second.velocity, res[face].second.velocity));
-					res[face].second.velocity *= factor;
+					const std::pair<size_t, size_t> &neighbors =
+						use_bulk_neighbors ? all_face_neighbors[face] : tess.GetFaceNeighbors(face);
+					if(neighbors.first < CellNumber || neighbors.second < CellNumber)
+					{
+						double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].first.velocity, res[face].first.velocity));
+						res[face].first.velocity *= factor;
+						factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[face].second.velocity, res[face].second.velocity));
+						res[face].second.velocity *= factor;
+					}
 				}
 			}
 		}
@@ -2968,6 +3203,13 @@ void LinearGauss3D::InterpolateImpl(
 	}
 
 	// Individual Time Steps (ITS) all-active identity full-mesh VOLT fast path
+	thread_local LinearGaussIndScratch indScratch;
+	LinearGaussIndScratchGuard scratchGuard{indScratch};
+#ifdef RICH_MPI
+	const size_t validSlopeBound = TotalPoints;
+#else
+	const size_t validSlopeBound = CellNumber;
+#endif
 	if(CheckAllActiveIdentityFullMesh(tess, *active_mask))
 	{
 		CopyCells(new_cells_, cells, TotalPoints);
@@ -2975,13 +3217,21 @@ void LinearGauss3D::InterpolateImpl(
 			FillLocalPeriodicImagePrimitives(tess, CellNumber, mpiGhostMask, new_cells_);
 		if(SR_)
 			ApplySRVelocityScale(new_cells_);
-		if(CellNumber > 0)
-			rslopes_.resize(CellNumber, Slope3D(cells[0], cells[0], cells[0]));
+#ifdef RICH_MPI
+		if(!hasPeriodic)
+		{
+			if(rslopes_.size() < CellNumber)
+				rslopes_.resize(CellNumber);
+		}
 		else
-			rslopes_.clear();
-		conditional_shrink(rslopes_);
-		naive_rslopes_.resize(CellNumber);
-		conditional_shrink(naive_rslopes_);
+		{
+			rslopes_.resize(CellNumber);
+		}
+#else
+		rslopes_.resize(CellNumber);
+#endif
+		if(naive_rslopes_.size() < CellNumber)
+			naive_rslopes_.resize(CellNumber);
 
 		data.activeSubset = false;
 		data.sr = SR_;
@@ -3000,30 +3250,31 @@ void LinearGauss3D::InterpolateImpl(
 		ReportFaceErrors(data, tess, eos_, pressure_calc_, new_cells_, rslopes_, false);
 
 		if(CellNumber > 0)
-			res.resize(FacesNumber, pair<ComputationalCell3D, ComputationalCell3D>(cells[0], cells[0]));
-		else
-			res.clear();
-		const LinearGaussArrays &flat = data;
-		VOLT::HostParallelFor("rich.hydro.slopes", data.facesNum, [&](size_t face)
 		{
-			for(size_t side = 0; side < 2; ++side)
+			if(res.size() < FacesNumber)
+				res.resize(FacesNumber);
+			const LinearGaussArrays &flat = data;
+			VOLT::HostParallelFor("rich.hydro.slopes", data.facesNum, [&](size_t face)
 			{
-				ComputationalCell3D &value = side == 0 ? res[face].first : res[face].second;
-				if(flat.faceStatus[2 * face + side] != gauss::NoSide)
-					SetSide(flat, new_cells_, face, side, value);
-				else if(CellNumber > 0)
-					value = cells[0];
-			}
-		});
-		if(SR_)
-		{
-			VOLT::HostParallelFor("rich.hydro.slopes", res.size(), [&](size_t i)
-			{
-				double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[i].first.velocity, res[i].first.velocity));
-				res[i].first.velocity *= factor;
-				factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[i].second.velocity, res[i].second.velocity));
-				res[i].second.velocity *= factor;
+				for(size_t side = 0; side < 2; ++side)
+				{
+					ComputationalCell3D &value = side == 0 ? res[face].first : res[face].second;
+					if(flat.faceStatus[2 * face + side] != gauss::NoSide)
+						SetSide(flat, new_cells_, face, side, value);
+					else
+						value = cells[0];
+				}
 			});
+			if(SR_)
+			{
+				VOLT::HostParallelFor("rich.hydro.slopes", data.facesNum, [&](size_t i)
+				{
+					double factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[i].first.velocity, res[i].first.velocity));
+					res[i].first.velocity *= factor;
+					factor = 1.0 / std::sqrt(1.0 + ScalarProd(res[i].second.velocity, res[i].second.velocity));
+					res[i].second.velocity *= factor;
+				});
+			}
 		}
 		return;
 	}
@@ -3035,18 +3286,8 @@ void LinearGauss3D::InterpolateImpl(
 		pressure_calc_, apply_principal_limit_, true);
 	EnsureMeshPacked(data, tess, hasPeriodic, mpiGhostMask, limiter_face_skip_, limiter_skip_generation_);
 
-	// Individual events keep inactive face states in place and reset only faces with an active endpoint.
-	bool const KeepFaces = !SR_ && CellNumber > 0;
-	if(KeepFaces)
-	{
-		res.resize(FacesNumber, pair<ComputationalCell3D, ComputationalCell3D>(cells[0], cells[0]));
-	}
-	else
-	{
-		res.clear();
-	}
-
-	std::vector<std::uint8_t> face_active(FacesNumber, 0);
+	std::vector<std::uint8_t>& face_active = indScratch.faceActive;
+	face_active.assign(FacesNumber, 0);
 	const size_t *fNeigh = data.faceNeighbors.data();
 	const size_t *sIndex = data.stateIndex.data();
 	const size_t maskSize = active_mask->size();
@@ -3067,10 +3308,13 @@ void LinearGauss3D::InterpolateImpl(
 	});
 
 	data.activeFaces.clear();
-	vector<unsigned char> reconstruct(CellNumber, 0);
-	vector<size_t> boundaryedges;
+	std::vector<unsigned char>& reconstruct = indScratch.reconstruct;
+	std::vector<size_t>& boundaryedges = indScratch.boundaryedges;
+	reconstruct.assign(CellNumber, 0);
+	boundaryedges.clear();
 #ifdef RICH_MPI
-	vector<size_t> ReadGhosts;
+	std::vector<size_t>& ReadGhosts = indScratch.readGhosts;
+	ReadGhosts.clear();
 #endif
 	for(size_t face = 0; face < FacesNumber; ++face)
 	{
@@ -3109,7 +3353,9 @@ void LinearGauss3D::InterpolateImpl(
 	}
 
 #ifdef RICH_MPI
-	vector<vector<size_t> > const ghost_slope_sources = CollectIndividualGhostSourceIndices(tess);
+	bool RequestValid = true;
+	vector<vector<size_t> > ghost_slope_sources;
+	CollectLinearGaussGhostSources(tess, indScratch.canonicalToLocal, ghost_slope_sources, RequestValid);
 #endif
 	// Without special relativity or periodic local image copies, read the input cells directly in place.
 	bool const CellsInPlace = !SR_ && !hasPeriodic && cells.size() == TotalPoints;
@@ -3123,9 +3369,8 @@ void LinearGauss3D::InterpolateImpl(
 	}
 	vector<ComputationalCell3D> const& CellSource = CellsInPlace ? cells : new_cells_;
 #ifdef RICH_MPI
-	bool RequestValid = true;
 	vector<vector<size_t> > const RequestedSources =
-		RequestGhostSlopeSources(tess, CellSource, ReadGhosts, ghost_slope_sources, RequestValid);
+		RequestGhostSlopeSources(tess, CellSource, ReadGhosts, ghost_slope_sources, indScratch.readIds, RequestValid);
 	for(auto const& PeerSources : RequestedSources)
 		for(size_t Local : PeerSources)
 			if(Local < CellNumber)
@@ -3140,13 +3385,21 @@ void LinearGauss3D::InterpolateImpl(
 		}
 	}
 
-	if (CellNumber > 0)
-		rslopes_.resize(CellNumber, Slope3D(cells[0], cells[0], cells[0]));
+#ifdef RICH_MPI
+	if(!hasPeriodic)
+	{
+		if(rslopes_.size() < CellNumber)
+			rslopes_.resize(CellNumber);
+	}
 	else
-		rslopes_.clear();
-	conditional_shrink(rslopes_);
-	naive_rslopes_.resize(CellNumber);
-	conditional_shrink(naive_rslopes_);
+	{
+		rslopes_.resize(CellNumber);
+	}
+#else
+	rslopes_.resize(CellNumber);
+#endif
+	if(naive_rslopes_.size() < CellNumber)
+		naive_rslopes_.resize(CellNumber);
 
 	PackActiveStatesAndWalls(data, tess, CellSource, cells, ghost_, time, SR_, skip_key_);
 	ComputeSlopes(data, tess, eos_, CellSource, true);
@@ -3154,22 +3407,18 @@ void LinearGauss3D::InterpolateImpl(
 #ifdef RICH_MPI
 	exchange_active_ghost_slopes(
 		tess, CellSource, rslopes_, boundaryedges,
-		RequestedSources, RequestValid, hasPeriodic, mpiGhostMask);
+		RequestedSources, RequestValid, hasPeriodic, mpiGhostMask,
+		indScratch.expected, indScratch.peerIdLocal);
 #endif //RICH_MPI
-	PackActiveGhostSlopes(data, rslopes_);
+	PackActiveGhostSlopes(data, rslopes_, validSlopeBound);
 	ComputeFaceValues(data, tess, eos_, ghost_, cells, rslopes_, time, true);
 	RepairFailedFaceSides(data, eos_, CellSource, true);
 	ReportFaceErrors(data, tess, eos_, pressure_calc_, CellSource, rslopes_, true);
 
-	if(!KeepFaces)
-	{
-		if (CellNumber > 0)
-			res.resize(FacesNumber, pair<ComputationalCell3D, ComputationalCell3D>(cells[0], cells[0]));
-		else
-			res.clear();
-	}
 	const LinearGaussArrays &flat = data;
 	const size_t activeFacesNum = flat.activeFaces.size();
+	if(activeFacesNum > 0 && res.size() < FacesNumber)
+		res.resize(FacesNumber);
 	VOLT::HostParallelFor("rich.hydro.slopes", activeFacesNum, [&](size_t m)
 	{
 		const size_t face = flat.activeFaces[m];

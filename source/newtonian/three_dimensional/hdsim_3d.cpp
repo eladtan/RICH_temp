@@ -1888,22 +1888,39 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	bool const local_first_half_can_defer =
 		individual_closure_probe_ != nullptr ||
 		source_.IndividualFirstHalfCanRunOnEventMesh(context);
-	unsigned long long init_sums[4] = {
+	static bool const exact_d2_rebuild = []()
+	{
+		char const* const v = std::getenv("RICH_INDIVIDUAL_EXACT_DEPTH2_REBUILD");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	static StrictBooleanEnvironment const parity_setting_env =
+		ReadStrictBooleanEnvironment("RICH_VERIFY_PARTIAL_BUILD");
+	bool const local_d2_patch_disabled =
+		exact_d2_rebuild ||
+		context.verify_partial_build ||
+		parity_setting_env.value ||
+		tess_.HasPeriodic() ||
+		individual_centroids_.size() != canonical_count;
+	unsigned long long init_sums[6] = {
 		local_all_active ? 0ULL : 1ULL,
 		static_cast<unsigned long long>(canonical_count),
 		local_first_half_needs_geometry ? 1ULL : 0ULL,
-		local_first_half_can_defer ? 0ULL : 1ULL
+		local_first_half_can_defer ? 0ULL : 1ULL,
+		static_cast<unsigned long long>(context.active_indices.size()),
+		local_d2_patch_disabled ? 1ULL : 0ULL
 	};
 	int rank_count_mpi = 1;
 #ifdef RICH_MPI
 	MPI_Comm_size(MPI_COMM_WORLD, &rank_count_mpi);
-	MPI_Allreduce(MPI_IN_PLACE, init_sums, 4, MPI_UNSIGNED_LONG_LONG,
+	MPI_Allreduce(MPI_IN_PLACE, init_sums, 6, MPI_UNSIGNED_LONG_LONG,
 		MPI_SUM, MPI_COMM_WORLD);
 #endif
 	bool const globally_all_active = (init_sums[0] == 0ULL);
 	unsigned long long const global_canonical_count = init_sums[1];
 	bool const first_half_needs_geometry = (init_sums[2] > 0ULL);
 	bool const first_half_can_defer = (init_sums[3] == 0ULL);
+	unsigned long long const global_active_count = init_sums[4];
+	bool const globally_d2_patch_disabled = (init_sums[5] > 0ULL);
 	size_t const mean_canonical_count = rank_count_mpi > 0
 		? static_cast<size_t>(global_canonical_count /
 			static_cast<unsigned long long>(rank_count_mpi))
@@ -1978,8 +1995,9 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	}
 
 	// Optional collective env override RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION in (0, 1].
-	// When unset, uses context.partial_build_fraction (default 0.88 per-rank max, paired
-	// with a 0.55 global-target gate unless effective_partial_fraction >= 1.0).
+	// When unset, promotes the legacy 0.88 per-rank default to 0.95 while keeping the
+	// 0.55 global-target gate unchanged (and honoring any explicit non-default value
+	// such as 1.0 in tests or an env override).
 	static double const env_partial_build_fraction = []()
 	{
 		char const* const value = std::getenv("RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION");
@@ -2003,15 +2021,27 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				"RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION must be a number in (0, 1]");
 		return agreed;
 	}();
+	double const default_adjusted_partial_fraction =
+		(context.partial_build_fraction == 0.88) ? 0.95 : context.partial_build_fraction;
 	double const effective_partial_build_fraction =
 		env_partial_build_fraction > 0.0 ? env_partial_build_fraction :
-		context.partial_build_fraction;
+		default_adjusted_partial_fraction;
 	size_t const partial_threshold_base = std::max(canonical_count, mean_canonical_count);
 	size_t const partial_full_threshold = static_cast<size_t>(
 		effective_partial_build_fraction * static_cast<double>(partial_threshold_base));
 	unsigned long long const global_partial_full_threshold = static_cast<unsigned long long>(
 		std::min(0.55, effective_partial_build_fraction) *
 		static_cast<double>(global_canonical_count));
+	// On tiny partial events (<50k active cells out of >=500k global cells),
+	// speculative Shell 3 inflates the partial target ~2.7x while 2-shell
+	// builds already close all depth-0/1 cells (d1=0) and only miss ~1%
+	// passive depth-2 outer neighbours that `can_patch_d2_cm` patches in-place.
+	bool const skip_s3_tiny_event =
+		individual_closure_probe_ == nullptr &&
+		!globally_d2_patch_disabled &&
+		effective_partial_build_fraction < 1.0 &&
+		global_canonical_count >= 500000ULL &&
+		global_active_count < 50000ULL;
 	auto exceeds_partial_threshold = [&](size_t local_target) -> bool
 	{
 		if(effective_partial_build_fraction >= 1.0)
@@ -2227,9 +2257,13 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		// Speculative third shell (both segmented and positional ownership):
 		// closure only requires two shells (depth 0/1/2), and seeding the thin
 		// outer third shell proactively avoids 2x-3x partial mesh rebuilds on
-		// b31/b32/b33 events.  Gate only on the post-shell-3 target staying
-		// below the partial-vs-full threshold (never skipping solely because
-		// active cells push two-shell occupancy above 25%).
+		// b31/b32/b33 events.  Skipped on tiny (<50k active) large-run events
+		// where 2-shell targets already have d1=0 and `can_patch_d2_cm` patches
+		// the ~1% missing depth-2 centroids/volumes without rebuilding.
+		// Otherwise include Shell 3 per-rank whenever that rank's post-shell-3
+		// target stays within `partial_full_threshold` and the combined global
+		// target stays within `global_partial_full_threshold`.
+		if(!skip_s3_tiny_event)
 		{
 			size_t const two_shell_count = seed.size() + seed_depth_two.size();
 			unsigned long long s3_counts[3] = {
@@ -2254,7 +2288,21 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #ifdef RICH_MPI
 				exchange_and_receive(remote_requests, depth_two_seeded, depth_three);
 #endif
-				if(!exceeds_partial_threshold(two_shell_count + depth_three.size()))
+				bool local_fits_s3 = true;
+				bool global_fits_s3 = true;
+				if(effective_partial_build_fraction < 1.0)
+				{
+					local_fits_s3 =
+						two_shell_count + depth_three.size() <= partial_full_threshold;
+					unsigned long long global_with_s3 = static_cast<unsigned long long>(
+						two_shell_count + (local_fits_s3 ? depth_three.size() : 0));
+#ifdef RICH_MPI
+					MPI_Allreduce(MPI_IN_PLACE, &global_with_s3, 1,
+						MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+					global_fits_s3 = global_with_s3 <= global_partial_full_threshold;
+				}
+				if(local_fits_s3 && global_fits_s3)
 					seed_depth_two.insert(seed_depth_two.end(),
 						depth_three.begin(), depth_three.end());
 			}
@@ -2428,7 +2476,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			}
 
 		// Dual closure threshold: fall back to a full build only when any rank
-		// exceeds effective_partial_build_fraction (default 0.88) of max(owned,
+		// exceeds effective_partial_build_fraction (default 0.95) of max(owned,
 		// mean_owned) OR the global target exceeds min(0.55, effective_fraction)
 		// of all cells (disabled when effective_fraction >= 1.0).
 		auto exceeds_threshold = [&](size_t local_target) -> bool
@@ -2827,11 +2875,6 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			// RICH_INDIVIDUAL_EXACT_DEPTH2_REBUILD=1 on any rank.
 			if(any_rank(closure_changed))
 			{
-				static bool const exact_d2_rebuild = []()
-				{
-					char const* const v = std::getenv("RICH_INDIVIDUAL_EXACT_DEPTH2_REBUILD");
-					return v != nullptr && v[0] == '1' && v[1] == '\0';
-				}();
 				bool local_has_d1_addition = false;
 				for(size_t const g : additions)
 				{
@@ -2849,74 +2892,70 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #ifdef RICH_MPI
 				local_d2_blocked = local_d2_blocked || !remote_depth_frontier.empty();
 #endif
-				unsigned long long d2_counts[3] = {
+				size_t const owned_n = tess_.GetPointNo();
+				size_t const mesh_points_n = tess_.getMeshPoints().size();
+				bool local_dup_ok =
+					view.localSize() == owned_n &&
+					view.globalToLocalMap().size() == canonical_count;
+#ifdef RICH_MPI
+				auto const& dup_procs = tess_.GetDuplicatedProcs();
+				auto const& dup_all_points = tess_.GetDuplicatedAllPointIndices();
+				auto const& ghost_indices = tess_.GetGhostIndeces();
+				size_t const all_points_n = tess_.GetAllPointsNo();
+				local_dup_ok = local_dup_ok &&
+					dup_procs.size() == dup_all_points.size() &&
+					dup_procs.size() == ghost_indices.size();
+				for(size_t peer = 0; local_dup_ok && peer < dup_all_points.size(); ++peer)
+				{
+					for(size_t const all_pt : dup_all_points[peer])
+					{
+						if(all_pt >= all_points_n ||
+						   tess_.GetInputIndexForAllPoint(all_pt) >= canonical_count)
+						{
+							local_dup_ok = false;
+							break;
+						}
+					}
+					for(size_t const ghost : ghost_indices[peer])
+					{
+						if(ghost >= mesh_points_n)
+						{
+							local_dup_ok = false;
+							break;
+						}
+					}
+				}
+#endif
+				unsigned long long d2_counts[4] = {
 					static_cast<unsigned long long>(additions.size()),
 					static_cast<unsigned long long>(target.size()),
-					local_d2_blocked ? 1ULL : 0ULL
+					local_d2_blocked ? 1ULL : 0ULL,
+					local_dup_ok ? 0ULL : 1ULL
 				};
 #ifdef RICH_MPI
-				MPI_Allreduce(MPI_IN_PLACE, d2_counts, 3, MPI_UNSIGNED_LONG_LONG,
+				MPI_Allreduce(MPI_IN_PLACE, d2_counts, 4, MPI_UNSIGNED_LONG_LONG,
 					MPI_SUM, MPI_COMM_WORLD);
 #endif
+				unsigned long long const d2_patch_cap = skip_s3_tiny_event
+					? std::max<unsigned long long>(512ULL, d2_counts[1] / 25ULL)
+					: std::max<unsigned long long>(64ULL, d2_counts[1] / 200ULL);
 				bool const can_patch_d2_cm =
 					individual_closure_probe_ == nullptr &&
 					!parity_requested &&
 					d2_counts[2] == 0 &&
 					d2_counts[0] > 0 &&
-					d2_counts[0] <= std::max<unsigned long long>(64ULL, d2_counts[1] / 1000ULL);
+					d2_counts[0] <= d2_patch_cap;
 				if(can_patch_d2_cm)
 				{
-					// Pack (cm.x, cm.y, cm.z, volume) into one trivially-copyable
-					// SyncPartialBuildDataReadOnly exchange so depth-1 RoundCells3D
-					// (cold=true) also sees positive GetWidth() on unbuilt depth-2
-					// neighbours instead of 0.0 from SyncGhostValues().
-					vector<std::array<double, 4> > canonical_geo(canonical_count);
-					for(size_t g = 0; g < canonical_count; ++g)
-					{
-						double vol = 0.0;
-						if(g < extensive_.size() && g < cells_.size())
-						{
-							double const m = extensive_[g].mass;
-							double const rho = cells_[g].density;
-							if(m > 0.0 && rho > 0.0 &&
-							   std::isfinite(m) && std::isfinite(rho) &&
-							   (rho >= 1.0 || m < std::numeric_limits<double>::max() * rho))
-								vol = m / rho;
-						}
-						Vector3D const& c = individual_centroids_[g];
-						canonical_geo[g] = std::array<double, 4>{c.x, c.y, c.z, vol};
-					}
-					size_t const owned_n = tess_.GetPointNo();
-					vector<std::array<double, 4> > synced_geo(owned_n);
-					for(size_t local = 0; local < owned_n; ++local)
-					{
-						Vector3D const& c = tess_.GetCellCM(local);
-						double const v = tess_.GetVolume(local);
-						std::array<double, 4> const entry{c.x, c.y, c.z, v};
-						if(local < view.localSize())
-							canonical_geo[view.localToGlobal(local)] = entry;
-						synced_geo[local] = entry;
-					}
-					tess_.SyncPartialBuildDataReadOnly(synced_geo, canonical_geo);
+					// Patch (cm.x, cm.y, cm.z, volume) into unbuilt depth-2 slots so
+					// depth-1 RoundCells3D (cold=true) also sees positive GetWidth()
+					// instead of 0.0 from SyncGhostValues().  Direct O(dup_all_points)
+					// exchange avoids O(canonical_count) copies and the extra
+					// duplicateMappingValidInt collective of SyncPartialBuildDataReadOnly.
 					vector<Vector3D>& mesh_cm = tess_.GetAllCM();
 					vector<double>& mesh_vol = tess_.GetAllVolumes();
-					for(size_t idx = owned_n; idx < synced_geo.size(); ++idx)
+					auto const apply_geo = [&](size_t idx, std::array<double, 4> const& geo)
 					{
-						if(tess_.IsPointOutsideBox(idx))
-							continue;
-						size_t const g = view.meshLocalToGlobal(idx);
-						bool const is_unbuilt_local =
-							(g < canonical_count && !view.containsGlobal(g));
-#ifdef RICH_MPI
-						bool const is_unbuilt_remote = (g >= canonical_count &&
-							idx < ghost_owner.size() && ghost_owner[idx] >= 0 &&
-							idx < mesh_target.size() && mesh_target[idx] == 0);
-#else
-						bool const is_unbuilt_remote = false;
-#endif
-						if(!(is_unbuilt_local || is_unbuilt_remote))
-							continue;
-						auto const& geo = synced_geo[idx];
 						if(idx < mesh_cm.size() &&
 						   std::isfinite(geo[0]) && std::isfinite(geo[1]) &&
 						   std::isfinite(geo[2]))
@@ -2924,6 +2963,123 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 						if(idx < mesh_vol.size() && !(mesh_vol[idx] > 0.0) &&
 						   geo[3] > 0.0 && std::isfinite(geo[3]))
 							mesh_vol[idx] = geo[3];
+					};
+					if(d2_counts[3] == 0ULL)
+					{
+						auto const& g2l = view.globalToLocalMap();
+						auto const geo_for_canonical = [&](size_t g) -> std::array<double, 4>
+						{
+							size_t const src_local = g2l[g];
+							if(src_local < owned_n)
+							{
+								Vector3D const& c = tess_.GetCellCM(src_local);
+								return std::array<double, 4>{
+									c.x, c.y, c.z, tess_.GetVolume(src_local)};
+							}
+							double vol = 0.0;
+							if(g < extensive_.size() && g < cells_.size())
+							{
+								double const m = extensive_[g].mass;
+								double const rho = cells_[g].density;
+								if(m > 0.0 && rho > 0.0 &&
+								   std::isfinite(m) && std::isfinite(rho) &&
+								   (rho >= 1.0 || m < std::numeric_limits<double>::max() * rho))
+									vol = m / rho;
+							}
+							Vector3D const& c = individual_centroids_[g];
+							return std::array<double, 4>{c.x, c.y, c.z, vol};
+						};
+						for(size_t idx = owned_n; idx < mesh_points_n; ++idx)
+						{
+							if(tess_.IsPointOutsideBox(idx))
+								continue;
+							size_t const g = view.meshLocalToGlobal(idx);
+							if(g < canonical_count && !view.containsGlobal(g))
+								apply_geo(idx, geo_for_canonical(g));
+						}
+#ifdef RICH_MPI
+						thread_local vector<vector<std::array<double, 4> > > send_geo;
+						send_geo.resize(dup_procs.size());
+						for(size_t peer = 0; peer < dup_procs.size(); ++peer)
+						{
+							auto const& peer_pts = dup_all_points[peer];
+							auto& buf = send_geo[peer];
+							buf.resize(peer_pts.size());
+							for(size_t j = 0; j < peer_pts.size(); ++j)
+								buf[j] = geo_for_canonical(
+									tess_.GetInputIndexForAllPoint(peer_pts[j]));
+						}
+						auto const incoming = MPI_exchange_data(dup_procs, send_geo);
+						for(size_t peer = 0; peer < incoming.size() && peer < ghost_indices.size(); ++peer)
+						{
+							auto const& recv_buf = incoming[peer];
+							auto const& ghosts = ghost_indices[peer];
+							size_t const n = std::min(recv_buf.size(), ghosts.size());
+							for(size_t j = 0; j < n; ++j)
+							{
+								size_t const idx = ghosts[j];
+								if(tess_.IsPointOutsideBox(idx))
+									continue;
+								size_t const g = view.meshLocalToGlobal(idx);
+								bool const is_unbuilt_remote = (g >= canonical_count &&
+									idx < ghost_owner.size() && ghost_owner[idx] >= 0 &&
+									idx < mesh_target.size() && mesh_target[idx] == 0);
+								if(is_unbuilt_remote)
+									apply_geo(idx, recv_buf[j]);
+							}
+						}
+						for(auto& buf : send_geo)
+							if(buf.capacity() > 16384)
+								vector<std::array<double, 4> >().swap(buf);
+#endif
+					}
+					else
+					{
+						vector<std::array<double, 4> > canonical_geo(canonical_count);
+						for(size_t g = 0; g < canonical_count; ++g)
+						{
+							double vol = 0.0;
+							if(g < extensive_.size() && g < cells_.size())
+							{
+								double const m = extensive_[g].mass;
+								double const rho = cells_[g].density;
+								if(m > 0.0 && rho > 0.0 &&
+								   std::isfinite(m) && std::isfinite(rho) &&
+								   (rho >= 1.0 || m < std::numeric_limits<double>::max() * rho))
+									vol = m / rho;
+							}
+							Vector3D const& c = individual_centroids_[g];
+							canonical_geo[g] = std::array<double, 4>{c.x, c.y, c.z, vol};
+						}
+						vector<std::array<double, 4> > synced_geo(owned_n);
+						for(size_t local = 0; local < owned_n; ++local)
+						{
+							Vector3D const& c = tess_.GetCellCM(local);
+							double const v = tess_.GetVolume(local);
+							std::array<double, 4> const entry{c.x, c.y, c.z, v};
+							if(local < view.localSize())
+								canonical_geo[view.localToGlobal(local)] = entry;
+							synced_geo[local] = entry;
+						}
+						tess_.SyncPartialBuildDataReadOnly(synced_geo, canonical_geo);
+						for(size_t idx = owned_n; idx < synced_geo.size(); ++idx)
+						{
+							if(tess_.IsPointOutsideBox(idx))
+								continue;
+							size_t const g = view.meshLocalToGlobal(idx);
+							bool const is_unbuilt_local =
+								(g < canonical_count && !view.containsGlobal(g));
+#ifdef RICH_MPI
+							bool const is_unbuilt_remote = (g >= canonical_count &&
+								idx < ghost_owner.size() && ghost_owner[idx] >= 0 &&
+								idx < mesh_target.size() && mesh_target[idx] == 0);
+#else
+							bool const is_unbuilt_remote = false;
+#endif
+							if(!(is_unbuilt_local || is_unbuilt_remote))
+								continue;
+							apply_geo(idx, synced_geo[idx]);
+						}
 					}
 					additions.clear();
 					closure_changed = false;
@@ -3660,6 +3816,33 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #ifdef RICH_MPI
 	bool const is_default_cell_updater =
 		dynamic_cast<DefaultCellUpdater const*>(&cu_) != nullptr;
+	bool const entropy_dup_mapping_ok = [&]() -> bool
+	{
+		if(!entropy_fix_enabled || direct_full_identity_mesh)
+			return true;
+		size_t const owned_n = tess_.GetPointNo();
+		size_t const mesh_points_n = tess_.getMeshPoints().size();
+		auto const& dup_procs = tess_.GetDuplicatedProcs();
+		auto const& dup_all_points = tess_.GetDuplicatedAllPointIndices();
+		auto const& ghost_indices = tess_.GetGhostIndeces();
+		size_t const all_points_n = tess_.GetAllPointsNo();
+		if(event_view.localSize() != owned_n ||
+		   event_view.globalToLocalMap().size() != canonical_count ||
+		   dup_procs.size() != dup_all_points.size() ||
+		   dup_procs.size() != ghost_indices.size())
+			return false;
+		for(size_t peer = 0; peer < dup_all_points.size(); ++peer)
+		{
+			for(size_t const all_pt : dup_all_points[peer])
+				if(all_pt >= all_points_n ||
+				   tess_.GetInputIndexForAllPoint(all_pt) >= canonical_count)
+					return false;
+			for(size_t const ghost : ghost_indices[peer])
+				if(ghost >= mesh_points_n)
+					return false;
+		}
+		return true;
+	}();
 	auto const sync_entropy_ghost_extensives = [&]()
 	{
 		if(!entropy_fix_enabled)
@@ -3792,11 +3975,12 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			}
 		}
 		size_t const total_points = tess_.GetTotalPointNumber();
-		int votes[2] = {
+		int votes[3] = {
 			local_sparse_ok ? 1 : 0,
-			local_needs_ghost_mm ? 0 : 1
+			local_needs_ghost_mm ? 0 : 1,
+			entropy_dup_mapping_ok ? 1 : 0
 		};
-		MPI_Allreduce(MPI_IN_PLACE, votes, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+		MPI_Allreduce(MPI_IN_PLACE, votes, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 		if(votes[0] == 0)
 		{
 			tess_.SyncPartialBuildData(local_extensives, extensive_);
@@ -3827,15 +4011,74 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			}
 			return;
 		}
-		thread_local vector<std::array<double, 4> > canonical_mm;
-		thread_local vector<std::array<double, 4> > local_mm;
-		canonical_mm.resize(canonical_count);
+		if(votes[2] != 0)
+		{
+			// Direct O(dup_all_points) partial exchange: bit-identical to
+			// SyncPartialBuildDataReadOnly without copying all canonical_count
+			// cells or running the extra duplicateMappingValidInt MPI_Allreduce.
+			size_t const mesh_points_n = tess_.getMeshPoints().size();
+			if(local_extensives.size() < mesh_points_n)
+				local_extensives.resize(mesh_points_n);
+			auto const& g2l = event_view.globalToLocalMap();
+			for(size_t ghost = owned_n; ghost < mesh_points_n; ++ghost)
+			{
+				size_t const g = event_view.meshLocalToGlobal(ghost);
+				if(g >= canonical_count)
+					continue;
+				size_t const src_local = g2l[g];
+				Conserved3D const& src = (src_local < owned_n)
+					? local_extensives[src_local]
+					: extensive_[g];
+				local_extensives[ghost].mass = src.mass;
+				local_extensives[ghost].momentum = src.momentum;
+			}
+			auto const& dup_procs = tess_.GetDuplicatedProcs();
+			auto const& dup_all_points = tess_.GetDuplicatedAllPointIndices();
+			auto const& ghost_indices = tess_.GetGhostIndeces();
+			thread_local vector<vector<std::array<double, 4> > > send_mm;
+			send_mm.resize(dup_procs.size());
+			for(size_t peer = 0; peer < dup_procs.size(); ++peer)
+			{
+				auto const& peer_pts = dup_all_points[peer];
+				auto& buf = send_mm[peer];
+				buf.resize(peer_pts.size());
+				for(size_t j = 0; j < peer_pts.size(); ++j)
+				{
+					size_t const g = tess_.GetInputIndexForAllPoint(peer_pts[j]);
+					size_t const src_local = g2l[g];
+					Conserved3D const& src = (src_local < owned_n)
+						? local_extensives[src_local]
+						: extensive_[g];
+					buf[j] = std::array<double, 4>{
+						src.mass, src.momentum.x, src.momentum.y, src.momentum.z};
+				}
+			}
+			auto const incoming = MPI_exchange_data(dup_procs, send_mm);
+			for(size_t peer = 0; peer < incoming.size() && peer < ghost_indices.size(); ++peer)
+			{
+				auto const& recv_buf = incoming[peer];
+				auto const& ghosts = ghost_indices[peer];
+				size_t const n = std::min(recv_buf.size(), ghosts.size());
+				for(size_t j = 0; j < n; ++j)
+				{
+					size_t const ghost = ghosts[j];
+					auto const& entry = recv_buf[j];
+					local_extensives[ghost].mass = entry[0];
+					local_extensives[ghost].momentum.Set(entry[1], entry[2], entry[3]);
+				}
+			}
+			for(auto& buf : send_mm)
+				if(buf.capacity() > 16384)
+					vector<std::array<double, 4> >().swap(buf);
+			return;
+		}
+		vector<std::array<double, 4> > canonical_mm(canonical_count);
 		for(size_t g = 0; g < canonical_count; ++g)
 		{
 			Conserved3D const& e = extensive_[g];
 			canonical_mm[g] = std::array<double, 4>{e.mass, e.momentum.x, e.momentum.y, e.momentum.z};
 		}
-		local_mm.resize(owned_n);
+		vector<std::array<double, 4> > local_mm(owned_n);
 		for(size_t local = 0; local < owned_n; ++local)
 		{
 			Conserved3D const& e = local_extensives[local];
