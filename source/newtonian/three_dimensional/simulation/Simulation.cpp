@@ -2252,129 +2252,206 @@ bool EvaluateWakeBvhBatch(IndividualWakeSource const* const BatchSources,
 }
 
 #ifdef RICH_MPI
-// Scale-invariant empty-volume fraction carved out by splitting Parent into (Left, Right),
-// augmented with root-normalized outlier-volume reduction and MaxSelfReach disparity so a
-// tiny hot/fast outlier cell mixed with long-sleep outer cells is isolated immediately
-// regardless of ParentCount.
-double WakeNodeSplitGain(Simulation::IndividualWakeFastCache::BvhNode const& Parent,
-                         WakeNodeReachDouble const& ParentReach,
-                         Simulation::IndividualWakeFastCache::BvhNode const& Left,
-                         WakeNodeReachDouble const& LeftReach,
-                         Simulation::IndividualWakeFastCache::BvhNode const& Right,
-                         WakeNodeReachDouble const& RightReach,
-                         std::uint32_t const ParentCount,
-                         double const RootSpan,
-                         std::uint32_t const RootPassiveCount)
+// Compute a BVH node's maximum spatial extent without FE_OVERFLOW on extreme coordinates.
+double ComputeWakeNodeRootSpan(Simulation::IndividualWakeFastCache::BvhNode const& Root)
 {
-    if(Parent.HasPassive == 0 || !(Parent.MaxRemainingSleep > 0.0) || ParentCount == 0)
-        return 0.0;
-    auto ComputeExtents = [](Simulation::IndividualWakeFastCache::BvhNode const& Node,
-                             WakeNodeReachDouble const& Reach,
-                             double OutTight[3], double OutContam[3]) -> bool
+    constexpr double Guard = 1e100;
+    double RootSpan = 0.0;
+    for(std::size_t d = 0; d < 3; ++d)
     {
-        if(Node.HasPassive == 0 || !(Node.MaxRemainingSleep > 0.0))
+        double const Lo = Root.MinPos[d];
+        double const Hi = Root.MaxPos[d];
+        if(std::isfinite(Lo) && std::isfinite(Hi) &&
+           std::abs(Lo) <= Guard && std::abs(Hi) <= Guard)
         {
-            OutTight[0] = OutTight[1] = OutTight[2] = 0.0;
-            OutContam[0] = OutContam[1] = OutContam[2] = 0.0;
-            return true;
+            double const S = Hi - Lo;
+            if(S > RootSpan)
+                RootSpan = S;
         }
-        double const Dx = std::max(0.0, Node.MaxPos[0] - Node.MinPos[0]);
-        double const Dy = std::max(0.0, Node.MaxPos[1] - Node.MinPos[1]);
-        double const Dz = std::max(0.0, Node.MaxPos[2] - Node.MinPos[2]);
-        double const DvX = std::max(0.0, Node.MaxVel[0] - Node.MinVel[0]);
-        double const DvY = std::max(0.0, Node.MaxVel[1] - Node.MinVel[1]);
-        double const DvZ = std::max(0.0, Node.MaxVel[2] - Node.MinVel[2]);
-        constexpr double Guard = 1e100;
-        if(!std::isfinite(Dx) || !std::isfinite(Dy) || !std::isfinite(Dz) ||
-           !std::isfinite(DvX) || !std::isfinite(DvY) || !std::isfinite(DvZ) ||
-           !std::isfinite(Node.MaxSoundSpeed) || !std::isfinite(Node.MaxRemainingSleep) ||
-           Dx > Guard || Dy > Guard || Dz > Guard ||
-           DvX > Guard || DvY > Guard || DvZ > Guard)
-            return false;
-        double const MaxSpan = std::max({Dx, Dy, Dz});
-        double const Speed = Node.MaxSoundSpeed + std::sqrt(DvX * DvX + DvY * DvY + DvZ * DvZ);
-        double const CrossReach = (Speed > 0.0 && Node.MaxRemainingSleep < Guard / std::max(Speed, 1.0)) ?
-            (Node.MaxRemainingSleep * Speed) : Guard;
-        double const SelfReach = (std::isfinite(Reach.MaxSelfReach) && Reach.MaxSelfReach >= 0.0 &&
-                                  Reach.MaxSelfReach < Guard) ? Reach.MaxSelfReach : Guard;
-        double const TightReach = std::min(CrossReach, SelfReach);
-        double const ContamReach = std::max(TightReach, 0.5 * CrossReach);
-        double const PadTight = std::max(TightReach, 1e-6 * MaxSpan);
-        double const PadContam = std::max(ContamReach, 1e-6 * MaxSpan);
-        if(PadTight > Guard || PadContam > Guard)
-            return false;
-        OutTight[0] = Dx + 2.0 * PadTight;
-        OutTight[1] = Dy + 2.0 * PadTight;
-        OutTight[2] = Dz + 2.0 * PadTight;
-        OutContam[0] = Dx + 2.0 * PadContam;
-        OutContam[1] = Dy + 2.0 * PadContam;
-        OutContam[2] = Dz + 2.0 * PadContam;
-        return true;
+    }
+    return RootSpan;
+}
+
+// Read-only active-only chain skip matching ExtractWakeRankRouteSummary's StripActiveOnly.
+std::uint32_t SkipActiveOnlyWakeNode(
+    std::vector<Simulation::IndividualWakeFastCache::BvhNode> const& Nodes,
+    std::uint32_t NodeIdx)
+{
+    while(Nodes[NodeIdx].IsLeaf == 0)
+    {
+        auto const& N = Nodes[NodeIdx];
+        bool const LPass = Nodes[N.LeftOrStart].HasPassive != 0;
+        bool const RPass = Nodes[N.RightOrCount].HasPassive != 0;
+        if(LPass && !RPass)
+            NodeIdx = N.LeftOrStart;
+        else if(!LPass && RPass)
+            NodeIdx = N.RightOrCount;
+        else
+            break;
+    }
+    return NodeIdx;
+}
+
+// FPE-safe scale-normalized padded 3D volume of a passive BVH node:
+//   V(N; Scale) = prod_d min(1e4, (MaxPos[d] - MinPos[d] + 2*max(MaxSelfReach, 1e-6*MaxSpan)) / Scale)
+// Always finite in [0.0, 1e12] with zero FE_INVALID / FE_DIVBYZERO / FE_OVERFLOW.
+double WakeNodePaddedVolume(Simulation::IndividualWakeFastCache::BvhNode const& Node,
+                            WakeNodeReachDouble const& Reach,
+                            double const Scale)
+{
+    if(Node.HasPassive == 0 || std::isnan(Node.MaxRemainingSleep) || Node.MaxRemainingSleep <= 0.0)
+        return 0.0;
+    constexpr double Guard = 1e100;
+    constexpr double DimCap = 1e4;
+    constexpr double VolCap = DimCap * DimCap * DimCap;
+    if(!std::isfinite(Node.MaxRemainingSleep))
+        return VolCap;
+    if(!std::isfinite(Scale) || Scale <= 0.0 || Scale > Guard)
+        return 0.0;
+    double D[3] = {0.0, 0.0, 0.0};
+    for(std::size_t d = 0; d < 3; ++d)
+    {
+        double const Lo = Node.MinPos[d];
+        double const Hi = Node.MaxPos[d];
+        if(!std::isfinite(Lo) || !std::isfinite(Hi) ||
+           std::abs(Lo) > Guard || std::abs(Hi) > Guard)
+            return VolCap;
+        D[d] = Hi > Lo ? (Hi - Lo) : 0.0;
+    }
+    double const MaxSpan = std::max({D[0], D[1], D[2]});
+    double const MinPad = 1e-6 * MaxSpan;
+    if(!std::isfinite(Reach.MaxSelfReach) || Reach.MaxSelfReach > Guard)
+        return VolCap;
+    double const SelfReach = Reach.MaxSelfReach > 0.0 ? Reach.MaxSelfReach : 0.0;
+    double const Pad = std::max(SelfReach, MinPad);
+    double const MaxExt = DimCap * Scale; // 0 < Scale <= 1e100 => always finite.
+    double Vol = 1.0;
+    for(std::size_t d = 0; d < 3; ++d)
+    {
+        double const Ext = D[d] + 2.0 * Pad; // <= 4e100, never overflows.
+        double const Norm = (Ext >= MaxExt) ? DimCap : std::min(DimCap, Ext / Scale);
+        Vol *= Norm;
+    }
+    return Vol;
+}
+
+double WakeNodeLocalPaddedScale(Simulation::IndividualWakeFastCache::BvhNode const& Node,
+                                WakeNodeReachDouble const& Reach)
+{
+    if(Node.HasPassive == 0 || std::isnan(Node.MaxRemainingSleep) || Node.MaxRemainingSleep <= 0.0)
+        return 0.0;
+    constexpr double CoordGuard = 1e95;
+    constexpr double ScaleGuard = 1e100;
+    double MaxSpan = 0.0;
+    for(std::size_t d = 0; d < 3; ++d)
+    {
+        double const Lo = Node.MinPos[d];
+        double const Hi = Node.MaxPos[d];
+        if(!std::isfinite(Lo) || !std::isfinite(Hi) ||
+           std::abs(Lo) > CoordGuard || std::abs(Hi) > CoordGuard)
+            return 0.0;
+        double const S = Hi > Lo ? (Hi - Lo) : 0.0;
+        if(S > MaxSpan)
+            MaxSpan = S;
+    }
+    if(!std::isfinite(Reach.MaxSelfReach) || Reach.MaxSelfReach > CoordGuard)
+        return 0.0;
+    double const SelfReach = Reach.MaxSelfReach > 0.0 ? Reach.MaxSelfReach : 0.0;
+    double const Pad = std::max(SelfReach, 1e-6 * MaxSpan);
+    double const Scale = MaxSpan + 2.0 * Pad;
+    return (std::isfinite(Scale) && Scale > 0.0 && Scale <= ScaleGuard) ? Scale : 0.0;
+}
+
+// Multi-scale 2-ply split gain combining:
+//  1. Scale-invariant local 1-ply + 2-ply empty-volume fraction, 0.10 floor, and sleep-jump
+//     bonus weighted by ParentCount — ensures multi-scale ranks spanning 5+ orders of magnitude
+//     in radius split both outer hollow shells and inner-disk shells around the active core
+//     without outer ambient cubes starving dense inner clusters.
+//  2. Root-normalized 1-ply + 2-ply padded cavity drop weighted by RootPassiveCount — isolates
+//     low-count huge-void bridges and extreme-reach outliers without wasting splits on solid
+//     outer halo blocks.
+double WakeNodeSplitGain(
+    std::vector<Simulation::IndividualWakeFastCache::BvhNode> const& Nodes,
+    std::vector<WakeNodeReachDouble> const& NodeReach,
+    std::uint32_t const NodeIdx,
+    std::uint32_t const ParentCount,
+    double const RootSpan,
+    std::uint32_t const RootPassiveCount)
+{
+    auto const& Parent = Nodes[NodeIdx];
+    if(Parent.IsLeaf != 0 || Parent.HasPassive == 0 || ParentCount == 0 ||
+       std::isnan(Parent.MaxRemainingSleep) || Parent.MaxRemainingSleep <= 0.0)
+        return 0.0;
+
+    std::uint32_t const LeftIdx = SkipActiveOnlyWakeNode(Nodes, Parent.LeftOrStart);
+    std::uint32_t const RightIdx = SkipActiveOnlyWakeNode(Nodes, Parent.RightOrCount);
+    auto const& Left = Nodes[LeftIdx];
+    auto const& Right = Nodes[RightIdx];
+
+    auto ChildTwoPlyVolume = [&](std::uint32_t const ChildIdx,
+                                 double const ChildVol,
+                                 double const Scale) -> double
+    {
+        auto const& Child = Nodes[ChildIdx];
+        if(Child.HasPassive == 0 || Child.IsLeaf != 0)
+            return ChildVol;
+        double const VCL = WakeNodePaddedVolume(
+            Nodes[Child.LeftOrStart], NodeReach[Child.LeftOrStart], Scale);
+        double const VCR = WakeNodePaddedVolume(
+            Nodes[Child.RightOrCount], NodeReach[Child.RightOrCount], Scale);
+        return std::min(ChildVol, VCL + VCR);
     };
 
-    double PE[3], LE[3], RE[3], PCE[3], LCE[3], RCE[3];
-    if(!ComputeExtents(Parent, ParentReach, PE, PCE) ||
-       !ComputeExtents(Left, LeftReach, LE, LCE) ||
-       !ComputeExtents(Right, RightReach, RE, RCE))
-        return static_cast<double>(std::max(ParentCount, RootPassiveCount));
-    double const Scale = std::max({PE[0], PE[1], PE[2]});
-    if(!(Scale > 0.0))
-        return 0.0;
-    double const InvScale = 1.0 / Scale;
-    double const PVol = (PE[0] * InvScale) * (PE[1] * InvScale) * (PE[2] * InvScale);
-    double const LVol = (LE[0] * InvScale) * (LE[1] * InvScale) * (LE[2] * InvScale);
-    double const RVol = (RE[0] * InvScale) * (RE[1] * InvScale) * (RE[2] * InvScale);
-    double const EmptyFrac = PVol > 0.0 ? std::max(0.0, PVol - (LVol + RVol)) / PVol : 0.0;
-    // Normalized perimeter reduction tie-breaker when EmptyFrac is tiny (e.g. uniform solid blocks).
-    double const PPerim = (PE[0] + PE[1] + PE[2]) * InvScale;
-    double const ChildPerim = 0.5 * ((LE[0] + LE[1] + LE[2]) + (RE[0] + RE[1] + RE[2])) * InvScale;
-    double const NormPerimGain = PPerim > 0.0 ? std::max(0.0, PPerim - ChildPerim) / PPerim : 0.0;
-    // Separate mixed sleep-horizon shells (e.g. b33 vs b34 2-3x sleep jump) so inner
-    // passive shells never inherit outer shells' long MaxRemainingSleep.
-    double SleepFactor = 0.0;
+    // Separate mixed sleep-horizon shells (e.g. b33 vs b34 2-3x sleep jump) weighted by ParentCount.
+    double SleepBonus = 0.0;
     if(Left.HasPassive != 0 && Right.HasPassive != 0 &&
-       std::isfinite(Left.MaxRemainingSleep) && std::isfinite(Right.MaxRemainingSleep))
+       std::isfinite(Left.MaxRemainingSleep) && std::isfinite(Right.MaxRemainingSleep) &&
+       Left.MaxRemainingSleep > 0.0 && Right.MaxRemainingSleep > 0.0)
     {
         double const SMax = std::max(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
         double const SMin = std::min(Left.MaxRemainingSleep, Right.MaxRemainingSleep);
-        if(SMax > 0.0 && SMin < 0.8 * SMax)
-            SleepFactor = 0.5 * (SMax - SMin) / SMax;
+        if(SMin < 0.8 * SMax)
+            SleepBonus = 0.5 * (SMax - SMin) / SMax;
     }
-    double const GeomFactor = EmptyFrac > 1e-6 ? EmptyFrac : (1e-6 * NormPerimGain);
-    double const Factor = std::max(GeomFactor, SleepFactor);
-    double Gain = Factor * static_cast<double>(ParentCount);
 
-    // Outlier isolation gain (independent of ParentCount):
-    // 1. Root-normalized 3D routing-volume drop immediately prioritizes any small
-    //    sub-box inflated by a hot/fast outlier cell above calm interior splits.
-    // 2. Large child MaxSelfReach disparity (>2x) isolates extreme-reach outliers
-    //    even inside modest-sized subtrees.
-    if(std::isfinite(RootSpan) && RootSpan > 0.0 && RootSpan < 1e100 && RootPassiveCount > 0)
+    // 1. Scale-invariant local 1-ply + 2-ply empty-volume fraction.
+    double EmptyFrac1 = 0.0;
+    double EmptyFrac2 = 0.0;
+    double const LocalScale = WakeNodeLocalPaddedScale(Parent, NodeReach[NodeIdx]);
+    if(LocalScale > 0.0)
     {
-        double const InvRoot = 1.0 / RootSpan;
-        auto RootVol = [InvRoot](double const Ext[3]) -> double
+        double const VPL = WakeNodePaddedVolume(Parent, NodeReach[NodeIdx], LocalScale);
+        if(VPL > 0.0)
         {
-            double const X = std::min(1e4, Ext[0] * InvRoot);
-            double const Y = std::min(1e4, Ext[1] * InvRoot);
-            double const Z = std::min(1e4, Ext[2] * InvRoot);
-            return X * Y * Z;
-        };
-        double const PV = RootVol(PCE);
-        double const LV = RootVol(LCE);
-        double const RV = RootVol(RCE);
-        if(PV > LV + RV)
-            Gain += (PV - (LV + RV)) * static_cast<double>(RootPassiveCount);
+            double const VLL = WakeNodePaddedVolume(Left, NodeReach[LeftIdx], LocalScale);
+            double const VRL = WakeNodePaddedVolume(Right, NodeReach[RightIdx], LocalScale);
+            double const V1L = VLL + VRL;
+            double const V2L = ChildTwoPlyVolume(LeftIdx, VLL, LocalScale) +
+                ChildTwoPlyVolume(RightIdx, VRL, LocalScale);
+            if(VPL > V1L)
+                EmptyFrac1 = (VPL - V1L) / VPL;
+            if(VPL > V2L)
+                EmptyFrac2 = (VPL - V2L) / VPL;
+        }
     }
-    if(Left.HasPassive != 0 && Right.HasPassive != 0 &&
-       std::isfinite(LeftReach.MaxSelfReach) && std::isfinite(RightReach.MaxSelfReach))
+    double Gain = (EmptyFrac1 + 0.5 * EmptyFrac2 + 0.10 + SleepBonus) *
+        static_cast<double>(ParentCount);
+
+    // 2. Root-normalized 1-ply + 2-ply padded empty-volume cavity reduction.
+    constexpr double Guard = 1e100;
+    if(std::isfinite(RootSpan) && RootSpan > 0.0 && RootSpan <= Guard && RootPassiveCount > 0)
     {
-        double const RMax = std::max(LeftReach.MaxSelfReach, RightReach.MaxSelfReach);
-        double const RMin = std::min(LeftReach.MaxSelfReach, RightReach.MaxSelfReach);
-        if(RMax > 0.0 && RMin < 0.5 * RMax)
+        double const VPR = WakeNodePaddedVolume(Parent, NodeReach[NodeIdx], RootSpan);
+        if(VPR > 0.0)
         {
-            double const Disparity = (RMax - RMin) / RMax;
-            double const Weight = static_cast<double>(std::max(ParentCount, RootPassiveCount / 8));
-            Gain = std::max(Gain, 0.75 * Disparity * Weight);
+            double const VLR = WakeNodePaddedVolume(Left, NodeReach[LeftIdx], RootSpan);
+            double const VRR = WakeNodePaddedVolume(Right, NodeReach[RightIdx], RootSpan);
+            double const V1R = VLR + VRR;
+            double const V2R = ChildTwoPlyVolume(LeftIdx, VLR, RootSpan) +
+                ChildTwoPlyVolume(RightIdx, VRR, RootSpan);
+            double const Empty1R = VPR > V1R ? (VPR - V1R) : 0.0;
+            double const Empty2R = VPR > V2R ? (VPR - V2R) : 0.0;
+            Gain += (Empty1R + 0.5 * Empty2R) * static_cast<double>(RootPassiveCount);
         }
     }
     return Gain;
@@ -2408,13 +2485,7 @@ WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastC
             PassiveSubtreeCount[Idx] = PassiveSubtreeCount[Node.LeftOrStart] +
                 PassiveSubtreeCount[Node.RightOrCount];
     }
-    double RootSpan = 0.0;
-    for(std::size_t d = 0; d < 3; ++d)
-    {
-        double const S = Cache.BvhNodes[0].MaxPos[d] - Cache.BvhNodes[0].MinPos[d];
-        if(std::isfinite(S) && S > RootSpan)
-            RootSpan = S;
-    }
+    double const RootSpan = ComputeWakeNodeRootSpan(Cache.BvhNodes[0]);
     std::uint32_t const RootPassiveCount = PassiveSubtreeCount[0];
     Summary.Root = MakeWakeRouteBox(Cache.BvhNodes[0], BvhNodeReach[0], PadForCache);
     // Descend past any active-only sibling (HasPassive == 0), recording it in
@@ -2457,12 +2528,8 @@ WakeRankRouteSummary ExtractWakeRankRouteSummary(Simulation::IndividualWakeFastC
             auto const& Node = Cache.BvhNodes[NodeIdx];
             if(Node.IsLeaf != 0 || Node.HasPassive == 0)
                 continue;
-            auto const& Left = Cache.BvhNodes[Node.LeftOrStart];
-            auto const& Right = Cache.BvhNodes[Node.RightOrCount];
             double const Gain = WakeNodeSplitGain(
-                Node, BvhNodeReach[NodeIdx],
-                Left, BvhNodeReach[Node.LeftOrStart],
-                Right, BvhNodeReach[Node.RightOrCount],
+                Cache.BvhNodes, BvhNodeReach, NodeIdx,
                 PassiveSubtreeCount[NodeIdx], RootSpan, RootPassiveCount);
             if(Gain > BestGain || (Gain == BestGain && PassiveSubtreeCount[NodeIdx] > BestCount))
             {
@@ -3730,12 +3797,7 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
             if(OwnSummaryClean)
             {
                 auto const& Root = Cache.BvhNodes[0];
-                for(std::size_t d = 0; d < 3; ++d)
-                {
-                    double const S = Root.MaxPos[d] - Root.MinPos[d];
-                    if(std::isfinite(S) && S > RootSpan)
-                        RootSpan = S;
-                }
+                RootSpan = ComputeWakeNodeRootSpan(Root);
                 LocalDelta.RootMaxRemainingSleep = RoundUpToFloat(Root.MaxRemainingSleep);
                 if(!WakeBoxTightEnough(Root, BvhNodeReach[0], CachedOwn.Root, RootSpan))
                     OwnSummaryClean = false;

@@ -1901,26 +1901,24 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		parity_setting_env.value ||
 		tess_.HasPeriodic() ||
 		individual_centroids_.size() != canonical_count;
-	unsigned long long init_sums[6] = {
+	unsigned long long init_sums[5] = {
 		local_all_active ? 0ULL : 1ULL,
 		static_cast<unsigned long long>(canonical_count),
 		local_first_half_needs_geometry ? 1ULL : 0ULL,
 		local_first_half_can_defer ? 0ULL : 1ULL,
-		static_cast<unsigned long long>(context.active_indices.size()),
 		local_d2_patch_disabled ? 1ULL : 0ULL
 	};
 	int rank_count_mpi = 1;
 #ifdef RICH_MPI
 	MPI_Comm_size(MPI_COMM_WORLD, &rank_count_mpi);
-	MPI_Allreduce(MPI_IN_PLACE, init_sums, 6, MPI_UNSIGNED_LONG_LONG,
+	MPI_Allreduce(MPI_IN_PLACE, init_sums, 5, MPI_UNSIGNED_LONG_LONG,
 		MPI_SUM, MPI_COMM_WORLD);
 #endif
 	bool const globally_all_active = (init_sums[0] == 0ULL);
 	unsigned long long const global_canonical_count = init_sums[1];
 	bool const first_half_needs_geometry = (init_sums[2] > 0ULL);
 	bool const first_half_can_defer = (init_sums[3] == 0ULL);
-	unsigned long long const global_active_count = init_sums[4];
-	bool const globally_d2_patch_disabled = (init_sums[5] > 0ULL);
+	bool const globally_d2_patch_disabled = (init_sums[4] > 0ULL);
 	size_t const mean_canonical_count = rank_count_mpi > 0
 		? static_cast<size_t>(global_canonical_count /
 			static_cast<unsigned long long>(rank_count_mpi))
@@ -2032,16 +2030,16 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	unsigned long long const global_partial_full_threshold = static_cast<unsigned long long>(
 		std::min(0.55, effective_partial_build_fraction) *
 		static_cast<double>(global_canonical_count));
-	// On tiny partial events (<50k active cells out of >=500k global cells),
-	// speculative Shell 3 inflates the partial target ~2.7x while 2-shell
-	// builds already close all depth-0/1 cells (d1=0) and only miss ~1%
-	// passive depth-2 outer neighbours that `can_patch_d2_cm` patches in-place.
-	bool const skip_s3_tiny_event =
+	// On large-scale partial events (>=500k global cells), speculative Shell 3
+	// inflates the partial target substantially (up to 2.7x on b30 and ~1.5x on
+	// b31/b32) while 2-shell builds already close all depth-0/1 cells (d1=0)
+	// and only miss <1% passive depth-2 outer neighbours that `can_patch_d2_cm`
+	// patches in-place without a second Voronoi rebuild.
+	bool const skip_speculative_shell3 =
 		individual_closure_probe_ == nullptr &&
 		!globally_d2_patch_disabled &&
 		effective_partial_build_fraction < 1.0 &&
-		global_canonical_count >= 500000ULL &&
-		global_active_count < 50000ULL;
+		global_canonical_count >= 500000ULL;
 	auto exceeds_partial_threshold = [&](size_t local_target) -> bool
 	{
 		if(effective_partial_build_fraction >= 1.0)
@@ -2256,14 +2254,12 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #endif
 		// Speculative third shell (both segmented and positional ownership):
 		// closure only requires two shells (depth 0/1/2), and seeding the thin
-		// outer third shell proactively avoids 2x-3x partial mesh rebuilds on
-		// b31/b32/b33 events.  Skipped on tiny (<50k active) large-run events
+		// outer third shell proactively avoids 2x-3x partial mesh rebuilds when
+		// in-place depth-2 patching is disabled (probes, parity, periodic, or
+		// small <500k unit-test meshes).  Skipped on large-scale partial events
 		// where 2-shell targets already have d1=0 and `can_patch_d2_cm` patches
-		// the ~1% missing depth-2 centroids/volumes without rebuilding.
-		// Otherwise include Shell 3 per-rank whenever that rank's post-shell-3
-		// target stays within `partial_full_threshold` and the combined global
-		// target stays within `global_partial_full_threshold`.
-		if(!skip_s3_tiny_event)
+		// the <1% missing depth-2 centroids/volumes without rebuilding.
+		if(!skip_speculative_shell3)
 		{
 			size_t const two_shell_count = seed.size() + seed_depth_two.size();
 			unsigned long long s3_counts[3] = {
@@ -2900,11 +2896,11 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #ifdef RICH_MPI
 				auto const& dup_procs = tess_.GetDuplicatedProcs();
 				auto const& dup_all_points = tess_.GetDuplicatedAllPointIndices();
-				auto const& ghost_indices = tess_.GetGhostIndeces();
+				auto const& d2_ghost_indices = tess_.GetGhostIndeces();
 				size_t const all_points_n = tess_.GetAllPointsNo();
 				local_dup_ok = local_dup_ok &&
 					dup_procs.size() == dup_all_points.size() &&
-					dup_procs.size() == ghost_indices.size();
+					dup_procs.size() == d2_ghost_indices.size();
 				for(size_t peer = 0; local_dup_ok && peer < dup_all_points.size(); ++peer)
 				{
 					for(size_t const all_pt : dup_all_points[peer])
@@ -2916,7 +2912,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 							break;
 						}
 					}
-					for(size_t const ghost : ghost_indices[peer])
+					for(size_t const ghost : d2_ghost_indices[peer])
 					{
 						if(ghost >= mesh_points_n)
 						{
@@ -2936,7 +2932,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				MPI_Allreduce(MPI_IN_PLACE, d2_counts, 4, MPI_UNSIGNED_LONG_LONG,
 					MPI_SUM, MPI_COMM_WORLD);
 #endif
-				unsigned long long const d2_patch_cap = skip_s3_tiny_event
+				unsigned long long const d2_patch_cap = skip_speculative_shell3
 					? std::max<unsigned long long>(512ULL, d2_counts[1] / 25ULL)
 					: std::max<unsigned long long>(64ULL, d2_counts[1] / 200ULL);
 				bool const can_patch_d2_cm =
@@ -2999,6 +2995,14 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 						}
 #ifdef RICH_MPI
 						thread_local vector<vector<std::array<double, 4> > > send_geo;
+						struct SendGeoCapGuard {
+							vector<vector<std::array<double, 4> > >& bufs;
+							~SendGeoCapGuard() {
+								for(auto& buf : bufs)
+									if(buf.capacity() > 16384)
+										vector<std::array<double, 4> >().swap(buf);
+							}
+						} const send_geo_cap_guard{send_geo};
 						send_geo.resize(dup_procs.size());
 						for(size_t peer = 0; peer < dup_procs.size(); ++peer)
 						{
@@ -3010,10 +3014,10 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 									tess_.GetInputIndexForAllPoint(peer_pts[j]));
 						}
 						auto const incoming = MPI_exchange_data(dup_procs, send_geo);
-						for(size_t peer = 0; peer < incoming.size() && peer < ghost_indices.size(); ++peer)
+						for(size_t peer = 0; peer < incoming.size() && peer < d2_ghost_indices.size(); ++peer)
 						{
 							auto const& recv_buf = incoming[peer];
-							auto const& ghosts = ghost_indices[peer];
+							auto const& ghosts = d2_ghost_indices[peer];
 							size_t const n = std::min(recv_buf.size(), ghosts.size());
 							for(size_t j = 0; j < n; ++j)
 							{
@@ -3028,9 +3032,6 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 									apply_geo(idx, recv_buf[j]);
 							}
 						}
-						for(auto& buf : send_geo)
-							if(buf.capacity() > 16384)
-								vector<std::array<double, 4> >().swap(buf);
 #endif
 					}
 					else
@@ -3489,15 +3490,22 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	bool local_event_identity = event_view.localSize() == canonical_count;
 	for(size_t Local = 0; local_event_identity && Local < EventLocalToGlobal.size(); ++Local)
 		local_event_identity = EventLocalToGlobal[Local] == Local;
-	// Fused 3-int collective for event mesh topology:
+	// Fused 4-int collective for event mesh topology:
 	//   [0] all_active_identity_event (IdentityUpdater fast path)
 	//   [1] !event_mesh_is_partial (eliminates standalone any_rank in pm)
 	//   [2] direct_full_identity_mesh (direct MPI_exchange_data for local_cells,
 	//       entropy ghost (mass, momentum), and point_vel without std::map lookups)
+	//   [3] partial_dup_mapping_ok (direct O(dup_all_points) partial local_cells
+	//       and entropy ghost sync without RB-tree AllPointsMap scans or extra
+	//       duplicateMappingValidInt collectives)
 	bool all_active_identity_event = false;
 	bool event_mesh_is_partial = event_view.localSize() != canonical_count;
 #ifdef RICH_MPI
 	bool direct_full_identity_mesh = false;
+	bool partial_dup_mapping_ok = false;
+	auto const dup_procs_event = tess_.GetDuplicatedProcs();
+	auto const& dup_all_event = tess_.GetDuplicatedAllPointIndices();
+	auto const& ghost_indices_event = tess_.GetGhostIndeces();
 #endif
 	{
 		bool const LocalIdentity = local_event_identity &&
@@ -3505,27 +3513,26 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #ifdef RICH_MPI
 		size_t const owned_n = tess_.GetPointNo();
 		size_t const total_points = tess_.GetTotalPointNumber();
+		size_t const mesh_points_n = tess_.getMeshPoints().size();
+		size_t const all_points_n = tess_.GetAllPointsNo();
 		bool local_direct_full_ok = local_event_identity &&
 			!tess_.HasPeriodic() &&
 			owned_n == canonical_count &&
-			owned_n == tess_.GetAllPointsNo() &&
+			owned_n == all_points_n &&
 			total_points >= owned_n &&
-			total_points == tess_.getMeshPoints().size();
+			total_points == mesh_points_n;
 		if(local_direct_full_ok)
 		{
-			auto const peers = tess_.GetDuplicatedProcs();
 			auto const& dup_pts = tess_.GetDuplicatedPoints();
-			auto const& dup_all = tess_.GetDuplicatedAllPointIndices();
-			auto const& ghost_indices = tess_.GetGhostIndeces();
-			if(peers.size() != dup_pts.size() ||
-			   peers.size() != dup_all.size() ||
-			   peers.size() != ghost_indices.size())
+			if(dup_procs_event.size() != dup_pts.size() ||
+			   dup_procs_event.size() != dup_all_event.size() ||
+			   dup_procs_event.size() != ghost_indices_event.size())
 				local_direct_full_ok = false;
 			vector<unsigned char> ghost_covered(
 				local_direct_full_ok ? (total_points - owned_n) : 0, 0);
-			for(size_t p = 0; local_direct_full_ok && p < peers.size(); ++p)
+			for(size_t p = 0; local_direct_full_ok && p < dup_procs_event.size(); ++p)
 			{
-				if(dup_pts[p].size() != dup_all[p].size())
+				if(dup_pts[p].size() != dup_all_event[p].size())
 				{
 					local_direct_full_ok = false;
 					break;
@@ -3533,14 +3540,14 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				for(size_t k = 0; k < dup_pts[p].size(); ++k)
 				{
 					size_t const idx = dup_pts[p][k];
-					if(idx >= owned_n || dup_all[p][k] != idx ||
+					if(idx >= owned_n || dup_all_event[p][k] != idx ||
 					   tess_.GetInputIndexForAllPoint(idx) != idx)
 					{
 						local_direct_full_ok = false;
 						break;
 					}
 				}
-				for(size_t g : ghost_indices[p])
+				for(size_t g : ghost_indices_event[p])
 				{
 					if(g < owned_n || g >= total_points)
 					{
@@ -3554,15 +3561,39 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				if(ghost_covered[g - owned_n] == 0 && !tess_.IsPointOutsideBox(g))
 					local_direct_full_ok = false;
 		}
-		int flags[3] = {
+		bool local_partial_dup_ok =
+			!tess_.HasPeriodic() &&
+			event_view.localSize() == owned_n &&
+			event_view.globalToLocalMap().size() == canonical_count &&
+			dup_procs_event.size() == dup_all_event.size() &&
+			dup_procs_event.size() == ghost_indices_event.size();
+		for(size_t p = 0; local_partial_dup_ok && p < dup_all_event.size(); ++p)
+		{
+			for(size_t const all_pt : dup_all_event[p])
+				if(all_pt >= all_points_n ||
+				   tess_.GetInputIndexForAllPoint(all_pt) >= canonical_count)
+				{
+					local_partial_dup_ok = false;
+					break;
+				}
+			for(size_t const g : ghost_indices_event[p])
+				if(g >= mesh_points_n)
+				{
+					local_partial_dup_ok = false;
+					break;
+				}
+		}
+		int flags[4] = {
 			LocalIdentity ? 1 : 0,
 			event_mesh_is_partial ? 0 : 1,
-			local_direct_full_ok ? 1 : 0
+			local_direct_full_ok ? 1 : 0,
+			local_partial_dup_ok ? 1 : 0
 		};
-		MPI_Allreduce(MPI_IN_PLACE, flags, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+		MPI_Allreduce(MPI_IN_PLACE, flags, 4, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 		all_active_identity_event = (flags[0] != 0);
 		event_mesh_is_partial = (flags[1] == 0);
 		direct_full_identity_mesh = (flags[2] != 0);
+		partial_dup_mapping_ok = (flags[3] != 0);
 #else
 		all_active_identity_event = LocalIdentity;
 #endif
@@ -3580,6 +3611,38 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #ifdef RICH_MPI
 	if(direct_full_identity_mesh)
 		MPI_exchange_data(tess_, local_cells, true);
+	else if(partial_dup_mapping_ok)
+	{
+		size_t const owned_n = tess_.GetPointNo();
+		size_t const mesh_points_n = tess_.getMeshPoints().size();
+		local_cells.resize(mesh_points_n);
+		for(size_t ghost = owned_n; ghost < mesh_points_n; ++ghost)
+		{
+			size_t const g = event_view.meshLocalToGlobal(ghost);
+			if(g < canonical_count)
+				local_cells[ghost] = cells_[g];
+		}
+		vector<vector<size_t> > dup_canonical(dup_all_event.size());
+		for(size_t peer = 0; peer < dup_all_event.size(); ++peer)
+		{
+			auto const& peer_pts = dup_all_event[peer];
+			auto& dst = dup_canonical[peer];
+			dst.resize(peer_pts.size());
+			for(size_t j = 0; j < peer_pts.size(); ++j)
+				dst[j] = tess_.GetInputIndexForAllPoint(peer_pts[j]);
+		}
+		auto const incoming_cells =
+			MPI_exchange_data_indexed(dup_procs_event, cells_, dup_canonical);
+		for(size_t peer = 0;
+			peer < incoming_cells.size() && peer < ghost_indices_event.size(); ++peer)
+		{
+			auto const& recv_buf = incoming_cells[peer];
+			auto const& ghosts = ghost_indices_event[peer];
+			size_t const n = std::min(recv_buf.size(), ghosts.size());
+			for(size_t j = 0; j < n; ++j)
+				local_cells[ghosts[j]] = recv_buf[j];
+		}
+	}
 	else
 #endif
 		tess_.SyncPartialBuildDataReadOnly(local_cells, cells_);
@@ -3816,33 +3879,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 #ifdef RICH_MPI
 	bool const is_default_cell_updater =
 		dynamic_cast<DefaultCellUpdater const*>(&cu_) != nullptr;
-	bool const entropy_dup_mapping_ok = [&]() -> bool
-	{
-		if(!entropy_fix_enabled || direct_full_identity_mesh)
-			return true;
-		size_t const owned_n = tess_.GetPointNo();
-		size_t const mesh_points_n = tess_.getMeshPoints().size();
-		auto const& dup_procs = tess_.GetDuplicatedProcs();
-		auto const& dup_all_points = tess_.GetDuplicatedAllPointIndices();
-		auto const& ghost_indices = tess_.GetGhostIndeces();
-		size_t const all_points_n = tess_.GetAllPointsNo();
-		if(event_view.localSize() != owned_n ||
-		   event_view.globalToLocalMap().size() != canonical_count ||
-		   dup_procs.size() != dup_all_points.size() ||
-		   dup_procs.size() != ghost_indices.size())
-			return false;
-		for(size_t peer = 0; peer < dup_all_points.size(); ++peer)
-		{
-			for(size_t const all_pt : dup_all_points[peer])
-				if(all_pt >= all_points_n ||
-				   tess_.GetInputIndexForAllPoint(all_pt) >= canonical_count)
-					return false;
-			for(size_t const ghost : ghost_indices[peer])
-				if(ghost >= mesh_points_n)
-					return false;
-		}
-		return true;
-	}();
+	bool const entropy_dup_mapping_ok = partial_dup_mapping_ok;
 	auto const sync_entropy_ghost_extensives = [&]()
 	{
 		if(!entropy_fix_enabled)
@@ -4032,14 +4069,19 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				local_extensives[ghost].mass = src.mass;
 				local_extensives[ghost].momentum = src.momentum;
 			}
-			auto const& dup_procs = tess_.GetDuplicatedProcs();
-			auto const& dup_all_points = tess_.GetDuplicatedAllPointIndices();
-			auto const& ghost_indices = tess_.GetGhostIndeces();
 			thread_local vector<vector<std::array<double, 4> > > send_mm;
-			send_mm.resize(dup_procs.size());
-			for(size_t peer = 0; peer < dup_procs.size(); ++peer)
+			struct SendMmCapGuard {
+				vector<vector<std::array<double, 4> > >& bufs;
+				~SendMmCapGuard() {
+					for(auto& buf : bufs)
+						if(buf.capacity() > 16384)
+							vector<std::array<double, 4> >().swap(buf);
+				}
+			} const send_mm_cap_guard{send_mm};
+			send_mm.resize(dup_procs_event.size());
+			for(size_t peer = 0; peer < dup_procs_event.size(); ++peer)
 			{
-				auto const& peer_pts = dup_all_points[peer];
+				auto const& peer_pts = dup_all_event[peer];
 				auto& buf = send_mm[peer];
 				buf.resize(peer_pts.size());
 				for(size_t j = 0; j < peer_pts.size(); ++j)
@@ -4053,11 +4095,11 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 						src.mass, src.momentum.x, src.momentum.y, src.momentum.z};
 				}
 			}
-			auto const incoming = MPI_exchange_data(dup_procs, send_mm);
-			for(size_t peer = 0; peer < incoming.size() && peer < ghost_indices.size(); ++peer)
+			auto const incoming = MPI_exchange_data(dup_procs_event, send_mm);
+			for(size_t peer = 0; peer < incoming.size() && peer < ghost_indices_event.size(); ++peer)
 			{
 				auto const& recv_buf = incoming[peer];
-				auto const& ghosts = ghost_indices[peer];
+				auto const& ghosts = ghost_indices_event[peer];
 				size_t const n = std::min(recv_buf.size(), ghosts.size());
 				for(size_t j = 0; j < n; ++j)
 				{
@@ -4067,9 +4109,6 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 					local_extensives[ghost].momentum.Set(entry[1], entry[2], entry[3]);
 				}
 			}
-			for(auto& buf : send_mm)
-				if(buf.capacity() > 16384)
-					vector<std::array<double, 4> >().swap(buf);
 			return;
 		}
 		vector<std::array<double, 4> > canonical_mm(canonical_count);

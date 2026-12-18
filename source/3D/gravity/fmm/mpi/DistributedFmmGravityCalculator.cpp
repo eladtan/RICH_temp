@@ -40,6 +40,26 @@ bool IsPositiveZero(double Value)
     double const Zero = 0.0;
     return std::memcmp(&Value, &Zero, sizeof(double)) == 0;
 }
+
+inline bool DoubleBitsEqual(double First, double Second)
+{
+    std::uint64_t FirstBits = 0;
+    std::uint64_t SecondBits = 0;
+    std::memcpy(&FirstBits, &First, sizeof(FirstBits));
+    std::memcpy(&SecondBits, &Second, sizeof(SecondBits));
+    return FirstBits == SecondBits;
+}
+
+inline std::uint64_t MixOriginHash(int OriginRank, std::uint64_t OriginIndex)
+{
+    std::uint64_t Mixed = (static_cast<std::uint64_t>(
+        static_cast<std::uint32_t>(OriginRank)) << 40) ^
+        OriginIndex;
+    Mixed += 0x9e3779b97f4a7c15ull;
+    Mixed = (Mixed ^ (Mixed >> 30)) * 0xbf58476d1ce4e5b9ull;
+    Mixed = (Mixed ^ (Mixed >> 27)) * 0x94d049bb133111ebull;
+    return Mixed ^ (Mixed >> 31);
+}
 typedef std::chrono::steady_clock Clock;
 
 // Each extra forced level costs roughly eight nodes per particle once leaves
@@ -91,8 +111,88 @@ struct ForwardSortKey {
     std::uint32_t reserved = 0;
 };
 
+// 56-byte wire record for incremental forward gravity-owner delta exchange.
+// Top 2 bits of opAndOriginRank encode the operation (0=UpdateInPlace,
+// 1=Delete, 2=Insert); bottom 30 bits store originRank (< 2^30).
+struct IncrementalGravityDelta {
+    double position[3] = {0.0, 0.0, 0.0};
+    double mass = 0.0;
+    std::uint64_t cellId = 0;
+    std::uint64_t mortonKeyAndTarget = 0;
+    std::uint32_t originIndex = 0;
+    std::uint32_t opAndOriginRank = 0;
+};
+
+struct PendingSenderUpdate {
+    std::uint32_t sendPos = 0;
+    CompactGravityOwnerParticle nextParticle;
+};
+
+struct ParticleOrderKey {
+    std::uint64_t mortonKey = 0;
+    std::uint64_t cellId = 0;
+    int originRank = 0;
+    std::uint64_t originIndex = 0;
+};
+
+constexpr std::uint32_t kDeltaOpShift = 30u;
+constexpr std::uint32_t kDeltaRankMask = (UINT32_C(1) << kDeltaOpShift) - 1u;
+constexpr std::uint32_t kDeltaOpUpdate = 0u;
+constexpr std::uint32_t kDeltaOpDelete = 1u;
+constexpr std::uint32_t kDeltaOpInsert = 2u;
+
 constexpr std::uint64_t kForwardTargetBit = UINT64_C(1) << 63;
 constexpr std::uint64_t kForwardKeyMask = ~kForwardTargetBit;
+
+static_assert(sizeof(IncrementalGravityDelta) == 56,
+              "Incremental gravity delta records must be 56 bytes");
+static_assert(std::is_trivially_copyable<IncrementalGravityDelta>::value,
+              "Incremental gravity delta records must be wire-copyable");
+
+inline bool ParticleBeforeKey(const GravityOwnerParticle& Particle,
+                              const ParticleOrderKey& Key)
+{
+    if(Particle.mortonKey != Key.mortonKey)
+        return Particle.mortonKey < Key.mortonKey;
+    if(Particle.cellId != Key.cellId)
+        return Particle.cellId < Key.cellId;
+    if(Particle.originRank != Key.originRank)
+        return Particle.originRank < Key.originRank;
+    return Particle.originIndex < Key.originIndex;
+}
+
+inline bool ParticleMatchesKey(const GravityOwnerParticle& Particle,
+                               const ParticleOrderKey& Key)
+{
+    return Particle.mortonKey == Key.mortonKey &&
+        Particle.cellId == Key.cellId &&
+        Particle.originRank == Key.originRank &&
+        Particle.originIndex == Key.originIndex;
+}
+
+inline bool ParticleOrderLess(const GravityOwnerParticle& First,
+                              const GravityOwnerParticle& Second)
+{
+    if(First.mortonKey != Second.mortonKey)
+        return First.mortonKey < Second.mortonKey;
+    if(First.cellId != Second.cellId)
+        return First.cellId < Second.cellId;
+    if(First.originRank != Second.originRank)
+        return First.originRank < Second.originRank;
+    return First.originIndex < Second.originIndex;
+}
+
+inline bool KeyOrderLess(const ParticleOrderKey& First,
+                         const ParticleOrderKey& Second)
+{
+    if(First.mortonKey != Second.mortonKey)
+        return First.mortonKey < Second.mortonKey;
+    if(First.cellId != Second.cellId)
+        return First.cellId < Second.cellId;
+    if(First.originRank != Second.originRank)
+        return First.originRank < Second.originRank;
+    return First.originIndex < Second.originIndex;
+}
 
 static_assert(std::is_trivially_copyable<GravityOwnerParticle>::value,
               "Gravity redistribution particles must be wire-copyable");
@@ -1187,6 +1287,17 @@ struct DistributedFmmGravityCalculator::ForwardBuffers
     std::vector<double> OwnedMasses;
     std::vector<std::uint64_t> OwnedCellIds;
     std::vector<unsigned char> OwnedTargets;
+    // Incremental forward-redistribution cache metadata (reuses existing
+    // CompactSend [with reserved = owner rank], Particles, and Owned* vectors
+    // so extra persistent RSS is ~120 bytes/rank).
+    bool CachedValid = false;
+    bool CachedUseHilbert = false;
+    int CachedKeyLevel = 0;
+    std::uint64_t CachedSplitterEpoch = 0;
+    std::size_t CachedInputCount = 0;
+    double CachedDomain[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    GravityOwnerLoad CachedLoad;
+    std::uint64_t CachedOwnershipChecksum = 0;
 };
 
 // Persistent return-redistribution scratch buffers; every vector is assigned or
@@ -1997,7 +2108,6 @@ void DistributedFmmGravityCalculator::solveRedistributed(
         ForwardBuffers_.reset(new ForwardBuffers());
     ForwardBuffers& Buffers = *ForwardBuffers_;
     std::vector<GravityOwnerParticle>& localParticles = Buffers.Particles;
-    localParticles.clear();
     const FmmGlobalDyadicLattice lattice =
         FmmGlobalDyadicLattice::fromDomain(domainLower, domainUpper);
     // A level-20 octant path is a 60-bit Morton key. It is fine enough that
@@ -2112,7 +2222,420 @@ void DistributedFmmGravityCalculator::solveRedistributed(
     unsigned long long diagFreshMin = 0;
     unsigned long long diagFreshMax = 0;
     double diagSeconds = 0.0;
+    std::uint64_t ownershipChecksum = 0;
+    std::vector<Vector3D>& ownedPositions = Buffers.OwnedPositions;
+    std::vector<double>& ownedMasses = Buffers.OwnedMasses;
+    std::vector<std::uint64_t>& ownedCellIds = Buffers.OwnedCellIds;
+    std::vector<unsigned char>& ownedTargets = Buffers.OwnedTargets;
+    bool incrementalCompleted = false;
 
+    // Incremental forward redistribution for partial masked solves when the
+    // splitter partition and domain are unchanged.  Global-dt (targetMask ==
+    // nullptr) and all-active full solves never enter this branch (0 ULP
+    // Global invariance, 0 extra collectives).
+    const bool TryIncrementalCollective =
+        UseCompactForward &&
+        targetMask != nullptr &&
+        !currentSolveFullTargets_ &&
+        !splittersMissing &&
+        !domainChangedSinceSplitters &&
+        !balanceTrace &&
+        size_ > 1 &&
+        static_cast<std::uint64_t>(size_) <= kDeltaRankMask;
+
+    if(TryIncrementalCollective) {
+        const std::size_t InputCount = positions.size();
+        const std::size_t MaxDeltaRecords =
+            static_cast<std::size_t>(std::numeric_limits<int>::max()) /
+            sizeof(IncrementalGravityDelta);
+        bool localReady =
+            Buffers.CachedValid &&
+            !localDebtTriggered &&
+            InputCount == Buffers.CachedInputCount &&
+            Buffers.CompactSend.size() == InputCount &&
+            Buffers.CachedSplitterEpoch == gravitySplitterEpoch_ &&
+            Buffers.CachedKeyLevel == keyLevel &&
+            Buffers.CachedUseHilbert == distributedOptions_.useHilbertGravityRedistribution &&
+            std::equal(currentDomain, currentDomain + 6, Buffers.CachedDomain);
+
+        std::vector<PendingSenderUpdate> pendingUpdates;
+        std::size_t localDeltaCount = 0;
+        std::size_t localMoveOps = 0;
+        if(localReady) {
+            Buffers.RecordCounts.assign(static_cast<std::size_t>(size_), 0);
+            const std::size_t LocalDeltaCap = std::min(
+                MaxDeltaRecords, std::max<std::size_t>(1024, InputCount / 2));
+            const FastHilbertLut* Lut =
+                distributedOptions_.useHilbertGravityRedistribution ?
+                &GetFastHilbertLut() : nullptr;
+            for(std::size_t s = 0; s < InputCount; ++s) {
+                const CompactGravityOwnerParticle& Prev = Buffers.CompactSend[s];
+                const std::uint32_t Idx = Prev.originIndex;
+                if(Idx >= InputCount || Prev.reserved >= static_cast<std::uint32_t>(size_)) {
+                    localReady = false;
+                    break;
+                }
+                const Vector3D& Pos = positions[Idx];
+                const double Mass = masses[Idx];
+                const std::uint64_t Id = cellIds[Idx];
+                const bool PosSame =
+                    DoubleBitsEqual(Prev.position[0], Pos.x) &&
+                    DoubleBitsEqual(Prev.position[1], Pos.y) &&
+                    DoubleBitsEqual(Prev.position[2], Pos.z);
+                const bool MassSame = DoubleBitsEqual(Prev.mass, Mass);
+                const bool IdSame = (Prev.cellId == Id);
+                const bool OldTarget = (Prev.mortonKeyAndTarget & kForwardTargetBit) != 0;
+                const bool NewTarget = (*targetMask)[Idx] != 0;
+                if(PosSame && MassSame && IdSame && OldTarget == NewTarget)
+                    continue;
+
+                const std::uint64_t OldKey = Prev.mortonKeyAndTarget & kForwardKeyMask;
+                const std::uint32_t OldOwner = Prev.reserved;
+                std::uint64_t NewKey = OldKey;
+                std::uint32_t NewOwner = OldOwner;
+                if(!PosSame) {
+                    if(Lut != nullptr) {
+                        const Vector3D unitPoint(
+                            std::max(0.0, std::min(1.0,
+                                (Pos.x - domainLower.x) / domainExtent.x)),
+                            std::max(0.0, std::min(1.0,
+                                (Pos.y - domainLower.y) / domainExtent.y)),
+                            std::max(0.0, std::min(1.0,
+                                (Pos.z - domainLower.z) / domainExtent.z)));
+                        NewKey = ComputeFastHilbertKey(unitPoint, keyLevel, *Lut);
+                    } else {
+                        NewKey = lattice.patchIdAtLevel(Pos, keyLevel);
+                        if((NewKey & kForwardTargetBit) != 0) {
+                            localReady = false;
+                            break;
+                        }
+                    }
+                    if(NewKey != OldKey) {
+                        NewOwner = static_cast<std::uint32_t>(
+                            std::upper_bound(gravityRedistributionSplitters_.begin(),
+                                             gravityRedistributionSplitters_.end(),
+                                             NewKey) -
+                            gravityRedistributionSplitters_.begin());
+                    }
+                }
+                const bool SameOrderSlot =
+                    (NewOwner == OldOwner && NewKey == OldKey && IdSame);
+                const std::size_t AddedRecords = SameOrderSlot ? 1u : 2u;
+                if(localDeltaCount + AddedRecords > LocalDeltaCap) {
+                    localReady = false;
+                    break;
+                }
+                CompactGravityOwnerParticle Next;
+                Next.position[0] = Pos.x;
+                Next.position[1] = Pos.y;
+                Next.position[2] = Pos.z;
+                Next.mass = Mass;
+                Next.cellId = Id;
+                Next.mortonKeyAndTarget = NewKey | (NewTarget ? kForwardTargetBit : 0ull);
+                Next.originIndex = Idx;
+                Next.reserved = NewOwner;
+                pendingUpdates.push_back(PendingSenderUpdate{
+                    static_cast<std::uint32_t>(s), Next});
+                if(SameOrderSlot) {
+                    ++Buffers.RecordCounts[static_cast<std::size_t>(OldOwner)];
+                } else {
+                    ++Buffers.RecordCounts[static_cast<std::size_t>(OldOwner)];
+                    ++Buffers.RecordCounts[static_cast<std::size_t>(NewOwner)];
+                    ++localMoveOps;
+                }
+                localDeltaCount += AddedRecords;
+            }
+        }
+
+        const unsigned long long localVote[4] = {
+            localReady ? 0ull : 1ull,
+            localReady ? static_cast<unsigned long long>(localDeltaCount) : 0ull,
+            static_cast<unsigned long long>(InputCount),
+            localReady ? static_cast<unsigned long long>(localMoveOps) : 0ull};
+        unsigned long long globalVote[4] = {0ull, 0ull, 0ull, 0ull};
+        MPI_Allreduce(localVote, globalVote, 4, MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm_);
+
+        const bool useIncremental =
+            globalVote[0] == 0ull &&
+            globalVote[2] > 0ull &&
+            globalVote[1] <= std::max<unsigned long long>(1024ull, globalVote[2] / 4ull);
+
+        if(useIncremental) {
+            std::vector<IncrementalGravityDelta> deltaReceived;
+            if(globalVote[1] > 0ull) {
+                Buffers.Offsets.assign(static_cast<std::size_t>(size_), 0);
+                std::size_t Running = 0;
+                for(int Peer = 0; Peer < size_; ++Peer) {
+                    Buffers.Offsets[static_cast<std::size_t>(Peer)] = Running;
+                    Running += Buffers.RecordCounts[static_cast<std::size_t>(Peer)];
+                }
+                std::vector<IncrementalGravityDelta> deltaSend(localDeltaCount);
+                const std::uint32_t RankBits = static_cast<std::uint32_t>(rank_);
+                for(const PendingSenderUpdate& Upd : pendingUpdates) {
+                    const CompactGravityOwnerParticle& Prev = Buffers.CompactSend[Upd.sendPos];
+                    const CompactGravityOwnerParticle& Next = Upd.nextParticle;
+                    const std::uint64_t OldKey = Prev.mortonKeyAndTarget & kForwardKeyMask;
+                    const std::uint64_t NewKey = Next.mortonKeyAndTarget & kForwardKeyMask;
+                    const std::uint32_t OldOwner = Prev.reserved;
+                    const std::uint32_t NewOwner = Next.reserved;
+                    if(NewOwner == OldOwner && NewKey == OldKey && Next.cellId == Prev.cellId) {
+                        IncrementalGravityDelta& Out =
+                            deltaSend[Buffers.Offsets[static_cast<std::size_t>(OldOwner)]++];
+                        Out.position[0] = Next.position[0];
+                        Out.position[1] = Next.position[1];
+                        Out.position[2] = Next.position[2];
+                        Out.mass = Next.mass;
+                        Out.cellId = Next.cellId;
+                        Out.mortonKeyAndTarget = Next.mortonKeyAndTarget;
+                        Out.originIndex = Next.originIndex;
+                        Out.opAndOriginRank = (kDeltaOpUpdate << kDeltaOpShift) | RankBits;
+                    } else {
+                        IncrementalGravityDelta& Del =
+                            deltaSend[Buffers.Offsets[static_cast<std::size_t>(OldOwner)]++];
+                        Del.position[0] = 0.0;
+                        Del.position[1] = 0.0;
+                        Del.position[2] = 0.0;
+                        Del.mass = 0.0;
+                        Del.cellId = Prev.cellId;
+                        Del.mortonKeyAndTarget = OldKey;
+                        Del.originIndex = Prev.originIndex;
+                        Del.opAndOriginRank = (kDeltaOpDelete << kDeltaOpShift) | RankBits;
+
+                        IncrementalGravityDelta& Ins =
+                            deltaSend[Buffers.Offsets[static_cast<std::size_t>(NewOwner)]++];
+                        Ins.position[0] = Next.position[0];
+                        Ins.position[1] = Next.position[1];
+                        Ins.position[2] = Next.position[2];
+                        Ins.mass = Next.mass;
+                        Ins.cellId = Next.cellId;
+                        Ins.mortonKeyAndTarget = Next.mortonKeyAndTarget;
+                        Ins.originIndex = Next.originIndex;
+                        Ins.opAndOriginRank = (kDeltaOpInsert << kDeltaOpShift) | RankBits;
+                    }
+                }
+                Buffers.SendCounts.assign(static_cast<std::size_t>(size_), 0);
+                Buffers.ReceiveCounts.assign(static_cast<std::size_t>(size_), 0);
+                Buffers.SendDisplacements.assign(static_cast<std::size_t>(size_), 0);
+                Buffers.ReceiveDisplacements.assign(static_cast<std::size_t>(size_), 0);
+                std::size_t SendDisp = 0;
+                for(int Peer = 0; Peer < size_; ++Peer) {
+                    const std::size_t Bytes =
+                        Buffers.RecordCounts[static_cast<std::size_t>(Peer)] *
+                        sizeof(IncrementalGravityDelta);
+                    Buffers.SendCounts[static_cast<std::size_t>(Peer)] = static_cast<int>(Bytes);
+                    Buffers.SendDisplacements[static_cast<std::size_t>(Peer)] = static_cast<int>(SendDisp);
+                    SendDisp += Bytes;
+                }
+                MPI_Alltoall(Buffers.SendCounts.data(), 1, MPI_INT,
+                             Buffers.ReceiveCounts.data(), 1, MPI_INT, comm_);
+                const std::size_t IntLimit =
+                    static_cast<std::size_t>(std::numeric_limits<int>::max());
+                std::size_t TotalReceiveBytes = 0;
+                bool RecvValid = true;
+                for(int Peer = 0; Peer < size_; ++Peer) {
+                    const int Bytes = Buffers.ReceiveCounts[static_cast<std::size_t>(Peer)];
+                    if(Bytes < 0 ||
+                       Bytes % static_cast<int>(sizeof(IncrementalGravityDelta)) != 0 ||
+                       TotalReceiveBytes > IntLimit - static_cast<std::size_t>(Bytes)) {
+                        RecvValid = false;
+                        break;
+                    }
+                    Buffers.ReceiveDisplacements[static_cast<std::size_t>(Peer)] =
+                        static_cast<int>(TotalReceiveBytes);
+                    TotalReceiveBytes += static_cast<std::size_t>(Bytes);
+                }
+                int LocalRecvOk = RecvValid ? 1 : 0;
+                int GlobalRecvOk = 0;
+                MPI_Allreduce(&LocalRecvOk, &GlobalRecvOk, 1, MPI_INT, MPI_LAND, comm_);
+                if(GlobalRecvOk == 0)
+                    throw UniversalError(
+                        "DistributedFmmGravityCalculator incremental gravity-owner exchange: invalid receive byte counts");
+                deltaReceived.resize(TotalReceiveBytes / sizeof(IncrementalGravityDelta));
+                MPI_Alltoallv(
+                    deltaSend.empty() ? nullptr : deltaSend.data(),
+                    Buffers.SendCounts.data(), Buffers.SendDisplacements.data(), MPI_BYTE,
+                    deltaReceived.empty() ? nullptr : deltaReceived.data(),
+                    Buffers.ReceiveCounts.data(), Buffers.ReceiveDisplacements.data(), MPI_BYTE,
+                    comm_);
+            }
+
+            // Invalidate cache before mutating localParticles / CompactSend so
+            // any exception forces a clean full forward rebuild on next solve.
+            Buffers.CachedValid = false;
+            ownershipChecksum = Buffers.CachedOwnershipChecksum;
+
+            std::size_t numDeletes = 0;
+            std::size_t numInserts = 0;
+            for(const IncrementalGravityDelta& Rec : deltaReceived) {
+                const std::uint32_t Op = Rec.opAndOriginRank >> kDeltaOpShift;
+                if(Op == kDeltaOpDelete)
+                    ++numDeletes;
+                else if(Op == kDeltaOpInsert)
+                    ++numInserts;
+            }
+
+            const bool OwnedArraysAligned =
+                numDeletes == 0 && numInserts == 0 &&
+                ownedPositions.size() == localParticles.size() &&
+                ownedMasses.size() == localParticles.size() &&
+                ownedCellIds.size() == localParticles.size();
+            if(OwnedArraysAligned && ownedTargets.size() != localParticles.size()) {
+                ownedTargets.resize(localParticles.size());
+                for(std::size_t i = 0; i < localParticles.size(); ++i)
+                    ownedTargets[i] = localParticles[i].reserved != 0 ? 1u : 0u;
+            }
+
+            // Pass 1: apply in-place updates while localParticles holds old keys.
+            for(const IncrementalGravityDelta& Rec : deltaReceived) {
+                const std::uint32_t Op = Rec.opAndOriginRank >> kDeltaOpShift;
+                if(Op != kDeltaOpUpdate)
+                    continue;
+                const ParticleOrderKey Key{
+                    Rec.mortonKeyAndTarget & kForwardKeyMask,
+                    Rec.cellId,
+                    static_cast<int>(Rec.opAndOriginRank & kDeltaRankMask),
+                    static_cast<std::uint64_t>(Rec.originIndex)};
+                const auto It = std::lower_bound(
+                    localParticles.begin(), localParticles.end(), Key, ParticleBeforeKey);
+                if(It == localParticles.end() || !ParticleMatchesKey(*It, Key))
+                    throw UniversalError(
+                        "DistributedFmmGravityCalculator: incremental update target missing");
+                const std::size_t Slot = static_cast<std::size_t>(It - localParticles.begin());
+                It->position[0] = Rec.position[0];
+                It->position[1] = Rec.position[1];
+                It->position[2] = Rec.position[2];
+                It->mass = Rec.mass;
+                It->reserved = (Rec.mortonKeyAndTarget & kForwardTargetBit) != 0 ? 1 : 0;
+                if(OwnedArraysAligned) {
+                    ownedPositions[Slot] = Vector3D(
+                        Rec.position[0], Rec.position[1], Rec.position[2]);
+                    ownedMasses[Slot] = Rec.mass;
+                    ownedTargets[Slot] = It->reserved != 0 ? 1u : 0u;
+                }
+            }
+
+            // Pass 2: apply deletes and inserts in one linear sorted merge.
+            if(numDeletes > 0 || numInserts > 0) {
+                std::vector<ParticleOrderKey> deletes;
+                std::vector<GravityOwnerParticle> inserts;
+                deletes.reserve(numDeletes);
+                inserts.reserve(numInserts);
+                for(const IncrementalGravityDelta& Rec : deltaReceived) {
+                    const std::uint32_t Op = Rec.opAndOriginRank >> kDeltaOpShift;
+                    const int OriginRank = static_cast<int>(Rec.opAndOriginRank & kDeltaRankMask);
+                    if(Op == kDeltaOpDelete) {
+                        deletes.push_back(ParticleOrderKey{
+                            Rec.mortonKeyAndTarget & kForwardKeyMask,
+                            Rec.cellId,
+                            OriginRank,
+                            static_cast<std::uint64_t>(Rec.originIndex)});
+                    } else if(Op == kDeltaOpInsert) {
+                        GravityOwnerParticle P;
+                        P.position[0] = Rec.position[0];
+                        P.position[1] = Rec.position[1];
+                        P.position[2] = Rec.position[2];
+                        P.mass = Rec.mass;
+                        P.cellId = Rec.cellId;
+                        P.originIndex = static_cast<std::uint64_t>(Rec.originIndex);
+                        P.mortonKey = Rec.mortonKeyAndTarget & kForwardKeyMask;
+                        P.originRank = OriginRank;
+                        P.reserved = (Rec.mortonKeyAndTarget & kForwardTargetBit) != 0 ? 1 : 0;
+                        inserts.push_back(P);
+                    }
+                }
+                if(deletes.size() > 1)
+                    std::sort(deletes.begin(), deletes.end(), KeyOrderLess);
+                if(inserts.size() > 1)
+                    std::sort(inserts.begin(), inserts.end(), ParticleOrderLess);
+
+                std::vector<GravityOwnerParticle> merged;
+                if(localParticles.size() + inserts.size() >= deletes.size())
+                    merged.reserve(localParticles.size() + inserts.size() - deletes.size());
+                std::size_t pIdx = 0;
+                std::size_t dIdx = 0;
+                std::size_t iIdx = 0;
+                while(pIdx < localParticles.size()) {
+                    const GravityOwnerParticle& Cur = localParticles[pIdx];
+                    if(dIdx < deletes.size() && ParticleMatchesKey(Cur, deletes[dIdx])) {
+                        ownershipChecksum -= MixOriginHash(Cur.originRank, Cur.originIndex);
+                        ++pIdx;
+                        ++dIdx;
+                        continue;
+                    }
+                    while(iIdx < inserts.size() && ParticleOrderLess(inserts[iIdx], Cur)) {
+                        ownershipChecksum += MixOriginHash(
+                            inserts[iIdx].originRank, inserts[iIdx].originIndex);
+                        merged.push_back(inserts[iIdx++]);
+                    }
+                    merged.push_back(Cur);
+                    ++pIdx;
+                }
+                while(iIdx < inserts.size()) {
+                    ownershipChecksum += MixOriginHash(
+                        inserts[iIdx].originRank, inserts[iIdx].originIndex);
+                    merged.push_back(inserts[iIdx++]);
+                }
+                if(dIdx != deletes.size())
+                    throw UniversalError(
+                        "DistributedFmmGravityCalculator: incremental delete target missing");
+                localParticles.swap(merged);
+            }
+
+            if(globalVote[3] == 0ull) {
+                load = Buffers.CachedLoad;
+                load.incoming = static_cast<unsigned long long>(localParticles.size());
+                loadBefore = load;
+            } else {
+                struct {
+                    double Value;
+                    int Rank;
+                } LocalLoad{static_cast<double>(localParticles.size()), rank_},
+                  Worst{0.0, 0};
+                MPI_Allreduce(&LocalLoad, &Worst, 1, MPI_DOUBLE_INT, MPI_MAXLOC, comm_);
+                load.incoming = static_cast<unsigned long long>(localParticles.size());
+                load.total = globalVote[2];
+                load.maxCount = static_cast<unsigned long long>(Worst.Value);
+                load.maxRank = Worst.Rank;
+                load.mean = size_ > 0 ?
+                    static_cast<double>(load.total) / static_cast<double>(size_) : 0.0;
+                loadBefore = load;
+            }
+
+            const char* resampleReasonLabel = nullptr;
+            DecideResample(load, false, resampleReasonLabel, resampleReason);
+            if(resampleReasonLabel == nullptr) {
+                pendingSplitterResample_ = false;
+                CheckOwnerLimit(load, loadBefore, false);
+                if(!OwnedArraysAligned) {
+                    ownedPositions.resize(localParticles.size());
+                    ownedMasses.resize(localParticles.size());
+                    ownedCellIds.resize(localParticles.size());
+                    ownedTargets.resize(localParticles.size());
+                    VOLT::HostParallelFor("rich.gravity.fmm", localParticles.size(), [&](std::size_t index)
+                    {
+                        const GravityOwnerParticle& particle = localParticles[index];
+                        ownedPositions[index] = Vector3D(
+                            particle.position[0], particle.position[1], particle.position[2]);
+                        ownedMasses[index] = particle.mass;
+                        ownedCellIds[index] = particle.cellId;
+                        ownedTargets[index] = particle.reserved != 0 ? 1u : 0u;
+                    });
+                }
+                for(const PendingSenderUpdate& Upd : pendingUpdates)
+                    Buffers.CompactSend[Upd.sendPos] = Upd.nextParticle;
+                Buffers.CachedLoad = load;
+                Buffers.CachedOwnershipChecksum = ownershipChecksum;
+                Buffers.CachedValid = true;
+                incrementalCompleted = true;
+            } else {
+                resampleReason = 0;
+            }
+        }
+    }
+
+    if(!incrementalCompleted) {
+        Buffers.CachedValid = false;
+        localParticles.clear();
     if(UseCompactForward) {
         std::vector<ForwardSortKey>& SortKeys = Buffers.SortKeys;
         SortKeys.resize(positions.size());
@@ -2421,21 +2944,9 @@ void DistributedFmmGravityCalculator::solveRedistributed(
 
     // Order-independent fingerprint of the owned particle set (origin rank
     // and index), for comparing ownership between calculators.
-    std::uint64_t ownershipChecksum = 0;
+    ownershipChecksum = 0;
     for(const GravityOwnerParticle& particle : localParticles)
-    {
-        std::uint64_t mixed = (static_cast<std::uint64_t>(
-            static_cast<std::uint32_t>(particle.originRank)) << 40) ^
-            particle.originIndex;
-        mixed += 0x9e3779b97f4a7c15ull;
-        mixed = (mixed ^ (mixed >> 30)) * 0xbf58476d1ce4e5b9ull;
-        mixed = (mixed ^ (mixed >> 27)) * 0x94d049bb133111ebull;
-        ownershipChecksum += mixed ^ (mixed >> 31);
-    }
-    std::vector<Vector3D>& ownedPositions = Buffers.OwnedPositions;
-    std::vector<double>& ownedMasses = Buffers.OwnedMasses;
-    std::vector<std::uint64_t>& ownedCellIds = Buffers.OwnedCellIds;
-    std::vector<unsigned char>& ownedTargets = Buffers.OwnedTargets;
+        ownershipChecksum += MixOriginHash(particle.originRank, particle.originIndex);
     ownedPositions.resize(localParticles.size());
     ownedMasses.resize(localParticles.size());
     ownedCellIds.resize(localParticles.size());
@@ -2453,6 +2964,27 @@ void DistributedFmmGravityCalculator::solveRedistributed(
         if(targetMask != nullptr)
             ownedTargets[index] = particle.reserved != 0 ? 1u : 0u;
     });
+    if(UseCompactForward && size_ > 0 &&
+       static_cast<std::uint64_t>(size_) <= kDeltaRankMask &&
+       Buffers.CompactSend.size() == positions.size()) {
+        std::size_t Cursor = 0;
+        const std::vector<std::uint64_t>& Splitters = gravityRedistributionSplitters_;
+        for(std::size_t i = 0; i < Buffers.CompactSend.size(); ++i) {
+            const std::uint64_t Key = Buffers.CompactSend[i].mortonKeyAndTarget & kForwardKeyMask;
+            while(Cursor < Splitters.size() && Splitters[Cursor] <= Key)
+                ++Cursor;
+            Buffers.CompactSend[i].reserved = static_cast<std::uint32_t>(Cursor);
+        }
+        Buffers.CachedSplitterEpoch = gravitySplitterEpoch_;
+        std::copy(currentDomain, currentDomain + 6, Buffers.CachedDomain);
+        Buffers.CachedKeyLevel = keyLevel;
+        Buffers.CachedUseHilbert = distributedOptions_.useHilbertGravityRedistribution;
+        Buffers.CachedInputCount = positions.size();
+        Buffers.CachedLoad = load;
+        Buffers.CachedOwnershipChecksum = ownershipChecksum;
+        Buffers.CachedValid = true;
+    }
+    }
     const double beforeSolveRedistributionSeconds = elapsed(
         redistributionStart) - diagSeconds;
     std::vector<Vector3D> ownedAcceleration;

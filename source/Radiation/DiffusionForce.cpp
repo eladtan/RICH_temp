@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <boost/math/special_functions/pow.hpp>
 #ifdef RICH_MPI
 #include "../mpi/mpi_commands.hpp"
@@ -146,6 +147,171 @@ bool CheckDiffusionAllActiveIdentityLocal(
 static_assert(sizeof(double) == sizeof(std::uint64_t),
     "DiffusionForce requires 64-bit IEEE double");
 
+constexpr int DIFFUSION_KIN_COUNT_TAG = 1111;
+constexpr int DIFFUSION_KIN_PAYLOAD_TAG = 1112;
+constexpr int DIFFUSION_R2_COUNT_TAG = 1113;
+constexpr int DIFFUSION_R2_PAYLOAD_TAG = 1114;
+
+struct DiffusionR2WirePair
+{
+    std::uint64_t id;
+    double value;
+};
+static_assert(sizeof(DiffusionR2WirePair) == 16,
+    "DiffusionR2WirePair must be 16 bytes");
+static_assert(std::is_trivially_copyable<DiffusionR2WirePair>::value,
+    "DiffusionR2WirePair must be wire-copyable");
+
+struct DiffusionGhostSourceLookup
+{
+    bool use_flat_table = false;
+    bool has_canonical = false;
+    std::size_t all_points_no = 0;
+    std::unordered_map<std::size_t, std::size_t> sparse_canonical_to_local;
+    std::vector<unsigned char> peer_populated;
+};
+
+bool ArePeersValidAndUnique(std::vector<int> const& peers, int comm_size)
+{
+    if(peers.empty())
+        return true;
+    for(int p : peers)
+        if(p < 0 || p >= comm_size)
+            return false;
+    if(peers.size() <= 1)
+        return true;
+    std::vector<int> sorted = peers;
+    std::sort(sorted.begin(), sorted.end());
+    for(std::size_t i = 1; i < sorted.size(); ++i)
+        if(sorted[i] == sorted[i - 1])
+            return false;
+    return true;
+}
+
+// Known-peer directed non-blocking exchange of flat trivially-copyable vectors.
+// Precondition: send_to_peer[p_B] on rank A == recv_from_peer[p_A] on rank B
+// for every peer pair (A, B) in unique symmetric duplicated_procs.
+template<typename T>
+void ExchangeDirectedVectors(
+    std::vector<int> const& peers,
+    std::vector<unsigned char> const& send_to_peer,
+    std::vector<unsigned char> const& recv_from_peer,
+    std::vector<std::vector<T> > const& outgoing,
+    int count_tag,
+    int payload_tag,
+    int my_rank,
+    std::vector<std::vector<T> >& incoming)
+{
+    static_assert(std::is_trivially_copyable<T>::value,
+        "ExchangeDirectedVectors requires trivially copyable T");
+    std::size_t const n = peers.size();
+    incoming.assign(n, std::vector<T>());
+    if(n == 0)
+        return;
+
+    std::vector<std::uint64_t> send_counts(n, 0);
+    std::vector<std::uint64_t> recv_counts(n, 0);
+    std::vector<MPI_Request> requests;
+    requests.reserve(2 * n);
+
+    // Phase 1: element-count handshake on active directional edges only.
+    for(std::size_t p = 0; p < n; ++p)
+    {
+        if(send_to_peer[p] != 0)
+            send_counts[p] = static_cast<std::uint64_t>(outgoing[p].size());
+        if(peers[p] == my_rank)
+        {
+            if(recv_from_peer[p] != 0)
+                recv_counts[p] = send_counts[p];
+            continue;
+        }
+        if(recv_from_peer[p] != 0)
+        {
+            MPI_Request req;
+            MPI_Irecv(&recv_counts[p], 1, MPI_UINT64_T, peers[p], count_tag,
+                MPI_COMM_WORLD, &req);
+            requests.push_back(req);
+        }
+    }
+    std::size_t const start_idx = static_cast<std::size_t>(my_rank) % n;
+    for(std::size_t k = 0; k < n; ++k)
+    {
+        std::size_t const p = (start_idx + k) % n;
+        if(send_to_peer[p] == 0 || peers[p] == my_rank)
+            continue;
+        MPI_Request req;
+        MPI_Isend(&send_counts[p], 1, MPI_UINT64_T, peers[p], count_tag,
+            MPI_COMM_WORLD, &req);
+        requests.push_back(req);
+    }
+    if(!requests.empty())
+    {
+        if(requests.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw UniversalError("DiffusionForce: Phase 1 MPI request count overflow");
+        MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+    }
+
+    // Phase 2: flat payload exchange for strictly non-empty edges only.
+    constexpr std::size_t kMaxChunkBytes =
+        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    requests.clear();
+    for(std::size_t p = 0; p < n; ++p)
+    {
+        std::size_t const r_count = static_cast<std::size_t>(recv_counts[p]);
+        if(r_count == 0)
+            continue;
+        if(r_count > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw UniversalError("DiffusionForce: receive payload byte overflow");
+        if(peers[p] == my_rank)
+        {
+            incoming[p] = outgoing[p];
+            continue;
+        }
+        incoming[p].resize(r_count);
+        char* const base = reinterpret_cast<char*>(incoming[p].data());
+        std::size_t remaining = r_count * sizeof(T);
+        std::size_t offset = 0;
+        while(remaining > 0)
+        {
+            int const chunk = static_cast<int>(std::min(remaining, kMaxChunkBytes));
+            MPI_Request req;
+            MPI_Irecv(base + offset, chunk, MPI_BYTE, peers[p], payload_tag,
+                MPI_COMM_WORLD, &req);
+            requests.push_back(req);
+            offset += static_cast<std::size_t>(chunk);
+            remaining -= static_cast<std::size_t>(chunk);
+        }
+    }
+    for(std::size_t k = 0; k < n; ++k)
+    {
+        std::size_t const p = (start_idx + k) % n;
+        std::size_t const s_count = static_cast<std::size_t>(send_counts[p]);
+        if(s_count == 0 || peers[p] == my_rank)
+            continue;
+        if(s_count > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw UniversalError("DiffusionForce: send payload byte overflow");
+        char const* const base = reinterpret_cast<char const*>(outgoing[p].data());
+        std::size_t remaining = s_count * sizeof(T);
+        std::size_t offset = 0;
+        while(remaining > 0)
+        {
+            int const chunk = static_cast<int>(std::min(remaining, kMaxChunkBytes));
+            MPI_Request req;
+            MPI_Isend(base + offset, chunk, MPI_BYTE, peers[p], payload_tag,
+                MPI_COMM_WORLD, &req);
+            requests.push_back(req);
+            offset += static_cast<std::size_t>(chunk);
+            remaining -= static_cast<std::size_t>(chunk);
+        }
+    }
+    if(!requests.empty())
+    {
+        if(requests.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw UniversalError("DiffusionForce: Phase 2 MPI request count overflow");
+        MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+    }
+}
+
 inline std::uint64_t DoubleToU64(double value)
 {
     std::uint64_t bits = 0;
@@ -240,13 +406,63 @@ struct DiffusionForceIndScratchGuard
 };
 
 #ifdef RICH_MPI
+void PopulateDiffusionGhostSourcePeer(
+    Tessellation3D const& tess,
+    std::vector<std::size_t> const& canonical_to_local,
+    DiffusionGhostSourceLookup& lookup,
+    std::size_t peer,
+    std::vector<std::vector<std::size_t> >& sources)
+{
+    if(peer >= lookup.peer_populated.size() || lookup.peer_populated[peer] != 0)
+        return;
+    lookup.peer_populated[peer] = 1;
+    auto const& duplicated_all_points = tess.GetDuplicatedAllPointIndices();
+    if(peer >= duplicated_all_points.size() || peer >= sources.size())
+        return;
+    auto const& peer_points = duplicated_all_points[peer];
+    if(peer_points.empty())
+        return;
+    constexpr std::size_t kInvalid = std::numeric_limits<std::size_t>::max();
+    auto& peer_sources = sources[peer];
+    peer_sources.clear();
+    peer_sources.reserve(peer_points.size());
+    for(std::size_t all_point : peer_points)
+    {
+        if(all_point >= lookup.all_points_no)
+            continue;
+        std::size_t const canonical = tess.GetInputIndexForAllPoint(all_point);
+        if(lookup.use_flat_table)
+        {
+            if(canonical < canonical_to_local.size() &&
+               canonical_to_local[canonical] != kInvalid)
+                peer_sources.push_back(canonical_to_local[canonical]);
+        }
+        else if(lookup.has_canonical)
+        {
+            auto const found = lookup.sparse_canonical_to_local.find(canonical);
+            if(found != lookup.sparse_canonical_to_local.end())
+                peer_sources.push_back(found->second);
+        }
+    }
+    if(peer_sources.size() > 1)
+    {
+        std::sort(peer_sources.begin(), peer_sources.end());
+        peer_sources.erase(std::unique(peer_sources.begin(), peer_sources.end()),
+            peer_sources.end());
+    }
+}
+
 // Local flat-vector ghost-source collector: avoids per-call std::map RB-tree
 // allocations and returns local metadata_valid for fusion into ApplyImpl's
-// single pre-exchange collective.
+// single pre-exchange collective.  When build_all_peers is false (idle rank),
+// still executes 100% of metadata validation but defers per-peer source vector
+// extraction/sorting to PopulateDiffusionGhostSourcePeer on demand.
 void CollectDiffusionGhostSourcesLocal(
     Tessellation3D const& tess,
     std::vector<std::size_t>& canonical_to_local,
     std::vector<std::vector<std::size_t> >& sources,
+    DiffusionGhostSourceLookup& lookup,
+    bool build_all_peers,
     bool& metadata_valid)
 {
     const std::size_t owned_count = tess.GetPointNo();
@@ -281,7 +497,10 @@ void CollectDiffusionGhostSourcesLocal(
         ? std::max(all_points_no, owned_count) + 1048576
         : std::numeric_limits<std::size_t>::max();
     bool const use_flat_table = has_canonical && max_canonical < flat_limit;
-    std::unordered_map<std::size_t, std::size_t> sparse_canonical_to_local;
+    lookup.use_flat_table = use_flat_table;
+    lookup.has_canonical = has_canonical;
+    lookup.all_points_no = all_points_no;
+    lookup.sparse_canonical_to_local.clear();
     if(use_flat_table)
     {
         canonical_to_local.assign(max_canonical + 1, kInvalid);
@@ -298,24 +517,32 @@ void CollectDiffusionGhostSourcesLocal(
     }
     else if(has_canonical)
     {
-        sparse_canonical_to_local.reserve(owned_count);
+        lookup.sparse_canonical_to_local.reserve(owned_count);
         for(auto const& mapping : local_to_canonical)
         {
             if(mapping.first >= owned_count || mapping.second == kInvalid)
                 continue;
-            auto const inserted = sparse_canonical_to_local.emplace(mapping.second, mapping.first);
+            auto const inserted = lookup.sparse_canonical_to_local.emplace(mapping.second, mapping.first);
             if(!inserted.second && inserted.first->second != mapping.first)
                 metadata_valid = false;
         }
     }
 
     sources.assign(peers.size(), std::vector<std::size_t>());
+    lookup.peer_populated.assign(peers.size(), build_all_peers ? 1 : 0);
     for(std::size_t peer = 0;
         peer < duplicated_all_points.size() && peer < sources.size(); ++peer)
     {
         auto const& peer_points = duplicated_all_points[peer];
         if(peer_points.empty())
             continue;
+        if(!build_all_peers)
+        {
+            for(std::size_t all_point : peer_points)
+                if(all_point >= all_points_no)
+                    metadata_valid = false;
+            continue;
+        }
         auto& peer_sources = sources[peer];
         peer_sources.reserve(peer_points.size());
         for(std::size_t all_point : peer_points)
@@ -334,8 +561,8 @@ void CollectDiffusionGhostSourcesLocal(
             }
             else if(has_canonical)
             {
-                auto const found = sparse_canonical_to_local.find(canonical);
-                if(found != sparse_canonical_to_local.end())
+                auto const found = lookup.sparse_canonical_to_local.find(canonical);
+                if(found != lookup.sparse_canonical_to_local.end())
                     peer_sources.push_back(found->second);
             }
         }
@@ -368,7 +595,13 @@ void exchange_individual_diffusion_kinematics_and_requests(
     Tessellation3D const& tess,
     std::vector<ComputationalCell3D> const& cells,
     IndividualStepContext const& context,
-    std::vector<std::vector<std::size_t> > const& source_indices,
+    std::vector<int> const& peers,
+    int my_rank,
+    bool use_direct_exchange,
+    std::vector<std::uint64_t> const& active_rank_bits,
+    std::vector<std::size_t> const& canonical_to_local,
+    DiffusionGhostSourceLookup& source_lookup,
+    std::vector<std::vector<std::size_t> >& source_indices,
     bool use_demand_r2,
     std::vector<std::vector<std::size_t> > const& outgoing_r2_req_ids,
     EnsureGhostSlotsFn&& ensure_ghost_slots,
@@ -378,7 +611,8 @@ void exchange_individual_diffusion_kinematics_and_requests(
     std::vector<double>& new_Er,
     std::vector<Vector3D>& velocities,
     std::vector<std::pair<std::size_t, std::size_t> >& peer_id_map,
-    std::vector<std::vector<std::size_t> >& r2_source_indices)
+    std::vector<std::vector<std::size_t> >& r2_source_indices,
+    std::vector<unsigned char>& send_r2_to_peer)
 {
     std::size_t const peer_count = source_indices.size();
     std::vector<std::vector<std::uint64_t> > outgoing(peer_count);
@@ -420,9 +654,27 @@ void exchange_individual_diffusion_kinematics_and_requests(
                 buf.push_back(static_cast<std::uint64_t>(req_id));
         }
     }
-    auto const incoming = MPI_exchange_data(tess.GetDuplicatedProcs(), outgoing);
+    std::vector<std::vector<std::uint64_t> > incoming;
+    if(use_direct_exchange)
+    {
+        std::vector<unsigned char> send_to_peer(peer_count, has_active ? 1 : 0);
+        std::vector<unsigned char> recv_from_peer(peer_count, 0);
+        for(std::size_t p = 0; p < peer_count; ++p)
+        {
+            std::size_t const pr = static_cast<std::size_t>(peers[p]);
+            if(((active_rank_bits[pr >> 6] >> (pr & 63u)) & UINT64_C(1)) != 0)
+                recv_from_peer[p] = 1;
+        }
+        ExchangeDirectedVectors(peers, send_to_peer, recv_from_peer, outgoing,
+            DIFFUSION_KIN_COUNT_TAG, DIFFUSION_KIN_PAYLOAD_TAG, my_rank, incoming);
+    }
+    else
+    {
+        incoming = MPI_exchange_data(peers, outgoing);
+    }
     if(use_demand_r2)
         r2_source_indices.assign(peer_count, std::vector<std::size_t>());
+    send_r2_to_peer.assign(peer_count, 0);
     bool any_r2_requested = !use_demand_r2;
     bool any_kin_received = false;
     // Pass 1: validate framing and resolve incoming demand-driven R2 requests
@@ -441,6 +693,8 @@ void exchange_individual_diffusion_kinematics_and_requests(
         std::size_t const req_offset = 1 + 5 * n_kin;
         if(use_demand_r2 && req_offset < words.size() && peer < source_indices.size())
         {
+            send_r2_to_peer[peer] = 1;
+            PopulateDiffusionGhostSourcePeer(tess, canonical_to_local, source_lookup, peer, source_indices);
             auto const& peer_sources = source_indices[peer];
             if(peer_sources.empty())
                 continue;
@@ -508,7 +762,11 @@ void exchange_individual_diffusion_kinematics_and_requests(
 
 template<class EnsureGhostSlotsFn>
 void exchange_individual_diffusion_r2(
-    Tessellation3D const& tess,
+    std::vector<int> const& peers,
+    int my_rank,
+    bool use_direct_exchange,
+    std::vector<unsigned char> const& send_r2_to_peer,
+    std::vector<std::vector<std::size_t> > const& outgoing_r2_req_ids,
     std::vector<ComputationalCell3D> const& cells,
     std::vector<std::vector<std::size_t> > const& source_indices,
     bool apply_incoming,
@@ -516,6 +774,42 @@ void exchange_individual_diffusion_r2(
     std::vector<DiffusionGhostSlot> const& ghost_slots,
     std::vector<double>& values)
 {
+    if(use_direct_exchange)
+    {
+        std::size_t const peer_count = peers.size();
+        std::vector<std::vector<DiffusionR2WirePair> > outgoing(peer_count);
+        std::vector<unsigned char> recv_r2_from_peer(peer_count, 0);
+        for(std::size_t peer = 0; peer < peer_count; ++peer)
+        {
+            if(peer < outgoing_r2_req_ids.size() && !outgoing_r2_req_ids[peer].empty())
+                recv_r2_from_peer[peer] = 1;
+            if(peer < source_indices.size() && !source_indices[peer].empty())
+            {
+                outgoing[peer].reserve(source_indices[peer].size());
+                for(std::size_t source : source_indices[peer])
+                    outgoing[peer].push_back(DiffusionR2WirePair{
+                        static_cast<std::uint64_t>(cells[source].ID), values[source]});
+            }
+        }
+        std::vector<std::vector<DiffusionR2WirePair> > incoming;
+        ExchangeDirectedVectors(peers, send_r2_to_peer, recv_r2_from_peer, outgoing,
+            DIFFUSION_R2_COUNT_TAG, DIFFUSION_R2_PAYLOAD_TAG, my_rank, incoming);
+        if(!apply_incoming)
+            return;
+        for(auto const& peer_values : incoming)
+        {
+            if(peer_values.empty())
+                continue;
+            ensure_ghost_slots();
+            for(auto const& tagged : peer_values)
+                ForEachGhostSlot(ghost_slots, static_cast<std::size_t>(tagged.id), [&](std::size_t slot)
+                {
+                    values[slot] = tagged.value;
+                });
+        }
+        return;
+    }
+
     using TaggedField = std::pair<std::size_t, double>;
     std::vector<std::vector<TaggedField> > outgoing(source_indices.size());
     for(std::size_t peer = 0; peer < source_indices.size(); ++peer)
@@ -526,7 +820,7 @@ void exchange_individual_diffusion_r2(
         for(std::size_t source : source_indices[peer])
             outgoing[peer].emplace_back(cells[source].ID, values[source]);
     }
-    auto const incoming = MPI_exchange_data(tess.GetDuplicatedProcs(), outgoing);
+    auto const incoming = MPI_exchange_data(peers, outgoing);
     if(!apply_incoming)
         return;
     for(auto const& peer_values : incoming)
@@ -818,10 +1112,16 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
 
         const std::size_t field_count = std::min(cells.size(), tess.GetTotalPointNumber());
         auto const& all_face_neighbors = tess.GetAllFaceNeighbors();
+        auto const& all_cell_faces = tess.GetAllCellFaces();
         auto const& mesh_points = tess.getMeshPoints();
         bool const use_bulk_geometry =
             all_face_neighbors.size() >= tess.GetTotalFacesNumber() &&
             mesh_points.size() >= tess.GetTotalPointNumber();
+        bool const use_bulk_cell_faces = all_cell_faces.size() >= N;
+        auto const cell_faces_of = [&](std::size_t idx) -> face_vec const&
+        {
+            return use_bulk_cell_faces ? all_cell_faces[idx] : tess.GetCellFaces(idx);
+        };
         // Lazy tri-state cache: 0 = unknown, 1 = inside, 2 = outside. Avoids
         // O(mesh_points) virtual IsPointOutsideBox calls on sparse/idle events.
         if(use_bulk_geometry && N > 0)
@@ -938,9 +1238,14 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
             }
         };
 #ifdef RICH_MPI
+        int comm_size = 1;
+        MPI_Comm_size(MPI_COMM_WORLD, &comm_size);
+        std::vector<int> const dup_procs = tess.GetDuplicatedProcs();
         std::vector<std::vector<std::size_t> > ghost_source_indices;
+        DiffusionGhostSourceLookup ghost_source_lookup;
         std::vector<std::vector<std::size_t> > r2_source_indices;
         std::vector<std::vector<std::size_t> > outgoing_r2_req_ids;
+        std::vector<unsigned char> send_r2_to_peer;
         std::vector<DiffusionGhostSlot>& ghost_slots = scratch.ghost_slots;
         ghost_slots.clear();
         bool ghost_slots_built = false;
@@ -964,6 +1269,8 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
         };
         bool local_metadata_valid = true;
         bool local_demand_r2_ok = true;
+        bool const local_peers_unique = ArePeersValidAndUnique(dup_procs, comm_size);
+        bool use_direct_exchange = false;
 #endif
         bool partial_prepared = false;
         auto const prepare_partial_data = [&]()
@@ -985,7 +1292,7 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
                 mark_limiter(active);
                 if(use_bulk_geometry)
                 {
-                    face_vec const& active_faces = tess.GetCellFaces(active);
+                    face_vec const& active_faces = cell_faces_of(active);
                     for(std::size_t face_idx : active_faces)
                     {
                         auto const& fn = all_face_neighbors[face_idx];
@@ -1035,20 +1342,19 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
                 }
             }
 #ifdef RICH_MPI
-            auto const peers = tess.GetDuplicatedProcs();
             auto const& ghost_indices = tess.GetGhostIndeces();
             outgoing_r2_req_ids.clear();
             if(local_demand_r2_ok)
             {
-                if(ghost_indices.size() != peers.size())
+                if(ghost_indices.size() != dup_procs.size())
                 {
                     local_demand_r2_ok = false;
                 }
                 else if(!needed_ghost_slots.empty())
                 {
-                    outgoing_r2_req_ids.resize(peers.size());
+                    outgoing_r2_req_ids.resize(dup_procs.size());
                     scratch.ghost_covered.assign(scratch.ghost_needed.size(), 0);
-                    for(std::size_t peer = 0; peer < peers.size(); ++peer)
+                    for(std::size_t peer = 0; peer < dup_procs.size(); ++peer)
                     {
                         auto& reqs = outgoing_r2_req_ids[peer];
                         for(std::size_t g : ghost_indices[peer])
@@ -1076,7 +1382,8 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
                 }
             }
             CollectDiffusionGhostSourcesLocal(
-                tess, scratch.canonical_to_local, ghost_source_indices, local_metadata_valid);
+                tess, scratch.canonical_to_local, ghost_source_indices,
+                ghost_source_lookup, active_count > 0, local_metadata_valid);
 #endif
         };
 
@@ -1089,17 +1396,20 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
         bool all_active_identity = local_all_active_ok;
 #ifdef RICH_MPI
         // Fused Collective #1: reduces all_active_identity, ghost metadata validity,
-        // demand-driven R2 agreement, and global max_Er in ONE MPI_Allreduce.
-        double pre_reduce[4] = {
+        // demand-driven R2 agreement, peer-uniqueness agreement, and global max_Er
+        // in ONE MPI_Allreduce.
+        double pre_reduce[5] = {
             local_all_active_ok ? 0.0 : 1.0,
             local_metadata_valid ? 0.0 : 1.0,
             local_demand_r2_ok ? 0.0 : 1.0,
+            local_peers_unique ? 0.0 : 1.0,
             max_Er};
-        MPI_Allreduce(MPI_IN_PLACE, pre_reduce, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, pre_reduce, 5, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         all_active_identity = (pre_reduce[0] == 0.0);
         bool const global_metadata_valid = (pre_reduce[1] == 0.0);
         bool const use_demand_r2 = (pre_reduce[2] == 0.0);
-        max_Er = pre_reduce[3];
+        bool const global_peers_unique = (pre_reduce[3] == 0.0);
+        max_Er = pre_reduce[4];
         if(!all_active_identity && !global_metadata_valid)
             throw UniversalError("Individual ghost source metadata is invalid");
 
@@ -1130,16 +1440,40 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
             if(local_all_active_ok)
                 prepare_partial_data();
             ghost_has_kin.assign(field_count > N ? field_count - N : 0, 0);
+            use_direct_exchange =
+                use_demand_r2 && global_peers_unique && comm_size > 1 && comm_size <= 4096;
+            std::vector<std::uint64_t> active_rank_bits;
+            if(use_direct_exchange)
+            {
+                std::size_t const words =
+                    (static_cast<std::size_t>(comm_size) + 63u) / 64u;
+                active_rank_bits.assign(words, 0ull);
+                if(active_count > 0 && rank >= 0 && rank < comm_size)
+                {
+                    std::size_t const urank = static_cast<std::size_t>(rank);
+                    active_rank_bits[urank >> 6] |= (UINT64_C(1) << (urank & 63u));
+                }
+                MPI_Allreduce(MPI_IN_PLACE, active_rank_bits.data(),
+                    static_cast<int>(words), MPI_UINT64_T, MPI_BOR, MPI_COMM_WORLD);
+            }
             // Single round-trip exchange: sends active-only (new_Er, velocity)
             // kinematics and piggybacks exact demand-driven R2 ghost-ID requests.
             exchange_individual_diffusion_kinematics_and_requests(
-                tess, cells, *context, ghost_source_indices,
-                use_demand_r2, outgoing_r2_req_ids,
+                tess, cells, *context, dup_procs, rank,
+                use_direct_exchange, active_rank_bits,
+                scratch.canonical_to_local, ghost_source_lookup,
+                ghost_source_indices, use_demand_r2, outgoing_r2_req_ids,
                 ensure_ghost_slots, ghost_slots,
                 N, ghost_has_kin, new_Er, vel,
-                scratch.peer_id_map, r2_source_indices);
+                scratch.peer_id_map, r2_source_indices, send_r2_to_peer);
             if(!use_demand_r2)
+            {
+                for(std::size_t peer = 0; peer < ghost_source_indices.size(); ++peer)
+                    PopulateDiffusionGhostSourcePeer(
+                        tess, scratch.canonical_to_local, ghost_source_lookup,
+                        peer, ghost_source_indices);
                 r2_source_indices = ghost_source_indices;
+            }
             for(auto const& peer_sources : r2_source_indices)
                 for(std::size_t local : peer_sources)
                     mark_limiter(local);
@@ -1215,7 +1549,7 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
                 return;
             }
             double const volume = tess.GetVolume(i);
-            face_vec const& faces = tess.GetCellFaces(i);
+            face_vec const& faces = cell_faces_of(i);
             size_t const Nneigh = faces.size();
             if(!use_bulk_geometry)
                 tess.GetNeighbors(i, neighbors);
@@ -1310,7 +1644,9 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
         if(all_active_identity)
             MPI_exchange_data(tess, R2, true);
         else
-            exchange_individual_diffusion_r2(tess, cells, r2_source_indices,
+            exchange_individual_diffusion_r2(
+                dup_procs, rank, use_direct_exchange, send_r2_to_peer,
+                outgoing_r2_req_ids, cells, r2_source_indices,
                 active_count > 0, ensure_ghost_slots, ghost_slots, R2);
 #endif
         // Partial hydro builds close two source layers. Every physical
@@ -1332,7 +1668,7 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
             {
                 if(use_bulk_geometry)
                 {
-                    face_vec const& active_faces = tess.GetCellFaces(active);
+                    face_vec const& active_faces = cell_faces_of(active);
                     for(std::size_t face_idx : active_faces)
                     {
                         auto const& fn = all_face_neighbors[face_idx];
@@ -1379,7 +1715,7 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
                     }
                 if(!is_zero)
                 {
-                    face_vec const& faces = tess.GetCellFaces(i);
+                    face_vec const& faces = cell_faces_of(i);
                     size_t const Nneigh = faces.size();
                     if(!use_bulk_geometry)
                         tess.GetNeighbors(i, neighbors);
