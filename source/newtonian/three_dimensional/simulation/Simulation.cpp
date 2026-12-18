@@ -18,6 +18,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -6092,6 +6093,235 @@ void ReportRuntimeRetry(
     std::cout << std::endl;
 }
 
+struct SimulationAutoTuneState
+{
+    // One-shot deferred individual AMR callback (never overwrites permanent individualAMR).
+    Simulation::IndividualAMRCallback pending_one_shot_amr;
+
+    // Tuner 1: Adaptive Bin Spread K in [2, 5]
+    bool spread_enabled = false;
+    bool spread_k_initialized_from_limits = false;
+    int spread_k = 2;
+    int spread_k_cfl = 2;
+    std::uint64_t coarse_window_events = 0;
+    double coarse_window_sim_dt = 0.0;
+    double coarse_window_wall_s = 0.0;
+    std::uint64_t window_total_active_cell_events = 0;
+    std::uint64_t window_overrun_cells = 0;
+    double window_worst_overrun_ratio = 0.0;
+    std::uint64_t window_partial_fallbacks = 0;
+    bool rad_baseline_initialized = false;
+    std::uint64_t last_rad_defect_rejections = 0;
+    std::uint64_t last_rad_repaired_cells = 0;
+    std::uint64_t spread_cooldown_cycles = 0;
+    std::uint64_t spread_backoff_cycles = 1;
+    bool spread_probing = false;
+    bool spread_probe_active_cycle = false;
+    int spread_probe_wait_cycles = 0;
+    int spread_probe_base_k = 2;
+    double spread_probe_base_tau = 0.0;
+
+    // Tuner 3: Adaptive Active-Hilbert Segmentation
+    bool seg_initialized = false;
+    int seg_active_segments = 4;
+    int seg_ceiling_segments = 4;
+    std::uint64_t seg_off_until_event = 0;
+    int seg_off_backoffs = 0;
+    int seg_single_range_rejects = 0;
+
+    // Tuner 4: Adaptive bin_anchor_margin (default 0.85, floor 0.70, cap 0.90)
+    bool margin_initialized = false;
+    bool margin_user_overridden = false;
+    double tuned_anchor_margin = 0.85;
+    bool coarse_cycle_had_sub_anchor = false;
+    std::uint64_t consecutive_sub_anchor_cycles = 0;
+    std::uint64_t consecutive_clean_anchor_cycles = 0;
+
+    void resetSpreadWindow(void)
+    {
+        coarse_window_events = 0;
+        coarse_window_sim_dt = 0.0;
+        coarse_window_wall_s = 0.0;
+        window_total_active_cell_events = 0;
+        window_overrun_cells = 0;
+        window_worst_overrun_ratio = 0.0;
+        window_partial_fallbacks = 0;
+    }
+
+    void resetSpreadForNewPhase(void)
+    {
+        resetSpreadWindow();
+        spread_k = 2;
+        spread_k_cfl = 2;
+        spread_k_initialized_from_limits = false;
+        rad_baseline_initialized = false;
+        spread_cooldown_cycles = 0;
+        spread_backoff_cycles = 1;
+        spread_probing = false;
+        spread_probe_active_cycle = false;
+        spread_probe_wait_cycles = 0;
+        spread_probe_base_k = 2;
+        spread_probe_base_tau = 0.0;
+    }
+
+    void resetSegmentation(void)
+    {
+        seg_initialized = false;
+        seg_active_segments = 4;
+        seg_ceiling_segments = 4;
+        seg_off_until_event = 0;
+        seg_off_backoffs = 0;
+        seg_single_range_rejects = 0;
+    }
+
+    void configureAnchorMargin(double const requested_margin)
+    {
+        bool const is_default = std::abs(requested_margin - 0.85) <= 1e-12;
+        if(!margin_initialized || !is_default)
+        {
+            margin_initialized = true;
+            margin_user_overridden = !is_default;
+            tuned_anchor_margin = requested_margin;
+            coarse_cycle_had_sub_anchor = false;
+            consecutive_sub_anchor_cycles = 0;
+            consecutive_clean_anchor_cycles = 0;
+        }
+    }
+};
+
+struct SimulationAutoTuneRegistry
+{
+    std::mutex mutex;
+    std::unordered_map<Simulation const*, SimulationAutoTuneState> entries;
+};
+
+SimulationAutoTuneRegistry& SimulationAutoTuneTable()
+{
+    // Intentionally immortal heap allocation avoids static destruction order UB.
+    static SimulationAutoTuneRegistry* const registry = new SimulationAutoTuneRegistry();
+    return *registry;
+}
+
+SimulationAutoTuneState& AutoTuneStateFor(Simulation const* const sim)
+{
+    SimulationAutoTuneRegistry& registry = SimulationAutoTuneTable();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    return registry.entries[sim];
+}
+
+SimulationAutoTuneState* FindAutoTuneState(Simulation const* const sim)
+{
+    SimulationAutoTuneRegistry& registry = SimulationAutoTuneTable();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto const it = registry.entries.find(sim);
+    return it != registry.entries.end() ? &it->second : nullptr;
+}
+
+void EraseAutoTuneState(Simulation const* const sim)
+{
+    SimulationAutoTuneState removed;
+    {
+        SimulationAutoTuneRegistry& registry = SimulationAutoTuneTable();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto const it = registry.entries.find(sim);
+        if(it == registry.entries.end())
+            return;
+        removed = std::move(it->second);
+        registry.entries.erase(it);
+    }
+    // Destroy `removed` (including any captured state in pending_one_shot_amr)
+    // outside registry.mutex to prevent re-entrant self-deadlock.
+}
+
+bool ShouldEnableAdaptiveBinSpread(IndividualTimeStepOptions const& opts)
+{
+    // Activate adaptive K in [2, 5] only for default-anchored configurations
+    // (1-line drop-in and default production runs). Explicit custom
+    // time_quantum or initial_bin (e.g. lane_self_gravity) keep legacy K = 2
+    // unless RICH_INDIVIDUAL_MAX_BIN_SPREAD overrides it.
+    return !IndividualTimeStepScheduler::maximumBinSpreadOverridden() &&
+           !opts.force_synchronized &&
+           !(opts.time_quantum > 0.0) &&
+           opts.initial_bin == 30;
+}
+
+void PopulateSynchronizedContextArrays(
+    IndividualStepContext& context,
+    IndividualTimeStepScheduler const& scheduler,
+    std::size_t const owned_count)
+{
+    context.active_indices.resize(owned_count);
+    std::iota(context.active_indices.begin(), context.active_indices.end(), std::size_t(0));
+    context.active_mask.assign(owned_count, 1);
+    std::vector<CellTimeState> const& states = scheduler.states();
+    context.cell_time_steps.resize(owned_count);
+    context.cell_time_bins.resize(owned_count);
+    context.primitive_ticks.resize(owned_count);
+    context.radiation_accuracy_limits.resize(owned_count);
+    context.point_velocities.resize(owned_count);
+    context.cached_accelerations.resize(owned_count);
+    context.gravity_half_kick_pending.resize(owned_count);
+    for(std::size_t i = 0; i < owned_count; ++i)
+    {
+        context.cell_time_steps[i] = scheduler.timeQuantum() *
+            static_cast<double>(states[i].end_tick - states[i].begin_tick);
+        context.cell_time_bins[i] = states[i].time_bin;
+        context.primitive_ticks[i] = states[i].last_primitive_tick;
+        context.radiation_accuracy_limits[i] = states[i].radiation_accuracy_limit;
+        context.point_velocities[i] = states[i].point_velocity;
+        context.cached_accelerations[i] = states[i].cached_acceleration;
+        context.gravity_half_kick_pending[i] = states[i].gravity_half_kick_pending ? 1 : 0;
+    }
+}
+
+int BinSpreadRatioBucket(double const dt, double const anchor_dt)
+{
+    if(!(dt > anchor_dt))
+        return 0;
+    if(!(dt > 2.0 * anchor_dt))
+        return 1;
+    if(!(dt > 4.0 * anchor_dt))
+        return 2;
+    if(!(dt > 8.0 * anchor_dt))
+        return 3;
+    if(!(dt > 16.0 * anchor_dt))
+        return 4;
+    if(!(dt > 32.0 * anchor_dt))
+        return 5;
+    return 6;
+}
+
+int ComputeKCflFromHistogram(std::array<std::uint64_t, 7> const& hist,
+                             std::uint64_t const total_finite)
+{
+    if(total_finite == 0)
+        return 2;
+    std::uint64_t cumulative = 0;
+    int p90_bucket = 6;
+    for(int b = 0; b < 7; ++b)
+    {
+        cumulative += hist[static_cast<std::size_t>(b)];
+        if(cumulative * 10 >= total_finite * 9)
+        {
+            p90_bucket = b;
+            break;
+        }
+    }
+    return std::clamp(p90_bucket, 2, 5);
+}
+
+#ifdef RICH_MPI
+int AutoScaledHilbertSegments(int const ws, std::uint64_t const global_cells)
+{
+    if(ws <= 1)
+        return 0;
+    if(ws < 4 || global_cells < 4096)
+        return 1;
+    if(ws < 16)
+        return 2;
+    return 4;
+}
+#endif
 }
 
 Simulation::Simulation(Tessellation3D &tess_, const std::vector<ComputationalCell3D> &cells_, EquationOfState &eos_, bool new_start) :
@@ -6129,6 +6359,11 @@ Simulation::Simulation(Tessellation3D &tess_, const std::vector<ComputationalCel
     {
         PrimitiveToConserved(this->cells[i], this->tess.GetVolume(i), this->extensives[i]);
     }
+}
+
+Simulation::~Simulation(void)
+{
+    EraseAutoTuneState(this);
 }
 
 void Simulation::initializeCellIDs(void)
@@ -6177,7 +6412,10 @@ const size_t &Simulation::GetMaxID(void) const
 void Simulation::addPhysics(std::shared_ptr<PhysicsStep> physicsStep)
 {
     if(this->timeIntegrationMode == TimeIntegrationMode::Individual)
+    {
         requireIndividualTimeStepSupport(*physicsStep);
+        physicsStep->onIndividualSchedulerStart(0.0);
+    }
     this->physics.push_back(physicsStep);
 }
 
@@ -6201,6 +6439,14 @@ void Simulation::EnableIndividualTimeSteps(IndividualTimeStepOptions options)
 		throw std::invalid_argument("bin_anchor_margin must lie in [0, 1]");
 	this->individualScheduler = std::make_unique<IndividualTimeStepScheduler>(options);
     this->timeIntegrationMode = TimeIntegrationMode::Individual;
+    for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
+        physicsStep->onIndividualSchedulerStart(0.0);
+    SimulationAutoTuneState& auto_tune = AutoTuneStateFor(this);
+    auto_tune.pending_one_shot_amr = nullptr;
+    auto_tune.resetSpreadForNewPhase();
+    auto_tune.resetSegmentation();
+    auto_tune.margin_initialized = false;
+    auto_tune.configureAnchorMargin(options.bin_anchor_margin);
 }
 
 void Simulation::RequestSynchronizedIndividualEvent(void)
@@ -6252,6 +6498,151 @@ bool Simulation::StateSynchronized(void) const
     if(this->timeIntegrationMode != TimeIntegrationMode::Individual)
         return !this->individualEventInProgress;
     return this->IndividualStateSynchronized();
+}
+
+void Simulation::SynchronizeIndividualState(void)
+{
+    if(this->individualEventInProgress)
+        throw std::logic_error(
+            "Cannot synchronize individual state while an individual event is in progress");
+    if(this->StateSynchronized())
+        return;
+    // Immediately after EnableIndividualTimeSteps() (before the first step),
+    // every owned cell is already synchronized at t = t0; do not advance
+    // physics by dt just to write an initial snapshot or inspect state.
+    bool const pre_first_step =
+        this->timeIntegrationMode == TimeIntegrationMode::Individual &&
+        this->individualScheduler &&
+        !this->individualScheduler->initialized() &&
+        this->extensives.size() == this->cells.size() &&
+        this->tess.GetPointNo() == this->cells.size();
+#ifdef RICH_MPI
+    int pre_first_everywhere = pre_first_step ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &pre_first_everywhere, 1, MPI_INT,
+                  MPI_MIN, MPI_COMM_WORLD);
+    if(pre_first_everywhere != 0)
+        return;
+#else
+    if(pre_first_step)
+        return;
+#endif
+    constexpr std::size_t max_sync_steps = 2;
+    for(std::size_t attempt = 0; attempt < max_sync_steps; ++attempt)
+    {
+        if(this->timeIntegrationMode == TimeIntegrationMode::Individual)
+            this->RequestSynchronizedIndividualEvent();
+        this->step();
+        if(this->StateSynchronized())
+            return;
+    }
+    throw std::logic_error(
+        "Failed to synchronize individual timestep state within safety step bound");
+}
+
+bool Simulation::ApplySynchronizedIndividualAMR(IndividualAMRCallback callback)
+{
+    if(!this->IndividualStateSynchronized())
+        return false;
+    if(!callback)
+        return true;
+
+    this->individualEventInProgress = true;
+    struct SyncAmrProgressReset
+    {
+        bool& flag;
+        ~SyncAmrProgressReset() { flag = false; }
+    } progress_reset{this->individualEventInProgress};
+
+    IndividualTimeStepScheduler& scheduler = *this->individualScheduler;
+    std::uint64_t const current_tick = scheduler.currentTick();
+    IndividualStepContext context;
+    context.previous_event_tick = current_tick;
+    context.event_tick = current_tick;
+    context.time_origin = scheduler.timeOrigin();
+    context.previous_event_time = this->tracker.getTime();
+    context.event_time = this->tracker.getTime();
+    context.time_quantum = scheduler.timeQuantum();
+    context.anchor_time_step = std::ldexp(
+        scheduler.timeQuantum(), static_cast<int>(scheduler.options().initial_bin));
+    context.mesh_build_policy = scheduler.options().mesh_build_policy;
+    context.partial_build_fraction = scheduler.options().partial_build_fraction;
+    context.verify_partial_build = scheduler.options().verify_partial_build;
+    context.radiation_anchor_band = scheduler.options().radiation_anchor_band;
+    context.radiation_entry_probe = scheduler.options().radiation_entry_probe;
+    context.radiation_retry_limits_bins = scheduler.options().radiation_retry_limits_bins;
+    context.radiation_repair_accounting = &scheduler.radiationRepairAccounting();
+    context.radiation_defect_accounting = &scheduler.radiationDefectAccounting();
+    std::size_t const owned_count = this->cells.size();
+    PopulateSynchronizedContextArrays(context, scheduler, owned_count);
+
+    std::uint64_t const local_cells_before = static_cast<std::uint64_t>(owned_count);
+    IndividualAMRChangeSet changes = callback(context);
+    std::vector<Vector3D>().swap(context.generator_points);
+    std::vector<IndividualAMRChangeSet::AdjacencyEntry> amr_adjacency;
+    amr_adjacency.swap(changes.adjacency);
+    std::uint64_t const local_added = static_cast<std::uint64_t>(changes.child_parent_ids.size());
+    std::uint64_t const local_removed = static_cast<std::uint64_t>(changes.removed_cell_ids.size());
+
+    int any_applied = changes.empty() ? 0 : 1;
+    int any_mesh_built =
+        (changes.mesh_build_timing.builds > 0 || changes.mesh_build_timing.full_builds > 0) ? 1 : 0;
+#ifdef RICH_MPI
+    int amr_flags[2] = {any_applied, any_mesh_built};
+    MPI_Allreduce(MPI_IN_PLACE, amr_flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    any_applied = amr_flags[0];
+    any_mesh_built = amr_flags[1];
+#endif
+    if(any_applied != 0)
+    {
+        scheduler.applyAMRChangeSet(this->cells, changes, &this->tess);
+        this->refreshCurrentAccelerationCaches();
+        for(const std::shared_ptr<PhysicsStep>& physicsStep : this->physics)
+            physicsStep->afterIndividualAMR();
+        if(!amr_adjacency.empty())
+            for(const std::shared_ptr<PhysicsStep>& physicsStep : this->physics)
+                physicsStep->installIndividualAMRAdjacency(amr_adjacency);
+        std::vector<IndividualAMRChangeSet::AdjacencyEntry>().swap(amr_adjacency);
+        this->IndividualWakeCache.Clear();
+#ifdef RICH_MPI
+        WakeDistributedCacheInstance().Invalidate();
+#endif
+        scheduler.finalizeChangeWakes(false);
+        std::uint64_t next_tick = scheduler.nextEventTick();
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &next_tick, 1, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+#endif
+        double const next_dt = next_tick == std::numeric_limits<std::uint64_t>::max()
+            ? std::numeric_limits<double>::infinity()
+            : scheduler.timeQuantum() * static_cast<double>(next_tick - scheduler.currentTick());
+        if(this->tsc)
+            this->tsc->SetTimeStep(next_dt);
+        this->ReportRuntimeAMREvent(
+            "individual", this->tracker.getCycle(), this->tracker.getTime(),
+            local_cells_before, local_added, local_removed,
+            static_cast<std::uint64_t>(this->cells.size()));
+    }
+    else
+    {
+        if(any_mesh_built != 0)
+            scheduler.invalidateCachedClosureMesh();
+        scheduler.enforceNeighborBinClosure(this->tess, this->cells);
+    }
+    return true;
+}
+
+void Simulation::RequestIndividualAMR(IndividualAMRCallback callback)
+{
+    if(this->timeIntegrationMode != TimeIntegrationMode::Individual ||
+       !this->individualScheduler)
+        throw std::logic_error(
+            "RequestIndividualAMR requires individual-timestep mode");
+    if(this->individualEventInProgress)
+        throw std::logic_error(
+            "Cannot request individual AMR during an individual event");
+    if(!callback)
+        return;
+    AutoTuneStateFor(this).pending_one_shot_amr = std::move(callback);
+    this->RequestSynchronizedIndividualEvent();
 }
 
 namespace
@@ -6316,6 +6707,45 @@ void Simulation::NotifyDomainChanged(void)
     // A saved stale-baseline probe compares against the domain it was
     // measured in only.
     a.StaleProbeValid = false;
+    if(SimulationAutoTuneState* const auto_tune = FindAutoTuneState(this))
+    {
+        if(auto_tune->spread_probing)
+        {
+            int const revert_k = std::max(2, auto_tune->spread_probe_base_k);
+            int const old_k = auto_tune->spread_k;
+            auto_tune->spread_k = revert_k;
+            if(this->individualScheduler && auto_tune->spread_enabled)
+            {
+                this->individualScheduler->setRuntimeMaximumBinSpread(revert_k);
+                if(revert_k < old_k && this->IndividualStateSynchronized())
+                {
+                    this->individualScheduler->applyCurrentBinSpreadCap(true);
+                    if(this->tsc)
+                    {
+                        std::uint64_t next_tick = this->individualScheduler->nextEventTick();
+#ifdef RICH_MPI
+                        MPI_Allreduce(MPI_IN_PLACE, &next_tick, 1, MPI_UINT64_T,
+                                      MPI_MIN, MPI_COMM_WORLD);
+#endif
+                        double const next_dt =
+                            next_tick == std::numeric_limits<std::uint64_t>::max()
+                                ? std::numeric_limits<double>::infinity()
+                                : this->individualScheduler->timeQuantum() *
+                                    static_cast<double>(
+                                        next_tick - this->individualScheduler->currentTick());
+                        this->tsc->SetTimeStep(next_dt);
+                    }
+                }
+            }
+        }
+        auto_tune->resetSpreadWindow();
+        auto_tune->spread_probing = false;
+        auto_tune->spread_probe_active_cycle = false;
+        auto_tune->spread_probe_wait_cycles = 0;
+        auto_tune->spread_cooldown_cycles = 0;
+        auto_tune->spread_backoff_cycles = 1;
+        auto_tune->resetSegmentation();
+    }
     if(a.enabled && this->rank == 0)
         std::cout << std::setprecision(12)
                   << "RICH_MODE_DOMAIN_CHANGE cycle=" << this->tracker.getCycle()
@@ -6793,6 +7223,14 @@ void Simulation::SetAdaptiveIntegrationMode(bool enabled,
     this->adaptiveMode.individualOptions = options;
     if(this->individualScheduler)
         this->individualScheduler->applyRuntimePolicyOptions(options);
+    {
+        SimulationAutoTuneState& auto_tune = AutoTuneStateFor(this);
+        auto_tune.pending_one_shot_amr = nullptr;
+        auto_tune.resetSpreadForNewPhase();
+        auto_tune.resetSegmentation();
+        auto_tune.margin_initialized = false;
+        auto_tune.configureAnchorMargin(options.bin_anchor_margin);
+    }
     if(enabled && this->rank == 0)
         std::cout << std::setprecision(6)
                   << "RICH_MODE_CONTROLLER enabled=1"
@@ -6983,6 +7421,12 @@ void Simulation::adaptiveEnterGlobal(std::string const& reason)
     this->timeIntegrationMode = TimeIntegrationMode::Global;
     this->individualSynchronizedEventRequested = false;
     this->adaptiveMode.switchToGlobalRequested = false;
+    if(SimulationAutoTuneState* const auto_tune = FindAutoTuneState(this))
+    {
+        auto_tune->pending_one_shot_amr = nullptr;
+        auto_tune->resetSpreadForNewPhase();
+        auto_tune->resetSegmentation();
+    }
 #ifdef RICH_MPI
     this->individualActiveHilbertBoundaries.clear();
     // The global path keeps ghost primitives behind the owned cells; the
@@ -7038,6 +7482,14 @@ void Simulation::adaptiveEnterIndividual(std::string const& reason)
     if(!(std::isfinite(dt) && dt > 0))
         dt = this->lastStepAdvance;
     this->tsc->SetTimeStep(dt);
+    if(SimulationAutoTuneState* const auto_tune = FindAutoTuneState(this))
+    {
+        if(!auto_tune->margin_user_overridden)
+            this->adaptiveMode.individualOptions.bin_anchor_margin =
+                auto_tune->tuned_anchor_margin;
+        auto_tune->resetSpreadForNewPhase();
+        auto_tune->resetSegmentation();
+    }
     this->individualScheduler = std::make_unique<IndividualTimeStepScheduler>(
         this->adaptiveMode.individualOptions);
     this->IndividualWakeCache.Clear();
@@ -7260,8 +7712,33 @@ double Simulation::adaptiveGainBound(void)
     };
     // Under the bin-spread cap (IndividualTimeStepScheduler::maximumBinSpread)
     // no bin exceeds the anchor bin, bin 0 of this grid, by more than K.
+    // When not explicitly locked by RICH_INDIVIDUAL_MAX_BIN_SPREAD, mirror the
+    // entry auto-tuner's K = min(4, K_cfl) from the exact same limits.
     int const finest_bin = 0;
-    int const spread = IndividualTimeStepScheduler::maximumBinSpread();
+    int spread = IndividualTimeStepScheduler::maximumBinSpread();
+    if(ShouldEnableAdaptiveBinSpread(options))
+    {
+        std::array<std::uint64_t, 8> gain_hist{};
+        for(std::size_t cell = 0; cell < cell_count; ++cell)
+        {
+            double const lim = limits[cell];
+            if(std::isfinite(lim) && lim > 0.0)
+            {
+                ++gain_hist[static_cast<std::size_t>(
+                    BinSpreadRatioBucket(lim, dt_grid))];
+                ++gain_hist[7];
+            }
+        }
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, gain_hist.data(), 8, MPI_UINT64_T,
+                      MPI_SUM, MPI_COMM_WORLD);
+#endif
+        std::array<std::uint64_t, 7> h{};
+        for(std::size_t b = 0; b < 7; ++b)
+            h[b] = gain_hist[b];
+        int const k_cfl = ComputeKCflFromHistogram(h, gain_hist[7]);
+        spread = std::min(4, k_cfl);
+    }
     for(std::size_t cell = 0; cell < cell_count; ++cell)
     {
         if(limits[cell] > 0)
@@ -8408,6 +8885,8 @@ bool Simulation::individualActiveHilbertBalanceEnabled(void) const
         individualActiveHilbertOptions(this->individualScheduler->options());
     if(!options.enabled)
         return false;
+    if(this->size <= 1 && !options.explicitly_configured)
+        return false;
 
     bool const has_balance_step =
         static_cast<bool>(this->findIndividualBalanceStep());
@@ -8568,8 +9047,13 @@ void Simulation::maybeRebalanceBeforeFirstIndividualEvent(
 void Simulation::maybeBalanceIndividualEventByActiveBins(
     IndividualStepContext& context, std::uint64_t const eventTick)
 {
-    IndividualActiveHilbertRuntimeOptions const options =
-        individualActiveHilbertOptions(this->individualScheduler->options());
+    IndividualTimeStepOptions const& sched_opts =
+        this->individualScheduler->options();
+    IndividualActiveHilbertRuntimeOptions options =
+        individualActiveHilbertOptions(sched_opts);
+    bool const segments_user_overridden =
+        (sched_opts.active_hilbert_segments_per_rank != 4);
+    SimulationAutoTuneState& auto_tune = AutoTuneStateFor(this);
 
     auto const decision_start = std::chrono::high_resolution_clock::now();
     std::shared_ptr<PhysicsStep> const balance_step =
@@ -8580,6 +9064,28 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
     if(!balance_step || !current_load_balance)
         throw std::logic_error(
             "Active Hilbert balance compatibility changed during an event");
+    // The boundary cache holds positional (one range per rank) cuts only; a
+    // segmented partition is never stored or compared as bare boundaries.
+    bool const current_positional = current_load_balance->positionalOwnership();
+
+    if(!segments_user_overridden && auto_tune.seg_initialized &&
+       auto_tune.seg_active_segments == 0 && current_positional)
+    {
+        if(auto_tune.seg_ceiling_segments <= 0)
+            return;
+        ++this->individualSegmentDecision.event_counter;
+        if(this->individualSegmentDecision.event_counter <
+           auto_tune.seg_off_until_event)
+            return;
+        auto_tune.seg_active_segments = 1;
+        auto_tune.seg_single_range_rejects = 0;
+        if(this->rank == 0)
+            std::cout << "RICH_ITS_AUTOTUNE param=active_hilbert_segments"
+                      << " action=backoff_resume segments=1"
+                      << " cycle=" << this->tracker.getCycle()
+                      << " event=" << this->individualSegmentDecision.event_counter
+                      << std::endl;
+    }
 
     unsigned int local_input_errors = 0;
     if(context.active_mask.size() != this->cells.size())
@@ -8628,6 +9134,69 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
         throw std::logic_error(
             "Active Hilbert balancing found empty global scheduler state");
 
+    bool force_autoscale_revert = false;
+    if(!segments_user_overridden)
+    {
+        int const scaled_cap = AutoScaledHilbertSegments(
+            this->size, current_load.owned_cells);
+        if(!auto_tune.seg_initialized)
+        {
+            auto_tune.seg_initialized = true;
+            auto_tune.seg_ceiling_segments = scaled_cap;
+            auto_tune.seg_active_segments = scaled_cap;
+            if(scaled_cap != 4 && this->rank == 0)
+                std::cout << "RICH_ITS_AUTOTUNE param=active_hilbert_segments"
+                          << " action=autoscale ws=" << this->size
+                          << " global_cells=" << current_load.owned_cells
+                          << " segments=" << scaled_cap
+                          << " cycle=" << this->tracker.getCycle() << std::endl;
+        }
+        else if(scaled_cap < auto_tune.seg_active_segments)
+        {
+            int const old_seg = auto_tune.seg_active_segments;
+            auto_tune.seg_ceiling_segments = scaled_cap;
+            auto_tune.seg_active_segments = scaled_cap;
+            if(this->rank == 0)
+                std::cout << "RICH_ITS_AUTOTUNE param=active_hilbert_segments"
+                          << " action=autoscale_clamp ws=" << this->size
+                          << " global_cells=" << current_load.owned_cells
+                          << " old_segments=" << old_seg
+                          << " new_segments=" << scaled_cap
+                          << " cycle=" << this->tracker.getCycle() << std::endl;
+        }
+        else if(scaled_cap > auto_tune.seg_ceiling_segments)
+        {
+            auto_tune.seg_ceiling_segments = scaled_cap;
+            if(auto_tune.seg_off_backoffs == 0 &&
+               this->individualSegmentDecision.reverts == 0 &&
+               auto_tune.seg_active_segments > 0)
+                auto_tune.seg_active_segments = scaled_cap;
+        }
+        if(!current_positional && auto_tune.seg_active_segments <= 1)
+        {
+            // Never orphan an active segmented partition when clamping to <= 1:
+            // cleanly revert to positional ownership first.
+            force_autoscale_revert = true;
+        }
+        else if(auto_tune.seg_active_segments <= 0)
+        {
+            return;
+        }
+        else
+        {
+            options.segments_per_rank = auto_tune.seg_active_segments;
+            // Enforce logged revert cooldown after a 2 -> 1 step-down before
+            // starting single-range rebuilds.
+            if(options.segments_per_rank == 1 &&
+               this->individualSegmentDecision.event_counter <
+                   this->individualSegmentDecision.cooldown_until_event)
+            {
+                ++this->individualSegmentDecision.event_counter;
+                return;
+            }
+        }
+    }
+
     auto cached = this->individualActiveHilbertBoundaries.find(
         active_bin_mask);
     int local_cache_hit = cached !=
@@ -8661,11 +9230,14 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
         current_load.activeBalanced(options.active_threshold);
     bool const current_owned_safe = current_load.ownedMaxMean() <=
         options.maximum_owned_cell_skew;
-    // The boundary cache holds positional (one range per rank) cuts only; a
-    // segmented partition is never stored or compared as bare boundaries.
-    bool const current_positional = current_load_balance->positionalOwnership();
     // Segmented ownership decides (and accounts) on every event.
-    if(options.segments_per_rank <= 1 && current_active_balanced &&
+    if(force_autoscale_revert)
+    {
+        revert_to_positional = true;
+        proposal_source = "positional";
+        action = "revert-autoscale-clamp";
+    }
+    else if(options.segments_per_rank <= 1 && current_active_balanced &&
        current_owned_safe)
     {
         if(current_positional)
@@ -8971,6 +9543,29 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
                     decision.cooldown_until_event = decision.event_counter +
                         (3 * cooldown << std::min(decision.reverts, 10));
                     ++decision.reverts;
+                    if(!segments_user_overridden && options.segment_revert)
+                    {
+                        int const old_seg = auto_tune.seg_active_segments;
+                        int const new_seg = old_seg > 2 ? 2 : (old_seg == 2 ? 1 : 0);
+                        auto_tune.seg_active_segments = new_seg;
+                        auto_tune.seg_single_range_rejects = 0;
+                        if(new_seg == 0)
+                        {
+                            auto_tune.seg_off_until_event = decision.event_counter +
+                                (3 * cooldown << std::min(auto_tune.seg_off_backoffs, 10));
+                            ++auto_tune.seg_off_backoffs;
+                        }
+                        if(this->rank == 0)
+                            std::cout << "RICH_ITS_AUTOTUNE param=active_hilbert_segments"
+                                      << " action=step_down old_segments=" << old_seg
+                                      << " new_segments=" << new_seg
+                                      << " reason=" << action
+                                      << " cooldown_until="
+                                      << (new_seg == 0 ? auto_tune.seg_off_until_event
+                                                       : decision.cooldown_until_event)
+                                      << " cycle=" << this->tracker.getCycle()
+                                      << std::endl;
+                    }
                 }
                 else if(measure_revert)
                 {
@@ -9453,6 +10048,41 @@ void Simulation::maybeBalanceIndividualEventByActiveBins(
             action += "-already-current";
     }
 
+    if(!segments_user_overridden && options.segment_revert &&
+       options.segments_per_rank == 1)
+    {
+        if(migrated)
+        {
+            auto_tune.seg_single_range_rejects = 0;
+        }
+        else if(action == "reject-rebuild-empty-rank" ||
+                action == "reject-rebuild-owned-skew" ||
+                action == "reject-rebuild-active-skew" ||
+                action == "skip-rebuild-owned-skew-bound")
+        {
+            ++auto_tune.seg_single_range_rejects;
+            if(auto_tune.seg_single_range_rejects >= 8)
+            {
+                IndividualRebalanceRuntimeOptions const bal_opts =
+                    individualRebalanceOptions(sched_opts);
+                std::uint64_t const cd = static_cast<std::uint64_t>(
+                    std::max<std::size_t>(bal_opts.cooldown_events, 1));
+                auto_tune.seg_active_segments = 0;
+                auto_tune.seg_single_range_rejects = 0;
+                auto_tune.seg_off_until_event =
+                    this->individualSegmentDecision.event_counter +
+                    (3 * cd << std::min(auto_tune.seg_off_backoffs, 10));
+                ++auto_tune.seg_off_backoffs;
+                if(this->rank == 0)
+                    std::cout << "RICH_ITS_AUTOTUNE param=active_hilbert_segments"
+                              << " action=step_down old_segments=1 new_segments=0"
+                              << " reason=" << action
+                              << " cooldown_until=" << auto_tune.seg_off_until_event
+                              << " cycle=" << this->tracker.getCycle() << std::endl;
+            }
+        }
+    }
+
     double local_decision_seconds = std::chrono::duration<double>(
         std::chrono::high_resolution_clock::now() - decision_start).count();
     double maximum_decision_seconds = local_decision_seconds;
@@ -9541,7 +10171,15 @@ void Simulation::stepIndividual(void)
         // on the initial step.  The reference is collective, so every rank
         // takes the same branch.
         // An explicitly configured quantum fixes the grid itself, so it keeps it.
-        double const anchor_margin = this->individualScheduler->options().bin_anchor_margin;
+        SimulationAutoTuneState& init_auto_tune = AutoTuneStateFor(this);
+        if(!init_auto_tune.margin_initialized)
+            init_auto_tune.configureAnchorMargin(
+                this->individualScheduler->options().bin_anchor_margin);
+        double const anchor_margin = init_auto_tune.margin_user_overridden
+            ? this->individualScheduler->options().bin_anchor_margin
+            : init_auto_tune.tuned_anchor_margin;
+        init_auto_tune.spread_enabled =
+            ShouldEnableAdaptiveBinSpread(this->individualScheduler->options());
         double const anchor_reference = this->individualAnchorReference();
         double const anchor_dt = anchor_margin > 0 && std::isfinite(anchor_reference) &&
             anchor_reference > 0 && !(this->individualScheduler->options().time_quantum > 0) ?
@@ -9927,8 +10565,50 @@ void Simulation::stepIndividual(void)
                     if(seed_valid != 0 && min_seed_limit >= scheduler.timeQuantum())
                     {
                         std::vector<std::uint8_t> target_bins(owned_count, sched_opts.initial_bin);
+                        std::array<std::uint64_t, 8> init_spread_hist{};
                         for(std::size_t i = 0; i < owned_count; ++i)
-                            target_bins[i] = scheduler.binForTimeStep(seed_limits[i]);
+                        {
+                            double const lim = seed_limits[i];
+                            target_bins[i] = scheduler.binForTimeStep(lim);
+                            if(init_auto_tune.spread_enabled &&
+                               std::isfinite(lim) && lim > 0.0)
+                            {
+                                ++init_spread_hist[static_cast<std::size_t>(
+                                    BinSpreadRatioBucket(lim, anchor_dt))];
+                                ++init_spread_hist[7];
+                            }
+                        }
+                        if(init_auto_tune.spread_enabled)
+                        {
+#ifdef RICH_MPI
+                            MPI_Allreduce(MPI_IN_PLACE, init_spread_hist.data(), 8,
+                                          MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+#endif
+                            std::array<std::uint64_t, 7> hist7{};
+                            for(std::size_t b = 0; b < 7; ++b)
+                                hist7[b] = init_spread_hist[b];
+                            int const k_cfl = ComputeKCflFromHistogram(
+                                hist7, init_spread_hist[7]);
+                            int const max_span = std::max<int>(0,
+                                static_cast<int>(sched_opts.maximum_bin) -
+                                static_cast<int>(sched_opts.initial_bin));
+                            int const k_init = std::min(
+                                std::min(4, k_cfl),
+                                std::max(2, std::min(5, max_span)));
+                            init_auto_tune.spread_k_cfl = k_cfl;
+                            init_auto_tune.spread_k = k_init;
+                            init_auto_tune.spread_k_initialized_from_limits = true;
+                            init_auto_tune.resetSpreadWindow();
+                            scheduler.setRuntimeMaximumBinSpread(k_init);
+                            if(this->rank == 0)
+                                std::cout << "RICH_ITS_AUTOTUNE param=max_bin_spread"
+                                          << " action=init k=" << k_init
+                                          << " k_cfl=" << k_cfl
+                                          << " cycle=" << this->tracker.getCycle()
+                                          << " time=" << std::setprecision(12)
+                                          << this->tracker.getTime()
+                                          << std::setprecision(6) << std::endl;
+                        }
                         scheduler.seedSynchronizedBins(target_bins);
                         scheduler.enforceNeighborBinClosure(this->tess, this->cells);
                         for(std::size_t i = 0; i < owned_count; ++i)
@@ -10073,6 +10753,23 @@ void Simulation::stepIndividual(void)
         if(!direct_seeded)
             this->individualScheduler->enforceNeighborBinClosure(
                 this->tess, this->cells);
+    }
+
+    SimulationAutoTuneState& step_auto_tune = AutoTuneStateFor(this);
+    if(!step_auto_tune.margin_initialized)
+        step_auto_tune.configureAnchorMargin(
+            this->individualScheduler->options().bin_anchor_margin);
+    if(!step_auto_tune.rad_baseline_initialized)
+    {
+        step_auto_tune.last_rad_defect_rejections =
+            this->individualScheduler->radiationDefectAccounting().defect_rejections;
+        step_auto_tune.last_rad_repaired_cells =
+            this->individualScheduler->radiationRepairAccounting().repaired_cells;
+        step_auto_tune.rad_baseline_initialized = true;
+        step_auto_tune.spread_enabled =
+            ShouldEnableAdaptiveBinSpread(this->individualScheduler->options());
+        if(step_auto_tune.spread_enabled)
+            this->individualScheduler->setRuntimeMaximumBinSpread(step_auto_tune.spread_k);
     }
 
     this->lastPhysicsTimes.clear();
@@ -10325,6 +11022,8 @@ void Simulation::stepIndividual(void)
     retry_output.active_cells = global_active_cells;
     retry_output.active_bins = active_bins;
 
+    // Clear any stale partial-mesh fallback counter before running physics steps.
+    (void)ConsumeIndividualPartialMeshFallbacks(*this->individualScheduler);
     for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
     {
         const std::string name = physicsStep->getName();
@@ -10364,6 +11063,8 @@ void Simulation::stepIndividual(void)
             std::cout << "Individual physics " << name << " time: "
                       << elapsed << std::endl;
     }
+    std::uint64_t const local_partial_mesh_fallback =
+        ConsumeIndividualPartialMeshFallbacks(*this->individualScheduler) > 0 ? 1u : 0u;
 
     if(this->individualPostPhysics)
     {
@@ -10584,6 +11285,14 @@ void Simulation::stepIndividual(void)
             }
         }
     }
+    // Sample pre-commit minimumOccupiedBin for Tuner 4 so a sub-anchor bin
+    // committed at a coarse boundary belongs strictly to the next cycle (not
+    // double-counted against both the finishing and next cycles).
+    if(!this->individualScheduler->options().force_synchronized &&
+       this->individualScheduler->minimumOccupiedBin() <
+           this->individualScheduler->options().initial_bin)
+        step_auto_tune.coarse_cycle_had_sub_anchor = true;
+
     this->individualScheduler->commitEvent(context, this->tess,
                                            this->cells, timeStepLimits,
                                            signalWakeDeadlines,
@@ -10591,6 +11300,40 @@ void Simulation::stepIndividual(void)
     this->individualScheduler->alignSignalWakeEndTicks(context,
                                                        signalWakeDeadlines);
     individual_commit_seconds += seconds_since(commit_start);
+
+    bool const natural_coarse_sync =
+        (global_active_cells == global_total_cells) &&
+        !force_all_active_once &&
+        !force_all_active_latched &&
+        !this->individualScheduler->options().force_synchronized;
+    std::array<std::uint64_t, 10> sync_spread_counts{};
+    if(natural_coarse_sync && step_auto_tune.spread_enabled &&
+       std::isfinite(context.anchor_time_step) && context.anchor_time_step > 0.0)
+    {
+        IndividualTimeStepOptions const& tuner_opts = this->individualScheduler->options();
+        int const cur_k = this->individualScheduler->effectiveMaximumBinSpread();
+        unsigned const cap_bin = cur_k >= 0
+            ? std::min<unsigned>(tuner_opts.maximum_bin,
+                static_cast<unsigned>(tuner_opts.initial_bin) + static_cast<unsigned>(cur_k))
+            : static_cast<unsigned>(tuner_opts.maximum_bin);
+        std::vector<CellTimeState> const& post_commit_states =
+            this->individualScheduler->states();
+        std::size_t const n_lim = std::min(timeStepLimits.size(), post_commit_states.size());
+        for(std::size_t i = 0; i < n_lim; ++i)
+        {
+            if(static_cast<unsigned>(post_commit_states[i].time_bin) == cap_bin)
+                ++sync_spread_counts[9];
+            double const lim = timeStepLimits[i];
+            if(!std::isfinite(lim) || !(lim > 0.0))
+                continue;
+            ++sync_spread_counts[static_cast<std::size_t>(
+                BinSpreadRatioBucket(lim, context.anchor_time_step))];
+            ++sync_spread_counts[7];
+            if(static_cast<unsigned>(post_commit_states[i].time_bin) == cap_bin &&
+               static_cast<unsigned>(this->individualScheduler->binForTimeStep(lim)) > cap_bin)
+                ++sync_spread_counts[8];
+        }
+    }
     if(full_source_sweep.performed)
     {
         this->individualScheduler->recordFullSourceSweep(
@@ -10688,6 +11431,76 @@ void Simulation::stepIndividual(void)
         this->lastLocalPhysicsTimes["individual-amr"] = elapsed;
         if(detailed_runtime_log && this->rank == 0)
             std::cout << "Individual AMR time: " << elapsed << std::endl;
+    }
+
+    // One-shot deferred AMR requested via RequestIndividualAMR (runs once at a
+    // synchronized event without overwriting permanent SetIndividualAMR).
+    {
+        int has_one_shot_amr = step_auto_tune.pending_one_shot_amr ? 1 : 0;
+#ifdef RICH_MPI
+        int one_shot_agree[2] = {has_one_shot_amr, -has_one_shot_amr};
+        MPI_Allreduce(MPI_IN_PLACE, one_shot_agree, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(one_shot_agree[0] != -one_shot_agree[1])
+            throw std::logic_error(
+                "One-shot individual AMR request differs across MPI ranks");
+        has_one_shot_amr = one_shot_agree[0];
+#endif
+        if(has_one_shot_amr != 0)
+        {
+            IndividualAMRCallback one_shot_callback =
+                std::move(step_auto_tune.pending_one_shot_amr);
+            step_auto_tune.pending_one_shot_amr = nullptr;
+            if(individual_amr_applied)
+            {
+                // Ensure cached accelerations, generator positions, and every
+                // per-cell context array reflect the permanent AMR pass before
+                // running the one-shot pass.
+                this->refreshCurrentAccelerationCaches();
+                for(const std::shared_ptr<PhysicsStep>& physicsStep : this->physics)
+                    physicsStep->afterIndividualAMR();
+                PopulateSynchronizedContextArrays(
+                    context, *this->individualScheduler, this->cells.size());
+            }
+            const auto amr_start = std::chrono::high_resolution_clock::now();
+            IndividualAMRChangeSet one_shot_changes = one_shot_callback(context);
+            std::vector<Vector3D>().swap(context.generator_points);
+            local_mesh_build_timing.seconds += one_shot_changes.mesh_build_timing.seconds;
+            local_mesh_build_timing.builds += one_shot_changes.mesh_build_timing.builds;
+            local_mesh_build_timing.full_builds +=
+                one_shot_changes.mesh_build_timing.full_builds;
+            local_amr_added_cells += static_cast<std::uint64_t>(
+                one_shot_changes.child_parent_ids.size());
+            local_amr_removed_cells += static_cast<std::uint64_t>(
+                one_shot_changes.removed_cell_ids.size());
+            int any_one_shot_applied = one_shot_changes.empty() ? 0 : 1;
+            int any_one_shot_mesh_built =
+                (one_shot_changes.mesh_build_timing.builds > 0 ||
+                 one_shot_changes.mesh_build_timing.full_builds > 0) ? 1 : 0;
+#ifdef RICH_MPI
+            int OneShotFlags[2] = {any_one_shot_applied, any_one_shot_mesh_built};
+            MPI_Allreduce(MPI_IN_PLACE, OneShotFlags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            any_one_shot_applied = OneShotFlags[0];
+            any_one_shot_mesh_built = OneShotFlags[1];
+#endif
+            if(any_one_shot_applied != 0)
+            {
+                amr_adjacency.swap(one_shot_changes.adjacency);
+                individual_amr_applied = true;
+                this->individualScheduler->applyAMRChangeSet(
+                    this->cells, one_shot_changes, &this->tess);
+            }
+            else
+            {
+                if(any_one_shot_mesh_built != 0)
+                    this->individualScheduler->invalidateCachedClosureMesh();
+                this->individualScheduler->enforceNeighborBinClosure(
+                    this->tess, this->cells);
+            }
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - amr_start).count();
+            this->lastPhysicsTimes["individual-amr"] += elapsed;
+            this->lastLocalPhysicsTimes["individual-amr"] += elapsed;
+        }
     }
 
     if(individual_amr_applied)
@@ -10978,9 +11791,10 @@ void Simulation::stepIndividual(void)
             individual_prepare_seconds, individual_closure_seconds, individual_suggest_seconds,
             individual_wake_seconds, individual_sweep_seconds, individual_commit_seconds,
             local_other_seconds}};
-        std::array<std::uint64_t, 3> CountMaxima{{static_cast<std::uint64_t>(local_source_timing.calls),
+        std::array<std::uint64_t, 4> CountMaxima{{static_cast<std::uint64_t>(local_source_timing.calls),
             static_cast<std::uint64_t>(local_mesh_build_timing.builds),
-            static_cast<std::uint64_t>(local_mesh_build_timing.full_builds)}};
+            static_cast<std::uint64_t>(local_mesh_build_timing.full_builds),
+            local_partial_mesh_fallback}};
 #ifdef RICH_MPI
         MPI_Allreduce(MPI_IN_PLACE, Maxima.data(), static_cast<int>(Maxima.size()), MPI_DOUBLE, MPI_MAX,
                       MPI_COMM_WORLD);
@@ -11000,6 +11814,310 @@ void Simulation::stepIndividual(void)
             *Fields[Index] = Maxima[Index];
         for(std::size_t Index = 0; Index < CountFields.size(); ++Index)
             *CountFields[Index] = CountMaxima[Index];
+
+        // Tuner 1 per-event accumulation (all quantities are MPI-agreed; 0 extra collectives).
+        if(step_auto_tune.spread_enabled)
+        {
+            ++step_auto_tune.coarse_window_events;
+            step_auto_tune.coarse_window_sim_dt += output.event_dt;
+            step_auto_tune.coarse_window_wall_s += output.step_seconds;
+            step_auto_tune.window_total_active_cell_events += global_active_cells;
+            std::uint64_t ev_overruns = 0;
+            double ev_worst_overrun = 0.0;
+            this->individualScheduler->lastCommitBinOverrunStats(
+                ev_overruns, ev_worst_overrun);
+            step_auto_tune.window_overrun_cells += ev_overruns;
+            step_auto_tune.window_worst_overrun_ratio = std::max(
+                step_auto_tune.window_worst_overrun_ratio, ev_worst_overrun);
+            if(CountMaxima[3] != 0)
+                ++step_auto_tune.window_partial_fallbacks;
+        }
+    }
+
+    // Online auto-tuners run ONLY at natural synchronized coarse-cycle boundaries
+    // (100% MPI-agreed across every rank).
+    if(natural_coarse_sync)
+    {
+        // Tuner 4: Adaptive bin_anchor_margin (default 0.85, floor 0.70, cap 0.90).
+        // Only runs when anchor_dt is margin-derived (not pinned via explicit time_quantum
+        // or custom initial_bin).
+        if(!step_auto_tune.margin_user_overridden &&
+           !(this->individualScheduler->options().time_quantum > 0.0) &&
+           this->individualScheduler->options().initial_bin == 30)
+        {
+            if(step_auto_tune.coarse_cycle_had_sub_anchor)
+            {
+                ++step_auto_tune.consecutive_sub_anchor_cycles;
+                step_auto_tune.consecutive_clean_anchor_cycles = 0;
+                if(step_auto_tune.consecutive_sub_anchor_cycles >= 2)
+                {
+                    double const old_margin = step_auto_tune.tuned_anchor_margin;
+                    double const new_margin = std::max(
+                        0.70, std::round((old_margin - 0.05) * 100.0) / 100.0);
+                    step_auto_tune.consecutive_sub_anchor_cycles = 0;
+                    if(new_margin < old_margin - 1e-12)
+                    {
+                        step_auto_tune.tuned_anchor_margin = new_margin;
+                        this->adaptiveMode.individualOptions.bin_anchor_margin = new_margin;
+                        if(this->rank == 0)
+                            std::cout << "RICH_ITS_AUTOTUNE param=bin_anchor_margin"
+                                      << " action=decrease old_margin=" << old_margin
+                                      << " new_margin=" << new_margin
+                                      << " cycle=" << step_cycle
+                                      << " time=" << std::setprecision(12)
+                                      << context.event_time
+                                      << std::setprecision(6) << std::endl;
+                    }
+                }
+            }
+            else
+            {
+                step_auto_tune.consecutive_sub_anchor_cycles = 0;
+                ++step_auto_tune.consecutive_clean_anchor_cycles;
+                if(step_auto_tune.consecutive_clean_anchor_cycles >= 4 &&
+                   step_auto_tune.tuned_anchor_margin < 0.85 - 1e-12)
+                {
+                    double const old_margin = step_auto_tune.tuned_anchor_margin;
+                    double const new_margin = std::min(
+                        0.90, std::min(0.85, std::round((old_margin + 0.05) * 100.0) / 100.0));
+                    step_auto_tune.consecutive_clean_anchor_cycles = 0;
+                    if(new_margin > old_margin + 1e-12)
+                    {
+                        step_auto_tune.tuned_anchor_margin = new_margin;
+                        this->adaptiveMode.individualOptions.bin_anchor_margin = new_margin;
+                        if(this->rank == 0)
+                            std::cout << "RICH_ITS_AUTOTUNE param=bin_anchor_margin"
+                                      << " action=increase old_margin=" << old_margin
+                                      << " new_margin=" << new_margin
+                                      << " cycle=" << step_cycle
+                                      << " time=" << std::setprecision(12)
+                                      << context.event_time
+                                      << std::setprecision(6) << std::endl;
+                    }
+                }
+            }
+        }
+        step_auto_tune.coarse_cycle_had_sub_anchor = false;
+
+        // Tuner 1: Adaptive Bin Spread K in [2, 5].
+        if(step_auto_tune.spread_enabled)
+        {
+#ifdef RICH_MPI
+            MPI_Allreduce(MPI_IN_PLACE, sync_spread_counts.data(),
+                          static_cast<int>(sync_spread_counts.size()),
+                          MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+#endif
+            std::uint64_t const total_finite = sync_spread_counts[7];
+            std::uint64_t const capped_wanting = sync_spread_counts[8];
+            std::uint64_t const occupied_at_cap = sync_spread_counts[9];
+            if(total_finite > 0)
+            {
+                std::array<std::uint64_t, 7> hist7{};
+                for(std::size_t b = 0; b < 7; ++b)
+                    hist7[b] = sync_spread_counts[b];
+                step_auto_tune.spread_k_cfl = ComputeKCflFromHistogram(hist7, total_finite);
+            }
+
+            std::uint64_t const cur_rad_defects =
+                this->individualScheduler->radiationDefectAccounting().defect_rejections;
+            std::uint64_t const cur_rad_repairs =
+                this->individualScheduler->radiationRepairAccounting().repaired_cells;
+            bool const rad_trigger =
+                (cur_rad_defects > step_auto_tune.last_rad_defect_rejections) ||
+                (cur_rad_repairs > step_auto_tune.last_rad_repaired_cells);
+            step_auto_tune.last_rad_defect_rejections = cur_rad_defects;
+            step_auto_tune.last_rad_repaired_cells = cur_rad_repairs;
+            bool const overrun_trigger =
+                (step_auto_tune.window_worst_overrun_ratio > 8.0) ||
+                (step_auto_tune.window_total_active_cell_events > 0 &&
+                 step_auto_tune.window_overrun_cells * 100 >
+                     step_auto_tune.window_total_active_cell_events);
+            bool const fallback_trigger = step_auto_tune.window_partial_fallbacks > 0;
+            bool const safety_trigger = rad_trigger || overrun_trigger || fallback_trigger;
+
+            double const raw_tau = step_auto_tune.coarse_window_wall_s > 0.0
+                ? (step_auto_tune.coarse_window_sim_dt / step_auto_tune.coarse_window_wall_s)
+                : 0.0;
+            double const window_tau =
+                (std::isfinite(raw_tau) && raw_tau > 0.0) ? raw_tau : 0.0;
+            int const tuner_old_k = step_auto_tune.spread_k;
+            int tuner_new_k = tuner_old_k;
+            IndividualTimeStepOptions const& tuner_opts = this->individualScheduler->options();
+            int const max_span = std::max<int>(0,
+                static_cast<int>(tuner_opts.maximum_bin) -
+                static_cast<int>(tuner_opts.initial_bin));
+            int const k_upper = std::min(5, std::min(step_auto_tune.spread_k_cfl,
+                std::max(2, max_span)));
+
+            if(!step_auto_tune.spread_k_initialized_from_limits && total_finite > 0)
+            {
+                step_auto_tune.spread_k_initialized_from_limits = true;
+                if(!safety_trigger)
+                {
+                    tuner_new_k = std::min(4, k_upper);
+                    step_auto_tune.spread_k = tuner_new_k;
+                    if(tuner_new_k != tuner_old_k && this->rank == 0)
+                        std::cout << "RICH_ITS_AUTOTUNE param=max_bin_spread action=init"
+                                  << " k=" << tuner_new_k
+                                  << " k_cfl=" << step_auto_tune.spread_k_cfl
+                                  << " cycle=" << step_cycle
+                                  << " time=" << std::setprecision(12) << context.event_time
+                                  << std::setprecision(6) << std::endl;
+                }
+            }
+            else if(step_auto_tune.spread_probing)
+            {
+                if(safety_trigger)
+                {
+                    step_auto_tune.spread_probing = false;
+                    step_auto_tune.spread_probe_active_cycle = false;
+                    step_auto_tune.spread_probe_wait_cycles = 0;
+                    tuner_new_k = std::max(2, step_auto_tune.spread_probe_base_k);
+                    step_auto_tune.spread_k = tuner_new_k;
+                    step_auto_tune.spread_cooldown_cycles =
+                        std::max<std::uint64_t>(2, step_auto_tune.spread_backoff_cycles);
+                    step_auto_tune.spread_backoff_cycles =
+                        std::min<std::uint64_t>(16, step_auto_tune.spread_backoff_cycles * 2);
+                    if(this->rank == 0)
+                        std::cout << "RICH_ITS_AUTOTUNE param=max_bin_spread"
+                                  << " action=probe_revert_safety old_k=" << tuner_old_k
+                                  << " new_k=" << tuner_new_k
+                                  << " tau=" << window_tau
+                                  << " base_tau=" << step_auto_tune.spread_probe_base_tau
+                                  << " rad=" << (rad_trigger ? 1 : 0)
+                                  << " overrun_ratio=" << step_auto_tune.window_worst_overrun_ratio
+                                  << " fallbacks=" << step_auto_tune.window_partial_fallbacks
+                                  << " cooldown=" << step_auto_tune.spread_cooldown_cycles
+                                  << " cycle=" << step_cycle << std::endl;
+                }
+                else if(!step_auto_tune.spread_probe_active_cycle)
+                {
+                    // Wait until cells have actually promoted into bin (initial_bin + K_probe)
+                    // on an aligned coarse boundary before measuring tau(K_probe).
+                    if(occupied_at_cap > 0)
+                    {
+                        step_auto_tune.spread_probe_active_cycle = true;
+                        step_auto_tune.spread_probe_wait_cycles = 0;
+                        if(window_tau > 0.0)
+                            step_auto_tune.spread_probe_base_tau = window_tau;
+                    }
+                    else if(++step_auto_tune.spread_probe_wait_cycles >= 3)
+                    {
+                        step_auto_tune.spread_probing = false;
+                        step_auto_tune.spread_probe_wait_cycles = 0;
+                        tuner_new_k = step_auto_tune.spread_probe_base_k;
+                        step_auto_tune.spread_k = tuner_new_k;
+                        step_auto_tune.spread_cooldown_cycles = 1;
+                        if(this->rank == 0)
+                            std::cout << "RICH_ITS_AUTOTUNE param=max_bin_spread"
+                                      << " action=probe_cancel_unpopulated old_k=" << tuner_old_k
+                                      << " new_k=" << tuner_new_k
+                                      << " cycle=" << step_cycle << std::endl;
+                    }
+                }
+                else
+                {
+                    step_auto_tune.spread_probing = false;
+                    step_auto_tune.spread_probe_active_cycle = false;
+                    step_auto_tune.spread_probe_wait_cycles = 0;
+                    if(std::isfinite(step_auto_tune.spread_probe_base_tau) &&
+                       step_auto_tune.spread_probe_base_tau > 0.0 &&
+                       std::isfinite(window_tau) &&
+                       window_tau >= 1.03 * step_auto_tune.spread_probe_base_tau)
+                    {
+                        step_auto_tune.spread_backoff_cycles = 1;
+                        step_auto_tune.spread_cooldown_cycles = 0;
+                        if(this->rank == 0)
+                            std::cout << "RICH_ITS_AUTOTUNE param=max_bin_spread"
+                                      << " action=probe_keep k=" << tuner_old_k
+                                      << " tau=" << window_tau
+                                      << " base_tau=" << step_auto_tune.spread_probe_base_tau
+                                      << " gain=" << (window_tau / step_auto_tune.spread_probe_base_tau)
+                                      << " cycle=" << step_cycle << std::endl;
+                    }
+                    else
+                    {
+                        tuner_new_k = step_auto_tune.spread_probe_base_k;
+                        step_auto_tune.spread_k = tuner_new_k;
+                        step_auto_tune.spread_cooldown_cycles = step_auto_tune.spread_backoff_cycles;
+                        step_auto_tune.spread_backoff_cycles =
+                            std::min<std::uint64_t>(16, step_auto_tune.spread_backoff_cycles * 2);
+                        if(this->rank == 0)
+                            std::cout << "RICH_ITS_AUTOTUNE param=max_bin_spread"
+                                      << " action=probe_revert_slow old_k=" << tuner_old_k
+                                      << " new_k=" << tuner_new_k
+                                      << " tau=" << window_tau
+                                      << " base_tau=" << step_auto_tune.spread_probe_base_tau
+                                      << " cooldown=" << step_auto_tune.spread_cooldown_cycles
+                                      << " cycle=" << step_cycle << std::endl;
+                    }
+                }
+            }
+            else if(safety_trigger)
+            {
+                tuner_new_k = std::max(2, tuner_old_k - 1);
+                step_auto_tune.spread_k = tuner_new_k;
+                step_auto_tune.spread_cooldown_cycles =
+                    std::max<std::uint64_t>(step_auto_tune.spread_cooldown_cycles, 2);
+                if(tuner_new_k != tuner_old_k && this->rank == 0)
+                    std::cout << "RICH_ITS_AUTOTUNE param=max_bin_spread"
+                              << " action=safety_downshift old_k=" << tuner_old_k
+                              << " new_k=" << tuner_new_k
+                              << " rad=" << (rad_trigger ? 1 : 0)
+                              << " overrun_ratio=" << step_auto_tune.window_worst_overrun_ratio
+                              << " fallbacks=" << step_auto_tune.window_partial_fallbacks
+                              << " cooldown=" << step_auto_tune.spread_cooldown_cycles
+                              << " cycle=" << step_cycle << std::endl;
+            }
+            else if(step_auto_tune.spread_cooldown_cycles > 0)
+            {
+                --step_auto_tune.spread_cooldown_cycles;
+            }
+            else if(tuner_old_k < k_upper && window_tau > 0.0 &&
+                    total_finite > 0 && capped_wanting * 100 >= total_finite * 15)
+            {
+                tuner_new_k = tuner_old_k + 1;
+                step_auto_tune.spread_probing = true;
+                step_auto_tune.spread_probe_active_cycle = false;
+                step_auto_tune.spread_probe_wait_cycles = 0;
+                step_auto_tune.spread_probe_base_k = tuner_old_k;
+                step_auto_tune.spread_probe_base_tau = window_tau;
+                step_auto_tune.spread_k = tuner_new_k;
+                if(this->rank == 0)
+                    std::cout << "RICH_ITS_AUTOTUNE param=max_bin_spread"
+                              << " action=probe_start old_k=" << tuner_old_k
+                              << " new_k=" << tuner_new_k
+                              << " base_tau=" << window_tau
+                              << " k_cfl=" << step_auto_tune.spread_k_cfl
+                              << " capped_frac="
+                              << (static_cast<double>(capped_wanting) /
+                                  static_cast<double>(total_finite))
+                              << " cycle=" << step_cycle << std::endl;
+            }
+
+            if(tuner_new_k != tuner_old_k)
+            {
+                this->individualScheduler->setRuntimeMaximumBinSpread(tuner_new_k);
+                if(tuner_new_k < tuner_old_k)
+                {
+                    this->individualScheduler->applyCurrentBinSpreadCap(true);
+                    std::uint64_t tuner_next_tick = this->individualScheduler->nextEventTick();
+#ifdef RICH_MPI
+                    MPI_Allreduce(MPI_IN_PLACE, &tuner_next_tick, 1, MPI_UINT64_T,
+                                  MPI_MIN, MPI_COMM_WORLD);
+#endif
+                    double const tuner_next_dt =
+                        tuner_next_tick == std::numeric_limits<std::uint64_t>::max()
+                            ? std::numeric_limits<double>::infinity()
+                            : this->individualScheduler->timeQuantum() *
+                                static_cast<double>(
+                                    tuner_next_tick - this->individualScheduler->currentTick());
+                    this->tsc->SetTimeStep(tuner_next_dt);
+                    output.next_event_dt = tuner_next_dt;
+                }
+            }
+            step_auto_tune.resetSpreadWindow();
+        }
     }
     WriteRuntimeStep(this->rank, detailed_runtime_log,
                      runtime_color_enabled, output);

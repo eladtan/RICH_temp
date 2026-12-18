@@ -21,6 +21,7 @@
 #include "spherical_symmetry/SphericalShellProjector3D.hpp"
 #include "VOLT/Host.hpp"
 #include <algorithm>
+#include <atomic>
 #include <tuple>
 #include <array>
 #include <chrono>
@@ -34,6 +35,7 @@
 #include <numeric>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -298,9 +300,309 @@ namespace
 		}
 	}
 
+	struct PartialBuildCrossoverTunerState
+	{
+		double per_rank_threshold = 0.95;
+		double global_threshold = 0.55;
+		double ema_full_s_per_cell = 0.0;
+		double ema_boundary_partial_s_per_cell = 0.0;
+		unsigned long long ema_canonical_count = 0;
+		std::uint64_t full_samples = 0;
+		std::uint64_t boundary_partial_samples = 0;
+		std::uint64_t fallback_count = 0;
+		int slow_streak = 0;
+		int fast_streak = 0;
+		bool individual_mesh_state_active = false;
+	};
+
+	struct HDSimRuntimeRegistry
+	{
+		std::mutex mutex;
+		std::atomic<std::size_t> entry_count{0};
+		std::atomic<std::size_t> individual_active_count{0};
+		std::unordered_map<HDSim3D const*, PartialBuildCrossoverTunerState> states;
+	};
+
+	// Immortal heap-allocated registry avoids static initialization/destruction order UB.
+	HDSimRuntimeRegistry& HDSimRuntimeStates()
+	{
+		static HDSimRuntimeRegistry* registry = new HDSimRuntimeRegistry();
+		return *registry;
+	}
+
+	void EraseHDSimRuntimeState(HDSim3D const* sim) noexcept
+	{
+		HDSimRuntimeRegistry& registry = HDSimRuntimeStates();
+		if(registry.entry_count.load(std::memory_order_acquire) == 0)
+			return;
+		try
+		{
+			std::lock_guard<std::mutex> lock(registry.mutex);
+			auto const it = registry.states.find(sim);
+			if(it != registry.states.end())
+			{
+				if(it->second.individual_mesh_state_active)
+					registry.individual_active_count.fetch_sub(1, std::memory_order_release);
+				registry.states.erase(it);
+				registry.entry_count.fetch_sub(1, std::memory_order_release);
+			}
+		}
+		catch(...)
+		{
+		}
+	}
+
+	void MarkIndividualMeshState(HDSim3D const* sim, bool active)
+	{
+		HDSimRuntimeRegistry& registry = HDSimRuntimeStates();
+		if(!active && registry.individual_active_count.load(std::memory_order_acquire) == 0)
+			return;
+		std::lock_guard<std::mutex> lock(registry.mutex);
+		auto it = registry.states.find(sim);
+		if(!active)
+		{
+			if(it != registry.states.end() && it->second.individual_mesh_state_active)
+			{
+				it->second.individual_mesh_state_active = false;
+				registry.individual_active_count.fetch_sub(1, std::memory_order_release);
+			}
+			return;
+		}
+		if(it == registry.states.end())
+		{
+			auto inserted = registry.states.emplace(sim, PartialBuildCrossoverTunerState());
+			it = inserted.first;
+			registry.entry_count.fetch_add(1, std::memory_order_release);
+		}
+		if(!it->second.individual_mesh_state_active)
+		{
+			it->second.individual_mesh_state_active = true;
+			registry.individual_active_count.fetch_add(1, std::memory_order_release);
+		}
+	}
+
+	void ResetPartialBuildCrossoverEmaOnly(HDSim3D const* sim) noexcept
+	{
+		HDSimRuntimeRegistry& registry = HDSimRuntimeStates();
+		if(registry.entry_count.load(std::memory_order_acquire) == 0)
+			return;
+		try
+		{
+			std::lock_guard<std::mutex> lock(registry.mutex);
+			auto const it = registry.states.find(sim);
+			if(it != registry.states.end())
+			{
+				PartialBuildCrossoverTunerState& state = it->second;
+				state.ema_full_s_per_cell = 0.0;
+				state.ema_boundary_partial_s_per_cell = 0.0;
+				state.ema_canonical_count = 0;
+				state.full_samples = 0;
+				state.boundary_partial_samples = 0;
+				state.slow_streak = 0;
+				state.fast_streak = 0;
+			}
+		}
+		catch(...)
+		{
+		}
+	}
+
+	void MaybeResetEmaOnCellCountJump(PartialBuildCrossoverTunerState& state,
+		unsigned long long global_canonical_count)
+	{
+		if(state.ema_canonical_count > 0 && global_canonical_count > 0)
+		{
+			double const prev = static_cast<double>(state.ema_canonical_count);
+			double const curr = static_cast<double>(global_canonical_count);
+			if(curr > 1.25 * prev || curr < 0.75 * prev)
+			{
+				state.ema_full_s_per_cell = 0.0;
+				state.ema_boundary_partial_s_per_cell = 0.0;
+				state.full_samples = 0;
+				state.boundary_partial_samples = 0;
+				state.slow_streak = 0;
+				state.fast_streak = 0;
+			}
+		}
+		state.ema_canonical_count = global_canonical_count;
+	}
+
+	std::pair<double, double> GetPartialBuildCrossoverThresholds(HDSim3D const* sim)
+	{
+		HDSimRuntimeRegistry& registry = HDSimRuntimeStates();
+		std::lock_guard<std::mutex> lock(registry.mutex);
+		auto it = registry.states.find(sim);
+		if(it == registry.states.end())
+		{
+			auto inserted = registry.states.emplace(sim, PartialBuildCrossoverTunerState());
+			it = inserted.first;
+			registry.entry_count.fetch_add(1, std::memory_order_release);
+		}
+		return std::make_pair(it->second.per_rank_threshold, it->second.global_threshold);
+	}
+
+	void LogPartialBuildCrossoverAdjustment(char const* event_name,
+		PartialBuildCrossoverTunerState const& state,
+		double f_sample, double sample_s)
+	{
+		int rank = 0;
+#ifdef RICH_MPI
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+#endif
+		if(rank != 0)
+			return;
+		double const n_cells = static_cast<double>(state.ema_canonical_count);
+		std::cout << "RICH_ITS_AUTOTUNE param=partial_build_crossover"
+			<< " event=" << event_name
+			<< " per_rank=" << state.per_rank_threshold
+			<< " global=" << state.global_threshold
+			<< " ema_full_s=" << (state.ema_full_s_per_cell * n_cells)
+			<< " ema_boundary_partial_s=" << (state.ema_boundary_partial_s_per_cell * n_cells)
+			<< " fallbacks=" << state.fallback_count;
+		if(f_sample >= 0.0)
+			std::cout << " f=" << f_sample;
+		if(sample_s > 0.0)
+			std::cout << " sample_s=" << sample_s;
+		std::cout << std::endl;
+	}
+
+	std::pair<double, double> UpdatePartialBuildCrossoverOnFull(
+		HDSim3D const* sim, double agreed_full_s,
+		unsigned long long global_canonical_count, bool is_fallback)
+	{
+		constexpr double kEmaAlpha = 0.25;
+		PartialBuildCrossoverTunerState snapshot;
+		bool should_log = false;
+		{
+			HDSimRuntimeRegistry& registry = HDSimRuntimeStates();
+			std::lock_guard<std::mutex> lock(registry.mutex);
+			auto it = registry.states.find(sim);
+			if(it == registry.states.end())
+			{
+				auto inserted = registry.states.emplace(sim, PartialBuildCrossoverTunerState());
+				it = inserted.first;
+				registry.entry_count.fetch_add(1, std::memory_order_release);
+			}
+			PartialBuildCrossoverTunerState& state = it->second;
+			MaybeResetEmaOnCellCountJump(state, global_canonical_count);
+			if(std::isfinite(agreed_full_s) && agreed_full_s > 0.0 && global_canonical_count > 0)
+			{
+				double const full_s_per_cell =
+					agreed_full_s / static_cast<double>(global_canonical_count);
+				if(std::isfinite(full_s_per_cell) && full_s_per_cell > 0.0)
+				{
+					state.ema_full_s_per_cell = (state.full_samples == 0)
+						? full_s_per_cell
+						: (kEmaAlpha * full_s_per_cell + (1.0 - kEmaAlpha) * state.ema_full_s_per_cell);
+					++state.full_samples;
+				}
+			}
+			if(is_fallback)
+			{
+				++state.fallback_count;
+				state.per_rank_threshold = std::max(0.75, state.per_rank_threshold - 0.03);
+				state.global_threshold = std::max(0.25, state.global_threshold - 0.05);
+				state.fast_streak = 0;
+				state.slow_streak = 0;
+				should_log = true;
+			}
+			snapshot = state;
+		}
+		if(should_log)
+			LogPartialBuildCrossoverAdjustment("fallback", snapshot, -1.0, agreed_full_s);
+		return std::make_pair(snapshot.per_rank_threshold, snapshot.global_threshold);
+	}
+
+	std::pair<double, double> UpdatePartialBuildCrossoverOnBoundaryPartial(
+		HDSim3D const* sim, double f, double agreed_partial_s,
+		unsigned long long global_canonical_count)
+	{
+		constexpr double kEmaAlpha = 0.25;
+		PartialBuildCrossoverTunerState snapshot;
+		char const* log_event = nullptr;
+		{
+			HDSimRuntimeRegistry& registry = HDSimRuntimeStates();
+			std::lock_guard<std::mutex> lock(registry.mutex);
+			auto it = registry.states.find(sim);
+			if(it == registry.states.end())
+			{
+				auto inserted = registry.states.emplace(sim, PartialBuildCrossoverTunerState());
+				it = inserted.first;
+				registry.entry_count.fetch_add(1, std::memory_order_release);
+			}
+			PartialBuildCrossoverTunerState& state = it->second;
+			MaybeResetEmaOnCellCountJump(state, global_canonical_count);
+			if(std::isfinite(agreed_partial_s) && agreed_partial_s > 0.0 && global_canonical_count > 0)
+			{
+				double const partial_s_per_cell =
+					agreed_partial_s / static_cast<double>(global_canonical_count);
+				if(std::isfinite(partial_s_per_cell) && partial_s_per_cell > 0.0)
+				{
+					state.ema_boundary_partial_s_per_cell = (state.boundary_partial_samples == 0)
+						? partial_s_per_cell
+						: (kEmaAlpha * partial_s_per_cell + (1.0 - kEmaAlpha) * state.ema_boundary_partial_s_per_cell);
+					++state.boundary_partial_samples;
+					if(f >= state.global_threshold - 0.15 &&
+					   state.full_samples > 0 && state.ema_full_s_per_cell > 0.0)
+					{
+						if(partial_s_per_cell > 1.05 * state.ema_full_s_per_cell)
+						{
+							++state.slow_streak;
+							state.fast_streak = 0;
+							if(state.slow_streak >= 2)
+							{
+								double const prev_global = state.global_threshold;
+								state.global_threshold = std::max(0.25, state.global_threshold - 0.05);
+								state.slow_streak = 0;
+								if(state.global_threshold != prev_global)
+									log_event = "slow_boundary_tighten";
+							}
+						}
+						else if(partial_s_per_cell < 0.80 * state.ema_full_s_per_cell)
+						{
+							// Zero fallbacks during the streak is enforced because every
+							// fallback resets fast_streak = 0, allowing per_rank to recover
+							// back toward 0.95 after 3 consecutive clean fast builds.
+							++state.fast_streak;
+							state.slow_streak = 0;
+							if(state.fast_streak >= 3)
+							{
+								double const prev_global = state.global_threshold;
+								double const prev_per_rank = state.per_rank_threshold;
+								state.global_threshold = std::min(0.85, state.global_threshold + 0.05);
+								state.per_rank_threshold = std::min(0.95, state.per_rank_threshold + 0.02);
+								state.fast_streak = 0;
+								if(state.global_threshold != prev_global ||
+								   state.per_rank_threshold != prev_per_rank)
+									log_event = "fast_boundary_relax";
+							}
+						}
+						else
+						{
+							state.slow_streak = 0;
+							state.fast_streak = 0;
+						}
+					}
+				}
+			}
+			snapshot = state;
+		}
+		if(log_event != nullptr)
+			LogPartialBuildCrossoverAdjustment(log_event, snapshot, f, agreed_partial_s);
+		return std::make_pair(snapshot.per_rank_threshold, snapshot.global_threshold);
+	}
+
+	struct AgreedMeshBuildStats
+	{
+		double seconds_max = 0.0;
+		double full_seconds_max = 0.0;
+		unsigned long long target_final_sum = 0;
+	};
+
 	void ReportIndividualMeshBuild(IndividualMeshBuildRecord const& record,
 		char const* stage, double threshold_fraction, size_t canonical_count,
-		size_t active_count, double seconds)
+		size_t active_count, double seconds,
+		AgreedMeshBuildStats* out_stats = nullptr)
 	{
 		double const owned = std::max(1.0, static_cast<double>(canonical_count));
 		double maxima[7] = {
@@ -326,6 +628,12 @@ namespace
 		MPI_Allreduce(MPI_IN_PLACE, sums, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 		MPI_Allreduce(MPI_IN_PLACE, &hottest, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
 #endif
+		if(out_stats != nullptr)
+		{
+			out_stats->seconds_max = maxima[4];
+			out_stats->full_seconds_max = maxima[6];
+			out_stats->target_final_sum = static_cast<unsigned long long>(std::llround(sums[0]));
+		}
 		// Per-rank split of this call: MadVoro stages, the rest of the build calls, the view mapping, and the
 		// closure/exchange work between builds (the call's time minus the build calls and the mapping); maxima,
 		// sums (for means) and the split of the rank with the most MadVoro compute (Delaunay, tree, radii,
@@ -1187,6 +1495,7 @@ HDSim3D::HDSim3D(Tessellation3D& tess,
 	, cost_calc_(cost_calc), exchange_chain_(MPI_COMM_WORLD)
 	#endif // RICH_MPI
 {
+	EraseHDSimRuntimeState(this);
 	const bool validity_check = tess.GetPointNo() <= cells.size();
 	assert(validity_check);
 	assert(tsn.second.size() <= MAX_STICKERS);
@@ -1220,6 +1529,31 @@ HDSim3D::HDSim3D(Tessellation3D& tess,
 		for (size_t i = 0; i < N; ++i)
 			PrimitiveToConserved(cells_[i], tess.GetVolume(i), extensive_[i]);
 	}
+}
+
+HDSim3D::~HDSim3D(void)
+{
+	EraseHDSimRuntimeState(this);
+}
+
+bool HDSim3D::HasIndividualMeshState(void) const
+{
+	HDSimRuntimeRegistry& registry = HDSimRuntimeStates();
+	if(registry.individual_active_count.load(std::memory_order_acquire) == 0)
+		return false;
+	std::lock_guard<std::mutex> lock(registry.mutex);
+	auto const it = registry.states.find(this);
+	return it != registry.states.end() && it->second.individual_mesh_state_active;
+}
+
+void HDSim3D::MarkIndividualMeshStateActive(void)
+{
+	MarkIndividualMeshState(this, true);
+}
+
+void HDSim3D::ResetIndividualPartialBuildEma(void) noexcept
+{
+	ResetPartialBuildCrossoverEmaOnly(this);
 }
 
 namespace
@@ -1522,6 +1856,7 @@ namespace
 
 void HDSim3D::PrepareIndividualEntryPointVelocities(double next_time_step)
 {
+	MarkIndividualMeshState(this, true);
 	individual_entry_point_velocities_.clear();
 	if(!pm_.MovedPoints() || !(std::isfinite(next_time_step) && next_time_step > 0))
 		return;
@@ -1611,6 +1946,7 @@ double HDSim3D::ComputeIndividualEntryIntervalBound(void)
 
 void HDSim3D::timeAdvance2(void)
 {
+	MarkIndividualMeshState(this, false);
 	last_source_step_timing_ = SourceStepTiming();
 	last_mesh_build_timing_ = MeshBuildTiming();
 	RefreshSphericalShellGeometry("timeAdvance2 entry");
@@ -1844,6 +2180,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		throw std::logic_error("Configured source term does not support individual timesteps");
 	if(!GetFullStateFluxCalculator().SupportsIndividualTimeSteps())
 		throw std::logic_error("Configured flux reconstruction does not support second-order individual timesteps");
+	MarkIndividualMeshState(this, true);
 	MEMORY_PROFILE_SCOPE("hydro timeAdvanceIndividual");
 	// Agreed across ranks before any rank rejects it: the flag gates
 	// collectives (the phase and mesh-build reports).
@@ -1962,17 +2299,26 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		parity_setting_env.value ||
 		tess_.HasPeriodic() ||
 		individual_centroids_.size() != canonical_count;
-	unsigned long long init_sums[5] = {
+	bool const local_parity_requested =
+		context.verify_partial_build || parity_setting_env.value;
+	bool const local_default_auto_partial =
+		context.partial_build_fraction == 0.95 &&
+		context.mesh_build_policy == IndividualMeshBuildPolicy::AutoPartial &&
+		source_.SupportsPartialMesh() &&
+		spherical_shell_projector_ == nullptr;
+	unsigned long long init_sums[7] = {
 		local_all_active ? 0ULL : 1ULL,
 		static_cast<unsigned long long>(canonical_count),
 		local_first_half_needs_geometry ? 1ULL : 0ULL,
 		local_first_half_can_defer ? 0ULL : 1ULL,
-		local_d2_patch_disabled ? 1ULL : 0ULL
+		local_d2_patch_disabled ? 1ULL : 0ULL,
+		local_parity_requested ? 1ULL : 0ULL,
+		local_default_auto_partial ? 0ULL : 1ULL
 	};
 	int rank_count_mpi = 1;
 #ifdef RICH_MPI
 	MPI_Comm_size(MPI_COMM_WORLD, &rank_count_mpi);
-	MPI_Allreduce(MPI_IN_PLACE, init_sums, 5, MPI_UNSIGNED_LONG_LONG,
+	MPI_Allreduce(MPI_IN_PLACE, init_sums, 7, MPI_UNSIGNED_LONG_LONG,
 		MPI_SUM, MPI_COMM_WORLD);
 #endif
 	bool const globally_all_active = (init_sums[0] == 0ULL);
@@ -1980,6 +2326,8 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	bool const first_half_needs_geometry = (init_sums[2] > 0ULL);
 	bool const first_half_can_defer = (init_sums[3] == 0ULL);
 	bool const globally_d2_patch_disabled = (init_sums[4] > 0ULL);
+	bool const globally_parity_requested = (init_sums[5] > 0ULL);
+	bool const globally_default_auto_partial = (init_sums[6] == 0ULL);
 	size_t const mean_canonical_count = rank_count_mpi > 0
 		? static_cast<size_t>(global_canonical_count /
 			static_cast<unsigned long long>(rank_count_mpi))
@@ -2086,24 +2434,46 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		parse_env_partial_fraction("RICH_INDIVIDUAL_PARTIAL_BUILD_FRACTION");
 	static double const env_global_partial_build_fraction =
 		parse_env_partial_fraction("RICH_INDIVIDUAL_GLOBAL_PARTIAL_BUILD_FRACTION");
-	double const effective_partial_build_fraction =
-		env_partial_build_fraction > 0.0 ? env_partial_build_fraction :
-		context.partial_build_fraction;
 	bool const using_default_partial_fraction =
 		env_partial_build_fraction <= 0.0 && context.partial_build_fraction == 0.95;
-	double const effective_global_partial_build_fraction =
+	bool const auto_tune_partial_thresholds =
+		env_partial_build_fraction <= 0.0 &&
+		env_global_partial_build_fraction <= 0.0 &&
+		globally_default_auto_partial &&
+		!globally_parity_requested &&
+		individual_closure_probe_ == nullptr;
+	double effective_partial_build_fraction =
+		env_partial_build_fraction > 0.0 ? env_partial_build_fraction :
+		context.partial_build_fraction;
+	double effective_global_partial_build_fraction =
 		env_global_partial_build_fraction > 0.0 ? env_global_partial_build_fraction :
 		(using_default_partial_fraction ? 0.55 : effective_partial_build_fraction);
+	if(auto_tune_partial_thresholds)
+	{
+		std::pair<double, double> const tuned = GetPartialBuildCrossoverThresholds(this);
+		effective_partial_build_fraction = tuned.first;
+		effective_global_partial_build_fraction = tuned.second;
+	}
 	bool const per_rank_threshold_active = effective_partial_build_fraction < 1.0;
 	bool const global_threshold_active = effective_global_partial_build_fraction < 1.0;
 	bool const any_partial_threshold_active =
 		per_rank_threshold_active || global_threshold_active;
 	size_t const partial_threshold_base = std::max(canonical_count, mean_canonical_count);
-	size_t const partial_full_threshold = static_cast<size_t>(
+	size_t partial_full_threshold = static_cast<size_t>(
 		effective_partial_build_fraction * static_cast<double>(partial_threshold_base));
-	unsigned long long const global_partial_full_threshold = static_cast<unsigned long long>(
+	unsigned long long global_partial_full_threshold = static_cast<unsigned long long>(
 		effective_global_partial_build_fraction *
 		static_cast<double>(global_canonical_count));
+	auto refresh_tuned_thresholds = [&](std::pair<double, double> const& tuned)
+	{
+		effective_partial_build_fraction = tuned.first;
+		effective_global_partial_build_fraction = tuned.second;
+		partial_full_threshold = static_cast<size_t>(
+			effective_partial_build_fraction * static_cast<double>(partial_threshold_base));
+		global_partial_full_threshold = static_cast<unsigned long long>(
+			effective_global_partial_build_fraction *
+			static_cast<double>(global_canonical_count));
+	};
 	// On large-scale partial events (>=500k global cells), speculative Shell 3
 	// inflates the partial target substantially (up to 2.7x on b30 and ~1.5x on
 	// b31/b32) while 2-shell builds already close all depth-0/1 cells (d1=0)
@@ -2114,6 +2484,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		!globally_d2_patch_disabled &&
 		any_partial_threshold_active &&
 		global_canonical_count >= 500000ULL;
+	unsigned long long last_global_target = 0;
 	auto exceeds_partial_threshold = [&](size_t local_target) -> bool
 	{
 		if(!any_partial_threshold_active)
@@ -2126,6 +2497,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		MPI_Allreduce(MPI_IN_PLACE, counts, 2, MPI_UNSIGNED_LONG_LONG,
 			MPI_SUM, MPI_COMM_WORLD);
 #endif
+		last_global_target = counts[0];
 		return counts[1] > 0 ||
 			(global_threshold_active && counts[0] > global_partial_full_threshold);
 	};
@@ -2393,7 +2765,8 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 	};
 	bool const mesh_trace = phase_trace;
 	bool const mesh_timing = mesh_trace;
-	double const partial_build_fraction = effective_partial_build_fraction;
+	bool const time_full_build = mesh_timing || auto_tune_partial_thresholds;
+	bool build_parity_requested = false;
 	IndividualMeshBuildRecord mesh_record;
 	auto build_event_mesh_impl = [&](vector<Vector3D> const& points,
 		vector<size_t> const& initial_seed, vector<size_t> const& depth_two_seed,
@@ -2407,7 +2780,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 			cached_target.clear();
 			mesh_record.result = "full";
 			mesh_record.reason = reason;
-			double const full_start = mesh_timing ? IndividualHydroWallTime() : 0;
+			double const full_start = time_full_build ? IndividualHydroWallTime() : 0;
 			auto const start = get_time();
 			{
 				MeshBuildTimer mesh_build_timer(last_mesh_build_timing_);
@@ -2418,7 +2791,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 				tess_.Build(points);
 #endif
 			}
-			if(mesh_timing)
+			if(time_full_build)
 				mesh_record.full_seconds += IndividualHydroWallTime() - full_start;
 			auto const finish = get_time();
 			DisplayTime(start, finish, string("Individual full Voronoi build (") + reason + ") ");
@@ -2572,6 +2945,7 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		if(any_rank(!parity_setting.valid))
 			throw std::invalid_argument("RICH_VERIFY_PARTIAL_BUILD must be a strict boolean on every rank");
 		bool const parity_requested = any_rank(context.verify_partial_build || parity_setting.value);
+		build_parity_requested = parity_requested;
 		for(;;)
 		{
 			bool partial_build_failed = false;
@@ -3427,14 +3801,66 @@ void HDSim3D::timeAdvanceIndividual(const IndividualStepContext& context)
 		char const* stage, bool allow_static_reuse = false) -> ActiveMeshView
 	{
 		mesh_record = IndividualMeshBuildRecord();
-		double const start = mesh_trace ? IndividualHydroWallTime() : 0;
+		build_parity_requested = false;
+		last_global_target = 0;
+		bool const measure_build_wall = mesh_trace || auto_tune_partial_thresholds;
+		double const start = measure_build_wall ? IndividualHydroWallTime() : 0;
 		ActiveMeshView view = build_event_mesh_impl(points, initial_seed,
 			depth_two_seed, cached_target, stage, allow_static_reuse);
-		double const BuildSeconds = mesh_trace ? IndividualHydroWallTime() - start : 0;
+		double const BuildSeconds = measure_build_wall ? IndividualHydroWallTime() - start : 0;
+		AgreedMeshBuildStats agreed_stats;
 		if(mesh_trace)
-			ReportIndividualMeshBuild(mesh_record, stage, partial_build_fraction,
+			ReportIndividualMeshBuild(mesh_record, stage, effective_partial_build_fraction,
 				canonical_count, context.active_indices.size(),
-				BuildSeconds);
+				BuildSeconds, &agreed_stats);
+		bool const is_partial_fallback =
+			mesh_record.result != nullptr &&
+			std::strcmp(mesh_record.result, "full") == 0 &&
+			mesh_record.attempts > 0;
+		if(is_partial_fallback && individual_closure_probe_ == nullptr &&
+		   !globally_parity_requested && !build_parity_requested)
+			NoteIndividualPartialMeshFallback(context);
+		if(auto_tune_partial_thresholds && !globally_parity_requested &&
+		   !build_parity_requested && global_canonical_count > 0 &&
+		   mesh_record.result != nullptr)
+		{
+			if(std::strcmp(mesh_record.result, "full") == 0)
+			{
+				// Clean full builds use full call BuildSeconds (matching partial
+				// BuildSeconds apples-to-apples incl. mapping); fallbacks use
+				// mesh_record.full_seconds so failed partial attempts don't skew ema_full_s.
+				double agreed_full_s = is_partial_fallback
+					? (mesh_trace ? agreed_stats.full_seconds_max : mesh_record.full_seconds)
+					: (mesh_trace ? agreed_stats.seconds_max : BuildSeconds);
+#ifdef RICH_MPI
+				if(!mesh_trace)
+					MPI_Allreduce(MPI_IN_PLACE, &agreed_full_s, 1, MPI_DOUBLE,
+						MPI_MAX, MPI_COMM_WORLD);
+#endif
+				refresh_tuned_thresholds(
+					UpdatePartialBuildCrossoverOnFull(
+						this, agreed_full_s, global_canonical_count, is_partial_fallback));
+			}
+			else if(std::strcmp(mesh_record.result, "partial") == 0)
+			{
+				unsigned long long const global_target =
+					mesh_trace ? agreed_stats.target_final_sum : last_global_target;
+				double const f = static_cast<double>(global_target) /
+					static_cast<double>(global_canonical_count);
+				if(f >= effective_global_partial_build_fraction - 0.20)
+				{
+					double agreed_partial_s = mesh_trace ? agreed_stats.seconds_max : BuildSeconds;
+#ifdef RICH_MPI
+					if(!mesh_trace)
+						MPI_Allreduce(MPI_IN_PLACE, &agreed_partial_s, 1, MPI_DOUBLE,
+							MPI_MAX, MPI_COMM_WORLD);
+#endif
+					refresh_tuned_thresholds(
+						UpdatePartialBuildCrossoverOnBoundaryPartial(
+							this, f, agreed_partial_s, global_canonical_count));
+				}
+			}
+		}
 		return view;
 	};
 
@@ -5511,6 +5937,7 @@ void HDSim3D::timeAdvanceLagrangian1D(
 	const ComputationalCell3D* left_external,
 	const ComputationalCell3D* right_external)
 {
+	MarkIndividualMeshState(this, false);
 	last_source_step_timing_ = SourceStepTiming();
 	last_mesh_build_timing_ = MeshBuildTiming();
 	RefreshSphericalShellGeometry("timeAdvanceLagrangian1D entry");
@@ -5694,6 +6121,7 @@ void HDSim3D::timeAdvanceLagrangian1D(
 
 void HDSim3D::timeAdvance(void)
 {
+	MarkIndividualMeshState(this, false);
 	RefreshSphericalShellGeometry("timeAdvance entry");
 	MEMORY_PROFILE_SCOPE("hydro timeAdvance");
 	MEMORY_DEBUG_PRINT("hydro1: start");
@@ -5753,6 +6181,7 @@ void HDSim3D::timeAdvance(void)
 
 void HDSim3D::timeAdvance3(void)
 {
+	MarkIndividualMeshState(this, false);
 	RefreshSphericalShellGeometry("timeAdvance3 entry");
 	MEMORY_PROFILE_SCOPE("hydro timeAdvance3");
 	MEMORY_DEBUG_PRINT("hydro3: start");
@@ -5878,6 +6307,7 @@ void HDSim3D::timeAdvance3(void)
 
 void HDSim3D::timeAdvance33(void)
 {
+	MarkIndividualMeshState(this, false);
 	RefreshSphericalShellGeometry("timeAdvance33 entry");
 	MEMORY_PROFILE_SCOPE("hydro timeAdvance33");
 	MEMORY_DEBUG_PRINT("hydro33: start");
@@ -6011,6 +6441,7 @@ void HDSim3D::timeAdvance33(void)
 
 void HDSim3D::timeAdvance32(void)
 {
+	MarkIndividualMeshState(this, false);
 	RefreshSphericalShellGeometry("timeAdvance32 entry");
 	MEMORY_PROFILE_SCOPE("hydro timeAdvance32");
 	MEMORY_DEBUG_PRINT("hydro32: start");
@@ -6112,6 +6543,7 @@ void HDSim3D::timeAdvance32(void)
 
 void HDSim3D::timeAdvance4(void)
 {
+	MarkIndividualMeshState(this, false);
 	RefreshSphericalShellGeometry("timeAdvance4 entry");
 	MEMORY_PROFILE_SCOPE("hydro timeAdvance4");
 	MEMORY_DEBUG_PRINT("hydro4: start");

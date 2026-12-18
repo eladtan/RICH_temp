@@ -83,6 +83,7 @@ public:
     };
 
     Simulation(Tessellation3D &tess, const std::vector<ComputationalCell3D> &cells, EquationOfState &eos, bool new_start = true);
+    ~Simulation(void);
 
     inline ProgressTracker &getTracker(void){return this->tracker;};
 
@@ -139,6 +140,12 @@ public:
      * under MPI.
      */
     bool StateSynchronized(void) const;
+
+    /** Advance individual events until StateSynchronized() is true (no-op when
+     * already synchronized, including every global step boundary). Collective
+     * under MPI.
+     */
+    void SynchronizeIndividualState(void);
 
     /** Committed generator position of every owned cell, in the order of
      * getCells().  Individual mode: the hydro step's canonical positions
@@ -218,8 +225,9 @@ public:
      * its time quantum is derived from the global step at that moment.
      * `RICH_INDIVIDUAL_ADAPTIVE_MODE` overrides `enabled` when set.
      */
-    void SetAdaptiveIntegrationMode(bool enabled,
-                                    IndividualTimeStepOptions options);
+    void SetAdaptiveIntegrationMode(
+        bool enabled,
+        IndividualTimeStepOptions options = IndividualTimeStepOptions());
 
     bool AdaptiveIntegrationModeEnabled(void) const
     {return this->adaptiveMode.enabled;};
@@ -249,6 +257,20 @@ public:
 
     void SetIndividualAMR(IndividualAMRCallback callback)
     {this->individualAMR = std::move(callback);};
+
+    /** Apply one collective individual-timestep AMR pass immediately when the
+     * simulation is already at a synchronized individual state. Returns true if
+     * executed immediately, or false if not currently at a synchronized
+     * individual state. Collective under MPI.
+     */
+    bool ApplySynchronizedIndividualAMR(IndividualAMRCallback callback);
+
+    /** Schedule a one-shot individual-timestep AMR pass for the next
+     * synchronized individual event without overwriting any permanent callback
+     * registered via SetIndividualAMR. Automatically calls
+     * RequestSynchronizedIndividualEvent(). Collective under MPI.
+     */
+    void RequestIndividualAMR(IndividualAMRCallback callback);
 
     /** Run a collective, run-specific state update after all individual
      * physics steps and before the next timestep limits are evaluated.

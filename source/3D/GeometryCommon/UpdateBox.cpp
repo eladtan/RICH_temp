@@ -191,7 +191,20 @@ void UpdateBox(Voronoi3D &tess, Simulation &sim, double const min_velocity, doub
 {
 	if(sim.GetTimeIntegrationMode() == TimeIntegrationMode::Individual)
 	{
-		UpdateBoxSynchronized(tess, sim, min_velocity, volume_fraction, reference_cell);
+		if(sim.IndividualStateSynchronized())
+		{
+			UpdateBoxSynchronized(tess, sim, min_velocity, volume_fraction, reference_cell);
+			return;
+		}
+		if(BoxGrowthDue(sim, min_velocity))
+		{
+			sim.SynchronizeIndividualState();
+			if(sim.GetTimeIntegrationMode() != TimeIntegrationMode::Individual ||
+			   sim.IndividualStateSynchronized())
+				UpdateBoxSynchronized(tess, sim, min_velocity, volume_fraction, reference_cell);
+			else
+				sim.RequestSynchronizedIndividualEvent();
+		}
 		return;
 	}
 	std::vector<ComputationalCell3D>& cells = sim.getCells();

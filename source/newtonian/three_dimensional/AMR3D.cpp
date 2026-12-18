@@ -14,6 +14,8 @@
 #include <limits>
 #include <stack>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <typeinfo>
 #include <unordered_set>
 #include <unordered_map>
@@ -40,6 +42,56 @@ namespace
 	const double removal_source_geometry_consistency_limit = 1e-8;
 	// Default of AMR3D::SetRemovalPartitionLimit
 	const double removal_partition_correction_limit = 1e-5;
+
+	struct AMRLivenessRegistry
+	{
+		std::mutex mutex;
+		std::atomic<std::size_t> active_count{0};
+		std::unordered_map<AMR3D const*, std::shared_ptr<std::atomic<bool> > > tokens;
+	};
+
+	AMRLivenessRegistry& AMRLivenessTable()
+	{
+		static AMRLivenessRegistry* registry = new AMRLivenessRegistry();
+		return *registry;
+	}
+
+	std::shared_ptr<std::atomic<bool> > AcquireAMRLivenessToken(AMR3D const* amr)
+	{
+		AMRLivenessRegistry& registry = AMRLivenessTable();
+		std::lock_guard<std::mutex> lock(registry.mutex);
+		auto& slot = registry.tokens[amr];
+		if(!slot)
+		{
+			slot = std::make_shared<std::atomic<bool> >(true);
+			registry.active_count.fetch_add(1, std::memory_order_release);
+		}
+		return slot;
+	}
+
+	void ReleaseAMRLivenessToken(AMR3D const* amr) noexcept
+	{
+		AMRLivenessRegistry& registry = AMRLivenessTable();
+		if(registry.active_count.load(std::memory_order_acquire) == 0)
+			return;
+		std::shared_ptr<std::atomic<bool> > token;
+		try
+		{
+			std::lock_guard<std::mutex> lock(registry.mutex);
+			auto const it = registry.tokens.find(amr);
+			if(it != registry.tokens.end())
+			{
+				token = std::move(it->second);
+				registry.tokens.erase(it);
+				registry.active_count.fetch_sub(1, std::memory_order_release);
+			}
+		}
+		catch(...)
+		{
+		}
+		if(token)
+			token->store(false, std::memory_order_release);
+	}
 
 	double RemovalFaceConductance(Tessellation3D const& tess, size_t face,
 		size_t first, size_t second)
@@ -4829,6 +4881,7 @@ AMR3D::AMR3D(EquationOfState const& eos,
   absolute_refine_positions_(absolute_refine_positions),
   removal_partition_limit_(removal_partition_correction_limit)
 {
+	ReleaseAMRLivenessToken(this);
 	if (!cu)
 		cu_ = &scu_;
 	if (!eu)
@@ -4838,6 +4891,35 @@ AMR3D::AMR3D(EquationOfState const& eos,
 
 void AMR3D::operator() (Simulation &sim)
 {
+	if(sim.GetTimeIntegrationMode() == TimeIntegrationMode::Individual)
+	{
+		Simulation::IndividualAMRCallback immediate_cb =
+			[this, &sim](IndividualStepContext const& context)
+			{
+				return this->ApplyIndividual(sim, context);
+			};
+		if(!sim.ApplySynchronizedIndividualAMR(immediate_cb))
+		{
+			last_change_set_ = IndividualAMRChangeSet();
+			std::shared_ptr<std::atomic<bool> > alive_token =
+				AcquireAMRLivenessToken(this);
+			Simulation::IndividualAMRCallback deferred_cb =
+				[this, &sim, alive_token = std::move(alive_token)](
+					IndividualStepContext const& context)
+				{
+					int alive = alive_token->load(std::memory_order_acquire) ? 1 : 0;
+#ifdef RICH_MPI
+					MPI_Allreduce(MPI_IN_PLACE, &alive, 1, MPI_INT, MPI_MIN,
+						MPI_COMM_WORLD);
+#endif
+					if(alive == 0)
+						return IndividualAMRChangeSet();
+					return this->ApplyIndividual(sim, context);
+				};
+			sim.RequestIndividualAMR(std::move(deferred_cb));
+		}
+		return;
+	}
 	std::uint64_t const local_cells_before = static_cast<std::uint64_t>(
 		sim.getTessellation().GetPointNo());
 	last_change_set_ = Apply(sim, nullptr, nullptr);
@@ -5630,4 +5712,7 @@ IndividualAMRChangeSet AMR3D::Apply(
 	return changes;
 }
 
-AMR3D::~AMR3D(void) {}
+AMR3D::~AMR3D(void)
+{
+	ReleaseAMRLivenessToken(this);
+}

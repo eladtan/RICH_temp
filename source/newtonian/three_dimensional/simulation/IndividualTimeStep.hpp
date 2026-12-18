@@ -50,11 +50,11 @@ struct IndividualTimeStepOptions
     // Fraction in [0, 1] of the last global step's uncapped CFL/source limit
     // used to anchor bin initial_bin when entering individual mode (0 = anchor
     // at the global step itself).
-    double bin_anchor_margin = 0.8;
+    double bin_anchor_margin = 0.85;
     // Radiation subcycling and retry policy (copied into IndividualStepContext).
-    double radiation_anchor_band = 0.5;
-    bool radiation_entry_probe = false;
-    bool radiation_retry_limits_bins = true;
+    double radiation_anchor_band = 0.125;
+    bool radiation_entry_probe = true;
+    bool radiation_retry_limits_bins = false;
     // Individual-mode automatic load rebalancing policy.
     bool auto_rebalance = false;
     bool rebalance_before_first_event = false;
@@ -69,9 +69,9 @@ struct IndividualTimeStepOptions
     double active_hilbert_threshold = 1.25;
     double active_hilbert_max_owned_skew = 2.0;
     int active_hilbert_segments_per_rank = 4;
-    bool active_hilbert_segment_bins = false;
+    bool active_hilbert_segment_bins = true;
     bool active_hilbert_segment_revert = true;
-    double active_hilbert_segment_work = 0.0;
+    double active_hilbert_segment_work = 1.0;
     std::size_t active_hilbert_reference_age = 64;
     // Adaptive global/individual controller tuning parameters.
     std::size_t adaptive_dwell_min_steps = 64;
@@ -296,10 +296,23 @@ std::uint64_t IndividualActiveTimeBinMask(
     IndividualStepContext const& context,
     std::vector<CellTimeState> const& states);
 
+class IndividualTimeStepScheduler;
+
+// Record and consume exact partial-mesh fallback counts for an individual
+// event (stored out-of-line by defect-accounting pointer; 0 B struct growth).
+void NoteIndividualPartialMeshFallback(IndividualStepContext const& context);
+std::uint64_t ConsumeIndividualPartialMeshFallbacks(
+    IndividualTimeStepScheduler const& scheduler);
+
 class IndividualTimeStepScheduler
 {
 public:
     explicit IndividualTimeStepScheduler(IndividualTimeStepOptions options = IndividualTimeStepOptions());
+    ~IndividualTimeStepScheduler(void);
+    IndividualTimeStepScheduler(IndividualTimeStepScheduler const& other);
+    IndividualTimeStepScheduler& operator=(IndividualTimeStepScheduler const& other);
+    IndividualTimeStepScheduler(IndividualTimeStepScheduler&& other);
+    IndividualTimeStepScheduler& operator=(IndividualTimeStepScheduler&& other);
 
     // anchor_time_step > 0 sets the bin grid (bin initial_bin lasts
     // anchor_time_step) instead of initial_time_step; every cell's first
@@ -587,6 +600,22 @@ public:
     };
     // RICH_INDIVIDUAL_MAX_BIN_SPREAD (default 2, -1 off).  Collective on first use.
     static int maximumBinSpread(void);
+    // True when RICH_INDIVIDUAL_MAX_BIN_SPREAD was explicitly set in the
+    // environment, locking the bin-spread cap verbatim.  Collective on first use.
+    static bool maximumBinSpreadOverridden(void);
+    // Effective bin-spread cap for this scheduler instance: env override if
+    // explicitly set, else this instance's runtime cap (default 2).
+    int effectiveMaximumBinSpread(void) const;
+    // Set an instance-level runtime bin-spread cap (stored out-of-line, 0 B
+    // struct growth).  Ignored when RICH_INDIVIDUAL_MAX_BIN_SPREAD is set.
+    void setRuntimeMaximumBinSpread(int spread);
+    // Apply the effective bin-spread cap at current_tick_ (collective when
+    // refresh_minimum is true).
+    void applyCurrentBinSpreadCap(bool refresh_minimum = true);
+    // Global overrun cell count and worst interval/allowance ratio from the
+    // most recent commitEvent() call (MPI-agreed).
+    void lastCommitBinOverrunStats(std::uint64_t& overrun_cells,
+                                   double& worst_ratio) const;
     /** Collective.  Ends every cell with a pending conserved-change wake (or
      * a passive AMR merge recipient) at the next scheduled event, the minimum
      * end tick over all cells and ranks, after every other endpoint of the

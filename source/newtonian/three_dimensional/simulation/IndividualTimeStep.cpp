@@ -6,6 +6,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
@@ -30,29 +31,155 @@ namespace
     // brought the terminal state closer to the global run's, at about the same
     // speed as K = 4.  Collective on first use (commitEvent or restore, on
     // every rank); must agree.
-    int MaximumBinSpread()
+    struct BinSpreadEnvConfig
     {
-        static int const spread = []()
+        bool configured = false;
+        int value = 2;
+    };
+
+    BinSpreadEnvConfig const& MaximumBinSpreadEnv()
+    {
+        static BinSpreadEnvConfig const config = []()
         {
             char const* const value = std::getenv("RICH_INDIVIDUAL_MAX_BIN_SPREAD");
+            bool const configured = value != nullptr && value[0] != '\0';
             int parsed = 2;
-            if(value != nullptr && value[0] != '\0')
+            if(configured)
             {
                 char* end = nullptr;
                 long const number = std::strtol(value, &end, 10);
                 parsed = end != value && *end == '\0' && number >= -1 && number <= 64 ?
                     static_cast<int>(number) : -100;
             }
-            int code[2] = {parsed, -parsed};
+            int code[4] = {parsed, -parsed, configured ? 1 : 0, configured ? -1 : 0};
 #ifdef RICH_MPI
-            MPI_Allreduce(MPI_IN_PLACE, code, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, code, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 #endif
-            if(code[0] < -1 || code[0] != -code[1] || parsed < -1)
+            if(code[0] < -1 || code[0] != -code[1] || parsed < -1 || code[2] != -code[3])
                 throw std::invalid_argument(
                     "RICH_INDIVIDUAL_MAX_BIN_SPREAD must be one integer in [-1, 64] on every rank");
-            return parsed;
+            BinSpreadEnvConfig result;
+            result.configured = code[2] != 0;
+            result.value = parsed;
+            return result;
         }();
-        return spread;
+        return config;
+    }
+
+    int MaximumBinSpread()
+    {
+        return MaximumBinSpreadEnv().value;
+    }
+
+    struct SchedulerRuntimeState
+    {
+        bool has_spread = false;
+        int runtime_spread = 2;
+        std::uint64_t last_overrun_cells = 0;
+        double last_worst_overrun_ratio = 0.0;
+    };
+
+    struct SchedulerRuntimeRegistry
+    {
+        std::mutex mutex;
+        std::unordered_map<IndividualTimeStepScheduler const*, SchedulerRuntimeState> entries;
+        std::unordered_map<IndividualRadiationDefectAccounting const*, std::uint64_t> fallbacks;
+    };
+
+    SchedulerRuntimeRegistry& SchedulerRuntime()
+    {
+        // Intentionally immortal heap allocation avoids static destruction order UB.
+        static SchedulerRuntimeRegistry* const registry = new SchedulerRuntimeRegistry();
+        return *registry;
+    }
+
+    void EraseSchedulerRuntime(IndividualTimeStepScheduler const* const scheduler,
+                               IndividualRadiationDefectAccounting const* const defect_key)
+    {
+        SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.entries.erase(scheduler);
+        if(defect_key != nullptr)
+            registry.fallbacks.erase(defect_key);
+    }
+
+    void CopySchedulerRuntime(IndividualTimeStepScheduler const* const source,
+                              IndividualRadiationDefectAccounting const* const source_defect,
+                              IndividualTimeStepScheduler const* const destination,
+                              IndividualRadiationDefectAccounting const* const dest_defect)
+    {
+        if(source == destination)
+            return;
+        SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto const it = registry.entries.find(source);
+        if(it != registry.entries.end())
+            registry.entries[destination] = it->second;
+        else
+            registry.entries.erase(destination);
+        if(source_defect != nullptr && dest_defect != nullptr)
+        {
+            auto const fb = registry.fallbacks.find(source_defect);
+            if(fb != registry.fallbacks.end())
+                registry.fallbacks[dest_defect] = fb->second;
+            else
+                registry.fallbacks.erase(dest_defect);
+        }
+    }
+
+    void MoveSchedulerRuntime(IndividualTimeStepScheduler const* const source,
+                              IndividualRadiationDefectAccounting const* const source_defect,
+                              IndividualTimeStepScheduler const* const destination,
+                              IndividualRadiationDefectAccounting const* const dest_defect)
+    {
+        if(source == destination)
+            return;
+        SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto const it = registry.entries.find(source);
+        if(it != registry.entries.end())
+        {
+            registry.entries[destination] = it->second;
+            registry.entries.erase(it);
+        }
+        else
+            registry.entries.erase(destination);
+        if(source_defect != nullptr && dest_defect != nullptr)
+        {
+            auto const fb = registry.fallbacks.find(source_defect);
+            if(fb != registry.fallbacks.end())
+            {
+                registry.fallbacks[dest_defect] = fb->second;
+                registry.fallbacks.erase(fb);
+            }
+            else
+                registry.fallbacks.erase(dest_defect);
+        }
+    }
+
+    void ClearSchedulerFallbacks(IndividualRadiationDefectAccounting const* const defect_key)
+    {
+        if(defect_key == nullptr)
+            return;
+        SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.fallbacks.erase(defect_key);
+    }
+
+    void RecordSchedulerOverrun(IndividualTimeStepScheduler const* const scheduler,
+                                std::uint64_t const overrun_cells,
+                                double const worst_ratio)
+    {
+        SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto it = registry.entries.find(scheduler);
+        if(it == registry.entries.end() && overrun_cells == 0 && worst_ratio == 0.0)
+            return;
+        SchedulerRuntimeState& state = (it != registry.entries.end())
+            ? it->second
+            : registry.entries[scheduler];
+        state.last_overrun_cells = overrun_cells;
+        state.last_worst_overrun_ratio = worst_ratio;
     }
 
     int WorldRank()
@@ -82,7 +209,9 @@ namespace
     // kept its old, longer interval anyway.
     void ReportIndividualBinOverrun(unsigned long long local_count,
                                     double local_worst, std::size_t local_id,
-                                    std::uint64_t event_tick)
+                                    std::uint64_t event_tick,
+                                    std::uint64_t& out_global_count,
+                                    double& out_global_worst)
     {
         unsigned long long count = local_count;
         int rank = 0;
@@ -102,6 +231,8 @@ namespace
                   MPI_COMM_WORLD);
         example = static_cast<std::size_t>(example_value);
 #endif
+        out_global_count = static_cast<std::uint64_t>(count);
+        out_global_worst = count > 0 ? worst.value : 0.0;
         if(count == 0 || rank != 0)
             return;
         std::cout << std::setprecision(6)
@@ -395,6 +526,30 @@ std::uint64_t IndividualActiveTimeBinMask(
     return result;
 }
 
+void NoteIndividualPartialMeshFallback(IndividualStepContext const& context)
+{
+    if(context.radiation_defect_accounting == nullptr)
+        return;
+    SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    ++registry.fallbacks[context.radiation_defect_accounting];
+}
+
+std::uint64_t ConsumeIndividualPartialMeshFallbacks(
+    IndividualTimeStepScheduler const& scheduler)
+{
+    IndividualRadiationDefectAccounting const* const key =
+        &scheduler.radiationDefectAccounting();
+    SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto const it = registry.fallbacks.find(key);
+    if(it == registry.fallbacks.end())
+        return 0;
+    std::uint64_t const count = it->second;
+    registry.fallbacks.erase(it);
+    return count;
+}
+
 IndividualTimeStepScheduler::IndividualTimeStepScheduler(IndividualTimeStepOptions options)
     : options_(options)
 {
@@ -407,6 +562,149 @@ IndividualTimeStepScheduler::IndividualTimeStepScheduler(IndividualTimeStepOptio
             "Individual full-source sweep interval must be positive");
     if(!(options_.partial_build_fraction > 0 && options_.partial_build_fraction <= 1))
         throw std::invalid_argument("Partial build fraction must be in (0, 1]");
+}
+
+IndividualTimeStepScheduler::~IndividualTimeStepScheduler(void)
+{
+    EraseSchedulerRuntime(this, &radiation_defect_accounting_);
+}
+
+IndividualTimeStepScheduler::IndividualTimeStepScheduler(
+    IndividualTimeStepScheduler const& other)
+    : minimum_occupied_bin_(other.minimum_occupied_bin_),
+      merge_change_wakes_(other.merge_change_wakes_),
+#ifdef RICH_MPI
+      ClosureMeshCache(other.ClosureMeshCache),
+#endif
+      BinOccupancy(other.BinOccupancy),
+      EndTickOccupancy(other.EndTickOccupancy),
+      ChangeWakeIndices(other.ChangeWakeIndices),
+      options_(other.options_),
+      initialized_(other.initialized_),
+      time_quantum_(other.time_quantum_),
+      time_origin_(other.time_origin_),
+      current_tick_(other.current_tick_),
+      last_full_source_sweep_tick_(other.last_full_source_sweep_tick_),
+      force_all_active_latched_(other.force_all_active_latched_),
+      needs_full_neighbor_closure_(other.needs_full_neighbor_closure_),
+      states_(other.states_),
+      id_to_index_(other.id_to_index_),
+      radiation_repair_accounting_(other.radiation_repair_accounting_),
+      radiation_defect_accounting_(other.radiation_defect_accounting_)
+{
+    for(int c = 0; c < 4; ++c)
+    {
+        lowered_[c] = other.lowered_[c];
+        lowered_overdue_[c] = other.lowered_overdue_[c];
+        lowered_worst_ratio_[c] = other.lowered_worst_ratio_[c];
+    }
+    CopySchedulerRuntime(&other, &other.radiation_defect_accounting_,
+                         this, &radiation_defect_accounting_);
+}
+
+IndividualTimeStepScheduler& IndividualTimeStepScheduler::operator=(
+    IndividualTimeStepScheduler const& other)
+{
+    if(this == &other)
+        return *this;
+    minimum_occupied_bin_ = other.minimum_occupied_bin_;
+    merge_change_wakes_ = other.merge_change_wakes_;
+    for(int c = 0; c < 4; ++c)
+    {
+        lowered_[c] = other.lowered_[c];
+        lowered_overdue_[c] = other.lowered_overdue_[c];
+        lowered_worst_ratio_[c] = other.lowered_worst_ratio_[c];
+    }
+#ifdef RICH_MPI
+    ClosureMeshCache = other.ClosureMeshCache;
+#endif
+    BinOccupancy = other.BinOccupancy;
+    EndTickOccupancy = other.EndTickOccupancy;
+    ChangeWakeIndices = other.ChangeWakeIndices;
+    options_ = other.options_;
+    initialized_ = other.initialized_;
+    time_quantum_ = other.time_quantum_;
+    time_origin_ = other.time_origin_;
+    current_tick_ = other.current_tick_;
+    last_full_source_sweep_tick_ = other.last_full_source_sweep_tick_;
+    force_all_active_latched_ = other.force_all_active_latched_;
+    needs_full_neighbor_closure_ = other.needs_full_neighbor_closure_;
+    states_ = other.states_;
+    id_to_index_ = other.id_to_index_;
+    radiation_repair_accounting_ = other.radiation_repair_accounting_;
+    radiation_defect_accounting_ = other.radiation_defect_accounting_;
+    CopySchedulerRuntime(&other, &other.radiation_defect_accounting_,
+                         this, &radiation_defect_accounting_);
+    return *this;
+}
+
+IndividualTimeStepScheduler::IndividualTimeStepScheduler(
+    IndividualTimeStepScheduler&& other)
+    : minimum_occupied_bin_(other.minimum_occupied_bin_),
+      merge_change_wakes_(other.merge_change_wakes_),
+#ifdef RICH_MPI
+      ClosureMeshCache(std::move(other.ClosureMeshCache)),
+#endif
+      BinOccupancy(other.BinOccupancy),
+      EndTickOccupancy(std::move(other.EndTickOccupancy)),
+      ChangeWakeIndices(std::move(other.ChangeWakeIndices)),
+      options_(other.options_),
+      initialized_(other.initialized_),
+      time_quantum_(other.time_quantum_),
+      time_origin_(other.time_origin_),
+      current_tick_(other.current_tick_),
+      last_full_source_sweep_tick_(other.last_full_source_sweep_tick_),
+      force_all_active_latched_(other.force_all_active_latched_),
+      needs_full_neighbor_closure_(other.needs_full_neighbor_closure_),
+      states_(std::move(other.states_)),
+      id_to_index_(std::move(other.id_to_index_)),
+      radiation_repair_accounting_(std::move(other.radiation_repair_accounting_)),
+      radiation_defect_accounting_(std::move(other.radiation_defect_accounting_))
+{
+    for(int c = 0; c < 4; ++c)
+    {
+        lowered_[c] = other.lowered_[c];
+        lowered_overdue_[c] = other.lowered_overdue_[c];
+        lowered_worst_ratio_[c] = other.lowered_worst_ratio_[c];
+    }
+    MoveSchedulerRuntime(&other, &other.radiation_defect_accounting_,
+                         this, &radiation_defect_accounting_);
+}
+
+IndividualTimeStepScheduler& IndividualTimeStepScheduler::operator=(
+    IndividualTimeStepScheduler&& other)
+{
+    if(this == &other)
+        return *this;
+    minimum_occupied_bin_ = other.minimum_occupied_bin_;
+    merge_change_wakes_ = other.merge_change_wakes_;
+    for(int c = 0; c < 4; ++c)
+    {
+        lowered_[c] = other.lowered_[c];
+        lowered_overdue_[c] = other.lowered_overdue_[c];
+        lowered_worst_ratio_[c] = other.lowered_worst_ratio_[c];
+    }
+#ifdef RICH_MPI
+    ClosureMeshCache = std::move(other.ClosureMeshCache);
+#endif
+    BinOccupancy = other.BinOccupancy;
+    EndTickOccupancy = std::move(other.EndTickOccupancy);
+    ChangeWakeIndices = std::move(other.ChangeWakeIndices);
+    options_ = other.options_;
+    initialized_ = other.initialized_;
+    time_quantum_ = other.time_quantum_;
+    time_origin_ = other.time_origin_;
+    current_tick_ = other.current_tick_;
+    last_full_source_sweep_tick_ = other.last_full_source_sweep_tick_;
+    force_all_active_latched_ = other.force_all_active_latched_;
+    needs_full_neighbor_closure_ = other.needs_full_neighbor_closure_;
+    states_ = std::move(other.states_);
+    id_to_index_ = std::move(other.id_to_index_);
+    radiation_repair_accounting_ = std::move(other.radiation_repair_accounting_);
+    radiation_defect_accounting_ = std::move(other.radiation_defect_accounting_);
+    MoveSchedulerRuntime(&other, &other.radiation_defect_accounting_,
+                         this, &radiation_defect_accounting_);
+    return *this;
 }
 
 void IndividualTimeStepScheduler::initialize(const std::vector<ComputationalCell3D> &cells,
@@ -448,10 +746,11 @@ void IndividualTimeStepScheduler::initialize(const std::vector<ComputationalCell
     // for that step); a step below one quantum is rejected (quantizeTimeStep).
     if(!(anchor_time_step > 0) && options_.time_quantum > 0)
         start_bin = std::min(start_bin, quantizeTimeStep(initial_time_step));
-    if(anchor_time_step > 0 && MaximumBinSpread() >= 0)
+    int const effective_spread = anchor_time_step > 0 ? effectiveMaximumBinSpread() : -1;
+    if(anchor_time_step > 0 && effective_spread >= 0)
         start_bin = static_cast<std::uint8_t>(std::min<unsigned>(start_bin,
             std::min<unsigned>(options_.maximum_bin,
-                static_cast<unsigned>(options_.initial_bin) + static_cast<unsigned>(MaximumBinSpread()))));
+                static_cast<unsigned>(options_.initial_bin) + static_cast<unsigned>(effective_spread))));
     const std::uint64_t initial_ticks = ticksForBin(start_bin);
     for(std::size_t i = 0; i < cells.size(); ++i)
     {
@@ -476,6 +775,8 @@ void IndividualTimeStepScheduler::initialize(const std::vector<ComputationalCell
     }
     rebuildIndex(cells);
     invalidateCachedClosureMesh();
+    RecordSchedulerOverrun(this, 0, 0.0);
+    ClearSchedulerFallbacks(&radiation_defect_accounting_);
     initialized_ = true;
 }
 
@@ -636,10 +937,11 @@ void IndividualTimeStepScheduler::commitEvent(
         shared_bin = static_cast<std::uint8_t>(shared_bin_value);
 #endif
         // The shared bin also stays under the bin-spread ceiling.
-        if(MaximumBinSpread() >= 0)
+        int const effective_spread = effectiveMaximumBinSpread();
+        if(effective_spread >= 0)
             shared_bin = static_cast<std::uint8_t>(std::min<unsigned>(shared_bin,
                 std::min<unsigned>(options_.maximum_bin,
-                    static_cast<unsigned>(options_.initial_bin) + static_cast<unsigned>(MaximumBinSpread()))));
+                    static_cast<unsigned>(options_.initial_bin) + static_cast<unsigned>(effective_spread))));
         for(CellTimeState& state : states_)
         {
             state.begin_tick = context.event_tick;
@@ -654,6 +956,7 @@ void IndividualTimeStepScheduler::commitEvent(
         // The shared bin is collective, so it is the finest bin in use.
         minimum_occupied_bin_ = shared_bin;
         needs_full_neighbor_closure_ = false;
+        RecordSchedulerOverrun(this, 0, 0.0);
         current_tick_ = context.event_tick;
         return;
     }
@@ -768,8 +1071,12 @@ void IndividualTimeStepScheduler::commitEvent(
             }
         }
 
+    std::uint64_t global_overrun_cells = 0;
+    double global_worst_overrun = 0.0;
     ReportIndividualBinOverrun(bin_overruns, worst_bin_overrun,
-                               worst_bin_overrun_id, context.event_tick);
+                               worst_bin_overrun_id, context.event_tick,
+                               global_overrun_cells, global_worst_overrun);
+    RecordSchedulerOverrun(this, global_overrun_cells, global_worst_overrun);
 
     CommitEventPostWakeFast(tess, cells, context.event_tick, propagation_bins);
     current_tick_ = context.event_tick;
@@ -777,7 +1084,8 @@ void IndividualTimeStepScheduler::commitEvent(
 
 void IndividualTimeStepScheduler::applyBinSpreadCap(std::uint64_t const event_tick, bool const RefreshMinimum)
 {
-    if(MaximumBinSpread() < 0)
+    int const effective_spread = effectiveMaximumBinSpread();
+    if(effective_spread < 0)
         return;
     // A fixed ceiling, the anchor bin (initial_bin, m x the global CFL
     // suggestion) + K: every cell above it takes it with the begin-aware end
@@ -791,7 +1099,7 @@ void IndividualTimeStepScheduler::applyBinSpreadCap(std::uint64_t const event_ti
     if(RefreshMinimum)
         refreshMinimumOccupiedBin();
     unsigned const cap = std::min<unsigned>(options_.maximum_bin,
-        static_cast<unsigned>(options_.initial_bin) + static_cast<unsigned>(MaximumBinSpread()));
+        static_cast<unsigned>(options_.initial_bin) + static_cast<unsigned>(effective_spread));
     // With tracked counts the loop below runs only when some state lies above the cap; for every other state it
     // does nothing.
     std::uint64_t AboveCap = 0;
@@ -1047,6 +1355,8 @@ void IndividualTimeStepScheduler::restore(
     // A checkpoint written without the cap (or with a larger one) is capped
     // before its first event.
     applyBinSpreadCap(current_tick_);
+    RecordSchedulerOverrun(this, 0, 0.0);
+    ClearSchedulerFallbacks(&radiation_defect_accounting_);
     needs_full_neighbor_closure_ = true;
     initialized_ = true;
 }
@@ -1054,6 +1364,59 @@ void IndividualTimeStepScheduler::restore(
 int IndividualTimeStepScheduler::maximumBinSpread(void)
 {
     return MaximumBinSpread();
+}
+
+bool IndividualTimeStepScheduler::maximumBinSpreadOverridden(void)
+{
+    return MaximumBinSpreadEnv().configured;
+}
+
+int IndividualTimeStepScheduler::effectiveMaximumBinSpread(void) const
+{
+    BinSpreadEnvConfig const& env = MaximumBinSpreadEnv();
+    if(env.configured)
+        return env.value;
+    SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto const it = registry.entries.find(this);
+    if(it != registry.entries.end() && it->second.has_spread)
+        return it->second.runtime_spread;
+    return env.value;
+}
+
+void IndividualTimeStepScheduler::setRuntimeMaximumBinSpread(int const spread)
+{
+    if(spread < -1 || spread > 64)
+        throw std::invalid_argument("Individual runtime bin spread must lie in [-1, 64]");
+    if(MaximumBinSpreadEnv().configured)
+        return;
+    SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    SchedulerRuntimeState& state = registry.entries[this];
+    state.has_spread = true;
+    state.runtime_spread = spread;
+}
+
+void IndividualTimeStepScheduler::applyCurrentBinSpreadCap(bool const refresh_minimum)
+{
+    if(!initialized_)
+        return;
+    applyBinSpreadCap(current_tick_, refresh_minimum);
+}
+
+void IndividualTimeStepScheduler::lastCommitBinOverrunStats(
+    std::uint64_t& overrun_cells, double& worst_ratio) const
+{
+    overrun_cells = 0;
+    worst_ratio = 0.0;
+    SchedulerRuntimeRegistry& registry = SchedulerRuntime();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto const it = registry.entries.find(this);
+    if(it != registry.entries.end())
+    {
+        overrun_cells = it->second.last_overrun_cells;
+        worst_ratio = it->second.last_worst_overrun_ratio;
+    }
 }
 
 void IndividualTimeStepScheduler::noteLowering(int const cause, std::uint64_t const begin_tick,
@@ -2678,7 +3041,7 @@ void IndividualTimeStepScheduler::CommitEventPostWakeFast(const Tessellation3D& 
         LimitNeighborBinsSinglePassFast(Tess, Cells, EventTick, PropagationBins,
                                         !BuiltClosureCacheThisCommit, &TrackedMinBin);
     // Match applyBinSpreadCap's refreshMinimumOccupiedBin() right before capping (no-op if spread cap is off).
-    if(MaximumBinSpread() >= 0)
+    if(effectiveMaximumBinSpread() >= 0)
         minimum_occupied_bin_ = std::min(minimum_occupied_bin_, TrackedMinBin);
     applyBinSpreadCap(EventTick, false);
 #else
@@ -2691,7 +3054,7 @@ void IndividualTimeStepScheduler::CommitEventPostWakeFast(const Tessellation3D& 
     }
     if(LocalHasProp != 0)
         limitNeighborBins(Tess, Cells, EventTick, PropagationBins, false);
-    if(MaximumBinSpread() >= 0)
+    if(effectiveMaximumBinSpread() >= 0)
         minimum_occupied_bin_ = static_cast<std::uint8_t>(LocalMinimumOccupiedBin());
     applyBinSpreadCap(EventTick, false);
 #endif

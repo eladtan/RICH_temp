@@ -82,6 +82,21 @@ void WriteSnapshot3D(HDSim3D const& sim, std::string const& filename,
 , bool write_vtu = true
 );
 
+/*! \brief Synchronize individual-timestep state if needed and write snapshot to file
+  \param simulation Driver simulation (synchronized automatically when needed)
+  \param sim Hydrodynamic simulation
+  \param filename name of output file
+  \param appendices Custom fields
+  \param write_vtu Determines whether to write vtu file as well
+ */
+void WriteSnapshot3D(Simulation& simulation, HDSim3D& sim, std::string const& filename,
+	const vector<DiagnosticAppendix3D*>& appendices = vector<DiagnosticAppendix3D*>()
+#ifdef RICH_MPI
+	,bool mpi_write = true
+#endif
+, bool write_vtu = true
+);
+
 #ifdef RICH_MPI
 /*! \brief Write snapshot to file
   \param sim Simulation
@@ -91,6 +106,8 @@ void WriteSnapshot3D(HDSim3D const& sim, std::string const& filename,
   \param write_vtu Determines whether to write vtu file as well
  */
 void WriteSnapshot3DParallel(HDSim3D const& sim, std::string const& filename, const vector<DiagnosticAppendix3D*>& appendices = vector<DiagnosticAppendix3D*>(), bool write_vtu = true);
+
+void WriteSnapshot3DParallel(Simulation& simulation, HDSim3D& sim, std::string const& filename, const vector<DiagnosticAppendix3D*>& appendices = vector<DiagnosticAppendix3D*>(), bool write_vtu = true);
 
 void WriteSnapshot3DParallel_AOS(const Tessellation3D &tess, const std::vector<ComputationalCell3D> &cells, std::string const& filename);
 

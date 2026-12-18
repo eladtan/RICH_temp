@@ -116,6 +116,12 @@ public:
     #endif // RICH_MPI  
   );
 
+  //! \brief Class destructor
+  ~HDSim3D(void);
+
+  //! \brief True when this instance currently holds individual-timestep mesh state
+  bool HasIndividualMeshState(void) const;
+
   //! \brief Advances the simulation in time (first order)
   void timeAdvance();
   //! \brief Advances the simulation in time (second order)
@@ -288,7 +294,10 @@ public:
   }
 
   void SetIndividualGlobalStepReference(double reference)
-  {individual_global_step_reference_ = std::isfinite(reference) && reference > 0 ? reference : 0;}
+  {
+    individual_global_step_reference_ = std::isfinite(reference) && reference > 0 ? reference : 0;
+    MarkIndividualMeshStateActive();
+  }
 
   size_t GetSphericalPerturbationEvaluationCount(void) const
   {return spherical_perturbation_evaluation_count_;}
@@ -309,6 +318,7 @@ public:
     individual_adjacency_realign_pending_ = true;
     individual_mesh_restore_pending_ = false;
     InvalidateIndividualStaticCanonicalMesh();
+    ResetIndividualPartialBuildEma();
   }
 
   /*! \brief Replaces the partial-build adjacency cache with records captured
@@ -373,6 +383,7 @@ public:
     individual_mesh_restore_pending_ = false;
     InvalidateIndividualStaticCanonicalMesh();
     vector<size_t>().swap(individual_static_canonical_mesh_ids_);
+    ResetIndividualPartialBuildEma();
   }
 
   const vector<Vector3D>& GetIndividualGeneratorPoints(void) const
@@ -395,6 +406,7 @@ public:
     individual_mesh_target_ids_ = target_ids;
     individual_mesh_restore_pending_ = true;
     InvalidateIndividualStaticCanonicalMesh();
+    MarkIndividualMeshStateActive();
   }
 
   #ifdef RICH_MPI
@@ -406,6 +418,9 @@ public:
   #endif // RICH_MPI
 
 private:
+  void MarkIndividualMeshStateActive(void);
+  void ResetIndividualPartialBuildEma(void) noexcept;
+
   void RefreshSphericalShellGeometry(
     char const* update_name,
     bool always_report = false);
