@@ -11,6 +11,7 @@
 #include "newtonian/three_dimensional/simulation/steps/io/RadiationStepIOHandler.hpp"
 #include "newtonian/three_dimensional/simulation/steps/io/RadiationMCStepIOHandler.hpp"
 #include "newtonian/three_dimensional/simulation/steps/io/PhysicsStepIOHandlerFactory.hpp"
+#include "newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "misc/universal_error.hpp"
 
 #ifdef RICH_MPI
@@ -410,19 +411,24 @@ namespace
                     "Invalid forced-active latch in individual timestep restart");
             force_all_active_latched = stored_latch != 0;
         }
-        sim.EnableIndividualTimeSteps(options);
-        sim.GetIndividualTimeStepScheduler()->restore(
+        // A run that restarts in individual mode wraps its physics steps, unless the driver already did
+        IndividualStep *individual = FindIndividualStep(sim);
+        if(individual == nullptr)
+            individual = EnableIndividualTimeSteps(sim, options).get();
+        else
+            individual->EnableIndividualTimeSteps(options);
+        individual->GetIndividualTimeStepScheduler()->restore(
             cells, time_origin, time_quantum, current_tick, std::move(states),
             repair_accounting, defect_accounting, force_all_active_latched,
             last_full_source_sweep_tick);
-        sim.GetIndividualTimeStepScheduler()->enforceNeighborBinClosure(
+        individual->GetIndividualTimeStepScheduler()->enforceNeighborBinClosure(
             sim.getTessellation(), cells);
 
         double const restored_time = time_origin +
             time_quantum * static_cast<double>(current_tick);
         if(restored_time != sim.GetTime())
             throw UniversalError("Individual timestep restart clock differs from snapshot time");
-        sim.SetTimeStep(sim.GetIndividualTimeStepScheduler()->nextEventTimeStep());
+        sim.SetTimeStep(individual->GetIndividualTimeStepScheduler()->nextEventTimeStep());
     }
 
     #ifdef RICH_MPI
@@ -543,12 +549,27 @@ namespace
         std::cout << "After first build, rank " << rank << " has " <<  tess.GetPointNo() << " points" << std::endl;
     }
 
+    // A step that wraps others is read as the steps it wraps
+    void readPhysicsGroups(const HDF5Reader &reader, const std::string &prefix,
+                           const std::vector<std::shared_ptr<PhysicsStep>> &steps)
+    {
+        for(const auto &step : steps)
+        {
+            const std::vector<std::shared_ptr<PhysicsStep>> inner = step->getInnerSteps();
+            if(inner.empty())
+            {
+                PhysicsStepIO::readStep(reader, prefix, *step);
+            }
+            else
+            {
+                readPhysicsGroups(reader, prefix, inner);
+            }
+        }
+    }
+
     void readPhysicsGroups(const HDF5Reader &reader, const std::string &prefix, Simulation &sim)
     {
-        for(auto &step : sim.getPhysicsSteps())
-        {
-            PhysicsStepIO::readStep(reader, prefix, *step);
-        }
+        readPhysicsGroups(reader, prefix, sim.getPhysicsSteps());
     }
 
     bool readPrivateInfo(const HDF5Reader &reader, const std::string &prefix, Simulation &sim)
@@ -595,8 +616,9 @@ namespace
         }
 
         #ifdef RICH_MPI
-            bool const individual =
-                sim.GetTimeIntegrationMode() == TimeIntegrationMode::Individual;
+            const IndividualStep *individualStep = FindIndividualStep(sim);
+            bool const individual = individualStep != nullptr &&
+                individualStep->GetTimeIntegrationMode() == TimeIntegrationMode::Individual;
             if(parallel && !individual)
             {
                 sim.buildDataTransfer();

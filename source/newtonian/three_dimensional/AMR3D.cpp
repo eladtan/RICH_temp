@@ -1,4 +1,6 @@
 #include "AMR3D.hpp"
+#include "newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
+#include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include <boost/array.hpp>
 #include <algorithm>
 #include <cmath>
@@ -3342,7 +3344,7 @@ void AMR3D::operator() (Simulation &sim)
 	std::uint64_t const local_cells_before = static_cast<std::uint64_t>(
 		sim.getTessellation().GetPointNo());
 	last_change_set_ = Apply(sim, nullptr, nullptr);
-	sim.ReportRuntimeAMREvent(
+	ReportRuntimeAMREvent(
 		"global", sim.GetCycle(), sim.GetTime(), local_cells_before,
 		static_cast<std::uint64_t>(last_change_set_.child_parent_ids.size()),
 		static_cast<std::uint64_t>(last_change_set_.removed_cell_ids.size()),
@@ -3366,7 +3368,10 @@ IndividualAMRChangeSet AMR3D::ApplyIndividual(
     MPI_Allreduce(MPI_IN_PLACE, Flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 #endif
     if(Flags[1] == 0) {
-        LazyPoints = sim.CommittedGeneratorPoints();
+        IndividualStep const* const individual = FindIndividualStep(sim);
+        if(individual == nullptr)
+            throw UniversalError("AMR3D::ApplyIndividual: the simulation has no IndividualStep");
+        LazyPoints = individual->CommittedGeneratorPoints();
         Generators = &LazyPoints;
     }
     else if(Flags[0] != 0)

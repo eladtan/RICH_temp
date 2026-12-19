@@ -4,6 +4,7 @@
 #include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
 #include "source/newtonian/three_dimensional/Hllc3D.hpp"
@@ -210,7 +211,7 @@ namespace
     bool PrepareIndividualTerminalEvent(Simulation& simulation, double final_time)
     {
         IndividualTimeStepScheduler* scheduler =
-            simulation.GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(simulation);
         if(scheduler == nullptr || !scheduler->initialized())
             return true;
 
@@ -240,7 +241,7 @@ namespace
     double EstimateShockPositionGlobal(Simulation const& simulation,
         int rank, int nprocs, const double density_threshold)
     {
-        std::vector<Vector3D> const points = simulation.CommittedGeneratorPoints();
+        std::vector<Vector3D> const points = CommittedGeneratorPoints(simulation);
         auto const& cells = simulation.getCells();
         const size_t nlocal = points.size();
         const int local_n = static_cast<int>(nlocal);
@@ -436,7 +437,7 @@ int main(void)
             IndividualMeshBuildPolicy::FullReference;
         options.verify_partial_build = EnvironmentFlag(
             "RICH_VERIFY_PARTIAL_BUILD");
-        simulation.EnableIndividualTimeSteps(options);
+        EnableIndividualTimeSteps(simulation, options);
         individual_enabled = true;
         clamp_individual_terminal = enable_terminal_clamp;
     };
@@ -451,7 +452,7 @@ int main(void)
                 throw std::invalid_argument(
                     "RICH_TEST_SPARSE_INITIAL_BIN requires variable individual timesteps");
             IndividualTimeStepScheduler* scheduler =
-                simulation.GetIndividualTimeStepScheduler();
+                GetIndividualTimeStepScheduler(simulation);
             scheduler->initialize(simulation.getCells(), simulation.GetTime(),
                                   simulation.GetTimeStep());
             std::vector<CellTimeState>& states = scheduler->states();
@@ -539,7 +540,7 @@ int main(void)
     const std::string profile_path = output_dir + "/temperature_profile.txt";
     const std::string shock_path = output_dir + "/shock_position.txt";
  
-    std::vector<Vector3D> const final_points = simulation.CommittedGeneratorPoints();
+    std::vector<Vector3D> const final_points = CommittedGeneratorPoints(simulation);
     const size_t local_n = final_points.size();
     std::vector<double> local_x(local_n), local_rho(local_n), local_T(local_n), local_Trad(local_n), local_vx(local_n);
     auto const& final_cells = simulation.getCells();

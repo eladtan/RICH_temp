@@ -4,7 +4,7 @@
 #include <limits>
 #include <stdexcept>
 #include "LoadBalancerIOHandlerFactory.hpp"
-#include <MeshDecomposer3D/load_balancing/HilbertLoadBalancer.hpp>
+#include <MeshDecomposer3D/load_balancing/InterleavedHilbertLoadBalancer.hpp>
 #include "3D/tessellation/io/hilbert/ConvertorIOHandlerFactory.hpp"
 #include "3D/tessellation/io/kernels/KernelIOHandlerFactory.hpp"
 #include "utils/hdf5/HDF5Writer.hpp"
@@ -15,11 +15,12 @@ void HilbertLoadBalancerIOHandler::dump(HDF5Writer &writer, const std::string &g
     const auto &hlb = static_cast<const HilbertLoadBalancer<Vector3D> &>(lb);
     const auto &curve = static_cast<const CurveLoadBalancer<Vector3D> &>(lb);
     writer.WriteElement(group + "/information", curve.boundaries);
-    // Segmented ownership only; a missing dataset reads back as positional.
-    if(!curve.segmentOwner.empty())
+    // An interleaved balancer only; a missing dataset reads back as a positional HilbertLoadBalancer
+    if(const auto *interleaved = dynamic_cast<const InterleavedHilbertLoadBalancer<Vector3D> *>(&lb))
     {
-        std::vector<curve_index_t> owners(curve.segmentOwner.begin(), curve.segmentOwner.end());
-        writer.WriteElement(group + "/segment_owner", owners);
+        const std::vector<int> &rangeOwners = interleaved->getRangeOwners();
+        writer.WriteElement(group + "/segment_owner", std::vector<curve_index_t>(rangeOwners.begin(), rangeOwners.end()));
+        writer.WriteElement(group + "/pieces_per_rank", std::vector<curve_index_t>{static_cast<curve_index_t>(interleaved->getPiecesPerRank())});
     }
 
     auto convertor = hlb.getConvertor();
@@ -69,12 +70,26 @@ std::shared_ptr<LoadBalancer<Vector3D>> HilbertLoadBalancerIOHandler::load(const
         indexing = std::make_shared<const Kernelization3D::Identity<Vector3D>>();
     }
 
-    return std::make_shared<HilbertLoadBalancer<Vector3D>>(convertor, indexing, boundaries, segmentOwner);
+    // An interleaved balancer was written with its pieces per rank; checkpoints from before it existed have range owners only
+    if(reader.Exists(group + "/pieces_per_rank") or not segmentOwner.empty())
+    {
+        int piecesPerRank = 0;
+        if(reader.Exists(group + "/pieces_per_rank"))
+        {
+            std::vector<curve_index_t> pieces;
+            reader.ReadElement(group + "/pieces_per_rank", pieces);
+            piecesPerRank = pieces.empty() ? 0 : static_cast<int>(pieces.front());
+        }
+        return std::make_shared<InterleavedHilbertLoadBalancer<Vector3D>>(convertor, indexing, piecesPerRank, boundaries, segmentOwner);
+    }
+    return std::make_shared<HilbertLoadBalancer<Vector3D>>(convertor, indexing, boundaries);
 }
 
 namespace
 {
     static bool reg = (LoadBalancerIO::registerHandler("hilbert",
+        std::make_unique<HilbertLoadBalancerIOHandler>()), true);
+    static bool regInterleaved = (LoadBalancerIO::registerHandler(InterleavedHilbertLoadBalancer<Vector3D>::type_name,
         std::make_unique<HilbertLoadBalancerIOHandler>()), true);
 }
 

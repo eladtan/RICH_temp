@@ -1,6 +1,7 @@
 #include "source/3D/tessellation/voronoi/Voronoi3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -156,7 +157,7 @@ void PrintIndividualRestartFingerprint(Simulation const& simulation,
                                        char const* phase)
 {
     IndividualTimeStepScheduler const* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         return;
 
@@ -321,7 +322,7 @@ bool GetIndividualTerminalTarget(Simulation& simulation, double final_time,
                                  IndividualTerminalTarget& target)
 {
     IndividualTimeStepScheduler* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         return false;
 
@@ -346,7 +347,7 @@ bool PrepareIndividualTerminalEvent(
     Simulation& simulation, IndividualTerminalTarget const& target)
 {
     IndividualTimeStepScheduler* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         throw std::logic_error(
             "individual terminal event requires an initialized scheduler");
@@ -387,7 +388,7 @@ GravityPolicyBaseline CaptureGravityPolicyBaseline(
 {
     GravityPolicyBaseline baseline;
     IndividualTimeStepScheduler const* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         return baseline;
 
@@ -420,7 +421,7 @@ void PrintGravityPolicyDiagnostic(
     GravityPolicyBaseline const& baseline)
 {
     IndividualTimeStepScheduler const* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         return;
 
@@ -1271,7 +1272,7 @@ struct EventWorkCounters
         size_t active = owned;
         std::vector<unsigned char> active_local(tess.GetPointNo(), 0);
         IndividualTimeStepScheduler const* scheduler =
-            simulation.GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(simulation);
         if(scheduler != nullptr && scheduler->initialized())
         {
             active = 0;
@@ -1949,7 +1950,7 @@ int main(void)
             options.partial_build_fraction);
         options.verify_partial_build = std::getenv(
             "RICH_VERIFY_PARTIAL_BUILD") != nullptr;
-        simulation.EnableIndividualTimeSteps(options);
+        EnableIndividualTimeSteps(simulation, options);
 
         if(std::getenv("RICH_TEST_SPARSE_INITIAL_BIN") != nullptr)
         {
@@ -1957,7 +1958,7 @@ int main(void)
                 throw std::invalid_argument(
                     "RICH_TEST_SPARSE_INITIAL_BIN requires variable individual timesteps");
             IndividualTimeStepScheduler* scheduler =
-                simulation.GetIndividualTimeStepScheduler();
+                GetIndividualTimeStepScheduler(simulation);
             scheduler->initialize(simulation.getCells(), simulation.GetTime(),
                                   simulation.GetTimeStep());
             std::vector<CellTimeState>& states = scheduler->states();
@@ -2126,7 +2127,7 @@ int main(void)
     if(individual_enabled)
     {
         IndividualTimeStepScheduler* scheduler =
-            simulation.GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(simulation);
         if(scheduler == nullptr)
             throw std::logic_error(
                 "individual benchmark has no timestep scheduler");
@@ -2149,7 +2150,7 @@ int main(void)
         }
     }
     if(individual_enabled && std::getenv("RICH_TEST_DISABLE_AMR") == nullptr)
-        simulation.SetIndividualAMR(
+        FindIndividualStep(simulation)->SetIndividualAMR(
             [&](IndividualStepContext const& context)
             {
                 return controlled_amr.ApplyIndividual(context);
@@ -2363,7 +2364,7 @@ int main(void)
         if(!individual_enabled)
             return simulation.GetTime() + final_time_tolerance < final_time;
         IndividualTimeStepScheduler const* scheduler =
-            simulation.GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(simulation);
         if(scheduler == nullptr || !scheduler->initialized())
             throw std::logic_error(
                 "individual benchmark lost its initialized scheduler");
@@ -2732,7 +2733,7 @@ int main(void)
         radiationStep->GetSmallestIndividualCandidateFraction());
     IndividualRadiationDefectAccounting radiation_defect;
     if(IndividualTimeStepScheduler const* scheduler =
-           simulation.GetIndividualTimeStepScheduler())
+           GetIndividualTimeStepScheduler(simulation))
         radiation_defect = scheduler->radiationDefectAccounting();
 #ifdef RICH_MPI
     MPI_Reduce(profile_local.data(), profile_global.data(),

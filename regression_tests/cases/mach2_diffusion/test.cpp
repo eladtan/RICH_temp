@@ -4,6 +4,7 @@
 #include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
 #include "source/newtonian/three_dimensional/Hllc3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -67,7 +68,7 @@ namespace
     bool PrepareIndividualTerminalEvent(Simulation& simulation, double final_time)
     {
         IndividualTimeStepScheduler* scheduler =
-            simulation.GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(simulation);
         if(scheduler == nullptr || !scheduler->initialized())
             return true;
 
@@ -283,7 +284,7 @@ int main(void)
             IndividualMeshBuildPolicy::FullReference;
         options.verify_partial_build = EnvironmentFlag(
             "RICH_VERIFY_PARTIAL_BUILD");
-        simulation.EnableIndividualTimeSteps(options);
+        EnableIndividualTimeSteps(simulation, options);
 
         if(EnvironmentFlag("RICH_TEST_SPARSE_INITIAL_BIN"))
         {
@@ -291,7 +292,7 @@ int main(void)
                 throw std::invalid_argument(
                     "RICH_TEST_SPARSE_INITIAL_BIN requires variable individual timesteps");
             IndividualTimeStepScheduler* scheduler =
-                simulation.GetIndividualTimeStepScheduler();
+                GetIndividualTimeStepScheduler(simulation);
             scheduler->initialize(simulation.getCells(), simulation.GetTime(),
                                   simulation.GetTimeStep());
             std::vector<CellTimeState>& states = scheduler->states();
@@ -424,7 +425,7 @@ int main(void)
     // Gather canonical owned profile data from all MPI ranks and write to file
     {
         std::vector<Vector3D> const final_points =
-            simulation.CommittedGeneratorPoints();
+            CommittedGeneratorPoints(simulation);
         size_t const Nfinal = final_points.size();
         std::vector<double> local_x(Nfinal), local_rho(Nfinal), local_T(Nfinal), local_Trad(Nfinal);
         auto const& final_cells = simulation.getCells();

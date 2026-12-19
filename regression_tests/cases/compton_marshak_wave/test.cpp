@@ -27,6 +27,7 @@
 #include "source/newtonian/three_dimensional/computational_cell.hpp"
 #include "source/newtonian/three_dimensional/conserved_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationMCStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/3D/radiation/RadiationIMC.hpp"
@@ -81,7 +82,7 @@ std::string parse_individual_mode()
 bool prepare_individual_terminal_event(Simulation& simulation, double final_time)
 {
     IndividualTimeStepScheduler* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         return true;
 
@@ -351,7 +352,7 @@ int main(int argc, char* argv[])
             options.verify_partial_build =
                 environment_flag("RICH_VERIFY_PARTIAL_BUILD");
             simulation.SetTimeStep(dt);
-            simulation.EnableIndividualTimeSteps(options);
+            EnableIndividualTimeSteps(simulation, options);
             individual_enabled = true;
 
             if(environment_flag("RICH_TEST_SPARSE_INITIAL_BIN")) {
@@ -359,7 +360,7 @@ int main(int argc, char* argv[])
                     throw std::invalid_argument(
                         "RICH_TEST_SPARSE_INITIAL_BIN requires variable individual timesteps");
                 IndividualTimeStepScheduler* scheduler =
-                    simulation.GetIndividualTimeStepScheduler();
+                    GetIndividualTimeStepScheduler(simulation);
                 scheduler->initialize(simulation.getCells(), simulation.GetTime(),
                                       simulation.GetTimeStep());
                 std::vector<CellTimeState>& states = scheduler->states();
@@ -433,7 +434,7 @@ int main(int argc, char* argv[])
 
         // Collect canonical final profiles (in MPI, each rank has only its owned cells)
         std::vector<Vector3D> const final_points =
-            simulation.CommittedGeneratorPoints();
+            CommittedGeneratorPoints(simulation);
         auto const& final_cells = simulation.getCells();
         std::size_t const Nlocal = final_points.size();
         std::vector<double> x_local(Nlocal), Tgas_local(Nlocal), Trad_local(Nlocal);

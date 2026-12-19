@@ -1,6 +1,7 @@
 #include "source/3D/tessellation/voronoi/Voronoi3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
 #include "source/newtonian/common/ideal_gas.hpp"
@@ -71,7 +72,7 @@ namespace
 	bool PrepareIndividualTerminalEvent(Simulation& simulation, double final_time)
 	{
 		IndividualTimeStepScheduler* scheduler =
-			simulation.GetIndividualTimeStepScheduler();
+			GetIndividualTimeStepScheduler(simulation);
 		if(scheduler == nullptr || !scheduler->initialized())
 			return true;
 
@@ -207,7 +208,7 @@ int main(void)
 			IndividualMeshBuildPolicy::FullReference;
 		options.verify_partial_build = EnvironmentFlag(
 			"RICH_VERIFY_PARTIAL_BUILD");
-		simulation.EnableIndividualTimeSteps(options);
+		EnableIndividualTimeSteps(simulation, options);
 
 		if(EnvironmentFlag("RICH_TEST_SPARSE_INITIAL_BIN"))
 		{
@@ -215,7 +216,7 @@ int main(void)
 				throw std::invalid_argument(
 					"RICH_TEST_SPARSE_INITIAL_BIN requires variable individual timesteps");
 			IndividualTimeStepScheduler* scheduler =
-				simulation.GetIndividualTimeStepScheduler();
+				GetIndividualTimeStepScheduler(simulation);
 			scheduler->initialize(simulation.getCells(), simulation.GetTime(),
 							  simulation.GetTimeStep());
 			std::vector<CellTimeState>& states = scheduler->states();
@@ -288,7 +289,7 @@ int main(void)
 
 	{
 		std::vector<Vector3D> const final_points =
-			simulation.CommittedGeneratorPoints();
+			CommittedGeneratorPoints(simulation);
 		size_t const N = final_points.size();
 		std::vector<size_t> idx(N);
 		std::iota(idx.begin(), idx.end(), 0);

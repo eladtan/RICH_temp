@@ -2,6 +2,7 @@
 #define UPDATE_BOX_HPP 1
 
 #include "newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "3D/tessellation/Voronoi3D.hpp"
 
 /*! \brief Grow the box when fast cells approach a wall (collective).
@@ -26,7 +27,7 @@ void UpdateBox(Voronoi3D &tess, Simulation &sim, double const min_velocity, doub
  */
 bool UpdateBoxSynchronized(Voronoi3D &tess, Simulation &sim, double min_velocity,
 	double volume_fraction, ComputationalCell3D const& reference_cell,
-	Simulation::DomainGrowthReport* report = nullptr);
+	IndividualStep::DomainGrowthReport* report = nullptr);
 
 /*! \brief Whether UpdateBox would grow the box, from the committed state of an
  * individual run between events (collective).

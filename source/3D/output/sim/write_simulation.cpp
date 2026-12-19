@@ -4,6 +4,8 @@
 #include "newtonian/three_dimensional/simulation/steps/io/RadiationStepIOHandler.hpp"
 #include "newtonian/three_dimensional/simulation/steps/io/RadiationMCStepIOHandler.hpp"
 #include "newtonian/three_dimensional/simulation/steps/io/PhysicsStepIOHandlerFactory.hpp"
+#include "newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
+#include <functional>
 #include <filesystem>
 #include <thread>
 #include <chrono>
@@ -71,10 +73,20 @@ namespace
         #ifdef RICH_MPI
         {
             std::vector<std::vector<std::string>> lb_table;
-            for(const auto &step : sim.getPhysicsSteps())
+            // the steps that run, a wrapper's as the steps it wraps
+            std::function<void(const std::vector<std::shared_ptr<PhysicsStep>>&)> add =
+                [&lb_table, &add](const std::vector<std::shared_ptr<PhysicsStep>> &steps)
             {
-                lb_table.push_back({step->getName(), step->getRequiredLB()});
-            }
+                for(const auto &step : steps)
+                {
+                    const std::vector<std::shared_ptr<PhysicsStep>> inner = step->getInnerSteps();
+                    if(inner.empty())
+                        lb_table.push_back({step->getName(), step->getRequiredLB()});
+                    else
+                        add(inner);
+                }
+            };
+            add(sim.getPhysicsSteps());
             writer.WriteElement("/load_balance/names", lb_table);
             writer.WriteElement("/load_balance/current",
                                 SerializedLoadBalanceName(sim.getCurrentLB()));
@@ -82,12 +94,21 @@ namespace
         #endif
     }
 
+    // The simulation's individual step while it runs individual events, or null
+    const IndividualStep *IndividualMode(const Simulation &sim)
+    {
+        const IndividualStep *individual = FindIndividualStep(sim);
+        return individual != nullptr && individual->GetTimeIntegrationMode() == TimeIntegrationMode::Individual ?
+            individual : nullptr;
+    }
+
     void writeIndividualTimeSteps(HDF5Writer &writer, const Simulation &sim)
     {
-        if(sim.GetTimeIntegrationMode() != TimeIntegrationMode::Individual)
+        const IndividualStep *individual = IndividualMode(sim);
+        if(individual == nullptr)
             return;
         IndividualTimeStepScheduler const* scheduler =
-            sim.GetIndividualTimeStepScheduler();
+            individual->GetIndividualTimeStepScheduler();
         if(scheduler == nullptr || !scheduler->initialized())
             return;
 
@@ -338,7 +359,7 @@ namespace
         const Tessellation3D &tess = sim.getTessellation();
         size_t N = tess.GetPointNo();
 
-        if(sim.GetTimeIntegrationMode() == TimeIntegrationMode::Individual)
+        if(IndividualMode(sim) != nullptr)
         {
             N = sim.getCells().size();
             std::vector<Vector3D> points;
@@ -377,18 +398,33 @@ namespace
 #endif
     }
 
+    // A step that wraps others is written as the steps it wraps
+    void writePhysicsGroups(HDF5Writer &writer, const std::string &prefix,
+                            const std::vector<std::shared_ptr<PhysicsStep>> &steps)
+    {
+        for(const auto &step : steps)
+        {
+            const std::vector<std::shared_ptr<PhysicsStep>> inner = step->getInnerSteps();
+            if(inner.empty())
+            {
+                PhysicsStepIO::writeStep(writer, prefix, *step);
+            }
+            else
+            {
+                writePhysicsGroups(writer, prefix, inner);
+            }
+        }
+    }
+
     void writePhysicsGroups(HDF5Writer &writer, const std::string &prefix, const Simulation &sim)
     {
-        for(const auto &step : sim.getPhysicsSteps())
-        {
-            PhysicsStepIO::writeStep(writer, prefix, *step);
-        }
+        writePhysicsGroups(writer, prefix, sim.getPhysicsSteps());
     }
 
     void writePrivateInfo(HDF5Writer &writer, const std::string &prefix, const Simulation &sim)
     {
         const std::vector<ComputationalCell3D> &cells = sim.getCells();
-        size_t const count = sim.GetTimeIntegrationMode() == TimeIntegrationMode::Individual
+        size_t const count = IndividualMode(sim) != nullptr
             ? cells.size()
             : sim.getTessellation().GetPointNo();
         writer.WriteSlice(prefix + "/cells", cells, count);
@@ -409,7 +445,8 @@ void WriteSimulation(const Simulation &sim, const std::string &filename
                      )
 {
     MEMORY_DEBUG_PRINT("WriteSimulation: before");
-    if(sim.IndividualEventInProgress())
+    const IndividualStep *individualStep = FindIndividualStep(sim);
+    if(individualStep != nullptr && individualStep->IndividualEventInProgress())
         throw UniversalError("Individual snapshots may only be written after a completed event");
     #ifdef RICH_MPI
         int rank = 0, ws = 0;

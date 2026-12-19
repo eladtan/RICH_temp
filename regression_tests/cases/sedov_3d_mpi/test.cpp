@@ -23,6 +23,7 @@
 #include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
 
 namespace
@@ -75,7 +76,7 @@ bool GetIndividualTerminalTarget(Simulation& simulation, double final_time,
                                  IndividualTerminalTarget& target)
 {
     IndividualTimeStepScheduler* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         return false;
     long double const relative_tick =
@@ -97,7 +98,7 @@ bool PrepareIndividualTerminalEvent(
     Simulation& simulation, IndividualTerminalTarget const& target)
 {
     IndividualTimeStepScheduler* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         return true;
     if(target.tick <= scheduler->currentTick())
@@ -108,7 +109,7 @@ bool PrepareIndividualTerminalEvent(
 
 void RestoreCanonicalMeshIfNeeded(Voronoi3D& tess, Simulation const& simulation)
 {
-    if(simulation.GetTimeIntegrationMode() != TimeIntegrationMode::Individual)
+    if(GetTimeIntegrationMode(simulation) != TimeIntegrationMode::Individual)
         return;
     std::size_t const owned_count = simulation.getExtensives().size();
     bool identity_mesh = tess.GetPointNo() == owned_count;
@@ -124,7 +125,7 @@ void RestoreCanonicalMeshIfNeeded(Voronoi3D& tess, Simulation const& simulation)
 #endif
     if(needs_restore == 0)
         return;
-    std::vector<Vector3D> points = simulation.CommittedGeneratorPoints();
+    std::vector<Vector3D> points = CommittedGeneratorPoints(simulation);
     int valid = points.size() == owned_count ? 1 : 0;
 #ifdef RICH_MPI
     MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
@@ -258,7 +259,7 @@ int main(void)
             char const* verify_env = std::getenv("RICH_VERIFY_PARTIAL_BUILD");
             options.verify_partial_build = verify_env != nullptr &&
                 verify_env[0] != '\0' && std::string(verify_env) != "0";
-            simulation.EnableIndividualTimeSteps(options);
+            EnableIndividualTimeSteps(simulation, options);
             individual_enabled = true;
         }
     }
@@ -281,7 +282,7 @@ int main(void)
         if(!has_terminal_target)
             return simulation.GetTime() < tf;
         IndividualTimeStepScheduler const* scheduler =
-            simulation.GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(simulation);
         return scheduler->currentTick() < terminal_target.tick;
     };
 

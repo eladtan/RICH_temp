@@ -1,8 +1,8 @@
 // Regression: segmented Hilbert ownership (several curve ranges per rank).
 //
 // Individual time steps spread clustered active cells by letting one rank own
-// several disjoint Hilbert-curve segments (CurveLoadBalancer::segmentOwner,
-// HilbertLoadBalancer::setSegments / rebalanceInterleaved).  Every consumer of
+// several disjoint Hilbert-curve segments (InterleavedHilbertLoadBalancer,
+// CurveLoadBalancer::getRangeOwners).  Every consumer of
 // ownership must follow the segment owners: the point exchange (getOwner), the
 // ghost routing tree (HilbertRectangularTree3D leaf owners), box changes (the
 // (boundary, owner) pairs sort together) and restart IO.
@@ -34,7 +34,7 @@
 #ifdef RICH_MPI
 #include <mpi.h>
 #include <mpi_utils/mpi_collectives.hpp>
-#include <MeshDecomposer3D/load_balancing/HilbertLoadBalancer.hpp>
+#include <MeshDecomposer3D/load_balancing/InterleavedHilbertLoadBalancer.hpp>
 #include <MeshDecomposer3D/hilbert/rectangular/HilbertRectangularTree3D.hpp>
 #include "source/3D/tessellation/io/load_balancing/LoadBalancerIOHandlerFactory.hpp"
 #include "source/utils/hdf5/HDF5Writer.hpp"
@@ -158,7 +158,7 @@ OwnershipCheck check_ownership(Voronoi3D const& tess, HilbertLoadBalancer<Vector
     auto const convertor = std::dynamic_pointer_cast<HilbertRectangularConvertor3D<Vector3D>>(lb.getConvertor());
     if(!convertor)
         throw UniversalError("segmented_hilbert_ownership: balancer has no rectangular convertor");
-    HilbertRectangularTree3D<Vector3D> tree(convertor, lb.getBoundaries(), MPI_COMM_WORLD, lb.getSegmentOwner());
+    HilbertRectangularTree3D<Vector3D> tree(convertor, lb.getBoundaries(), MPI_COMM_WORLD, lb.getRangeOwners());
     unsigned long long local[3] = {0, points.empty() ? 1ull : 0ull, 0};
     for(Vector3D const& point : points)
     {
@@ -190,7 +190,7 @@ unsigned long long round_trip(HilbertLoadBalancer<Vector3D> const& lb, std::vect
     auto const hilbert = std::dynamic_pointer_cast<HilbertLoadBalancer<Vector3D>>(loaded);
     unsigned long long bad = 0;
     if(!hilbert || hilbert->getBoundaries() != lb.getBoundaries() ||
-       hilbert->getSegmentOwner() != lb.getSegmentOwner())
+       hilbert->getRangeOwners() != lb.getRangeOwners())
         bad = 1;
     else
         for(Vector3D const& point : points)
@@ -250,8 +250,9 @@ int main()
         };
 
         // Stage 1: interleaved segments.
-        std::shared_ptr<HilbertLoadBalancer<Vector3D>> interleaved = clone_hilbert(*positional);
-        interleaved->rebalanceInterleaved(owned_points(tess), std::vector<double>(), 4);
+        auto const interleaved = std::make_shared<InterleavedHilbertLoadBalancer<Vector3D>>(
+            positional->cloneConvertor(), positional->getIndexing(), 4);
+        interleaved->rebalance(owned_points(tess), std::vector<double>());
         tess.SetLoadBalancer(interleaved);
         tess.BuildParallel(owned_points(tess), true /* keep the partition */, false);
         CellComparison const interleaved_cells = compare_tessellations(tess, reference_cells, rank);
@@ -260,16 +261,17 @@ int main()
 
         // Stage 2: scrambled owners over 3 pieces per rank (a stride coprime
         // with the rank count keeps every rank non-empty).
-        std::shared_ptr<HilbertLoadBalancer<Vector3D>> scrambled = clone_hilbert(*positional);
-        scrambled->rebalanceInterleaved(owned_points(tess), std::vector<double>(), 3);
-        std::vector<int> owners(scrambled->getSegmentOwner().size());
+        InterleavedHilbertLoadBalancer<Vector3D> cut(positional->cloneConvertor(), positional->getIndexing(), 3);
+        cut.rebalance(owned_points(tess), std::vector<double>());
+        std::vector<int> owners(cut.getRangeOwners().size());
         int stride = 7;
         while(std::gcd(stride, world_size) != 1)
             stride += 2;
         for(std::size_t i = 0; i < owners.size(); ++i)
             owners[i] = static_cast<int>((i * static_cast<std::size_t>(stride) + 3) %
                                          static_cast<std::size_t>(world_size));
-        scrambled->setSegments(scrambled->getBoundaries(), owners);
+        auto const scrambled = std::make_shared<InterleavedHilbertLoadBalancer<Vector3D>>(
+            cut.cloneConvertor(), cut.getIndexing(), 3, cut.getBoundaries(), owners);
         tess.SetLoadBalancer(scrambled);
         tess.BuildParallel(owned_points(tess), true, false);
         CellComparison const scrambled_cells = compare_tessellations(tess, reference_cells, rank);
@@ -279,7 +281,7 @@ int main()
         // multiset must survive and owners must stay attached to their
         // (remapped) boundaries.
         std::shared_ptr<HilbertLoadBalancer<Vector3D>> boxed = clone_hilbert(*scrambled);
-        std::vector<int> owners_before = boxed->getSegmentOwner();
+        std::vector<int> owners_before = boxed->getRangeOwners();
         Vector3D const new_ll(-0.05, -0.02, -0.03);
         Vector3D const new_ur(1.04, 1.03, 1.06);
         // Expected (boundary, owner) pairs: every boundary mapped as
@@ -314,7 +316,7 @@ int main()
         boxed->changeBox({new_ll, new_ur});
         std::vector<std::pair<curve_index_t, int>> actual_pairs;
         for(std::size_t i = 0; i < boxed->getBoundaries().size(); ++i)
-            actual_pairs.emplace_back(boxed->getBoundaries()[i], boxed->getSegmentOwner()[i]);
+            actual_pairs.emplace_back(boxed->getBoundaries()[i], boxed->getRangeOwners()[i]);
         std::sort(expected_pairs.begin(), expected_pairs.end());
         std::sort(actual_pairs.begin(), actual_pairs.end());
         unsigned long long const owner_multiset_changed = expected_pairs != actual_pairs ? 1 : 0;
@@ -358,7 +360,7 @@ int main()
                 << "positional_unrouted_points " << positional_ownership.unrouted_points << "\n"
                 << "positional_io_failures " << positional_io << "\n";
             report("interleaved", interleaved_cells, interleaved_ownership);
-            out << "interleaved_segments " << interleaved->getSegmentOwner().size() << "\n"
+            out << "interleaved_segments " << interleaved->getRangeOwners().size() << "\n"
                 << "interleaved_io_failures " << interleaved_io << "\n";
             report("scrambled", scrambled_cells, scrambled_ownership);
             out << "box_change_owner_pairs_changed " << owner_multiset_changed << "\n";
