@@ -570,8 +570,7 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
     std::vector<double> remaining_sleep;
     std::vector<std::size_t> signal_source_indices;
     signal_source_indices.reserve(context.active_indices.size());
-    std::uint64_t local_minimum_occupied_bin =
-        std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t local_minimum_occupied_bin = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t local_passive_target_count = 0;
     std::string local_failure;
 
@@ -581,38 +580,26 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
            context.active_mask.size() != cells.size() ||
            physical_time_step_limits.size() < cells.size() ||
            signal_wake_deadlines.size() < cells.size())
-            throw std::logic_error(
-                "individual wake canonical state size mismatch");
-        if(!std::isfinite(context.time_quantum) ||
-           context.time_quantum <= 0)
-            throw std::runtime_error(
-                "invalid time quantum in individual wake tree");
-        if(full_source_sweep_interval_minimum_steps == 0 ||
-           last_full_source_sweep_tick > context.event_tick)
-            throw std::logic_error(
-                "invalid individual full-source sweep cadence");
+            throw std::logic_error("individual wake canonical state size mismatch");
+        if(not std::isfinite(context.time_quantum) or context.time_quantum <= 0)
+            throw std::runtime_error("invalid time quantum in individual wake tree");
+        if(full_source_sweep_interval_minimum_steps == 0 || last_full_source_sweep_tick > context.event_tick)
+            throw std::logic_error("invalid individual full-source sweep cadence");
 
         for(std::shared_ptr<PhysicsStep> const& step : physics)
-            hydrodynamic_signal = hydrodynamic_signal ||
-                step->contributesIndividualHydrodynamicSignal();
+            hydrodynamic_signal = hydrodynamic_signal || step->contributesIndividualHydrodynamicSignal();
 
         // Only a cell that completed its retained physical bin starts a new
         // tree wake event. A short signal catch-up is not a new source.
         for(std::size_t const source_index : context.active_indices)
         {
             if(source_index >= scheduler_states.size())
-                throw std::out_of_range(
-                    "individual wake source index is out of range");
-            CellTimeState const& source_state =
-                scheduler_states[source_index];
-            if(source_state.time_bin > 62 ||
-               source_state.begin_tick > context.event_tick)
-                throw std::logic_error(
-                    "invalid individual wake source scheduler state");
-            std::uint64_t const completed_ticks =
-                context.event_tick - source_state.begin_tick;
-            std::uint64_t const physical_ticks =
-                std::uint64_t(1) << source_state.time_bin;
+                throw std::out_of_range("individual wake source index is out of range");
+            CellTimeState const& source_state = scheduler_states[source_index];
+            if(source_state.time_bin > 62 || source_state.begin_tick > context.event_tick)
+                throw std::logic_error("invalid individual wake source scheduler state");
+            std::uint64_t const completed_ticks = context.event_tick - source_state.begin_tick;
+            std::uint64_t const physical_ticks = std::uint64_t(1) << source_state.time_bin;
             if(source_state.end_tick == context.event_tick &&
                completed_ticks >= physical_ticks)
                 signal_source_indices.push_back(source_index);
@@ -622,27 +609,18 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
         for(std::size_t target = 0; target < cells.size(); ++target)
         {
             if(scheduler_states[target].cell_id != cells[target].ID)
-                throw std::logic_error(
-                    "individual wake scheduler state order mismatch");
+                throw std::logic_error("individual wake scheduler state order mismatch");
             if(scheduler_states[target].time_bin > 62)
-                throw std::logic_error(
-                    "invalid occupied bin in individual wake tree");
-            local_minimum_occupied_bin = std::min(
-                local_minimum_occupied_bin,
-                static_cast<std::uint64_t>(
-                    scheduler_states[target].time_bin));
+                throw std::logic_error("invalid occupied bin in individual wake tree");
+            local_minimum_occupied_bin = std::min(local_minimum_occupied_bin, static_cast<std::uint64_t>(scheduler_states[target].time_bin));
             if(context.isActive(target))
                 continue;
             ++local_passive_target_count;
             if(scheduler_states[target].end_tick <= context.event_tick)
-                throw std::logic_error(
-                    "inactive individual cell has no future wake tick");
+                throw std::logic_error("inactive individual cell has no future wake tick");
             double deadline = context.time_quantum *
-                static_cast<double>(
-                    scheduler_states[target].end_tick -
-                    context.event_tick);
-            double const proposed_limit =
-                physical_time_step_limits[target];
+                static_cast<double>(scheduler_states[target].end_tick - context.event_tick);
+            double const proposed_limit = physical_time_step_limits[target];
             if(!(std::isinf(proposed_limit) && proposed_limit > 0))
             {
                 if(!std::isfinite(proposed_limit) ||
@@ -663,20 +641,17 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
     }
     catch(...)
     {
-        local_failure =
-            "unknown failure preparing individual wake deadlines";
+        local_failure = "unknown failure preparing individual wake deadlines";
     }
 
 #ifdef RICH_MPI
     int wake_local_valid = local_failure.empty() ? 1 : 0;
     int wake_collective_valid = wake_local_valid;
-    MPI_Allreduce(MPI_IN_PLACE, &wake_collective_valid, 1, MPI_INT,
-                  MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &wake_collective_valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(wake_collective_valid == 0)
     {
         if(local_failure.empty())
-            local_failure =
-                "individual wake deadlines failed on another MPI rank";
+            local_failure = "individual wake deadlines failed on another MPI rank";
         throw std::runtime_error(local_failure);
     }
 #else
@@ -688,19 +663,14 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
     int local_mode = hydrodynamic_signal ? 1 : 0;
     int minimum_mode = local_mode;
     int maximum_mode = local_mode;
-    MPI_Allreduce(MPI_IN_PLACE, &minimum_mode, 1, MPI_INT,
-                  MPI_MIN, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, &maximum_mode, 1, MPI_INT,
-                  MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &minimum_mode, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &maximum_mode, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(minimum_mode != maximum_mode)
-        throw std::runtime_error(
-            "individual hydro wake mode differs across MPI ranks");
+        throw std::runtime_error("individual hydro wake mode differs across MPI ranks");
 #endif
-    report.local_signal_sources =
-        static_cast<std::uint64_t>(signal_source_indices.size());
+    report.local_signal_sources = static_cast<std::uint64_t>(signal_source_indices.size());
     auto wake_phase_start = std::chrono::steady_clock::now();
-    report.prepare_seconds = std::chrono::duration<double>(
-        wake_phase_start - wake_start).count();
+    report.prepare_seconds = std::chrono::duration<double>(wake_phase_start - wake_start).count();
     if(!hydrodynamic_signal)
         return report;
 
@@ -708,14 +678,10 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
     // selected by this event becomes visible at the following event.
     std::uint64_t minimum_occupied_bin = local_minimum_occupied_bin;
 #ifdef RICH_MPI
-    std::uint64_t cadence_state[5] = {
-        local_minimum_occupied_bin,
-        last_full_source_sweep_tick,
-        std::numeric_limits<std::uint64_t>::max() -
-            last_full_source_sweep_tick,
-        full_source_sweep_interval_minimum_steps,
-        std::numeric_limits<std::uint64_t>::max() -
-            full_source_sweep_interval_minimum_steps};
+    std::uint64_t cadence_state[5] = {local_minimum_occupied_bin, last_full_source_sweep_tick,
+                                        std::numeric_limits<std::uint64_t>::max() - last_full_source_sweep_tick,
+                                        full_source_sweep_interval_minimum_steps,
+                                        std::numeric_limits<std::uint64_t>::max() - full_source_sweep_interval_minimum_steps};
     MPI_Allreduce(MPI_IN_PLACE, cadence_state, 5, MPI_UINT64_T,
                   MPI_MIN, MPI_COMM_WORLD);
     minimum_occupied_bin = cadence_state[0];
@@ -732,36 +698,28 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
         throw std::logic_error(
             "individual full-source sweep found no occupied time bin");
 
-    std::uint64_t const elapsed_ticks =
-        context.event_tick - last_full_source_sweep_tick;
-    std::uint64_t const minimum_bin_ticks =
-        std::uint64_t(1) << minimum_occupied_bin;
-    std::uint64_t const elapsed_minimum_steps =
-        elapsed_ticks / minimum_bin_ticks;
-    bool const full_source_sweep =
-        elapsed_minimum_steps >=
-            full_source_sweep_interval_minimum_steps;
+    std::uint64_t const elapsed_ticks = context.event_tick - last_full_source_sweep_tick;
+    std::uint64_t const minimum_bin_ticks = std::uint64_t(1) << minimum_occupied_bin;
+    std::uint64_t const elapsed_minimum_steps = elapsed_ticks / minimum_bin_ticks;
+    bool const full_source_sweep = elapsed_minimum_steps >= full_source_sweep_interval_minimum_steps;
 
     unsigned long long source_and_target_counts[2] = {
         static_cast<unsigned long long>(full_source_sweep ?
             cells.size() : signal_source_indices.size()),
         static_cast<unsigned long long>(local_passive_target_count)};
 #ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, source_and_target_counts, 2,
-                  MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, source_and_target_counts, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 #endif
     if(source_and_target_counts[0] == 0)
     {
-        report.prepare_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - wake_phase_start).count();
+        report.prepare_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - wake_phase_start).count();
         return report;
     }
 
     if(full_source_sweep)
     {
         report.performed = true;
-        report.minimum_occupied_bin =
-            static_cast<std::uint8_t>(minimum_occupied_bin);
+        report.minimum_occupied_bin = static_cast<std::uint8_t>(minimum_occupied_bin);
         report.elapsed_minimum_steps = elapsed_minimum_steps;
         report.global_source_count = source_and_target_counts[0];
         report.global_target_count = source_and_target_counts[1];
@@ -769,20 +727,16 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
 
     double maximum_remaining_sleep = 0;
     for(double const deadline : remaining_sleep)
-        maximum_remaining_sleep =
-            std::max(maximum_remaining_sleep, deadline);
+        maximum_remaining_sleep = std::max(maximum_remaining_sleep, deadline);
 #ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &maximum_remaining_sleep, 1, MPI_DOUBLE,
-                  MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &maximum_remaining_sleep, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 #endif
     if(maximum_remaining_sleep <= 0)
     {
-        report.prepare_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - wake_phase_start).count();
+        report.prepare_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - wake_phase_start).count();
         if(report.performed)
         {
-            report.seconds_max = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - wake_start).count();
+            report.seconds_max = std::chrono::duration<double>(std::chrono::steady_clock::now() - wake_start).count();
             report.seconds_local = report.seconds_max;
 #ifdef RICH_MPI
             MPI_Allreduce(MPI_IN_PLACE, &report.seconds_max, 1,
@@ -792,8 +746,7 @@ IndividualFullSourceSweepReport limitIndividualTreeWakeTimeSteps(
         return report;
     }
 
-    report.prepare_seconds += std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - wake_phase_start).count();
+    report.prepare_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - wake_phase_start).count();
     wake_phase_start = std::chrono::steady_clock::now();
     local_failure.clear();
     try
@@ -3368,6 +3321,8 @@ Simulation::GrowDomainAtSynchronizedIndividualState(
     MPI_exchange_data(this->tess, this->extensives, false);
     MPI_exchange_data(this->tess, this->cells, false);
     MPI_exchange_data(this->tess, states, false);
+    // Cells were added, which no chain can follow: the chains start again at the next exchange
+    this->exchangeChains.clear();
 #endif
     std::size_t const count_after = this->tess.GetPointNo();
     this->cells.resize(count_after);
@@ -4530,6 +4485,7 @@ double Simulation::GetTimeStep(void) const
 #ifdef RICH_MPI
     void Simulation::buildDataTransfer(void)
     {
+        this->recordExchange();
         MPI_exchange_data(this->tess, this->extensives, false);
         MPI_exchange_data(this->tess, this->cells, false);
         const bool individual =
@@ -4557,12 +4513,70 @@ double Simulation::GetTimeStep(void) const
 
     void Simulation::buildDataTransfer(const ExchangeChain &chain)
     {
-        if (chain.GetNorg() == 0)
+        if(not chain.Started())
+        {
             return;
+        }
+        this->recordExchange(chain);
         for(MigrationBuffer &buff : this->migrationBuffers)
         {
             buff.transferChain(chain);
         }
+    }
+
+    // A load balance's chain starts at the first exchange recorded after its steps were added: before it, the cells
+    // stood where they had always been, so where its steps last left them
+    void Simulation::startExchangeChains(const size_t pointsBefore)
+    {
+        for(const std::shared_ptr<PhysicsStep> &step : this->physics)
+        {
+            const std::string LB = step->getRequiredLB();
+            if(not LB.empty() and this->exchangeChains.count(LB) == 0)
+            {
+                this->exchangeChains[LB].chain.Reset(pointsBefore);
+            }
+        }
+    }
+
+    void Simulation::recordExchange(void)
+    {
+        const std::vector<int> ranks = this->tess.GetSentProcs();
+        const std::vector<std::vector<size_t>> &sent = this->tess.GetSentPoints();
+        const std::vector<size_t> &kept = this->tess.GetSelfIndex();
+        this->startExchangeChains(ExchangeChain::PointsBefore(sent, kept));
+        for(auto &[name, pending] : this->exchangeChains)
+        {
+            pending.chain.Exchange(ranks, sent, kept);
+            pending.moved = true;
+        }
+    }
+
+    void Simulation::recordExchange(const ExchangeChain &chain)
+    {
+        this->startExchangeChains(chain.GetNorg());
+        for(auto &[name, pending] : this->exchangeChains)
+        {
+            pending.chain.Append(chain);
+            pending.moved = true;
+        }
+    }
+
+    void Simulation::deliverExchanges(const std::string &LB)
+    {
+        const auto found = this->exchangeChains.find(LB);
+        if(found == this->exchangeChains.end() or not found->second.moved)
+        {
+            return;
+        }
+        for(const std::shared_ptr<PhysicsStep> &step : this->physics)
+        {
+            if(step->getRequiredLB() == LB)
+            {
+                step->afterExchange(found->second.chain);
+            }
+        }
+        found->second.chain.Reset(this->tess.GetPointNo());
+        found->second.moved = false;
     }
 #endif // RICH_MPI
 
@@ -4764,6 +4778,7 @@ void Simulation::step(void)
 
         MEMORY_DEBUG_PRINT("Before " + name);
         #ifdef RICH_MPI
+            this->deliverExchanges(LB);
             MPI_Barrier(MPI_COMM_WORLD);
         #endif // RICH_MPI
         auto start = std::chrono::high_resolution_clock::now();
@@ -4853,7 +4868,12 @@ void Simulation::step(void)
             std::cout << std::endl;
         }
     }
-    
+#ifdef RICH_MPI
+    // Between steps, the data of the current load balance's steps is where its cells are now (the caller may touch
+    // it, as the photons of a thermostat)
+    this->deliverExchanges(this->currentLB);
+#endif // RICH_MPI
+
     double dt_used = this->tsc->GetTimeStep();
     if(detailed_runtime_log && this->rank == 0)
         std::cout << "Advancing time by dt=" << dt_used << ", next suggested dt=" << next_time_step << std::endl;
@@ -6903,6 +6923,10 @@ void Simulation::stepIndividual(void)
             std::chrono::high_resolution_clock::now();
         for(const std::shared_ptr<PhysicsStep>& physicsStep : this->physics)
             physicsStep->afterIndividualAMR();
+#ifdef RICH_MPI
+        // AMR renumbered the cells, which no chain can follow: the chains start again at the next exchange
+        this->exchangeChains.clear();
+#endif
         // Local, no communication.
         if(!amr_adjacency.empty())
             for(const std::shared_ptr<PhysicsStep>& physicsStep : this->physics)

@@ -24,16 +24,14 @@
     #include <mpi.h>
     #include "mpi/mpi_commands.hpp"
     #include "mpi/mpi_commands.hpp"
-    #include "mpi/ExchangeChain.hpp"
+    #include <mpi_utils/ExchangeChain.hpp>
 #endif // RICH_MPI
 
 class Simulation
 {
 public:
-    using IndividualAMRCallback =
-        std::function<IndividualAMRChangeSet(IndividualStepContext const&)>;
-    using IndividualPostPhysicsCallback =
-        std::function<void(IndividualStepContext const&)>;
+    using IndividualAMRCallback = std::function<IndividualAMRChangeSet(IndividualStepContext const&)>;
+    using IndividualPostPhysicsCallback = std::function<void(IndividualStepContext const&)>;
 
     // Per-Simulation self-verifying sound-speed cache and persistent flat passive-target BVH (leaf capacity 32).
     struct IndividualWakeFastCache
@@ -218,11 +216,9 @@ public:
      * its time quantum is derived from the global step at that moment.
      * `RICH_INDIVIDUAL_ADAPTIVE_MODE` overrides `enabled` when set.
      */
-    void SetAdaptiveIntegrationMode(bool enabled,
-                                    IndividualTimeStepOptions options);
+    void SetAdaptiveIntegrationMode(bool enabled, IndividualTimeStepOptions options);
 
-    bool AdaptiveIntegrationModeEnabled(void) const
-    {return this->adaptiveMode.enabled;};
+    inline bool AdaptiveIntegrationModeEnabled(void) const {return this->adaptiveMode.enabled;};
 
     /** Whether SetAdaptiveIntegrationMode(requested, ...) will enable the
      * controller: `RICH_INDIVIDUAL_ADAPTIVE_MODE` overrides `requested` when
@@ -244,28 +240,22 @@ public:
      * global-path counterpart of SetIndividualAMR/SetIndividualPostPhysics.
      * Its time counts toward the step.  Register it on every rank or none.
      */
-    void SetGlobalPostStep(std::function<void()> callback)
-    {this->globalPostStep = std::move(callback);};
+    inline void SetGlobalPostStep(std::function<void()> callback) {this->globalPostStep = std::move(callback);};
 
-    void SetIndividualAMR(IndividualAMRCallback callback)
-    {this->individualAMR = std::move(callback);};
+    inline void SetIndividualAMR(IndividualAMRCallback callback) {this->individualAMR = std::move(callback);};
 
     /** Run a collective, run-specific state update after all individual
      * physics steps and before the next timestep limits are evaluated.
     */
-    void SetIndividualPostPhysics(IndividualPostPhysicsCallback callback)
-    {this->individualPostPhysics = std::move(callback);};
+    inline void SetIndividualPostPhysics(IndividualPostPhysicsCallback callback) {this->individualPostPhysics = std::move(callback);};
 
     TimeIntegrationMode GetTimeIntegrationMode(void) const{return this->timeIntegrationMode;};
 
-    const IndividualTimeStepScheduler *GetIndividualTimeStepScheduler(void) const
-    {return this->individualScheduler.get();};
+    inline const IndividualTimeStepScheduler *GetIndividualTimeStepScheduler(void) const {return this->individualScheduler.get();};
 
-    IndividualTimeStepScheduler *GetIndividualTimeStepScheduler(void)
-    {return this->individualScheduler.get();};
+    IndividualTimeStepScheduler *GetIndividualTimeStepScheduler(void) {return this->individualScheduler.get();};
 
-    bool IndividualEventInProgress(void) const
-    {return this->individualEventInProgress;};
+    inline bool IndividualEventInProgress(void) const {return this->individualEventInProgress;};
 
     void addPhysics(std::shared_ptr<PhysicsStep> physics);
 
@@ -292,6 +282,9 @@ public:
         void buildDataTransfer(void);
 
         void buildDataTransfer(const ExchangeChain &chain);
+
+        //! \brief Hands the steps of load balance LB where the cells went since they last ran (afterExchange)
+        void deliverExchanges(const std::string &LB);
 
         /**
          * Adds a buffer that should be transferred between mesh movements
@@ -382,17 +375,13 @@ private:
     // of every cell whose interval opens at the current tick.  Collective.
     void refreshCurrentAccelerationCaches(void);
     void adaptiveResetWindow(void);
-    void adaptiveRequestSwitch(TimeIntegrationMode target,
-                               std::string const& reason);
+    void adaptiveRequestSwitch(TimeIntegrationMode target, std::string const& reason);
     void adaptiveEnterGlobal(std::string const& reason);
     // S7 continuity record: owned-cell conserved sums around a mode switch.
-    void adaptiveLogSwitchState(char const* phase, char const* direction,
-                                std::size_t owned, double next_dt,
-                                double scheduler_next_dt) const;
+    void adaptiveLogSwitchState(char const* phase, char const* direction, std::size_t owned, double next_dt, double scheduler_next_dt) const;
     void adaptiveEnterIndividual(std::string const& reason);
     double adaptiveGainBound(void);
-    void adaptiveLogDecision(TimeIntegrationMode mode, char const* action,
-                             double tau) const;
+    void adaptiveLogDecision(TimeIntegrationMode mode, char const* action, double tau) const;
 
 #ifdef RICH_MPI
     struct IndividualRebalanceResult
@@ -409,8 +398,7 @@ private:
 
     std::shared_ptr<PhysicsStep> findIndividualBalanceStep(void) const;
 
-    void setCurrentLoadBalance(const std::string& name,
-                               MeshBuildTiming& meshBuildTiming);
+    void setCurrentLoadBalance(const std::string& name, MeshBuildTiming& meshBuildTiming);
 
     IndividualRebalanceResult rebalanceCommittedIndividualState(
         std::shared_ptr<PhysicsStep> const& balanceStep,
@@ -425,16 +413,14 @@ private:
     // Collective: migrates segmented Hilbert ownership back to one
     // equal-count curve range per rank (an exact partition; a weighted
     // Rebalance would keep a segmented partition whose weights balance).
-    IndividualRebalanceResult rebalanceToPositionalOwnership(
-        std::shared_ptr<PhysicsStep> const& balanceStep);
+    IndividualRebalanceResult rebalanceToPositionalOwnership(std::shared_ptr<PhysicsStep> const& balanceStep);
 
     bool individualActiveHilbertBalanceEnabled(void) const;
 
-    void maybeRebalanceBeforeFirstIndividualEvent(
-        bool activeHilbertBalance);
+    void maybeRebalanceBeforeFirstIndividualEvent(bool activeHilbertBalance);
 
-    void maybeBalanceIndividualEventByActiveBins(
-        IndividualStepContext& context, std::uint64_t eventTick);
+    void maybeBalanceIndividualEventByActiveBins(IndividualStepContext& context, std::uint64_t eventTick);
+
 #endif
 
     int rank, size;
@@ -468,6 +454,22 @@ private:
     };
 
     std::vector<MigrationBuffer> migrationBuffers; // buffers that need to be moved after each call to 'BuildParallel'
+
+    //! \brief Per load balance (by name): every exchange since its steps last ran, and whether there was one
+    struct PendingExchanges
+    {
+        ExchangeChain chain;
+        bool moved = false;
+    };
+    std::map<std::string, PendingExchanges> exchangeChains;
+
+    //! \brief Starts the chains of the load balances that have none, on this rank's pointsBefore cells
+    void startExchangeChains(size_t pointsBefore);
+    
+    //! \brief Appends the tessellation's last exchange, or a step's chain, to every load balance's chain
+    void recordExchange(void);
+
+    void recordExchange(const ExchangeChain &chain);
 
     std::string currentLB;
     std::map<std::string, std::shared_ptr<LoadBalancer<Vector3D>>> loads;
