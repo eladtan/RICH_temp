@@ -6,23 +6,23 @@ See [Framework Overview](overview.md) for architecture and `REGRESSION_INFO` sch
 
 ## Unified Inventory Summary
 
-Running `./regression_tests/run_all.sh --list-tests` discovers **104 tests** across three providers:
+Running `./regression_tests/run_all.sh --list-tests` discovers **108 tests** across three providers:
 
 | Provider | Location | `physics` | `code_correctness` | Total |
 |----------|----------|----------:|-------------------:|------:|
-| **RICH** | `regression_tests/cases/` | 34 | 34 | **68** |
+| **RICH** | `regression_tests/cases/` | 37 | 35 | **72** |
 | **Embedded STORM** | `source/monte/examples/` | 22 | 2 | **24** |
 | **Embedded MadVoro** | `source/3D/tessellation/voronoi/regression_tests/cases/` | 0 | 12 | **12** |
-| **Unified Total** | — | **56** | **48** | **104** |
+| **Unified Total** | — | **59** | **49** | **108** |
 
-- **Execution tags:** 48 `serial`-tagged tests and 68 `mpi`-tagged tests, including 12 dual-tagged (`serial mpi`) tests (4 RICH + 8 MadVoro).
+- **Execution tags:** 52 `serial`-tagged tests and 72 `mpi`-tagged tests, including 16 dual-tagged (`serial mpi`) tests (8 RICH + 8 MadVoro).
 - **Dual-mode STORM benchmarks:** Four STORM directories (`branson_hohlraum`, `densmore2012`, `olson_2d_2020`, `su_olson`) set `DUAL_MODE=1`, expanding into distinct MPI `<id>` and serial `<id>_serial` entries.
 - **Namespaced IDs:** Because both RICH and MadVoro declare `voronoi_volume`, THUNDER disambiguates them as `root/voronoi_volume` and `madvoro/voronoi_volume`.
 - **Standalone suites (outside `--list-tests`):** 7 serial `code_correctness` tests in VOLT (`source/utils/VOLT/regression_tests/`), plus CTest/CMake communication tests, standalone harnesses (`linear_gauss_golden`, `gravity_threads`, etc.), and `tests/` unit tests (documented in [Part 5](#part-5-standalone-volt-regression-suite-7-tests) and [Part 6](#part-6-standalone-harnesses-ctest-targets-and-unit-tests)).
 
 ---
 
-## Part 1: RICH Physics Benchmarks (34 Tests)
+## Part 1: RICH Physics Benchmarks (37 Tests)
 
 ### Quick Reference Table
 
@@ -62,6 +62,9 @@ Running `./regression_tests/run_all.sh --list-tests` discovers **104 tests** acr
 | `imc_postprocess_moving_frame` | `serial` | 1, `--energy_groups_num=4 --montecarlo-polarization` | `imc_postprocess_moving_frame_metrics.txt` | Static energy conserved; outflow loses / inflow gains; DDMC matches IMC |
 | `imc_postprocess_weight_split` | `serial` | 1, `--energy_groups_num=4 --montecarlo-polarization` | `imc_postprocess_weight_split_metrics.txt` | Unbiased weight-window splitting (`transport.split-observer-fraction`), learned cap, and batched generation (grey & MG) |
 | `imc_postprocess_weight_split_mpi` | `mpi` | 4, `--energy_groups_num=4 --montecarlo-polarization` | `imc_postprocess_weight_split_metrics.txt` | MPI parity of weight-window splitting, learned cap, and batched generation |
+| `individual_hydro_multiscale` | `serial mpi` | 1 / 64 (excl.) | `individual_hydro_multiscale_metrics.txt` + `RICH_INDIVIDUAL_PERF_TRACE` | Partial builds `> 0`, 0 hard fallbacks, spread `>= 3`, mass/E/tracer drift `<= 1e-11`, `rho_L1 <= 0.10`, `p_L1 <= 0.15`, `r_diff <= 0.10`, snapshot auto-sync & restart |
+| `individual_self_gravity_fmm_amr` | `serial mpi` | 1 / 64 (excl.) | `individual_self_gravity_fmm_amr_metrics.txt` + `RICH_INDIVIDUAL_PERF_TRACE` | Adaptive Global→ITS entry, 0 hard fallbacks, subset/pruned FMM (`warm_let_rebuilds == 0` MPI), AMR `+ref/-rem` + one-shot AMR, gravity box growth, direct-sum err `<= 0.05`, `eq_l1 <= 0.08`, `eq_diff <= 0.04` |
+| `individual_radhydro_multigroup` | `serial mpi` | 1 / 32 (excl.), `--energy_groups_num=16` | `individual_radhydro_multigroup_metrics.txt` + `RICH_INDIVIDUAL_PERF_TRACE` | Stage A Grey+`DiffusionForce` & Stage B 16g MG+MACE Compton+Doppler+AMR+Dirichlet+restart: 0 hard fallbacks, `compton_hi_growth > 1e-4`, `tg_L1`/`tr_L1`/`spec_L1 <= 0.08`, `etot <= 5e-3`, `mass <= 1e-10` |
 
 ### Hydrodynamics Benchmarks
 
@@ -155,11 +158,35 @@ All four tests build with `--energy_groups_num=4 --montecarlo-polarization` and 
 - **`imc_postprocess_moving_frame`** (`serial`): Hot opaque static core surrounded by a pure-scattering moving envelope; verifies static envelope energy conservation, negative energy gain in outflow, positive gain in inflow, and IMC vs. DDMC agreement (`imc_postprocess_moving_frame_metrics.txt`).
 - **`imc_postprocess_weight_split` & `imc_postprocess_weight_split_mpi`** (`serial` / 4-rank `mpi`): Validates unbiasedness of `transport.split-observer-fraction` weight-window splitting, learned weight caps, and multi-batch source generation (`SOURCE_GENERATION_BATCHES > 1`) in both grey and multigroup transport.
 
+### Individual-Timestep (ITS) Physics Benchmarks
+
+All three physics benchmarks are dual-tagged (`serial mpi`), scaling down point counts in serial for fast turnaround while exercising full distributed scale (32–64 exclusive MPI ranks, `< 5 min` each) in MPI, and exporting `RICH_INDIVIDUAL_PERF_TRACE=1` so `regression_checks.sh` audits actual `INDIVIDUAL_MESH_BUILD` partial builds and asserts zero hard partial-mesh fallbacks:
+
+#### `individual_hydro_multiscale` — Multi-Scale Moving-Mesh Hydrodynamics under ITS
+- **Source:** `regression_tests/cases/individual_hydro_multiscale/test.cpp` (`serial`: 8,000 points; `mpi`: 100,000 points on 64 exclusive ranks).
+- **Setup:** Off-center graded 3D Sedov blast with localized shear flow and a passive scalar tracer (`"blast_dye"`), evolved with `AutoPartial` Voronoi construction, Active-Hilbert `auto_rebalance` (MPI), `verify_partial_build` spot-check, mid-run auto-sync `WriteSnapshot3D` (`WriteSnapshot3DParallel` in MPI), and mid-run `WriteSimulation`/`ReadSimulation` checkpoint/restart, compared against a Global-timestep reference.
+- **Output & validation:** `individual_hydro_multiscale_metrics.txt` and `INDIVIDUAL_MESH_BUILD` trace checked by `check_individual_hydro_multiscale_case`.
+- **Pass criteria:** `partial_mesh_events > 0`, `0` hard partial-mesh fallbacks, `max_bin_spread >= 3`, sparse active fraction `< 0.50`, zero-active MPI rank events `> 0` (when ranks `>= 8`), `verify_partial_build_ok == 1`, `snapshot_autosync_ok == 1`, `restart_verified == 1`, mass/energy/tracer drift `<= 1e-11`, momentum parity vs. Global `<= 1e-2`, shock-radius rel. diff `<= 0.10`, radial density L1 `<= 0.10`, radial pressure L1 `<= 0.15`.
+
+#### `individual_self_gravity_fmm_amr` — Self-Gravitating Polytrope with FMM Micro-LET, AMR, and Gravity Box Growth
+- **Source:** `regression_tests/cases/individual_self_gravity_fmm_amr/test.cpp` (`serial`: 5,000 points; `mpi`: 80,000 points on 64 exclusive ranks).
+- **Setup:** Graded 3D Lane–Emden $n = 3/2$ polytrope (`data/xsi32.txt`, `data/theta32.txt`) with `FastMultipoleAcceleration3D` (`expansionOrder = 4`, `thetaCritical = 0.5`, `leafCapacity = 64`) and `ConservativeForce3D`. Enables the 1-line drop-in `SetAdaptiveIntegrationMode(true, opts)` to verify automatic Global→Individual transition, exercises permanent `SetIndividualAMR` (both core refinements and envelope removals) plus one-shot `RequestIndividualAMR`, performs distributed direct-sum gravity spot-checks post-AMR and post-growth, and executes `GrowDomainAtSynchronizedIndividualState` with refreshed FMM accelerations followed by 4 post-growth ITS events, compared against a Global reference.
+- **Output & validation:** `individual_self_gravity_fmm_amr_metrics.txt` and `INDIVIDUAL_MESH_BUILD` trace checked by `check_individual_self_gravity_fmm_amr_case`.
+- **Pass criteria:** `entered_individual_adaptively == 1`, `partial_events > 0`, `0` hard partial-mesh fallbacks, `max_bin_spread >= 2`, `total_refined > 0 && total_removed > 0`, `one_shot_amr_executed == 1`, `fmm_subset_target_evals > 0`, distributed `fmm_target_pruned_solves > 0` and `warm_let_rebuilds == 0` (MPI), `growth_accelerations_refreshed == 1` (all cells marked `gravity_half_kick_pending`), direct-sum acceleration errors `<= 0.05` (post-AMR and post-growth), pre/post-growth mass drift `<= 1e-10`, equilibrium density L1 `<= 0.08`, Global vs. ITS L1 diff `<= 0.04`, peak central density rel. diff `<= 0.15`.
+
+#### `individual_radhydro_multigroup` — Grey FLD + Directed `DiffusionForce` & 16-Group MG FLD + MACE Compton + Doppler + AMR + Restart
+- **Source:** `regression_tests/cases/individual_radhydro_multigroup/test.cpp` (`serial`: 1,500 points; `mpi`: 16,384 points on 32 exclusive ranks; `--energy_groups_num=16`, `RICH_MG_INDIVIDUAL_PASSIVE_POLICY=dirichlet`).
+- **Setup:** Two coupled rad-hydro stages on an off-center graded optically thick ($\tau_{\rm core} \approx 44$) non-equilibrium hot core ($T_{\rm gas} = 3.5\text{ keV}$, $T_{\rm rad} = 0.9\text{ keV}$, Compton $y \approx 1.31$, radial expansion up to $0.01\,c$), each compared against a Global reference:
+  - **Stage A:** Grey FLD `Diffusion` + directed `DiffusionForce` + grey Compton + moving-mesh hydro under `AutoPartial` ITS.
+  - **Stage B:** 16-group `MultigroupDiffusion` (`FreeFreeAbsorptionOpacityMultigroup`) + MACE Compton (`compton_on=true`) + Superbee Doppler (`doppler_on=true`) + moving-mesh hydro + controlled AMR (`+ref/-rem`) + post-AMR all-active fast path + Dirichlet active–passive defect ledger + mid-run `WriteSimulation`/`ReadSimulation` checkpoint/restart verifying repair and defect ledger preservation.
+- **Output & validation:** `individual_radhydro_multigroup_metrics.txt`, `[mace]` table-collapse log, and `INDIVIDUAL_MESH_BUILD` trace checked by `check_individual_radhydro_multigroup_case`.
+- **Pass criteria:** `0` hard partial-mesh fallbacks, partial builds `> 0` in both stages, MACE Compton table loaded and `compton_hi_growth > 1e-4` (`>= 3 keV` spectral upscattering), `mg_max_spread >= 2`, `mg_refined > 0 && mg_removed > 0`, `mg_all_active_post_amr_events > 0`, `mg_dirichlet_accepted > 0`, `mg_history_complete == 1`, `mg_restart_verified == 1`, mass drift `<= 1e-10` and total gas+radiation energy drift `<= 5e-3` in both stages, `T_gas`/`T_rad` radial L1 `<= 0.08` in both stages, and 16-group spectrum rel. L1 `<= 0.08` vs. Global.
+
 ---
 
-## Part 2: RICH Code-Correctness Regressions (34 Tests)
+## Part 2: RICH Code-Correctness Regressions (35 Tests)
 
-### AMR, Individual Time-Stepping, and Mesh Ownership (8 Tests)
+### AMR, Individual Time-Stepping, and Mesh Ownership (9 Tests)
 
 | Test ID | Tags | Ranks | Purpose & Pass Criterion |
 |---------|------|-------|--------------------------|
@@ -168,6 +195,7 @@ All four tests build with `--energy_groups_num=4 --montecarlo-polarization` and 
 | `amr_distributed_clip` | `mpi` | 64 | Imbalanced distributed `clipCells` (4 refine + 5 remove + 55 idle ranks, `2e5` points); mass & energy `reldiff <= 1e-6` (`AMR_DISTRIBUTED_CLIP_THRESHOLD`), `pass=1` |
 | `amr_neighbor_remove_high_coordinate` | `mpi` | 4 | Adjacent-pair AMR cell removal at large coordinates; verifies removed count, adjacent pairs, and bounded volume growth |
 | `individual_box_growth` | `serial mpi` | 1 / 16 | Sedov blast under individual power-of-two bin stepping; checks synchronized box growth (`UpdateBoxSynchronized`/`BoxGrowthDue`), post-growth events, and mass conservation (`pass=1`) |
+| `individual_time_steps_unit` | `serial mpi` | 1 / 4 (`--energy_groups_num=4`) | Comprehensive ITS unit/contract suite (`tests/newtonian/three_dimensional/individual_time_steps/`): ~40 legacy scheduler/closure/hydro/MG/Compton contracts + 1-line drop-in `SetAdaptiveIntegrationMode(true)` API + raw vs. auto-sync `WriteSnapshot3D` + `ApplySynchronizedIndividualAMR` / one-shot `RequestIndividualAMR` + mid-ITS `WriteSimulation`/`ReadSimulation` restart (including repair/defect ledgers and gravity cache) + all 4 online auto-tuners + 2-ply wake exact conservation + struct-size/FPE hygiene (`pass=1`) |
 | `segmented_hilbert_ownership` | `mpi` | 64 | Segmented Hilbert ownership with multiple curve ranges per rank for load-balancing clustered active cells (`segmented_hilbert_ownership_metrics.txt`, `pass=1`) |
 | `suppressed_exchange_ghosts` | `mpi` | 64 | Distributed Voronoi builds with point exchange suppressed (as used in individual-timestep hydro); verifies position-based ghost routing and owned-cell volume match to serial reference (`<= 1e-8`, `SUPPRESSED_EXCHANGE_MAX_VOLUME_REL_ERROR`) |
 | `root/voronoi_volume` | `serial mpi` | 1 / 64 | Random points in `[0, 1]^3`; total Voronoi volume relative error `< 1e-10` (`VORONOI_VOLUME_MAX_REL_ERROR`), `pass=1` |
@@ -305,6 +333,6 @@ Build directly via `./build_rich.sh <config> --test_name=regression_tests/cases/
 
 ### Unit and Legacy Tests under `tests/`
 
-- **`tests/newtonian/three_dimensional/individual_time_steps/`:** Comprehensive C++ unit-test suite (both serial and MPI modes, built with `./build_rich.sh <config> --test_name=tests/newtonian/three_dimensional/individual_time_steps`). Covers the power-of-two individual-timestep scheduler, bin-spread cap (`RICH_INDIVIDUAL_MAX_BIN_SPREAD`), wake accounting, anchored initialization, AMR coupling, partial Voronoi/ActiveMeshView geometry, remote-neighbor bin closure and competing MPI requests, distributed active exchanges and collective failure propagation, cell-block CSR / forward Gauss-Seidel / rank-local ILU(0), precomputed Compton linear tables, spectral positivity repair, and radiation retry/entry-probe controllers.
+- **`tests/newtonian/three_dimensional/individual_time_steps/` (registered in THUNDER as `individual_time_steps_unit`):** Comprehensive C++ unit-test suite (both serial and 4-rank MPI modes, built with `--energy_groups_num=4` or via `./regression_tests/run_all.sh --test individual_time_steps_unit`). Covers the power-of-two individual-timestep scheduler, bin-spread cap (`RICH_INDIVIDUAL_MAX_BIN_SPREAD`), wake accounting, anchored initialization, AMR coupling, partial Voronoi/ActiveMeshView geometry, remote-neighbor bin closure and competing MPI requests, distributed active exchanges and collective failure propagation, cell-block CSR / forward Gauss-Seidel / rank-local ILU(0), precomputed Compton linear tables, spectral positivity repair, radiation retry/entry-probe controllers, 1-line drop-in adaptive mode, auto-sync snapshot & mid-ITS checkpoint/restart round-trips, all 4 online auto-tuners, 2-ply wake conservation, and struct-size/FPE hygiene.
 - **`tests/newtonian/three_dimensional/distributed_gravity_streaming/`:** 4-rank MPI unit test validating `DistributedGravityCalculator` streaming modes against direct summation (`1e-11` direct / `1e-14` mode tolerance).
 - **Other `tests/` suites:** 3D tests (`conservation_lagrangian`, `riemann_profiles_1`, `sedov_taylor`), common/1D/2D Newtonian hydrodynamics tests (`tests/newtonian/common/`, `one_dimensional/`, `two_dimensional/`), and tessellation tests (`tests/tessellation/calc_face_vertex_velocity/`, `parallel_delaunay/`).

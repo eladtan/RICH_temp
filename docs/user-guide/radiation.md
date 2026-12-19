@@ -54,7 +54,7 @@ simulation.addPhysics(rad_step);
 - `convergence_floor_factor_` (default `4e-5`) and `clamp_conservative_negative_` (default `false`): control solver floor handling for unresolved negative cell energies.
 - `compton_tracer_gate_` (default `1`; set `-1` to apply implicit grey Compton to every cell regardless of tracer 1).
 - `implicit_enthalpy_advection_` (default `false`; global-step opt-in only, throws if enabled with individual timesteps): moves isotropic radiation enthalpy advection into the implicit solve.
-- `RICH_RADIATION_MOMENTUM_POSITIVITY=1` (runtime env var, default `0`): enables positivity-preserving upwind lumping of the velocity/momentum coupling and kinetic/thermal exchange caps (`L = 0.5`); see [Individual Timesteps > Momentum positivity](individual-timesteps.md#momentum-positivity-grey-diffusion).
+- `RICH_RADIATION_MOMENTUM_POSITIVITY=0|1` (runtime env var, default `1`): enables positivity-preserving upwind lumping of the velocity/momentum coupling and kinetic/thermal exchange caps (`L = 0.5`; set `0` to disable); see [Individual Timesteps > Momentum positivity](individual-timesteps.md#momentum-positivity-grey-diffusion).
 
 ### Grey Opacity Tables (`data/STA/`)
 

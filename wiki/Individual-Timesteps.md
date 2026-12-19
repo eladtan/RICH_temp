@@ -132,7 +132,7 @@ Radiation diffusion in individual mode solves an active-only implicit system (`N
 - **Transactional fractional retry:** A failed positivity, Fleck-factor, diagonal, or solver check rolls back active/passive/accounting state, halves the candidate fraction, and sets a safe ceiling with an eight-acceptance recovery cooldown. Attributed cell-local rejections limit only the failing stable cell IDs rather than the entire active set. Multigroup Compton failures attempt a split absorption-only + local Compton retry before halving.
 - **Cell-block Jacobi preconditioner:** Multigroup diffusion extracts and LU-factors the same-cell `N_groups x N_groups` block (with scalar Jacobi fallback for singular/unsafe blocks and zero extra MPI communication), solving for corrections `x = x0 + delta`.
 - **All-active fast path:** When every globally owned cell is active with matching intervals and canonical mapping, grey and multigroup diffusion collectively delegate to the global matrix path.
-- **Grey momentum positivity (`RICH_RADIATION_MOMENTUM_POSITIVITY=1`):** Lumps positive velocity-term excess onto the diagonal and applies energy-conserving kinetic and thermal caps to prevent negative radiation energy solutions in stiff velocity-coupled regimes (failing cells print `RICH_RADIATION_MOMENTUM_FAILURE` when `RICH_RUNTIME_LOG=detailed`). Note also that `Diffusion::implicit_enthalpy_advection_` is a global-step opt-in only and throws if enabled under individual timesteps.
+- **Grey momentum positivity (`RICH_RADIATION_MOMENTUM_POSITIVITY=1`, default on):** Lumps positive velocity-term excess onto the diagonal and applies energy-conserving kinetic and thermal caps to prevent negative radiation energy solutions in stiff velocity-coupled regimes (set `0` to disable; failing cells print `RICH_RADIATION_MOMENTUM_FAILURE` when `RICH_RUNTIME_LOG=detailed`). Note also that `Diffusion::implicit_enthalpy_advection_` is a global-step opt-in only and throws if enabled under individual timesteps.
 
 ### Monte Carlo Exclusion
 
@@ -194,7 +194,7 @@ All runtime toggles are validated collectively across MPI ranks (mismatches thro
 | `RICH_INDIVIDUAL_WAKE_CHANGE_FRACTION` | `0.25` | Number in `(0, 1]`; passive conserved-change wake threshold |
 | `RICH_INDIVIDUAL_MESH_DRIFT_FRACTION` | `0.25` | Number in `[0, 1]`; approaching-pair generator closure limit (`0` disables) |
 | `RICH_MG_INDIVIDUAL_PASSIVE_POLICY` | `dirichlet` | `dirichlet`, `legacy`, or `shadow` passive boundary treatment for diffusion |
-| `RICH_RADIATION_MOMENTUM_POSITIVITY` | `0` | `1` enables positivity-preserving velocity-term lumping and energy-conserving caps in grey diffusion |
+| `RICH_RADIATION_MOMENTUM_POSITIVITY` | `1` | `1` (default) enables positivity-preserving velocity-term lumping and energy-conserving caps in grey diffusion (`0` disables) |
 | `RICH_INDIVIDUAL_PERF_TRACE` | `0` | Strict boolean enabling detailed per-phase individual performance trace records |
 | `RICH_INDIVIDUAL_STATE_HASH` | `0` | Boolean enabling deterministic state hash diagnostics |
 
@@ -212,7 +212,14 @@ cd tests/newtonian/three_dimensional/individual_time_steps
 test -f test_passed.res
 ```
 
-Registered individual-timestep regression tests (such as `amr_random_individual`, `individual_box_growth`, `segmented_hilbert_ownership`, and `suppressed_exchange_ghosts`) can be listed with `./regression_tests/run_all.sh --list-tests`. The standalone radiation-shock individual harness `regression_tests/cases/lane_radiation_shock_individual` is built directly via `build_rich.sh` (not registered in `run_all.sh`). See [Running Regression Tests](Running-Regression-Tests) and [Regression Test Catalog](Regression-Test-Catalog).
+Registered dual-mode (`serial mpi`) individual-timestep regression tests include:
+
+- `individual_time_steps_unit` (1 / 4 ranks, `--energy_groups_num=4`) -- wraps `tests/newtonian/three_dimensional/individual_time_steps/` (~40 legacy scheduler/closure/sparse-solver contracts + drop-in adaptive API + auto-sync snapshots + mid-ITS restart + all 4 online auto-tuners + 2-ply wake conservation + struct/FPE hygiene).
+- `individual_hydro_multiscale` (1 / 64 ranks) -- multi-scale 3D moving-mesh Sedov blast with shear + passive tracer, `AutoPartial` Voronoi (0 hard fallbacks), Active-Hilbert `auto_rebalance`, 0-active MPI ranks, auto-sync snapshot + restart, exact conservation, and Global parity.
+- `individual_self_gravity_fmm_amr` (1 / 64 ranks) -- Lane–Emden $n=3/2$ polytrope with 1-line `SetAdaptiveIntegrationMode(true)` Global→ITS switch, incremental FMM (`P=4, \theta=0.5`) target pruning with 0 warm LET rebuilds, permanent + one-shot AMR, gravity box growth, and direct-sum gravity spot-checks.
+- `individual_radhydro_multigroup` (1 / 32 ranks, `--energy_groups_num=16`) -- Stage A Grey FLD + directed `DiffusionForce` + grey Compton and Stage B 16-group MG FLD + MACE Compton + Superbee Doppler + AMR + post-AMR all-active fast path + Dirichlet defect ledger + mid-run restart, both vs. Global references.
+
+Additional registered individual-timestep infrastructure tests (`amr_random_individual`, `individual_box_growth`, `segmented_hilbert_ownership`, and `suppressed_exchange_ghosts`) can also be listed with `./regression_tests/run_all.sh --list-tests`. The standalone radiation-shock individual harness `regression_tests/cases/lane_radiation_shock_individual` is built directly via `build_rich.sh` (not registered in `run_all.sh`). See [Running Regression Tests](Running-Regression-Tests) and [Regression Test Catalog](Regression-Test-Catalog).
 
 ## See Also
 

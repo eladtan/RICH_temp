@@ -893,8 +893,9 @@ bool Diffusion::MomentumPositivityEnabled()
     static bool const enabled = []()
     {
         char const* const text = std::getenv("RICH_RADIATION_MOMENTUM_POSITIVITY");
-        int value = text != nullptr && std::string(text) == "1" ? 1 : 0;
-        int invalid = text != nullptr && text[0] != '\0' && std::string(text) != "0" && std::string(text) != "1" ? 1 : 0;
+        bool const configured = text != nullptr && text[0] != '\0';
+        int value = configured && std::string(text) == "0" ? 0 : 1;
+        int invalid = configured && std::string(text) != "0" && std::string(text) != "1" ? 1 : 0;
         int extrema[3] = {value, -value, invalid};
 #ifdef RICH_MPI
         MPI_Allreduce(MPI_IN_PLACE, extrema, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);

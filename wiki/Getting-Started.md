@@ -143,7 +143,7 @@ For interactive SLURM planning, OpenMP thread placement, and GPU/VOLT configurat
 
 ## Running Regression Tests
 
-List all 104 unified regression tests (default mode runs the 48 serial-tagged tests; pass `--with-mpi` to run all 104):
+List all 108 unified regression tests (default mode runs the 52 serial-tagged tests; pass `--with-mpi` to run all 108):
 
 ```bash
 ./regression_tests/run_all.sh --list-tests

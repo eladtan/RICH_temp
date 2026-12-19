@@ -1,0 +1,17 @@
+# THUNDER regression metadata: Grey FLD + Directed DiffusionForce AND 16-Group
+# Multigroup FLD + MACE Compton + Superbee Doppler + Moving-Mesh Hydro + AMR
+# + Dirichlet Active-Passive Defect Ledger + Mid-Run Checkpoint/Restart under ITS.
+TEST_ID="individual_radhydro_multigroup"
+TAGS="serial mpi"
+CATEGORY="physics"
+BUILD_TEST_NAME="regression_tests/cases/individual_radhydro_multigroup"
+BUILD_ARGS="--energy_groups_num=16"
+RUN_DIR_REL="regression_tests/cases/individual_radhydro_multigroup"
+CHECK_FUNCTION="check_individual_radhydro_multigroup_case"
+RUN_COMMAND_SERIAL='export RICH_MG_INDIVIDUAL_PASSIVE_POLICY=dirichlet RICH_INDIVIDUAL_PERF_TRACE=1 && "${RICH_BIN}"'
+RUN_MODE_SERIAL="direct"
+RUN_COMMAND_MPI='export RICH_MG_INDIVIDUAL_PASSIVE_POLICY=dirichlet RICH_INDIVIDUAL_PERF_TRACE=1 && mpirun -np ${SLURM_NTASKS} "${RICH_BIN}"'
+RUN_MODE_MPI="slurm"
+SLURM_NTASKS_MPI="32"
+SLURM_EXCLUSIVE_MPI="1"
+SLURM_TIME_LIMIT="00:25:00"

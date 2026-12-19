@@ -1,0 +1,16 @@
+# THUNDER regression metadata: self-gravitating hydro + incremental FMM micro-LET
+# + controlled AMR (permanent + one-shot RequestIndividualAMR) + 1-line adaptive
+# Global->Individual transition + FMM gravity box growth under ITS.
+TEST_ID="individual_self_gravity_fmm_amr"
+TAGS="serial mpi"
+CATEGORY="physics"
+BUILD_TEST_NAME="regression_tests/cases/individual_self_gravity_fmm_amr"
+RUN_DIR_REL="regression_tests/cases/individual_self_gravity_fmm_amr"
+CHECK_FUNCTION="check_individual_self_gravity_fmm_amr_case"
+RUN_COMMAND_SERIAL='export RICH_INDIVIDUAL_PERF_TRACE=1 && "${RICH_BIN}"'
+RUN_MODE_SERIAL="direct"
+RUN_COMMAND_MPI='export RICH_INDIVIDUAL_PERF_TRACE=1 && mpirun -np ${SLURM_NTASKS} "${RICH_BIN}"'
+RUN_MODE_MPI="slurm"
+SLURM_NTASKS_MPI="64"
+SLURM_EXCLUSIVE_MPI="1"
+SLURM_TIME_LIMIT="00:25:00"

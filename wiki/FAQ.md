@@ -78,9 +78,9 @@ No. `RadiationMCStep` (IMC and DDMC) requires global timesteps and throws `std::
 ### How do I run the regression suite?
 
 ```bash
-./regression_tests/run_all.sh --list-tests       # list all 104 unified tests
+./regression_tests/run_all.sh --list-tests       # list all 108 unified tests
 ./regression_tests/run_all.sh                    # serial tests (default)
-./regression_tests/run_all.sh --with-mpi         # all 104 serial + MPI tests
+./regression_tests/run_all.sh --with-mpi         # all 108 serial + MPI tests
 ./regression_tests/run_all.sh --test sod_1d --local --verbose
 ```
 

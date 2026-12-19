@@ -402,7 +402,7 @@ public:
 
     bool MatrixBuildRejected() const override;
 
-    // RICH_RADIATION_MOMENTUM_POSITIVITY=1 (default off): positivity-preserving,
+    // RICH_RADIATION_MOMENTUM_POSITIVITY=0|1 (default on): positivity-preserving,
     // energy-consistent treatment of the velocity (momentum/relativity) term
     // of the gray matrix on interior faces with hydro on.  Agreed across ranks
     // at first (collective) use.  See docs/fixes/radiation-momentum-positivity-design-2026-09-30.md.

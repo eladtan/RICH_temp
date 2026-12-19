@@ -3640,3 +3640,279 @@ check_imc_postprocess_nearest_cell_mpi_case() {
     set_check_msg "every point taken once, by the cell of its global nearest generator (the old lookup misses ${old_wrong:-?} points here)"
     return 0
 }
+
+check_individual_time_steps_unit_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/individual_time_steps_unit_metrics.txt"
+    local fail_file="${run_dir}/individual_time_steps_failure.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if [[ -f "$fail_file" ]]; then
+        set_check_msg "individual_time_steps_unit failed: $(head -n 1 "$fail_file")"
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale individual_time_steps_unit_metrics.txt"
+        return 1
+    fi
+
+    local mode pass_flag legacy dropin ckpt tuners wake struct_fpe
+    mode=$(awk '$1 == "mode" { print $2 }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    legacy=$(awk '$1 == "legacy_unit_passed" { print $2 }' "$metrics_file")
+    dropin=$(awk '$1 == "dropin_api_passed" { print $2 }' "$metrics_file")
+    ckpt=$(awk '$1 == "checkpoint_restart_passed" { print $2 }' "$metrics_file")
+    tuners=$(awk '$1 == "auto_tuners_passed" { print $2 }' "$metrics_file")
+    wake=$(awk '$1 == "two_ply_wake_conservation_passed" { print $2 }' "$metrics_file")
+    struct_fpe=$(awk '$1 == "struct_fpe_passed" { print $2 }' "$metrics_file")
+
+    if [[ "$pass_flag" != "1" || "$legacy" != "1" || "$dropin" != "1" ||
+          "$ckpt" != "1" || "$tuners" != "1" || "$wake" != "1" || "$struct_fpe" != "1" ]]; then
+        set_check_msg "individual_time_steps_unit sub-suite failed (mode=${mode:-?}, pass=${pass_flag:-?}, legacy=${legacy:-?}, dropin=${dropin:-?}, ckpt=${ckpt:-?}, tuners=${tuners:-?}, wake=${wake:-?}, struct=${struct_fpe:-?})"
+        return 1
+    fi
+
+    set_check_msg "ITS unit suite passed (${mode}): legacy contracts + drop-in API + checkpoint/restart + 4 auto-tuners + 2-ply wake conservation + struct/FPE"
+    return 0
+}
+
+check_individual_hydro_multiscale_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/individual_hydro_multiscale_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale individual_hydro_multiscale_metrics.txt"
+        return 1
+    fi
+
+    local mode pass_flag partial_events max_spread min_active zero_active
+    local verify_ok snap_ok restart_ok mass_d mom_vs_g energy_d tracer_d rho_l1 p_l1 r_diff
+    mode=$(awk '$1 == "mode" { print $2 }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    partial_events=$(awk '$1 == "partial_mesh_events" { print $2 }' "$metrics_file")
+    max_spread=$(awk '$1 == "max_bin_spread" { print $2 }' "$metrics_file")
+    min_active=$(awk '$1 == "min_active_fraction" { print $2 }' "$metrics_file")
+    zero_active=$(awk '$1 == "zero_active_rank_events" { print $2 }' "$metrics_file")
+    verify_ok=$(awk '$1 == "verify_partial_build_ok" { print $2 }' "$metrics_file")
+    snap_ok=$(awk '$1 == "snapshot_autosync_ok" { print $2 }' "$metrics_file")
+    restart_ok=$(awk '$1 == "restart_verified" { print $2 }' "$metrics_file")
+    mass_d=$(awk '$1 == "mass_rel_drift" { print $2 }' "$metrics_file")
+    mom_vs_g=$(awk '$1 == "momentum_global_vs_its_diff" { print $2 }' "$metrics_file")
+    energy_d=$(awk '$1 == "energy_rel_drift" { print $2 }' "$metrics_file")
+    tracer_d=$(awk '$1 == "tracer_rel_drift" { print $2 }' "$metrics_file")
+    rho_l1=$(awk '$1 == "rho_profile_l1_rel_diff" { print $2 }' "$metrics_file")
+    p_l1=$(awk '$1 == "p_profile_l1_rel_diff" { print $2 }' "$metrics_file")
+    r_diff=$(awk '$1 == "shock_radius_rel_diff" { print $2 }' "$metrics_file")
+
+    if [[ "$pass_flag" != "1" || "$verify_ok" != "1" || "$snap_ok" != "1" || "$restart_ok" != "1" ]]; then
+        set_check_msg "individual_hydro_multiscale failed flags (pass=${pass_flag:-?}, verify=${verify_ok:-?}, snap=${snap_ok:-?}, restart=${restart_ok:-?})"
+        return 1
+    fi
+    if ! is_finite_number "$mass_d" || ! is_finite_number "$mom_vs_g" ||
+       ! is_finite_number "$energy_d" || ! is_finite_number "$tracer_d" ||
+       ! is_finite_number "$rho_l1" || ! is_finite_number "$p_l1" || ! is_finite_number "$r_diff"; then
+        set_check_msg "individual_hydro_multiscale emitted non-finite metric"
+        return 1
+    fi
+
+    local trace_partial trace_hard_fallbacks
+    trace_partial=$(awk '/INDIVIDUAL_MESH_BUILD/ && /result=partial/ { c++ } END { print c + 0 }' "$stdout_log")
+    trace_hard_fallbacks=$(awk '/INDIVIDUAL_MESH_BUILD/ && /result=full/ && /attempts=[1-9]/ && !/reason=expanded_closure_threshold/ { c++ } END { print c + 0 }' "$stdout_log")
+    if (( trace_partial < 1 || partial_events < 1 )); then
+        set_check_msg "individual_hydro_multiscale executed no partial mesh builds (trace=${trace_partial}, events=${partial_events})"
+        return 1
+    fi
+    if (( trace_hard_fallbacks > 0 )); then
+        set_check_msg "individual_hydro_multiscale suffered ${trace_hard_fallbacks} hard partial-mesh fallback(s)"
+        return 1
+    fi
+    if (( max_spread < 3 )); then
+        set_check_msg "individual_hydro_multiscale bin spread ${max_spread} < 3"
+        return 1
+    fi
+    if ! awk -v m="$mass_d" -v p="$mom_vs_g" -v e="$energy_d" -v t="$tracer_d" \
+             -v rl="$rho_l1" -v pl="$p_l1" -v rd="$r_diff" \
+             'BEGIN { exit !(m <= 1e-11 && p <= 1e-2 && e <= 1e-11 && t <= 1e-11 && rl <= 0.10 && pl <= 0.15 && rd <= 0.10) }'; then
+        set_check_msg "individual_hydro_multiscale conservation/parity out of bounds (mass=${mass_d}, mom_vs_g=${mom_vs_g}, E=${energy_d}, tr=${tracer_d}, rho_L1=${rho_l1}, p_L1=${p_l1}, r_diff=${r_diff})"
+        return 1
+    fi
+
+    set_check_msg "ITS hydro multiscale passed (${mode}): partial=${trace_partial}, hard_fallbacks=0, spread=${max_spread}, min_act=${min_active}, zero_act_ev=${zero_active}, rho_L1=${rho_l1}, mass_drift=${mass_d}"
+    return 0
+}
+
+check_individual_self_gravity_fmm_amr_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/individual_self_gravity_fmm_amr_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale individual_self_gravity_fmm_amr_metrics.txt"
+        return 1
+    fi
+
+    local mode pass_flag entered partial_ev max_spread refined removed one_shot
+    local subset_evals pruned warm_solves warm_rebuilds err_amr err_growth growth_refreshed
+    local mass_d post_mass_d eq_l1 eq_diff rho_diff
+    mode=$(awk '$1 == "mode" { print $2 }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    entered=$(awk '$1 == "entered_individual_adaptively" { print $2 }' "$metrics_file")
+    partial_ev=$(awk '$1 == "partial_events" { print $2 }' "$metrics_file")
+    max_spread=$(awk '$1 == "max_bin_spread" { print $2 }' "$metrics_file")
+    refined=$(awk '$1 == "total_refined" { print $2 }' "$metrics_file")
+    removed=$(awk '$1 == "total_removed" { print $2 }' "$metrics_file")
+    one_shot=$(awk '$1 == "one_shot_amr_executed" { print $2 }' "$metrics_file")
+    subset_evals=$(awk '$1 == "fmm_subset_target_evals" { print $2 }' "$metrics_file")
+    pruned=$(awk '$1 == "fmm_target_pruned_solves" { print $2 }' "$metrics_file")
+    warm_solves=$(awk '$1 == "warm_fmm_solves" { print $2 }' "$metrics_file")
+    warm_rebuilds=$(awk '$1 == "warm_let_rebuilds" { print $2 }' "$metrics_file")
+    err_amr=$(awk '$1 == "direct_err_post_amr" { print $2 }' "$metrics_file")
+    err_growth=$(awk '$1 == "direct_err_post_growth" { print $2 }' "$metrics_file")
+    growth_refreshed=$(awk '$1 == "growth_accelerations_refreshed" { print $2 }' "$metrics_file")
+    mass_d=$(awk '$1 == "mass_rel_drift" { print $2 }' "$metrics_file")
+    post_mass_d=$(awk '$1 == "post_growth_mass_drift" { print $2 }' "$metrics_file")
+    eq_l1=$(awk '$1 == "its_equilibrium_l1" { print $2 }' "$metrics_file")
+    eq_diff=$(awk '$1 == "eq_l1_diff" { print $2 }' "$metrics_file")
+    rho_diff=$(awk '$1 == "max_rho_rel_diff" { print $2 }' "$metrics_file")
+
+    if [[ "$pass_flag" != "1" || "$entered" != "1" || "$one_shot" != "1" || "$growth_refreshed" != "1" ]]; then
+        set_check_msg "individual_self_gravity_fmm_amr failed flags (pass=${pass_flag:-?}, adaptive_entry=${entered:-?}, one_shot=${one_shot:-?}, growth_refreshed=${growth_refreshed:-?})"
+        return 1
+    fi
+    if ! is_finite_number "$err_amr" || ! is_finite_number "$err_growth" ||
+       ! is_finite_number "$mass_d" || ! is_finite_number "$post_mass_d" ||
+       ! is_finite_number "$eq_l1" || ! is_finite_number "$eq_diff" || ! is_finite_number "$rho_diff"; then
+        set_check_msg "individual_self_gravity_fmm_amr emitted non-finite metric"
+        return 1
+    fi
+
+    local trace_partial trace_hard_fallbacks
+    trace_partial=$(awk '/INDIVIDUAL_MESH_BUILD/ && /result=partial/ { c++ } END { print c + 0 }' "$stdout_log")
+    trace_hard_fallbacks=$(awk '/INDIVIDUAL_MESH_BUILD/ && /result=full/ && /attempts=[1-9]/ && !/reason=expanded_closure_threshold/ { c++ } END { print c + 0 }' "$stdout_log")
+    if (( trace_partial < 1 || partial_ev < 1 )); then
+        set_check_msg "individual_self_gravity_fmm_amr executed no partial mesh builds"
+        return 1
+    fi
+    if (( trace_hard_fallbacks > 0 )); then
+        set_check_msg "individual_self_gravity_fmm_amr suffered ${trace_hard_fallbacks} hard partial-mesh fallback(s)"
+        return 1
+    fi
+    if (( max_spread < 2 || refined < 1 || removed < 1 || subset_evals < 1 )); then
+        set_check_msg "individual_self_gravity_fmm_amr incomplete coverage (spread=${max_spread}, refined=${refined}, removed=${removed}, subset_fmm=${subset_evals})"
+        return 1
+    fi
+    if [[ "$mode" == "mpi" ]] && (( pruned < 1 )); then
+        set_check_msg "individual_self_gravity_fmm_amr had zero distributed FMM target-pruned solves in MPI mode"
+        return 1
+    fi
+    if [[ "$mode" == "mpi" ]] && (( warm_rebuilds > 0 )); then
+        set_check_msg "individual_self_gravity_fmm_amr triggered ${warm_rebuilds} warm FMM LET rebuild(s) across ${warm_solves} warm solves"
+        return 1
+    fi
+    if ! awk -v ea="$err_amr" -v eg="$err_growth" -v m="$mass_d" -v pm="$post_mass_d" \
+             -v eq="$eq_l1" -v ed="$eq_diff" -v rd="$rho_diff" \
+             'BEGIN { exit !(ea <= 0.05 && eg <= 0.05 && m <= 1e-10 && pm <= 1e-10 && eq <= 0.08 && ed <= 0.04 && rd <= 0.15) }'; then
+        set_check_msg "individual_self_gravity_fmm_amr accuracy/parity out of bounds (err_amr=${err_amr}, err_growth=${err_growth}, mass=${mass_d}, eq_l1=${eq_l1}, eq_diff=${eq_diff}, rho_diff=${rho_diff})"
+        return 1
+    fi
+
+    set_check_msg "ITS self-gravity FMM+AMR passed (${mode}): adaptive_entry=1, partial=${trace_partial}, fallbacks=0, subset_fmm=${subset_evals}, pruned_fmm=${pruned}, warm_let_rebuilds=${warm_rebuilds}/${warm_solves}, amr=+${refined}/-${removed}, direct_err=${err_amr}/${err_growth}, eq_l1=${eq_l1}"
+    return 0
+}
+
+check_individual_radhydro_multigroup_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/individual_radhydro_multigroup_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale individual_radhydro_multigroup_metrics.txt"
+        return 1
+    fi
+
+    local mode pass_flag g_partial g_mass g_etot g_tg g_tr
+    local m_partial m_spread m_post_amr m_ref m_rem m_restart m_dir_acc m_hist
+    local c_growth m_mass m_etot m_tg m_tr m_spec
+    mode=$(awk '$1 == "mode" { print $2 }' "$metrics_file")
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    g_partial=$(awk '$1 == "grey_partial_events" { print $2 }' "$metrics_file")
+    g_mass=$(awk '$1 == "grey_mass_drift" { print $2 }' "$metrics_file")
+    g_etot=$(awk '$1 == "grey_etot_drift" { print $2 }' "$metrics_file")
+    g_tg=$(awk '$1 == "grey_tg_l1" { print $2 }' "$metrics_file")
+    g_tr=$(awk '$1 == "grey_tr_l1" { print $2 }' "$metrics_file")
+    m_partial=$(awk '$1 == "mg_partial_events" { print $2 }' "$metrics_file")
+    m_spread=$(awk '$1 == "mg_max_spread" { print $2 }' "$metrics_file")
+    m_post_amr=$(awk '$1 == "mg_all_active_post_amr_events" { print $2 }' "$metrics_file")
+    m_ref=$(awk '$1 == "mg_refined" { print $2 }' "$metrics_file")
+    m_rem=$(awk '$1 == "mg_removed" { print $2 }' "$metrics_file")
+    m_restart=$(awk '$1 == "mg_restart_verified" { print $2 }' "$metrics_file")
+    m_dir_acc=$(awk '$1 == "mg_dirichlet_accepted" { print $2 }' "$metrics_file")
+    m_hist=$(awk '$1 == "mg_history_complete" { print $2 }' "$metrics_file")
+    c_growth=$(awk '$1 == "compton_hi_growth" { print $2 }' "$metrics_file")
+    m_mass=$(awk '$1 == "mg_mass_drift" { print $2 }' "$metrics_file")
+    m_etot=$(awk '$1 == "mg_etot_drift" { print $2 }' "$metrics_file")
+    m_tg=$(awk '$1 == "mg_tg_l1" { print $2 }' "$metrics_file")
+    m_tr=$(awk '$1 == "mg_tr_l1" { print $2 }' "$metrics_file")
+    m_spec=$(awk '$1 == "mg_spec_l1" { print $2 }' "$metrics_file")
+
+    if [[ "$pass_flag" != "1" || "$m_restart" != "1" || "$m_hist" != "1" ]]; then
+        set_check_msg "individual_radhydro_multigroup failed flags (pass=${pass_flag:-?}, restart=${m_restart:-?}, history_complete=${m_hist:-?})"
+        return 1
+    fi
+    if ! is_finite_number "$g_mass" || ! is_finite_number "$g_etot" ||
+       ! is_finite_number "$g_tg" || ! is_finite_number "$g_tr" ||
+       ! is_finite_number "$c_growth" || ! is_finite_number "$m_mass" ||
+       ! is_finite_number "$m_etot" || ! is_finite_number "$m_tg" ||
+       ! is_finite_number "$m_tr" || ! is_finite_number "$m_spec"; then
+        set_check_msg "individual_radhydro_multigroup emitted non-finite metric"
+        return 1
+    fi
+
+    local trace_partial trace_hard_fallbacks mace_loaded
+    trace_partial=$(awk '/INDIVIDUAL_MESH_BUILD/ && /result=partial/ { c++ } END { print c + 0 }' "$stdout_log")
+    trace_hard_fallbacks=$(awk '/INDIVIDUAL_MESH_BUILD/ && /result=full/ && /attempts=[1-9]/ && !/reason=expanded_closure_threshold/ { c++ } END { print c + 0 }' "$stdout_log")
+    mace_loaded=$(grep -c '\[mace\]' "$stdout_log" || true)
+    if (( trace_partial < 1 || g_partial < 1 || m_partial < 1 )); then
+        set_check_msg "individual_radhydro_multigroup executed insufficient partial builds (trace=${trace_partial}, grey=${g_partial}, mg=${m_partial})"
+        return 1
+    fi
+    if (( trace_hard_fallbacks > 0 )); then
+        set_check_msg "individual_radhydro_multigroup suffered ${trace_hard_fallbacks} hard partial-mesh fallback(s)"
+        return 1
+    fi
+    if (( mace_loaded < 1 || m_dir_acc < 1 || m_spread < 2 || m_ref < 1 || m_rem < 1 || m_post_amr < 1 )); then
+        set_check_msg "individual_radhydro_multigroup incomplete coverage (mace=${mace_loaded}, dirichlet=${m_dir_acc}, spread=${m_spread}, amr=+${m_ref}/-${m_rem}, post_amr=${m_post_amr})"
+        return 1
+    fi
+    if ! awk -v gm="$g_mass" -v ge="$g_etot" -v gtg="$g_tg" -v gtr="$g_tr" \
+             -v cg="$c_growth" -v mm="$m_mass" -v me="$m_etot" \
+             -v mtg="$m_tg" -v mtr="$m_tr" -v ms="$m_spec" \
+             'BEGIN { exit !(gm <= 1e-10 && ge <= 5e-3 && gtg <= 0.08 && gtr <= 0.08 && cg > 1e-4 && mm <= 1e-10 && me <= 5e-3 && mtg <= 0.08 && mtr <= 0.08 && ms <= 0.08) }'; then
+        set_check_msg "individual_radhydro_multigroup accuracy/Compton/conservation out of bounds (grey_tg=${g_tg}, mg_tg=${m_tg}, mg_tr=${m_tr}, spec=${m_spec}, compton_hi=${c_growth}, etot=${m_etot})"
+        return 1
+    fi
+
+    set_check_msg "ITS rad-hydro Grey+DiffusionForce & 16g MG+Compton+Doppler+AMR passed (${mode}): partial=${trace_partial}, fallbacks=0, dirichlet=${m_dir_acc}, compton_hi=+${c_growth}, tg_L1=${m_tg}, tr_L1=${m_tr}, spec_L1=${m_spec}"
+    return 0
+}

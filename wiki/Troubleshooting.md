@@ -58,7 +58,7 @@ Common causes: negative density/pressure, extreme timestep, degenerate Voronoi c
 - Lower the hydro CFL (e.g., `0.3` -> `0.15`).
 - Check initial conditions ensure `pressure = eos.de2p(...)` consistently.
 - Run with `gnuDebug` or `--assert` to trap the first invalid state.
-- For stiff velocity-coupled grey diffusion, enable `RICH_RADIATION_MOMENTUM_POSITIVITY=1`.
+- For stiff velocity-coupled grey diffusion, keep `RICH_RADIATION_MOMENTUM_POSITIVITY` at its default (`1`, enabled).
 
 ### Individual Timesteps Errors
 

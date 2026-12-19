@@ -165,7 +165,7 @@ Replace `<partition>` with your cluster's SLURM partition name, or use [`runner/
 Verify your installation using the THUNDER regression runner:
 
 ```bash
-# Inspect the 104 unified tests (RICH, STORM, MadVoro)
+# Inspect the 108 unified tests (RICH, STORM, MadVoro)
 ./regression_tests/run_all.sh --list-tests
 
 # Run serial tests (the default mode; add --local to run outside SLURM)

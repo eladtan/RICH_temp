@@ -53,6 +53,7 @@
 #include "Radiation/conj_grad_solve.hpp"
 #include "Radiation/SpectralPositivity.hpp"
 #include "CMMC/src/compton_matrix_mc.hpp"
+#include "its_dropin_and_tuners_tests.hpp"
 #ifdef RICH_MPI
 #include <mpi.h>
 #include "mpi/mpi_commands.hpp"
@@ -9818,6 +9819,8 @@ int main(int argc, char** argv)
 
     int status = 0;
     std::string failure;
+    int legacy_unit_passed = 0;
+    ItsDropInAndTunersSummary its_summary;
     try
     {
         char const* const active_hilbert_compatibility_test =
@@ -9899,6 +9902,9 @@ int main(int argc, char** argv)
             testGreyFractionalCandidateRefresh();
             TEST_MARKER("remote_active_face_postcg");
             testRemoteActiveFacePostCGMPI();
+            legacy_unit_passed = 1;
+            TEST_MARKER("its_dropin_and_tuners");
+            runItsDropInAndTunersTests(its_summary);
             TEST_MARKER("all_done");
 #else
             testSchedulerAndAMR();
@@ -9929,6 +9935,8 @@ int main(int argc, char** argv)
             testIndividualRadiationEntryProbeController();
             testIndividualRadiationEntryProbeRealSolver();
             testGreyFractionalCandidateRefresh();
+            legacy_unit_passed = 1;
+            runItsDropInAndTunersTests(its_summary);
 #endif
         }
     }
@@ -9945,6 +9953,20 @@ int main(int argc, char** argv)
     status = global_status;
 #endif
     if(rank == 0) {
+        std::ofstream metrics("individual_time_steps_unit_metrics.txt");
+#ifdef RICH_MPI
+        metrics << "mode mpi\n";
+#else
+        metrics << "mode serial\n";
+#endif
+        metrics << "pass " << (status == 0 ? 1 : 0) << "\n"
+                << "legacy_unit_passed " << legacy_unit_passed << "\n"
+                << "dropin_api_passed " << its_summary.dropin_api_passed << "\n"
+                << "checkpoint_restart_passed " << its_summary.checkpoint_restart_passed << "\n"
+                << "auto_tuners_passed " << its_summary.auto_tuners_passed << "\n"
+                << "two_ply_wake_conservation_passed " << its_summary.two_ply_wake_conservation_passed << "\n"
+                << "struct_fpe_passed " << its_summary.struct_fpe_passed << "\n";
+        metrics.close();
         if(status == 0)
             std::ofstream("test_passed.res").close();
         else {

@@ -5,16 +5,16 @@ RICH runs its unified regression suite through the THUNDER harness via `regressi
 ## Quick Start
 
 ```bash
-# List all 104 discovered tests (56 physics, 48 code_correctness) without submitting jobs
+# List all 108 discovered tests (59 physics, 49 code_correctness) without submitting jobs
 ./regression_tests/run_all.sh --list-tests
 
 # Preview exact CMake, build, and SLURM commands without executing
 ./regression_tests/run_all.sh --mode all --dry-run
 
-# Run the default serial suite (48 serial-tagged tests)
+# Run the default serial suite (52 serial-tagged tests)
 ./regression_tests/run_all.sh
 
-# Run all 104 unified tests (both MPI and serial phases)
+# Run all 108 unified tests (both MPI and serial phases)
 ./regression_tests/run_all.sh --mode all
 
 # Equivalent shorthand that also enables MPI in STORM and MadVoro subprojects
@@ -86,11 +86,11 @@ THUNDER derives the RICH build profile automatically from `--compiler`, `--build
 
 | Mode | Selected Tests | Phase Order | Notes |
 |------|----------------|-------------|-------|
-| `serial` *(default)* | 48 serial-tagged tests | `serial` | 28 RICH, 11 STORM, 9 MadVoro |
-| `mpi` | 68 MPI-tagged tests | `mpi` | 44 RICH, 13 STORM, 11 MadVoro; enables `STORM_WITH_MPI=ON` and `MADVORO_WITH_MPI=ON` |
-| `all` | 104 unique tests (concurrent) / 116 runs (sequential) | `mpi`, `serial` | Concurrent mode runs all 104 unique IDs in one dashboard (dual-tagged tests run in the first phase); `--sequential`, `--local`, and `--dry-run` run each phase separately (`68 + 48 = 116`) |
-| `serial_then_mpi` | 104 unique tests (concurrent) / 116 runs (sequential) | `serial`, `mpi` | Runs serial phase first, then MPI phase |
-| `mpi_then_serial` | 104 unique tests (concurrent) / 116 runs (sequential) | `mpi`, `serial` | Runs MPI phase first, then serial phase |
+| `serial` *(default)* | 52 serial-tagged tests | `serial` | 32 RICH, 11 STORM, 9 MadVoro |
+| `mpi` | 72 MPI-tagged tests | `mpi` | 48 RICH, 13 STORM, 11 MadVoro; enables `STORM_WITH_MPI=ON` and `MADVORO_WITH_MPI=ON` |
+| `all` | 108 unique tests (concurrent) / 124 runs (sequential) | `mpi`, `serial` | Concurrent mode runs all 108 unique IDs in one dashboard (dual-tagged tests run in the first phase); `--sequential`, `--local`, and `--dry-run` run each phase separately (`72 + 52 = 124`) |
+| `serial_then_mpi` | 108 unique tests (concurrent) / 124 runs (sequential) | `serial`, `mpi` | Runs serial phase first, then MPI phase |
+| `mpi_then_serial` | 108 unique tests (concurrent) / 124 runs (sequential) | `mpi`, `serial` | Runs MPI phase first, then serial phase |
 
 Passing `--with-mpi` when `--mode` is left at its default (`serial`) automatically promotes `--mode` to `all`.
 
@@ -108,6 +108,13 @@ Passing `--with-mpi` when `--mode` is left at its default (`serial`) automatical
 
 # Run MPI code-correctness tests with at most 8 concurrent jobs
 ./regression_tests/run_all.sh --mode mpi --category code_correctness --concurrent 8
+
+# Run the four dual-mode individual-timestep (ITS) regression tests in MPI
+./regression_tests/run_all.sh --mode mpi --compiler intel \
+  --test individual_time_steps_unit \
+  --test individual_hydro_multiscale \
+  --test individual_self_gravity_fmm_amr \
+  --test individual_radhydro_multigroup
 
 # Run memory-bound MPI benchmarks using idle cores as OpenMP threads
 ./regression_tests/run_all.sh --test moving_slab --test moving_slab_mc_32 --use-threads
@@ -220,7 +227,7 @@ During concurrent SLURM runs, THUNDER renders a live status dashboard showing ea
 
 ```text
 ════════════════════════════════════════
-  All 104 tests passed.
+  All 108 tests passed.
 ════════════════════════════════════════
 ```
 

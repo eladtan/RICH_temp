@@ -17,7 +17,7 @@ cd RICH
 # Run (writes sedov_profile.txt)
 cd runs/sedov_3d && ../../build/gnuRelease/rich
 
-# List all 104 unified regression tests (and run a serial check)
+# List all 108 unified regression tests (and run a serial check)
 cd ../..
 ./regression_tests/run_all.sh --list-tests
 ./regression_tests/run_all.sh --test sod_1d --local --verbose
@@ -49,9 +49,9 @@ cd ../..
 - [FMM Gravity](FMM-Gravity) — Serial and MPI-3 adaptive dual-tree Fast Multipole Method, Hilbert redistribution, persistent LET reuse, and patch-forest mode
 
 ### Regression Tests
-- [Regression Tests Overview](Regression-Tests-Overview) — THUNDER framework architecture, 104 unified + 7 VOLT tests, and `REGRESSION_INFO` schema
+- [Regression Tests Overview](Regression-Tests-Overview) — THUNDER framework architecture, 108 unified + 7 VOLT tests, and `REGRESSION_INFO` schema
 - [Running Regression Tests](Running-Regression-Tests) — All 33 THUNDER CLI flags, modes, `--use-threads`, `--rerun-failed`, and unit harnesses
-- [Regression Test Catalog](Regression-Test-Catalog) — Complete catalog of all 104 unified tests (68 RICH, 24 STORM, 12 MadVoro), 7 VOLT tests, and standalone harnesses
+- [Regression Test Catalog](Regression-Test-Catalog) — Complete catalog of all 108 unified tests (72 RICH, 24 STORM, 12 MadVoro), 7 VOLT tests, and standalone harnesses
 
 ### Examples
 - [3D Sedov Blast Wave](Example-Sedov-Blast-Wave) — Tracked public example (`runs/sedov_3d/main.cpp`)

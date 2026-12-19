@@ -4,29 +4,29 @@ RICH includes a unified regression testing framework driven by the embedded **TH
 
 ## Test Suite Inventory
 
-The unified THUNDER runner (`./regression_tests/run_all.sh --list-tests`) discovers **104 tests** across RICH and two embedded subprojects:
+The unified THUNDER runner (`./regression_tests/run_all.sh --list-tests`) discovers **108 tests** across RICH and two embedded subprojects:
 
 | Provider | Test Root | `physics` | `code_correctness` | Total |
 |----------|-----------|----------:|-------------------:|------:|
-| **RICH** | `regression_tests/cases/` | 34 | 34 | **68** |
+| **RICH** | `regression_tests/cases/` | 37 | 35 | **72** |
 | **Embedded STORM** | `source/monte/examples/` | 22 | 2 | **24** |
 | **Embedded MadVoro** | `source/3D/tessellation/voronoi/regression_tests/cases/` | 0 | 12 | **12** |
-| **Unified Total** | — | **56** | **48** | **104** |
+| **Unified Total** | — | **59** | **49** | **108** |
 
 - **Categories:** `regression_tests/config.json` enforces `test_categories: ["physics", "code_correctness"]`. Every discovered `REGRESSION_INFO` file must declare exactly one category. `physics` covers physical benchmarks and validation scenarios; `code_correctness` covers algorithm, mesh, geometry, MPI, sampling, cache, guard, and invariant checks.
-- **Execution tags:** Among the 104 unified tests, **48** carry the `serial` tag (28 RICH, 11 STORM, 9 MadVoro) and **68** carry the `mpi` tag (44 RICH, 13 STORM, 11 MadVoro), with **12** dual-tagged `serial mpi` tests (4 RICH + 8 MadVoro) that can run in either mode. Four STORM example directories declare `DUAL_MODE=1`, expanding into distinct `<id>` (MPI) and `<id>_serial` (serial) entries.
+- **Execution tags:** Among the 108 unified tests, **52** carry the `serial` tag (32 RICH, 11 STORM, 9 MadVoro) and **72** carry the `mpi` tag (48 RICH, 13 STORM, 11 MadVoro), with **16** dual-tagged `serial mpi` tests (8 RICH + 8 MadVoro) that can run in either mode. Four STORM example directories declare `DUAL_MODE=1`, expanding into distinct `<id>` (MPI) and `<id>_serial` (serial) entries.
 - **Namespace disambiguation:** When two providers expose the same local test ID, THUNDER prefixes each with its context name (for example, `root/voronoi_volume` from RICH and `madvoro/voronoi_volume` from MadVoro).
 
 ### Additional Test Suites Outside the Unified Runner
 
-In addition to the 104 tests discovered by `./regression_tests/run_all.sh`, the repository includes:
+In addition to the 108 tests discovered by `./regression_tests/run_all.sh`, the repository includes:
 
 - **Standalone VOLT regression suite (`source/utils/VOLT/regression_tests/`):** **7** `code_correctness` serial tests (`volt_async`, `volt_backends`, `volt_coherence`, `volt_config`, `volt_failures`, `volt_split`, `volt_vector`) validating VOLT host/device backends, coherence, async range copies, configuration, and failure propagation. Run via `./regression_tests/THUNDER/run_all.sh --thunder-config source/utils/VOLT/regression_tests/config.json`.
 - **CTest & standalone CMake communication tests:**
   - `regression_tests/mpi_particle_dtype/` — two 2-rank CTest MPI targets (`rich_particle_mpi_dtype_test` and `rich_particle_mpi_dtype_extended_test`) built inside a configured MPI RICH build to test `MPI_has_complex_dtype<Particle3D>` and STORM P2P wire serialization.
   - `regression_tests/mpi_rma/` — standalone CMake project testing EasyRMA (`mpi_rma_agent`), STORM destructor cleanup (`reallocation_cleanup`), and Crooked Pipe MPI-3 RMA parity (`crooked_pipe_mpi_rma`).
 - **Standalone manual, golden, and scaling harnesses (`regression_tests/cases/`):** Directories without a `REGRESSION_INFO` file — including `linear_gauss_golden`, `gravity_threads`, `lane_radiation_shock_individual`, `mg_cell_block_preconditioner`, `spherical_collapse_perturbed`, and specialized diagnostic cases — built directly with `./build_rich.sh <config> --test_name=regression_tests/cases/<name>`.
-- **Unit and legacy test tree (`tests/`):** Includes the comprehensive serial and MPI individual-timestep unit test suite in `tests/newtonian/three_dimensional/individual_time_steps/`, the 4-rank `tests/newtonian/three_dimensional/distributed_gravity_streaming/` test, and historical 1D/2D/3D/tessellation tests under `tests/newtonian/` and `tests/tessellation/`.
+- **Unit and legacy test tree (`tests/`):** Includes the 4-rank `tests/newtonian/three_dimensional/distributed_gravity_streaming/` test and historical 1D/2D/3D/tessellation tests under `tests/newtonian/` and `tests/tessellation/`. (The serial and MPI individual-timestep unit test suite in `tests/newtonian/three_dimensional/individual_time_steps/` is also registered directly in THUNDER as `individual_time_steps_unit`.)
 
 ## Architecture
 
@@ -83,7 +83,7 @@ regression_tests/
 │   ├── plot_eulerian_diffusion_freefree_compare.py
 │   ├── plot_eulerian_diffusion_freefree_multigroup_compare.py
 │   └── voronoi_subdomains.hpp
-├── cases/                                       # RICH case directories (68 registered + standalone harnesses)
+├── cases/                                       # RICH case directories (72 registered + standalone harnesses)
 │   ├── sod_1d/
 │   │   ├── REGRESSION_INFO
 │   │   └── test.cpp

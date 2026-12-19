@@ -118,7 +118,7 @@ The report ends with a stack trace symbolized by `addr2line`, which can need abo
 1. Reduce the CFL number (e.g., from `0.3` to `0.1`)
 2. Check initial conditions and EOS validity range
 3. Enable Debug assertions (`gnuDebug` or `--assert`) to catch the failure early
-4. In grey diffusion individual-timestep runs with strong velocity coupling, try `RICH_RADIATION_MOMENTUM_POSITIVITY=1`
+4. In grey diffusion runs with strong velocity coupling, ensure `RICH_RADIATION_MOMENTUM_POSITIVITY` is left at its default (`1`, enabled)
 
 ### Simulation runs very slowly
 

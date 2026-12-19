@@ -41,7 +41,7 @@ refinement, self-gravity, radiation transport, and multiple equations of state.
   (`.vtu`/`.pvtu`) output, Python/MATLAB analysis tools, interactive/CLI SLURM
   job planners ([`runner/rich-runner`](runner/README.md) and
   [`submit/rich-submit`](submit/README.md)), and a metadata-driven THUNDER
-  regression suite (104 unified tests across RICH, STORM, and MadVoro, plus 7
+  regression suite (108 unified tests across RICH, STORM, and MadVoro, plus 7
   standalone VOLT tests).
 
 ## Documentation
@@ -315,8 +315,9 @@ ranks at first use (mismatches throw):
   `SetAdaptiveIntegrationMode`.
 - `RICH_INDIVIDUAL_MAX_BIN_SPREAD=<K>` (default `2`, `-1` disables) — caps any
   cell bin at `initial_bin + K`.
-- `RICH_RADIATION_MOMENTUM_POSITIVITY=0|1` (default `0`) — enables
-  positivity-preserving, energy-conserving grey radiation velocity coupling.
+- `RICH_RADIATION_MOMENTUM_POSITIVITY=0|1` (default `1`) — enables
+  positivity-preserving, energy-conserving grey radiation velocity coupling
+  (set `0` to disable).
 - `RICH_MG_INDIVIDUAL_PASSIVE_POLICY=dirichlet|legacy|shadow` (default
   `dirichlet`) — selects the individual-step active/passive diffusion boundary
   policy.
@@ -339,25 +340,26 @@ RICH uses the embedded [THUNDER](regression_tests/THUNDER) framework. Test
 metadata (`REGRESSION_INFO`) lives beside each case, and artifacts are retained
 under `regression_results/`.
 
-The unified RICH, STORM, and MadVoro inventory contains **104 registered tests**
-split into **56 `physics`** tests and **48 `code_correctness`** tests (every
+The unified RICH, STORM, and MadVoro inventory contains **108 registered tests**
+split into **59 `physics`** tests and **49 `code_correctness`** tests (every
 discovered case declares exactly one category):
 
 | Subproject | Root | Physics | Code correctness | Total |
 |---|---|---:|---:|---:|
-| RICH | `regression_tests/cases/` | 34 | 34 | 68 |
+| RICH | `regression_tests/cases/` | 37 | 35 | 72 |
 | Embedded STORM | `source/monte/examples/` | 22 | 2 | 24 |
 | Embedded MadVoro | `source/3D/tessellation/voronoi/regression_tests/cases/` | 0 | 12 | 12 |
-| **Unified total** | **`./regression_tests/run_all.sh`** | **56** | **48** | **104** |
+| **Unified total** | **`./regression_tests/run_all.sh`** | **59** | **49** | **108** |
 
-Across mode tags, 48 tests are `serial`-tagged, 68 are `mpi`-tagged, and 12 are
-dual-tagged `serial mpi` (4 RICH + 8 MadVoro, giving 116 executions in
+Across mode tags, 52 tests are `serial`-tagged, 72 are `mpi`-tagged, and 16 are
+dual-tagged `serial mpi` (8 RICH + 8 MadVoro, giving 124 executions in
 multi-phase runs). In addition, **7 standalone VOLT** `code_correctness` tests
 live under `source/utils/VOLT/regression_tests/` (run via
 `./regression_tests/THUNDER/run_all.sh --thunder-config source/utils/VOLT/regression_tests/config.json`),
 and additional standalone harnesses/unit tests live in `regression_tests/cases/`
 (without `REGRESSION_INFO`, such as `linear_gauss_golden` and `gravity_threads`)
-and `tests/` (including `tests/newtonian/three_dimensional/individual_time_steps/`).
+and `tests/` (note that `tests/newtonian/three_dimensional/individual_time_steps/`
+is registered in THUNDER as `individual_time_steps_unit`).
 
 The root wrapper clears `CPATH`, then invokes THUNDER with
 `regression_tests/config.json`:
@@ -370,7 +372,7 @@ With no arguments it runs `serial` mode using GNU Release builds. The legacy
 `--config` and `--mpi-np` options have been removed.
 
 ```bash
-# List all 104 tests discovered from current metadata
+# List all 108 tests discovered from current metadata
 ./regression_tests/run_all.sh --list-tests
 
 # List only physics tests
@@ -448,7 +450,7 @@ Modes, rank counts, build arguments, checks, and thresholds come from the live
 checks reject fatal markers and missing or stale artifacts. Full threshold
 details are in [Test catalog](docs/regression-tests/test-catalog.md).
 
-#### RICH physics tests (34)
+#### RICH physics tests (37)
 
 | Test ID | Mode / resources | Coverage |
 |---|---|---|
@@ -471,6 +473,9 @@ details are in [Test catalog](docs/regression-tests/test-catalog.md).
 | `imc_postprocess_moving_frame` | Serial; 4g + polarization | IMC post-process moving-gas Doppler and energy accounting |
 | `imc_postprocess_weight_split` | Serial; 4g + polarization | IMC post-process weight-window splitting (`transport.split-observer-fraction`) |
 | `imc_postprocess_weight_split_mpi` | MPI 4; 4g + polarization | MPI counterpart of post-process weight-window splitting |
+| `individual_hydro_multiscale` | Serial & MPI 64 | Multi-scale 3D moving-mesh Sedov blast under AutoPartial ITS (Active-Hilbert rebalance, auto-sync snapshot, restart, Global parity) |
+| `individual_radhydro_multigroup` | Serial & MPI 32; 16 groups | Grey FLD + directed `DiffusionForce` and 16-group MG FLD + MACE Compton + Superbee Doppler + AMR + Dirichlet ledger + restart under ITS |
+| `individual_self_gravity_fmm_amr` | Serial & MPI 64 | Lane-Emden $n=3/2$ self-gravitating polytrope under adaptive 1-line ITS + incremental FMM micro-LET + permanent/one-shot AMR + gravity box growth |
 | `lane_self_gravity` | MPI 128 | Lane-Emden $n=3/2$ hydrostatic star (Barnes-Hut quadrupole tree) |
 | `lane_self_gravity_fmm` | MPI 128 (manual benchmark) | Lane-Emden $n=3/2$ star with distributed FMM ($P=3$, $\theta=0.9$) |
 | `mach2_diffusion` | MPI 8 | Grey Mach-2 radiative shock diffusion |
@@ -487,7 +492,7 @@ details are in [Test catalog](docs/regression-tests/test-catalog.md).
 | `yee_vortex_64` | MPI 8 | 2D isentropic Yee vortex ($64^2$ resolution) |
 | `yee_vortex_128` | MPI 16 | 2D isentropic Yee vortex ($128^2$ resolution) |
 
-#### RICH code-correctness tests (34)
+#### RICH code-correctness tests (35)
 
 | Test ID | Mode / resources | Coverage |
 |---|---|---|
@@ -515,6 +520,7 @@ details are in [Test catalog](docs/regression-tests/test-catalog.md).
 | `imc_postprocess_restart` | Serial; 4g + polarization | Post-process restart continuation (`restart.from`) |
 | `imc_postprocess_restart_mpi` | MPI 4; 4g + polarization | MPI counterpart of post-process restart continuation |
 | `individual_box_growth` | Serial & MPI 16 | Synchronized box growth under power-of-two individual timesteps |
+| `individual_time_steps_unit` | Serial & MPI 4; 4 groups | Comprehensive ITS unit/contract suite (scheduler, closure, drop-in API, snapshot sync, restart, 4 auto-tuners, 2-ply wake conservation, struct/FPE) |
 | `linear_gauss_periodic_mpi` | MPI 4 | Periodic `LinearGauss3D` MPI reconstruction |
 | `multigroup_thermal_sampling` | Serial; 4 groups | `RICHRadiationOpacityAdapter` thermal frequency sampling |
 | `opacity_temperature` | Serial | Opacity table loader/interpolator log-linear checks |

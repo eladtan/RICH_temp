@@ -109,7 +109,7 @@ Implement `PhysicsStep` (to plug a new operator into `Simulation`) or the approp
 ### How do I run the regression tests?
 
 ```bash
-# List all 104 unified tests (RICH, STORM, MadVoro)
+# List all 108 unified tests (RICH, STORM, MadVoro)
 ./regression_tests/run_all.sh --list-tests
 
 # Run serial tests (default mode)

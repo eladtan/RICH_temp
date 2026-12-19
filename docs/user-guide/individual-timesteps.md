@@ -82,7 +82,7 @@ mismatch throws):
 | Variable | Default | Validated | Effect |
 |---|---|---|---|
 | `RICH_INDIVIDUAL_MAX_BIN_SPREAD` | `2` | `4` | No bin exceeds `min_occupied_bin + K`, so no interval is longer than `2^K` times the finest occupied bin; `-1` disables the cap. |
-| `RICH_RADIATION_MOMENTUM_POSITIVITY` | `0` (off) | `1` | Positivity-preserving, energy-conserving treatment of the grey velocity term (below, fixed cap fraction `L = 0.5`). |
+| `RICH_RADIATION_MOMENTUM_POSITIVITY` | `1` (on) | `1` | Positivity-preserving, energy-conserving treatment of the grey velocity term (below, fixed cap fraction `L = 0.5`; set `0` to disable). |
 | `RICH_INDIVIDUAL_ADAPTIVE_MODE` | unset | `1` (optional) | Overrides the boolean passed to `Simulation::SetAdaptiveIntegrationMode`. |
 
 Configure the `IndividualTimeStepOptions` fields in C++ (or reapply them across
@@ -104,7 +104,7 @@ loses its M-matrix property. Dim cells next to bright ones can then solve to
 negative radiation energy at any timestep, which caused deep retry cascades in
 late TDE phases.
 
-With `RICH_RADIATION_MOMENTUM_POSITIVITY=1` (fixed cap fraction `L = 0.5`):
+With `RICH_RADIATION_MOMENTUM_POSITIVITY=1` (enabled by default; fixed cap fraction `L = 0.5`):
 
 - **Lumping.** Per interior column, only the positive excess of the assembled
   coupling is moved to the diagonal: a minimal upwind shift of that face's
@@ -1060,7 +1060,7 @@ are enabled unconditionally):
 | `RICH_INDIVIDUAL_WAKE_CHANGE_FRACTION` | Number in `(0, 1]`, default `0.25`. Wakes a passive cell at the next scheduled event when its accumulated absolute mass or energy change since activation exceeds this fraction. |
 | `RICH_INDIVIDUAL_MESH_DRIFT_FRACTION` | Number in `[0, 1]`, default `0.25` (`0` disables). Bounds a cell's next step so approaching neighboring generators close at most this fraction of their separation (`f * d / closing_speed`, floored at 1/16 of the cell's CFL limit and the global guard floor). |
 | `RICH_MG_INDIVIDUAL_PASSIVE_POLICY` | `dirichlet` (default), `legacy`, or `shadow`. Selects the active--passive interface policy for individual grey and multigroup diffusion. Must agree on every MPI rank. |
-| `RICH_RADIATION_MOMENTUM_POSITIVITY` | `0` (default) or `1`. Enables positivity-preserving velocity-term lumping and kinetic/thermal caps (`L = 0.5`) in grey diffusion. Must agree on every MPI rank. |
+| `RICH_RADIATION_MOMENTUM_POSITIVITY` | `1` (default) or `0`. Enables positivity-preserving velocity-term lumping and kinetic/thermal caps (`L = 0.5`) in grey diffusion (set `0` to disable). Must agree on every MPI rank. |
 | `RICH_VERIFY_PARTIAL_BUILD` | Boolean, default off. Enables full-versus-partial Voronoi geometry parity checks at every partial build (overrides checkpointed `verify_partial_build = false`). |
 | `RICH_INDIVIDUAL_PERF_TRACE` | Boolean, default off (also enabled by `RICH_RUNTIME_LOG=detailed`). Prints detailed phase breakdowns across hydro, gravity, radiation, and mesh builds (`INDIVIDUAL_GRAVITY_PHASE_TIMING`, solver reports, etc.). |
 | `RICH_INDIVIDUAL_STATE_HASH` | Boolean, default off. Prints collective active-set and state hashes after each event for determinism debugging. Must agree on every MPI rank. |
@@ -1114,25 +1114,71 @@ and the `force_all_active_latched` bit in every rank piece. Version 7 stores
 the latch with the legacy defect policy; versions 1--6 reconstruct the latch as
 false. A restored true latch remains authoritative across restarts.
 
-### Scheduler, geometry, and MC guard
+### Scheduler, geometry, and MC guard (`individual_time_steps_unit`)
 
-The dedicated unit target covers integer scheduling, immediate bin decreases,
-aligned one-level increases, neighbor wake-up, AMR state inheritance, restart
-ticks, the MC setup error in both configuration orders, and partial geometry.
-The geometry test uses unmoved and perturbed generators with active fractions
-of 1%, 5%, 10%, 25%, 50%, and 100%.
+The dedicated unit target (`tests/newtonian/three_dimensional/individual_time_steps/`,
+registered in THUNDER as **`individual_time_steps_unit`** with `TAGS="serial mpi"`,
+`--energy_groups_num=4`, and `SLURM_NTASKS_MPI="4"`) covers integer scheduling,
+immediate bin decreases, aligned one-level increases, neighbor wake-up, AMR state
+inheritance, restart ticks, the MC setup error in both configuration orders, partial
+geometry (unmoved and perturbed generators at 1%–100% active fractions), remote-face
+MPI closure/post-CG contracts, the 1-line drop-in `SetAdaptiveIntegrationMode(true)` API,
+raw vs. auto-sync `WriteSnapshot3D` behavior, `ApplySynchronizedIndividualAMR` and
+one-shot `RequestIndividualAMR`, mid-ITS `WriteSimulation`/`ReadSimulation` checkpoint
+round-trips (preserving repair/defect ledgers and gravity cache state), all 4 online
+auto-tuners (Tuner 1 bin-spread `K`, Tuner 2 partial-build EMA, Tuner 3 Active-Hilbert
+segmentation, Tuner 4 `bin_anchor_margin` adaptation & explicit override lock),
+2-ply wake exact conservation, and struct-size/FPE hygiene.
 
-Build and run it from the repository root (with your compiler, MPI, and HDF5
+Run it through THUNDER (serial or 4-rank MPI):
+
+```bash
+./regression_tests/run_all.sh --mode serial --test individual_time_steps_unit
+./regression_tests/run_all.sh --mode mpi --test individual_time_steps_unit
+```
+
+Or build and run it directly from the repository root (with your compiler, MPI, and HDF5
 toolchain loaded):
 
 ```bash
 ./build_rich.sh gnuDebug \
   --test_name=tests/newtonian/three_dimensional/individual_time_steps \
+  --energy_groups_num=4 \
   --build-subdir=individual_time_steps --jobs=8
 
 cd tests/newtonian/three_dimensional/individual_time_steps
 ../../../../build/gnuDebug/individual_time_steps/rich_gnuDebug
 test -f test_passed.res
+```
+
+### Registered THUNDER ITS regression suite
+
+Four dual-mode (`serial mpi`) THUNDER regression tests cover the full individual-timestep
+codebase end to end — each scales down problem size in serial for fast turnaround and
+exercises distributed multi-node scale in MPI with `RICH_INDIVIDUAL_PERF_TRACE=1` auditing
+actual partial builds and zero hard fallbacks:
+
+| Test ID | Category | Serial / MPI Ranks | Primary Coverage |
+|---|---|---|---|
+| `individual_time_steps_unit` | `code_correctness` | 1 / 4 (`--energy_groups_num=4`) | ~40 scheduler/closure/sparse-solver unit contracts + drop-in API + auto-sync snapshots + mid-ITS restart + all 4 online auto-tuners + 2-ply wake conservation + struct/FPE hygiene. |
+| `individual_hydro_multiscale` | `physics` | 1 (8k) / 64 (100k) | Off-center graded 3D Sedov blast with shear + passive tracer: `AutoPartial` Voronoi, 0 hard fallbacks, `verify_partial_build` spot-check, 2-ply BVH wake, Active-Hilbert `auto_rebalance`, 0-active MPI ranks, auto-sync snapshot + restart, `< 1e-11` mass/energy/tracer conservation, Global vs. ITS parity. |
+| `individual_self_gravity_fmm_amr` | `physics` | 1 (5k) / 64 (80k) | Graded Lane–Emden $n=3/2$ polytrope: 1-line `SetAdaptiveIntegrationMode(true)` Global→ITS entry, `FastMultipoleAcceleration3D` (`P=4, \theta=0.5`) incremental target-pruned solves with 0 warm LET rebuilds, permanent `SetIndividualAMR` (`+ref/-rem`) + one-shot `RequestIndividualAMR`, `GrowDomainAtSynchronizedIndividualState` with refreshed FMM cache, direct-sum gravity spot-checks (`<= 5%`), and Global vs. ITS equilibrium parity. |
+| `individual_radhydro_multigroup` | `physics` | 1 (1.5k) / 32 (16.4k), `--energy_groups_num=16` | Optically thick non-equilibrium rad-hydro: Stage A Grey FLD + directed `DiffusionForce` + grey Compton; Stage B 16-group `MultigroupDiffusion` (`FreeFreeAbsorptionOpacityMultigroup`) + MACE Compton upscattering + Superbee Doppler + AMR + post-AMR all-active fast path + Dirichlet active–passive defect ledger + 0-active MPI ranks + mid-run restart, both validated against Global references. |
+
+Run all four ITS regression tests together via THUNDER:
+
+```bash
+./regression_tests/run_all.sh --mode serial --compiler intel \
+  --test individual_time_steps_unit \
+  --test individual_hydro_multiscale \
+  --test individual_self_gravity_fmm_amr \
+  --test individual_radhydro_multigroup
+
+./regression_tests/run_all.sh --mode mpi --compiler intel \
+  --test individual_time_steps_unit \
+  --test individual_hydro_multiscale \
+  --test individual_self_gravity_fmm_amr \
+  --test individual_radhydro_multigroup
 ```
 
 ### Physics and integration coverage

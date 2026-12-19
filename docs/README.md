@@ -41,7 +41,7 @@ RICH is a compressible hydrodynamic simulation code on a 3D moving Voronoi (and 
 | **Regression Tests** | |
 | [Overview](regression-tests/overview.md) | How the THUNDER regression framework works |
 | [Running Tests](regression-tests/running-tests.md) | CLI usage, modes, SLURM/local options, interpreting results |
-| [Test Catalog](regression-tests/test-catalog.md) | All 104 unified regression tests (RICH, STORM, MadVoro) plus 7 standalone VOLT tests |
+| [Test Catalog](regression-tests/test-catalog.md) | All 108 unified regression tests (RICH, STORM, MadVoro) plus 7 standalone VOLT tests |
 | **Examples** | |
 | [Sod Shock Tube](examples/sod-shock-tube.md) | 1D serial example |
 | [Sedov Blast Wave](examples/sedov-blast-wave.md) | 3D serial/MPI example (`runs/sedov_3d/main.cpp`) |
