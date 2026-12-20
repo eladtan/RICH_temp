@@ -309,11 +309,15 @@ double WedgeCFL3D::operator()(const Tessellation3D& Tess, const vector<Computati
 #endif
     SuggestedDt_ = Res;
     // The requested step caps the first call and the repeated call at the same time, then is cleared
-    if (Requested_ > 0 && (FirstTry_ || LastTime_ == Time)) {
+    bool const WasFirstTry = FirstTry_;
+    if (Requested_ > 0 && (WasFirstTry || LastTime_ == Time)) {
         Res = std::min(Res, Requested_);
         FirstTry_ = false;
-        if (LastTime_ == Time)
+        if (!WasFirstTry && LastTime_ == Time)
             Requested_ = -1;
+    } else {
+        FirstTry_ = false;
+        Requested_ = -1;
     }
     LastTime_ = Time;
     Dt_ = Res;

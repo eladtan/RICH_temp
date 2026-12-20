@@ -5658,6 +5658,7 @@ IndividualAMRChangeSet AMR3D::Apply(
 		// Global AMR keeps ghost primitives populated on return.
 		MPI_exchange_data(tess, cells, true);
 	}
+	sim.resetExchangeChains();
 	// Update Max ID
 	for (size_t i = 0; i < static_cast<size_t>(ws); ++i)
 		MaxID += nrecv[i];

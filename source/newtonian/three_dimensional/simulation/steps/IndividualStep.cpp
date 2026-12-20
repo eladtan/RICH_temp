@@ -4708,10 +4708,10 @@ IndividualBinOccupancy measureIndividualBinOccupancy(StateVector const& states)
     return result;
 }
 
-// Bin-balanced segmented partition (plan stage A2): every rank gets a fair
-// share of the cells and of every constrained time bin, cut by
-// InterleavedHilbertLoadBalancer::rebalanceByClasses with the time bins as
-// classes.  Collective.
+// Bin-balanced segmented partition (L1A-v3 Two-Zone custom segmentation,
+// returning an InterleavedHilbertLoadBalancer): every rank gets a fair share
+// of the cells and of every constrained time bin, keeping the dominant outer
+// bin contiguous while balancing inner fine bins across ranks.  Collective.
 struct IndividualSegmentPlanStats
 {
     int pieces = 0;
@@ -6052,6 +6052,11 @@ IndividualStep::IndividualStep(Simulation &sim_, std::vector<std::shared_ptr<Phy
 IndividualStep::~IndividualStep(void)
 {
     EraseAutoTuneState(this);
+#ifdef RICH_MPI
+    WakeDistributedRouteCache& route_cache = WakeDistributedCacheInstance();
+    if(route_cache.Owner == &this->IndividualWakeCache)
+        route_cache.Invalidate();
+#endif
 }
 
 #ifdef RICH_MPI
@@ -6084,15 +6089,11 @@ void IndividualStep::step(double)
         return;
     }
     // A global step of the wrapped steps, as the simulation runs its own; the controller measures its advance (the
-    // time step a step may have changed while running) and wall seconds (maximum over ranks)
-    auto const wallStart = std::chrono::high_resolution_clock::now();
+    // time step a step may have changed while running).  The step's wall time (including any globalPostStep callback)
+    // is measured by Simulation::step() and read in afterStep().
     for(const std::shared_ptr<PhysicsStep> &physicsStep : this->physics)
         this->sim.runPhysicsStep(physicsStep);
     this->lastStepAdvance = this->tsc->GetTimeStep();
-    this->lastStepSecondsMax = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - wallStart).count();
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &this->lastStepSecondsMax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-#endif
     // Anchor reference for a later individual phase: this step's CFL/source
     // suggestion, taken here while the mesh and the step's limits agree (the
     // post-step callback may run AMR).  Collective; 0 when unavailable.
@@ -6124,6 +6125,8 @@ bool IndividualStep::writesOwnStepLog(void) const
 
 void IndividualStep::afterStep(void)
 {
+    if(!this->ranIndividual)
+        this->lastStepSecondsMax = this->sim.getLastStepSecondsMax();
     this->adaptiveAfterStep(this->ranIndividual ? TimeIntegrationMode::Individual : TimeIntegrationMode::Global);
 }
 
@@ -10835,6 +10838,9 @@ void IndividualStep::stepIndividual(void)
     }
 
 #ifdef RICH_MPI
+    bool const forced_balance = this->sim.getForceRebalanceSteps() > 0 &&
+        this->tracker.getCycle() < this->sim.getForceRebalanceSteps() &&
+        this->sim.getLastRebalanceCycle() != this->tracker.getCycle();
     // With active-Hilbert balance on, request_balance and automatic_balance are
     // false whatever these four reductions give, and only the trace line below
     // reads them otherwise.  Both flags are agreed on every rank.
@@ -10886,7 +10892,8 @@ void IndividualStep::stepIndividual(void)
         balance_options.enabled &&
         owned_cell_skew > balance_options.threshold &&
         (immediate_after_amr || (cooldown_complete && amortized));
-    bool const request_balance = !active_hilbert_balance && automatic_balance;
+    bool const request_balance = !active_hilbert_balance &&
+        (forced_balance || automatic_balance);
 
     if(balance_options.trace && this->rank == 0)
         std::clog << std::setprecision(17)
@@ -10895,6 +10902,7 @@ void IndividualStep::stepIndividual(void)
                   << " enabled=" << (balance_options.enabled ? 1 : 0)
                   << " active_hilbert_cache="
                   << (active_hilbert_balance ? 1 : 0)
+                  << " forced=" << (forced_balance ? 1 : 0)
                   << " amr=" << (individual_amr_applied ? 1 : 0)
                   << " owned_max_mean=" << owned_cell_skew
                   << " threshold=" << balance_options.threshold
@@ -10917,7 +10925,7 @@ void IndividualStep::stepIndividual(void)
         auto const balance_start = std::chrono::high_resolution_clock::now();
         IndividualRebalanceResult const result =
             this->rebalanceCommittedIndividualState(
-                balance_step, false, balance_options.threshold);
+                balance_step, forced_balance, balance_options.threshold);
         double const balance_local_seconds = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - balance_start).count();
         this->lastPhysicsTimes["individual-load-balance"] =
@@ -11493,6 +11501,9 @@ std::shared_ptr<IndividualStep> EnableIndividualTimeSteps(Simulation &sim, Indiv
     std::shared_ptr<IndividualStep> individual =
         std::make_shared<IndividualStep>(sim, sim.getPhysicsSteps(), options);
     sim.getPhysicsSteps().assign(1, individual);
+#ifdef RICH_MPI
+    sim.resetExchangeChains();
+#endif
     return individual;
 }
 
@@ -11563,6 +11574,9 @@ std::shared_ptr<IndividualStep> SetAdaptiveIntegrationMode(
     std::shared_ptr<IndividualStep> individual =
         std::make_shared<IndividualStep>(sim, sim.getPhysicsSteps(), options, false);
     sim.getPhysicsSteps().assign(1, individual);
+#ifdef RICH_MPI
+    sim.resetExchangeChains();
+#endif
     individual->SetAdaptiveIntegrationMode(enabled, options);
     return individual;
 }

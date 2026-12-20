@@ -69,6 +69,16 @@ public:
 
     double GetTimeStep(void) const;
 
+    /** Run a collective, run-specific update after every global step, once
+     * the step is committed and before the adaptive controller acts: the
+     * global-path counterpart of SetIndividualAMR/SetIndividualPostPhysics.
+     * Its time counts toward the step.  Register it on every rank or none.
+     */
+    void SetGlobalPostStep(std::function<void()> callback)
+    {this->globalPostStep = std::move(callback);};
+
+    inline double getLastStepSecondsMax(void) const {return this->lastStepSecondsMax;};
+
     void step(void);
 
     /**
@@ -131,6 +141,10 @@ public:
 
         inline void setForceRebalanceSteps(size_t n){this->forceRebalanceSteps = n;};
 
+        inline size_t getForceRebalanceSteps(void) const{return this->forceRebalanceSteps;};
+
+        inline size_t getLastRebalanceCycle(void) const{return this->lastRebalanceCycle;};
+
     #endif // RICH_MPI
 
 private:
@@ -161,6 +175,8 @@ private:
     std::shared_ptr<TimeStepFunction3D> tsc; // todo: why?
     std::map<std::string, double> lastPhysicsTimes;
     std::map<std::string, double> lastLocalPhysicsTimes;
+    std::function<void()> globalPostStep;
+    double lastStepSecondsMax = 0;
 
 #ifdef RICH_MPI
     std::shared_ptr<LoadBalancer<Vector3D>> currentLoad;
@@ -239,7 +255,14 @@ private:
             }
             MPI_exchange_data<T>(this->tess, buffer, false);
         };
-        buff.transferChain = [&buffer, this](const ExchangeChain &chain){MPI_exchange_data<T>(chain, buffer);};
+        buff.transferChain = [&buffer](const ExchangeChain &chain)
+        {
+            if(buffer.empty() && chain.GetNorg() > 0)
+            {
+                buffer.resize(chain.GetNorg());
+            }
+            MPI_exchange_data<T>(chain, buffer);
+        };
         this->migrationBuffers.push_back(buff);
     }
 #endif // RICH_MPI

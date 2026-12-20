@@ -233,6 +233,7 @@ void UpdateBox(Voronoi3D &tess, Simulation &sim, double const min_velocity, doub
 		tess.BuildParallel(mypoints);
 		MPI_exchange_data(tess, cells, false);
 		MPI_exchange_data(tess, cells, true);
+		sim.resetExchangeChains();
 #else // RICH_MPI
 		tess.Build(mypoints);
 #endif // RICH_MPI

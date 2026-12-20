@@ -21,7 +21,7 @@ void UpdateBox(Voronoi3D &tess, Simulation &sim, double const min_velocity, doub
  *
  * Global mode: UpdateBox.  Individual mode: the same decision on the
  * synchronized state, and when it grows,
- * Simulation::GrowDomainAtSynchronizedIndividualState with the points and
+ * IndividualStep::GrowDomainAtSynchronizedIndividualState with the points and
  * cells the global resize would add.  Returns whether the box grew; fills
  * `report` for an individual growth.
  */

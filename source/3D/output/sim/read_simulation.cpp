@@ -616,6 +616,26 @@ namespace
         return false;
     }
 
+#ifdef RICH_MPI
+    void notifyAfterLB(const std::vector<std::shared_ptr<PhysicsStep>> &steps)
+    {
+        for(const std::shared_ptr<PhysicsStep> &step : steps)
+        {
+            if(!step)
+                continue;
+            const std::vector<std::shared_ptr<PhysicsStep>> inner = step->getInnerSteps();
+            if(inner.empty())
+            {
+                step->afterLB();
+            }
+            else
+            {
+                notifyAfterLB(inner);
+            }
+        }
+    }
+#endif
+
     void syncRestartState(Simulation &sim, bool loaded_extensives
                           #ifdef RICH_MPI
                               , bool parallel
@@ -642,10 +662,7 @@ namespace
             if(parallel && !individual)
             {
                 sim.buildDataTransfer();
-                for(const std::shared_ptr<PhysicsStep> &step : sim.getPhysicsSteps())
-                {
-                    step->afterLB();
-                }
+                notifyAfterLB(sim.getPhysicsSteps());
             }
         #endif
     }

@@ -11,7 +11,7 @@
 
 CourantFriedrichsLewy::CourantFriedrichsLewy(double cfl, double SourceCFL, SourceTerm3D const& source, 
 	std::vector<std::string> no_calc, bool debug) :
-	cfl_(cfl), sourcecfl_(SourceCFL), source_(source), no_calc_(no_calc), debug_(debug), first_try_(true), dt_first_(-1), last_time_(-10000)
+	cfl_(cfl), sourcecfl_(SourceCFL), source_(source), no_calc_(no_calc), debug_(debug), first_try_(true), dt_(0), dt_first_(-1), dt_suggest_(0), last_time_(-10000)
 {
 	assert(cfl_ < 1 && "cfl number must be smaller than 1");
 }
@@ -88,12 +88,18 @@ double CourantFriedrichsLewy::operator()(const Tessellation3D& tess, const vecto
 	MPI_Allreduce(MPI_IN_PLACE, &res, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
 #endif
 	double hydro_res = res;
-	if ((first_try_ && dt_first_ > 0) || (last_time_ == time && dt_first_ > 0))
+	bool const was_first_try = first_try_;
+	if (dt_first_ > 0 && (was_first_try || last_time_ == time))
 	{
 		res = std::min(res, dt_first_);
 		first_try_ = false;
-		if (close2zero(last_time_ - time))
+		if (!was_first_try && last_time_ == time)
 			dt_first_ = -1;
+	}
+	else
+	{
+		first_try_ = false;
+		dt_first_ = -1;
 	}
 	int rank = 0;
 	int limiting_rank = 0;
@@ -103,7 +109,6 @@ double CourantFriedrichsLewy::operator()(const Tessellation3D& tess, const vecto
 	MPI_Allreduce(&local_min, &global_min, 1, MPI_DOUBLE_INT, MPI_MINLOC, MPI_COMM_WORLD);
 	limiting_rank = global_min.rank;
 #endif
-	last_time_ = time;
 	if (debug_ && rank == limiting_rank && raw_found && loc < N &&
 		hydro_res < 0.9999 * dt_suggest_)
 	{

@@ -46,6 +46,7 @@
 #include "source/3D/radiation/RadiationIMC.hpp"
 #include "source/3D/radiation/SphericalObserver.hpp"
 #include "source/3D/radiation/postprocess/FluxSourceCalculation.hpp"
+#include "source/3D/radiation/postprocess/PostProcessCommunication.hpp"
 #include "source/3D/radiation/postprocess/PostProcessConfig.hpp"
 #include "source/3D/radiation/postprocess/PostProcessRuntime.hpp"
 #include "source/3D/tessellation/Voronoi3D.hpp"
@@ -98,6 +99,22 @@ double ReadH5Double(H5::H5File const& file, std::string const& path)
 using VacuumBoundary3D = STORM::VacuumBoundary<Vector3D, Tessellation3D>;
 using RigidBoundary3D = STORM::RigidBoundary<Vector3D, Tessellation3D>;
 using NoPopulationControl3D = STORM::NoPopulationControl<Vector3D, Tessellation3D>;
+
+template <typename BoundaryPtr>
+MonteCarloManager3D MakeManager(Tessellation3D const& tess,
+                                std::shared_ptr<RadiationIMC> const& physics,
+                                std::shared_ptr<NoPopulationControl3D> const& popCtrl,
+                                BoundaryPtr const& boundary)
+{
+#ifdef RICH_MPI
+    MonteCarloConfig mcCfg;
+    auto engine = imc_postprocess_tde::MakeCommunicationEngine(
+        tess, mcCfg, imc_postprocess_tde::CommunicationMode::Auto, MPI_COMM_WORLD);
+    return MonteCarloManager3D(tess, physics, popCtrl, boundary, mcCfg, std::move(engine));
+#else
+    return MonteCarloManager3D(tess, physics, popCtrl, boundary);
+#endif
+}
 
 // Piecewise-constant multigroup + grey opacity with portable laws enabled so
 // host AdvanceDDMC (WaveDDMCEventEligible) runs directly when !withCompton.
@@ -878,7 +895,7 @@ void TestCorrugatedSawtoothCavity()
         physics->setPostProcessExternalSourceAbsorbInward(true);
 
         auto popCtrl = std::make_shared<NoPopulationControl3D>(tess);
-        MonteCarloManager3D manager(tess, physics, popCtrl, boundary);
+        auto manager = MakeManager(tess, physics, popCtrl, boundary);
         manager.step(cells, 1.0);
 
         double const emitted = observer->getEmittedEnergy();
@@ -1050,7 +1067,7 @@ void TestDDMCCoreSinkAndFluorescence()
         }
 
         auto popCtrl = std::make_shared<NoPopulationControl3D>(tess);
-        MonteCarloManager3D manager(tess, physics, popCtrl, boundary);
+        auto manager = MakeManager(tess, physics, popCtrl, boundary);
         manager.step(cells, 1.0);
         observer->addBoxEscapeEnergy(boundary->getEscapedEnergy());
 
@@ -1424,7 +1441,7 @@ void TestMovingBlackbodyMarshakParity()
         physics->setPostProcessStratifiedBudget(0.10, 40000);
 
         auto popCtrl = std::make_shared<NoPopulationControl3D>(tess);
-        MonteCarloManager3D manager(tess, physics, popCtrl, boundary);
+        auto manager = MakeManager(tess, physics, popCtrl, boundary);
         manager.step(cells, 1.0);
 
         double const emittedTotal = observer->getEmittedEnergy();

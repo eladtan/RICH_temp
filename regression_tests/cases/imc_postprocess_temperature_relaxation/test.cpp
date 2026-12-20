@@ -26,6 +26,7 @@
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <H5Cpp.h>
@@ -36,6 +37,7 @@
 #include "source/3D/radiation/RadiationIMC.hpp"
 #include "source/3D/radiation/postprocess/CoolingLimit.hpp"
 #include "source/3D/radiation/postprocess/IMCPostProcess.hpp"
+#include "source/3D/radiation/postprocess/PostProcessCommunication.hpp"
 #include "source/3D/radiation/postprocess/PostProcessRestart.hpp"
 #include "source/3D/radiation/postprocess/PostProcessRuntime.hpp"
 #include "source/3D/radiation/postprocess/TemperatureRelaxation.hpp"
@@ -306,6 +308,22 @@ private:
     double sigmaScat_;
 };
 
+template <typename PopControlPtr, typename BoundaryPtr>
+MonteCarloManager3D MakeManager(Tessellation3D const& tess,
+                                std::shared_ptr<RadiationIMC> const& physics,
+                                PopControlPtr const& popCtrl,
+                                BoundaryPtr const& boundary,
+                                MonteCarloConfig const& mcCfg = MonteCarloConfig())
+{
+#ifdef RICH_MPI
+    auto engine = imc_postprocess_tde::MakeCommunicationEngine(
+        tess, mcCfg, imc_postprocess_tde::CommunicationMode::Auto, MPI_COMM_WORLD);
+    return MonteCarloManager3D(tess, physics, popCtrl, boundary, mcCfg, std::move(engine));
+#else
+    return MonteCarloManager3D(tess, physics, popCtrl, boundary, mcCfg);
+#endif
+}
+
 struct DirectNonMonotonicResult
 {
     std::size_t ddmcSteps = 0;
@@ -409,7 +427,7 @@ DirectNonMonotonicResult RunDirectNonMonotonicSubsetRW(bool moving)
     physics->setPostProcessForceFleckZero(true);
     auto popControl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
     MonteCarloConfig mcCfg;
-    MonteCarloManager3D manager(tess, physics, popControl, boundary, mcCfg);
+    auto manager = MakeManager(tess, physics, popControl, boundary, mcCfg);
 
     // Precompute Planck fractions b_g(T_star) for stratified equilibrium seeding.
     double const kT = CG::boltzmann_constant * tStar;

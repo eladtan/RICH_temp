@@ -241,21 +241,28 @@ double Simulation::GetTimeStep(void) const
         }
         // With no step of LB to hand it to, the chain keeps accumulating (a step that wraps others keeps its
         // steps' data itself, between partial meshes whose point counts are not the cells')
-        bool delivered = false;
+        bool hasRecipient = false;
         for(const std::shared_ptr<PhysicsStep> &step : this->physics)
         {
-            if(step->getRequiredLB() == LB)
+            if(step && step->getRequiredLB() == LB)
             {
-                step->afterExchange(found->second.chain);
-                delivered = true;
+                hasRecipient = true;
+                break;
             }
         }
-        if(not delivered)
+        if(not hasRecipient)
         {
             return;
         }
-        found->second.chain.Reset(this->tess.GetPointNo());
-        found->second.moved = false;
+        ExchangeChain chain = std::move(found->second.chain);
+        this->exchangeChains.erase(found);
+        for(const std::shared_ptr<PhysicsStep> &step : this->physics)
+        {
+            if(step && step->getRequiredLB() == LB)
+            {
+                step->afterExchange(chain);
+            }
+        }
     }
 #endif // RICH_MPI
 
@@ -396,9 +403,12 @@ void Simulation::runPhysicsStep(const std::shared_ptr<PhysicsStep> &physics)
         }
 
         std::shared_ptr<LoadBalancer<Vector3D>> load = this->tess.GetLoadBalancer();
-        this->loads[LB] = load;
-        this->currentLoad = load;
-        this->currentLB = LB;
+        if(!LB.empty() && load)
+        {
+            this->loads[LB] = load;
+            this->currentLoad = load;
+            this->currentLB = LB;
+        }
     #endif // RICH_MPI
 
     double dt = this->tsc->GetTimeStep();
@@ -479,6 +489,13 @@ void Simulation::runPhysicsStep(const std::shared_ptr<PhysicsStep> &physics)
             }            
             this->buildDataTransfer();
             physics->afterLB();
+            std::shared_ptr<LoadBalancer<Vector3D>> refreshedLoad = this->tess.GetLoadBalancer();
+            if(!LB.empty() && refreshedLoad)
+            {
+                this->loads[LB] = refreshedLoad;
+                this->currentLoad = refreshedLoad;
+                this->currentLB = LB;
+            }
         }
     #endif // RICH_MPI
 
@@ -489,7 +506,8 @@ void Simulation::runPhysicsStep(const std::shared_ptr<PhysicsStep> &physics)
             this->currentBox = newBox;
             for(auto &entry : this->loads)
             {
-                entry.second->changeBox(this->currentBox);
+                if(entry.second)
+                    entry.second->changeBox(this->currentBox);
             }
         }
     #endif // RICH_MPI
@@ -566,7 +584,15 @@ void Simulation::step(void)
         this->tracker.updateTime(dt_used);
     }
     this->tsc->SetTimeStep(next_time_step);
+    // The run's global post-step work follows the completed cycle, as in a
+    // global driver's main loop, and is part of the timed step so that the
+    // controller measures it as it measures the individual callbacks.  Before
+    // the controller acts: a switch at the end of this step must not skip it.
     this->tracker.updateCycle();
+    if(not clockKept && this->globalPostStep)
+    {
+        this->globalPostStep();
+    }
 
     double const local_step_seconds = std::chrono::duration<double>(
         std::chrono::high_resolution_clock::now() - stepWallStart).count();
@@ -609,8 +635,13 @@ void Simulation::step(void)
         output.source_second_seconds = RuntimeMaximum(
             local_source_timing.second_seconds);
         output.step_seconds = RuntimeMaximum(local_step_seconds);
+        this->lastStepSecondsMax = output.step_seconds;
         WriteRuntimeStep(this->rank, detailed_runtime_log,
                          runtime_color_enabled, output);
+    }
+    else if(not clockKept)
+    {
+        this->lastStepSecondsMax = RuntimeMaximum(local_step_seconds);
     }
     for(const std::shared_ptr<PhysicsStep> &physics : this->physics)
     {
