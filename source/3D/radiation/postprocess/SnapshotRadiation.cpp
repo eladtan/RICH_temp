@@ -171,6 +171,9 @@ SnapshotRadiationResolution ResolveSnapshotRadiation(
     SnapshotRadiationResolution result;
     bool const explicitScaling = request.scaling != OpacityScaleMode::Auto;
     bool const explicitFaces = request.faceFlux != FluxSourceFaceFlux::Auto;
+    bool const explicitRelax =
+        request.temperatureRelaxationIterations !=
+        PostProcessIMC::kAutoTemperatureRelaxationIterations;
 
     if(info.type != SnapshotRadiationType::None &&
        request.missingRadiation != MissingRadiation::Auto)
@@ -190,16 +193,14 @@ SnapshotRadiationResolution ResolveSnapshotRadiation(
         result.scaling = OpacityScaleMode::None;
         result.faceFlux = explicitFaces ? request.faceFlux : FluxSourceFaceFlux::HydroMultigroup;
         result.groupEnergyUsable = true;
+        result.temperatureRelaxationIterations = explicitRelax
+            ? request.temperatureRelaxationIterations : 0;
         break;
     case SnapshotRadiationType::Grey:
-        if(request.scaling == OpacityScaleMode::None)
-            Refuse(info, "opacity-scaling.mode", "none",
-                   "a grey snapshot was made with the grey opacity; the group opacities must be "
-                   "normalized to it: use planck or rosseland (or leave it auto)");
         if(request.faceFlux == FluxSourceFaceFlux::HydroMultigroup)
             Refuse(info, "flux-source.face-flux", "hydro-multigroup",
                    "a grey snapshot has no group energies; use hydro or cell-average (or leave it auto)");
-        result.scaling = explicitScaling ? request.scaling : OpacityScaleMode::Planck;
+        result.scaling = explicitScaling ? request.scaling : OpacityScaleMode::None;
         result.faceFlux = explicitFaces ? request.faceFlux : FluxSourceFaceFlux::Hydro;
         break;
     case SnapshotRadiationType::GroupMismatch:
@@ -207,19 +208,31 @@ SnapshotRadiationResolution ResolveSnapshotRadiation(
             Refuse(info, "flux-source.face-flux", "hydro-multigroup",
                    "the snapshot's groups differ from the opacity table's, so its group energies "
                    "cannot be used per group; use hydro or cell-average (or leave it auto)");
-        result.scaling = explicitScaling ? request.scaling : OpacityScaleMode::Planck;
+        result.scaling = explicitScaling ? request.scaling : OpacityScaleMode::None;
         result.faceFlux = explicitFaces ? request.faceFlux : FluxSourceFaceFlux::Hydro;
         break;
     case SnapshotRadiationType::None:
         result.lteRadiation = request.missingRadiation == MissingRadiation::Auto
             ? MissingRadiation::ConserveEnergy : request.missingRadiation;
-        result.scaling = explicitScaling ? request.scaling : OpacityScaleMode::Planck;
+        result.scaling = explicitScaling ? request.scaling : OpacityScaleMode::None;
         result.faceFlux = explicitFaces ? request.faceFlux : FluxSourceFaceFlux::Hydro;
         result.groupEnergyUsable = info.tableGroups > 1;
         break;
     }
     if(!request.fluxSource && !explicitFaces)
         result.faceFlux = FluxSourceFaceFlux::Hydro;
+    if(info.type != SnapshotRadiationType::Multigroup)
+    {
+        if(explicitRelax)
+            result.temperatureRelaxationIterations = request.temperatureRelaxationIterations;
+        else if(request.fluxSource &&
+                result.scaling == OpacityScaleMode::None &&
+                info.tableGroups > 1)
+            result.temperatureRelaxationIterations =
+                PostProcessIMC::kDefaultAutoTemperatureRelaxationIterations;
+        else
+            result.temperatureRelaxationIterations = 0;
+    }
     return result;
 }
 

@@ -203,6 +203,16 @@ public:
         return this->energyCenters(boundaries);
     }
 
+    double CalcFreeElectronsPerAmu(const ComputationalCell3D &cell) const
+    {
+        return this->opacity_->CalcFreeElectronsPerAmu(cell);
+    }
+
+    double CalcFreeElectronsPerAmuAtTemperature(const ComputationalCell3D &cell, double temperature) const
+    {
+        return this->opacity_->CalcFreeElectronsPerAmuAtTemperature(cell, temperature);
+    }
+
     const OpacityCalculator &richOpacity() const { return *this->opacity_; }
 
 private:
@@ -212,9 +222,28 @@ private:
         return std::isfinite(random) ? std::clamp(random, 0.0, upper) : 0.5;
     }
 
-    static GroupArray energyCenters(const GroupBoundaries &boundaries)
+    GroupArray energyCenters(const GroupBoundaries &boundaries) const
     {
         GroupArray centers{};
+        if(this->opacity_ && this->opacity_->energy_groups_center.size() == ENERGY_GROUPS_NUM)
+        {
+            bool valid = true;
+            for(std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+            {
+                double const c = this->opacity_->energy_groups_center[g];
+                if(!std::isfinite(c) || !(c > 0.0) ||
+                   c < boundaries[g] || c > boundaries[g + 1])
+                {
+                    valid = false;
+                    break;
+                }
+                centers[g] = c;
+            }
+            if(valid)
+            {
+                return centers;
+            }
+        }
         for(std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
         {
             centers[g] = 0.5 * (boundaries[g] + boundaries[g + 1]);
@@ -407,6 +436,11 @@ public:
             return result;
         }
 
+        double minDistanceToSurface(const Vector3D &position) const override
+        {
+            return std::abs(abs(position - observer_->getCenter()) - observer_->getRadius());
+        }
+
         void recordCrossing(const STORM::ObserverCrossingRecord<Vector3D> &record) override
         {
             ::ObserverCrossingRecord oldRecord;
@@ -437,6 +471,9 @@ public:
         void addTimedOutEnergy(double energy) override { observer_->addTimedOutEnergy(energy); }
         void addCutoffEnergy(double energy) override { observer_->addCutoffEnergy(energy); }
         void addCompressionWork(double energy) override { observer_->addCompressionWork(energy); }
+        void addCoreSinkEnergy(double energy) override { observer_->addCoreSinkEnergy(energy); }
+        void addComptonWork(double energy) override { observer_->addComptonWork(energy); }
+        void addDopplerWork(double energy) override { observer_->addDopplerWork(energy); }
         void resetTallies() override { observer_->resetTallies(); }
 
     private:
@@ -745,6 +782,7 @@ public:
             target.location = source.location;
             target.outwardNormal = source.outwardNormal;
             target.luminosity = source.luminosity;
+            target.spectrumTemperature = source.spectrumTemperature;
             if(!source.groupLuminosity.empty())
             {
                 if(source.groupLuminosity.size() != target.groupLuminosity.size())
@@ -781,9 +819,10 @@ public:
         this->impl_.setPostProcessLearnedMaxWeight(maxWeight);
     }
     void setPostProcessWeightSplit(double maxWeight, std::vector<double> importance, std::size_t maxCopies,
-                                   std::size_t copyBudget)
+                                   std::size_t copyBudget,
+                                   double maxSplitFactor = STORM::postprocess_split::kMaxSplitFactor)
     {
-        this->impl_.setPostProcessWeightSplit(maxWeight, std::move(importance), maxCopies, copyBudget);
+        this->impl_.setPostProcessWeightSplit(maxWeight, std::move(importance), maxCopies, copyBudget, maxSplitFactor);
     }
     std::size_t getPostProcessSplitRefused() const { return this->impl_.getPostProcessSplitRefused(); }
     void setPostProcessExternalSourceSpectrumTemperatures(std::unordered_map<std::size_t, double> temperatures)
@@ -798,6 +837,7 @@ public:
     std::size_t getDDMCCompressionMovingStepCount() const { return this->impl_.getDDMCCompressionMovingStepCount(); }
     double getDDMCCompressionWorkGain() const { return this->impl_.getDDMCCompressionWorkGain(); }
     double getDDMCCompressionWorkLoss() const { return this->impl_.getDDMCCompressionWorkLoss(); }
+    std::size_t getPostProcessImcClockExpiredSteps() const { return this->impl_.getPostProcessImcClockExpiredSteps(); }
     std::size_t getPostProcessSplitCopies() const { return this->impl_.getPostProcessSplitCopies(); }
     std::size_t getPostProcessSplitCapped() const { return this->impl_.getPostProcessSplitCapped(); }
     std::size_t getPostProcessSplitFactorLimited() const { return this->impl_.getPostProcessSplitFactorLimited(); }
@@ -835,6 +875,70 @@ public:
     bool hasPostProcessVolumeEmission() const
     {
         return this->impl_.hasPostProcessVolumeEmission();
+    }
+    void setPostProcessForceFleckZero(bool enable)
+    {
+        this->impl_.setPostProcessForceFleckZero(enable);
+    }
+    bool hasPostProcessForceFleckZero() const
+    {
+        return this->impl_.hasPostProcessForceFleckZero();
+    }
+    void setWithEgTimeAvg(bool enable)
+    {
+        this->impl_.setWithEgTimeAvg(enable);
+    }
+    void setPostProcessTransportTime(double transportTime)
+    {
+        this->impl_.setPostProcessTransportTime(transportTime);
+    }
+    void setPostProcessPolarizationEnabled(bool enable)
+    {
+        this->impl_.setPostProcessPolarizationEnabled(enable);
+    }
+    void setDDMCMinCellOpticalDepth(double tau)
+    {
+        this->impl_.setDDMCMinCellOpticalDepth(tau);
+    }
+    void setDDMCExternalSourceMinFaceOpticalDepth(double tau)
+    {
+        this->impl_.setDDMCExternalSourceMinFaceOpticalDepth(tau);
+    }
+    void setPostProcessExternalSourceAbsorbInward(bool enable)
+    {
+        this->impl_.setPostProcessExternalSourceAbsorbInward(enable);
+    }
+    bool hasPostProcessExternalSourceAbsorbInward() const
+    {
+        return this->impl_.hasPostProcessExternalSourceAbsorbInward();
+    }
+    void setPostProcessFleckZeroMask(std::vector<std::uint8_t> mask)
+    {
+        this->impl_.setPostProcessFleckZeroMask(std::move(mask));
+    }
+    std::vector<std::uint8_t> const &getPostProcessFleckZeroMask() const
+    {
+        return this->impl_.getPostProcessFleckZeroMask();
+    }
+    void setPostProcessEffectiveElectronTemperatures(std::vector<double> temperatures)
+    {
+        this->impl_.setPostProcessEffectiveElectronTemperatures(std::move(temperatures));
+    }
+    std::vector<double> const &getPostProcessEffectiveElectronTemperatures() const
+    {
+        return this->impl_.getPostProcessEffectiveElectronTemperatures();
+    }
+    void setPostProcessComptonGroupEnergies(std::vector<std::array<double, ENERGY_GROUPS_NUM>> groupEnergies)
+    {
+        this->impl_.setPostProcessComptonGroupEnergies(std::move(groupEnergies));
+    }
+    std::vector<std::array<double, ENERGY_GROUPS_NUM>> const &getPostProcessComptonGroupEnergies() const
+    {
+        return this->impl_.getPostProcessComptonGroupEnergies();
+    }
+    void setPostProcessStratifiedBudget(double faceFraction, std::size_t totalPackets)
+    {
+        this->impl_.setPostProcessStratifiedBudget(faceFraction, totalPackets);
     }
     double getLastVolumeEmissionEnergy() const { return this->impl_.getLastVolumeEmissionEnergy(); }
     std::size_t getLastVolumeEmissionCells() const { return this->impl_.getLastVolumeEmissionCells(); }

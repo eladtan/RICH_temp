@@ -14,11 +14,13 @@ class Snapshot3D
 public:
 
 	//! \brief Default constructor
-	Snapshot3D(void): mesh_points(), volumes(), cells(), time(), cycle(), tracerstickernames(), ll(Vector3D()), ur(Vector3D()){};
+	Snapshot3D(void): mesh_points(), volumes(), cells(), time(0.0), cycle(0), tracerstickernames(), ll(Vector3D()), ur(Vector3D()){}
 
-	//! \brief Copy constructor
-	//! \param source Source
-	Snapshot3D(const Snapshot3D &source): mesh_points(source.mesh_points), volumes(source.volumes), cells(source.cells), time(source.time), cycle(source.cycle), tracerstickernames(source.tracerstickernames), ll(source.ll), ur(source.ur){};
+	//! \brief Copy/move constructors and assignment operators
+	Snapshot3D(const Snapshot3D&) = default;
+	Snapshot3D& operator=(const Snapshot3D&) = default;
+	Snapshot3D(Snapshot3D&&) = default;
+	Snapshot3D& operator=(Snapshot3D&&) = default;
 
 	//! \brief Mesh points
 	std::vector<Vector3D> mesh_points;

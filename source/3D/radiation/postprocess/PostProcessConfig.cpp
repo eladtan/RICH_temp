@@ -200,8 +200,11 @@ bool ValidateConfig(Config &cfg, int rank)
                          "neighbouring rays; many more lowers every ray to the minimum over a wide cone)\n";
         return false;
     }
-    if (cfg.fluxSourceCompare && cfg.compton) {
-        if (rank == 0) std::cerr << "--flux-source-compare does not support --compton yet\n";
+    if (!cfg.fluxSourceCompare &&
+        cfg.temperatureRelaxationIterations != PostProcessIMC::kAutoTemperatureRelaxationIterations &&
+        cfg.temperatureRelaxationIterations > 0) {
+        if (rank == 0)
+            std::cerr << "--temperature-relaxation.iterations > 0 requires --flux-source.enabled true\n";
         return false;
     }
 #if ENERGY_GROUPS_NUM <= 1
@@ -245,10 +248,6 @@ bool ValidateConfig(Config &cfg, int rank)
 #if ENERGY_GROUPS_NUM <= 1
     if (cfg.compton) { if (rank == 0) std::cerr << "--compton requires ENERGY_GROUPS_NUM > 1\n"; return false; }
 #endif
-    if (cfg.compton && cfg.adaptiveSourceCells) {
-        if (rank == 0) std::cerr << "--adaptive-source-cells does not support --compton yet\n";
-        return false;
-    }
 
     if (cfg.adaptiveGroupSourceCells && !cfg.adaptiveSourceCells) {
         if (rank == 0) std::cerr << "--adaptive-group-source-cells requires --adaptive-source-cells\n";
@@ -268,10 +267,6 @@ bool ValidateConfig(Config &cfg, int rank)
         return false;
     }
 #endif
-    if (cfg.adaptiveGroupFrequencySampling && cfg.compton) {
-        if (rank == 0) std::cerr << "--adaptive-group-frequency-sampling with --compton is not supported\n";
-        return false;
-    }
 
     if (cfg.adaptiveGroupQuality) {
         auto failGroupValidation = [&](std::string const& msg) {

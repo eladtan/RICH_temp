@@ -33,6 +33,7 @@
 #include "WeightSplit.hpp"
 #include "CoolingLimit.hpp"
 #include "PostProcessRestart.hpp"
+#include "TemperatureRelaxation.hpp"
 #include "source/3D/radiation/IMCMeasuredLoadBalance.hpp"
 #include "source/3D/radiation/IMCStepCounterCostCalculator.hpp"
 
@@ -94,11 +95,18 @@ ForwardPostprocessResult RunGreyPostprocess(
                 std::cout << "\n=== Starting Grey IMC run (" << nGreyGens << " generations) ===" << std::endl;
 
             // The grey pass's own cooling limit, with the grey Planck mean,
-            // when the multigroup one used the group opacities; the
-            // escape-origin classes follow its temperatures.
+            // when the multigroup one used the group opacities; also ensure
+            // original snapshot (T, Erad) and CER scale are restored if
+            // temperature relaxation ran and the grey cooling limit was a no-op.
             ApplyGreyPassCoolingLimit(cfg, runtime);
-            if (runtime.greyCoolingLimit.applied)
+            RestoreSnapshotAfterTemperatureRelaxation(runtime);
+            if (runtime.greyCoolingLimit.applied || runtime.temperatureRelaxation.applied ||
+                runtime.greySnapshotRestored) {
+                extensives.resize(Ncells);
+                for (size_t i = 0; i < Ncells; ++i)
+                    PrimitiveToConserved(cells[i], tess.GetVolume(i), extensives[i]);
                 BuildEscapeOriginHotCells(cfg, runtime);
+            }
 
             auto greyObserver = std::make_shared<SphericalObserver>(
                 cfg.center, cfg.radius, cfg.nObservers, std::vector<double>());
@@ -146,6 +154,7 @@ ForwardPostprocessResult RunGreyPostprocess(
             if(cfg.fluxSourceCompare)
                 ConfigureFluxSourceForCurrentDecomposition(
                     cfg, runtime, *greyPhysics, *greyOpacity, false);
+            InstallLocalPhysicsOverrides(cfg, runtime, *greyPhysics, false);
 
             auto greyPopControl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
 
@@ -369,6 +378,7 @@ ForwardPostprocessResult RunGreyPostprocess(
 
                 if (meshRepartitioned) {
                     MPI_exchange_data(tess, cells, false, 1, &runtime.dummyCell);
+                    MigrateLocalPostProcessState(runtime);
                     MigrateWeightSplitState(runtime, greySplit);
 
                     double greyDummyWeight =
@@ -413,6 +423,7 @@ ForwardPostprocessResult RunGreyPostprocess(
                     if(cfg.fluxSourceCompare)
                         ConfigureFluxSourceForCurrentDecomposition(
                             cfg, runtime, *greyPhysics, *greyOpacity, false);
+                    InstallLocalPhysicsOverrides(cfg, runtime, *greyPhysics, false);
 
                     greyPopControl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
 
@@ -464,7 +475,8 @@ ForwardPostprocessResult RunGreyPostprocess(
                     gen < greyFinalStartGeneration;
                 size_t const greyRampStage = greyRampThisGen ? gen - greyProbeEndGeneration : 0;
                 // The extra packets (learned-weight cap, exploration splitting)
-                // follow the ramp through their weight bound.
+                // and the weight-split window follow the ramp through their
+                // weight bound.
                 double const greyRampWeightScale = greyRampThisGen
                     ? greyRampFullBudget / greyRampBudgets[greyRampStage] : 1.0;
                 bool const greyFinalThisGen =
@@ -604,7 +616,7 @@ ForwardPostprocessResult RunGreyPostprocess(
                         static_cast<uint64_t>(rank + 87654321) * greyTotalGenerations + gen, cfg.seedOffset));
 
                 greyManager->getParticles().clear();
-                InstallWeightSplit(cfg, runtime, *greyPhysics, greySplit, false);
+                InstallWeightSplit(cfg, runtime, *greyPhysics, greySplit, false, greyRampWeightScale);
                 greyObserver->setGenerationRecords(cfg.generationStokes);
                 if (greyGenerationOrigin < 0)
                     greyGenerationOrigin = static_cast<long>(greyFinalStartGeneration + greyCompletedFinalGenerations);
@@ -958,8 +970,12 @@ ForwardPostprocessResult RunGreyPostprocess(
                 double greyTimedOut = greyObserver->getTimedOutEnergy();
                 double greyCutoff = greyObserver->getCutoffEnergy();
                 double greyCompressionWork = greyObserver->getCompressionWork();
-                double greyResidual = greyEmitted + greyCompressionWork - greyAbsorbed - greyBoxEscape
-                                    - greyTimedOut - greyCutoff;
+                double greyCoreSink = greyObserver->getCoreSinkEnergy();
+                double greyComptonWork = greyObserver->getComptonWork();
+                double greyDopplerWork = greyObserver->getDopplerWork();
+                double greyResidual = greyEmitted + greyCompressionWork + greyComptonWork
+                                    + greyDopplerWork - greyAbsorbed - greyBoxEscape
+                                    - greyTimedOut - greyCutoff - greyCoreSink;
                 double greyTimedOutFrac = (greyEmitted > 0.0) ? greyTimedOut / greyEmitted : 0.0;
                 FluxSourcePolarizationSummary const greyPol =
                     ComputeFluxSourcePolarizationSummary(
@@ -978,6 +994,9 @@ ForwardPostprocessResult RunGreyPostprocess(
                 result.crossingLuminosityStderr =
                     greyObserver->getTotalLuminosityStderrGen(cfg.sourceDt);
                 result.emittedEnergy = greyEmitted;
+                result.coreSinkEnergy = greyCoreSink;
+                result.comptonWork = greyComptonWork;
+                result.dopplerWork = greyDopplerWork;
                 result.timedOutFraction = greyTimedOutFrac;
                 result.luminosityWeightedPolarizationDegree =
                     greyPol.luminosityWeightedDegree;
@@ -993,6 +1012,9 @@ ForwardPostprocessResult RunGreyPostprocess(
                 greyDiagnostics.timedOutEnergy = greyTimedOut;
                 greyDiagnostics.cutoffEnergy = greyCutoff;
                 greyDiagnostics.compressionWork = greyCompressionWork;
+                greyDiagnostics.coreSinkEnergy = greyCoreSink;
+                greyDiagnostics.comptonWork = greyComptonWork;
+                greyDiagnostics.dopplerWork = greyDopplerWork;
                 greyDiagnostics.snapshotTime = runtime.snapshotTime;
                 greyDiagnostics.snapshotCycle = runtime.snapshotCycle;
                 // Final generations in the result, like included_final_generations.
@@ -1043,7 +1065,10 @@ ForwardPostprocessResult RunGreyPostprocess(
                           << "Box escape energy:        " << greyBoxEscape << " erg\n"
                           << "Timed-out energy:         " << greyTimedOut << " erg\n"
                           << "Cutoff energy:            " << greyCutoff << " erg\n"
+                          << "Core sink energy:         " << greyCoreSink << " erg\n"
                           << "Compression work:         " << greyCompressionWork << " erg\n"
+                          << "Compton work:             " << greyComptonWork << " erg\n"
+                          << "Doppler work:             " << greyDopplerWork << " erg\n"
                           << "Sink residual:            " << greyResidual << " erg\n"
                           << "Timed-out fraction:       " << greyTimedOutFrac << "\n"
                           << "Grey VTK written to:      " << greyVtk << "\n"

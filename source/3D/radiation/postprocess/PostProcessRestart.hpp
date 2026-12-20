@@ -31,7 +31,11 @@ namespace imc_postprocess_tde {
 // 3: the multigroup pass's weight-split state when transport.split-per-group
 // is on (learned_state/weight_split); schema-2 files are still read with the
 // per-group window off and seed offset 0 (the must-match legacy values).
-constexpr int kRestartSchemaVersion = 3;
+// 4: rank-0 chunked /passes/forward/learned_state/temperature_relaxation
+// (Stage-1 / Phase-B / Stage-2 per-cell state + optional compton_Eg),
+// unscaled /comparison/source_surface/raw_luminosity, and ledger fields
+// (core_sink_energy, compton_work, doppler_work).
+constexpr int kRestartSchemaVersion = 4;
 constexpr int kOldestReadableRestartSchema = 2;
 
 // Stored as /comparison/fld_quadrature_version. 2: each FLD sample is taken in
@@ -187,6 +191,27 @@ uint64_t ApplySeedOffset(uint64_t legacySeed, uint64_t offset);
 
 // Final generations a pass runs this segment.
 size_t GreyGenerationCount(Config const& cfg);
+
+// Returns true iff the restart HDF5 file exists, opens cleanly, and contains
+// the config dataset for `optionName`. Collective (rank 0 probes and broadcasts).
+bool RestartFileHasConfigOption(
+    std::string const& path,
+    std::string const& optionName,
+    int rank);
+
+// Schema-4 rank-0 chunked broadcast/gather of Phase-B / Stage-1 / Stage-2
+// relaxed & cooled per-cell state (Component 3).
+bool LoadRestartTemperatureRelaxationState(
+    std::string const& path,
+    PostprocessRuntime& runtime,
+    bool loadComptonEg,
+    int rank);
+
+void WriteTemperatureRelaxationRestartState(
+    std::string const& filename,
+    PostprocessRuntime const& runtime,
+    bool writeComptonEg,
+    int rank);
 
 } // namespace imc_postprocess_tde
 

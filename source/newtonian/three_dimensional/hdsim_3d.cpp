@@ -77,6 +77,18 @@ namespace
 		return false;
 	}
 
+	void StampGlobalCellTimeStep(
+		Tessellation3D const& tess,
+		std::vector<ComputationalCell3D>& cells,
+		double dt)
+	{
+		if(!std::isfinite(dt) || !(dt > 0.0))
+			return;
+		size_t const owned_count = std::min(tess.GetPointNo(), cells.size());
+		for(size_t i = 0; i < owned_count; ++i)
+			cells[i].dt = dt;
+	}
+
 	struct StrictBooleanEnvironment
 	{
 		bool value;
@@ -2162,6 +2174,7 @@ MPI_exchange_data(tess_, cells_, true);
 	}
 	ExtensiveAvg(extensive_, mid_extensives);
 cu_(cells_, eos_, tess_, extensive_);
+	StampGlobalCellTimeStep(tess_, cells_, dt);
 #ifdef RICH_MPI
 MPI_exchange_data(tess_, cells_, true);
 #endif
@@ -6114,6 +6127,7 @@ void HDSim3D::timeAdvanceLagrangian1D(
 #endif
 
 	cu_(cells_, eos_, tess_, extensive_);
+	StampGlobalCellTimeStep(tess_, cells_, dt);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, cells_, true);
 #endif
@@ -6172,6 +6186,7 @@ void HDSim3D::timeAdvance(void)
 #endif
 	}
 	cu_(cells_, eos_, tess_, extensive_);
+	StampGlobalCellTimeStep(tess_, cells_, dt);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, cells_, true);
 #endif
@@ -6299,6 +6314,7 @@ void HDSim3D::timeAdvance3(void)
 	eu_(fluxes, tess_, dt / 6, cells_, mid_extensives, time + dt, face_vel, point_vel, face_values);
 	extensive_ = mid_extensives - (1.0 / 3.0) * (2 * u2 + extensive_) + u1;
 	cu_(cells_, eos_, tess_, extensive_);
+	StampGlobalCellTimeStep(tess_, cells_, dt);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, cells_, true);
 #endif
@@ -6433,6 +6449,7 @@ void HDSim3D::timeAdvance33(void)
 #endif
 
 	cu_(cells_, eos_, tess_, extensive_);
+	StampGlobalCellTimeStep(tess_, cells_, dt);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, cells_, true);
 #endif
@@ -6535,6 +6552,7 @@ void HDSim3D::timeAdvance32(void)
 	//extensive_ = 0.333333333333333333*(extensive_ + u1 + mid_extensives);
 	extensive_ = 0.333333333333333333 * (extensive_ + u1 + mid_extensives);
 	cu_(cells_, eos_, tess_, extensive_);
+	StampGlobalCellTimeStep(tess_, cells_, dt);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, cells_, true);
 #endif
@@ -6674,6 +6692,7 @@ void HDSim3D::timeAdvance4(void)
 	eu_(fluxes, tess_, dt / 6, cells_, mid_extensives, time + dt, face_vel, point_vel, face_values);
 	extensive_ = mid_extensives + (1.0 / 6.0) * (2 * du1 + 4 * du2 + 2 * du3);
 	cu_(cells_, eos_, tess_, extensive_);
+	StampGlobalCellTimeStep(tess_, cells_, dt);
 #ifdef RICH_MPI
 	MPI_exchange_data(tess_, cells_, true);
 #endif

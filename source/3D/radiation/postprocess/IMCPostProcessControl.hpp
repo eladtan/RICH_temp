@@ -21,6 +21,9 @@ struct IMCPostProcessExternalSource
     // Luminosity per group (erg/s), summing to `luminosity`; empty for a
     // Planck spectrum at the face's spectrum temperature.
     std::vector<double> groupLuminosity;
+    // Per-face frozen snapshot radiation temperature (K). <= 0 falls back to
+    // the cell-level spectrum temperature map or cell gas temperature.
+    double spectrumTemperature = 0.0;
 };
 
 struct IMCSourceAllocationSummary

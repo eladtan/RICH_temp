@@ -11,17 +11,17 @@ static std::array<double, ENERGY_GROUPS_NUM + 1> InitializeEnergyBoundaries(void
 std::array<double, ENERGY_GROUPS_NUM + 1> ComputationalCell3D::energyBoundaries = InitializeEnergyBoundaries();
 
 ComputationalCell3D::ComputationalCell3D(void):
-  density(0), pressure(0),internal_energy(0),temperature(0),ID(0), velocity(), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0),
-  	Erad_dt_dt(0), cs(0), tracers({}),stickers(),dt(0) {}
+  density(0), pressure(0), internal_energy(0), temperature(0), ID(0), velocity(), dt(0), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0),
+  	Erad_dt_dt(0), cs(0), tracers({}), stickers() {}
 
 ComputationalCell3D::ComputationalCell3D(double density_i, double pressure_i, double internal_energy_i, size_t ID_i, const Vector3D& velocity_i):
-  density(density_i), pressure(pressure_i),internal_energy(internal_energy_i),temperature(0),ID(ID_i),
-  velocity(velocity_i), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0), Erad_dt_dt(0), cs(0), tracers({}),stickers(),dt(0) {}
+  density(density_i), pressure(pressure_i), internal_energy(internal_energy_i), temperature(0), ID(ID_i),
+  velocity(velocity_i), dt(0), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0), Erad_dt_dt(0), cs(0), tracers({}), stickers() {}
 
-ComputationalCell3D::ComputationalCell3D(double density_i, double pressure_i, double internal_energy_i,size_t ID_i, const Vector3D& velocity_i, 
+ComputationalCell3D::ComputationalCell3D(double density_i, double pressure_i, double internal_energy_i, size_t ID_i, const Vector3D& velocity_i, 
 										const std::array<double,MAX_TRACERS>& tracers_i, const std::array<bool,MAX_STICKERS>& stickers_i):
-  density(density_i), pressure(pressure_i),internal_energy(internal_energy_i),temperature(0),ID(ID_i),
-  velocity(velocity_i), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0), Erad_dt_dt(0), cs(0), tracers(tracers_i),stickers(stickers_i),dt(0) {}
+  density(density_i), pressure(pressure_i), internal_energy(internal_energy_i), temperature(0), ID(ID_i),
+  velocity(velocity_i), dt(0), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0), Erad_dt_dt(0), cs(0), tracers(tracers_i), stickers(stickers_i) {}
 
 ComputationalCell3D::ComputationalCell3D(const ComputationalCell3D& other):
 density(other.density),
@@ -187,6 +187,7 @@ size_t ComputationalCell3D::dump(Serializer *serializer) const
 	bytes += serializer->insert(this->internal_energy);
 	bytes += serializer->insert(this->temperature);
 	bytes += serializer->insert(this->ID);
+	bytes += serializer->insert(this->dt);
 	bytes += serializer->insert(this->Erad);
 	bytes += serializer->insert(this->Erad_dt);
 	bytes += serializer->insert(this->Erad_dt_dt);
@@ -207,6 +208,7 @@ size_t ComputationalCell3D::load(const Serializer *serializer, std::size_t byteO
 	bytesRead += serializer->extract(this->internal_energy, byteOffset + bytesRead);
 	bytesRead += serializer->extract(this->temperature, byteOffset + bytesRead);
 	bytesRead += serializer->extract(this->ID, byteOffset + bytesRead);
+	bytesRead += serializer->extract(this->dt, byteOffset + bytesRead);
 	bytesRead += serializer->extract(this->Erad, byteOffset + bytesRead);
 	bytesRead += serializer->extract(this->Erad_dt, byteOffset + bytesRead);
 	bytesRead += serializer->extract(this->Erad_dt_dt, byteOffset + bytesRead);
@@ -252,7 +254,6 @@ void ComputationalCellAddMult(ComputationalCell3D &res, ComputationalCell3D cons
 	res.Erad_dt += other.Erad_dt * scalar;
 	res.Erad_dt_dt += other.Erad_dt_dt * scalar;
 	res.cs += other.cs * scalar;
-	res.dt += other.dt * scalar;
 	
 	// Velocity - 3 components
 	res.velocity.x += other.velocity.x * scalar;
@@ -300,7 +301,6 @@ void ComputationalCellAddMult3(ComputationalCell3D &res,
 	res.Erad_dt += dx.Erad_dt * sx + dy.Erad_dt * sy + dz.Erad_dt * sz;
 	res.Erad_dt_dt += dx.Erad_dt_dt * sx + dy.Erad_dt_dt * sy + dz.Erad_dt_dt * sz;
 	res.cs += dx.cs * sx + dy.cs * sy + dz.cs * sz;
-	res.dt += dx.dt * sx + dy.dt * sy + dz.dt * sz;
 	
 	// Velocity
 	res.velocity.x += dx.velocity.x * sx + dy.velocity.x * sy + dz.velocity.x * sz;

@@ -429,6 +429,18 @@ namespace
             vtu_cell_variable_names.push_back("Erad");
         }
 
+        for(size_t i = 0; i < Ncells; ++i)
+        {
+            temp[i] = cells[cell_idx(i)].dt;
+        }
+        file.WriteElement(prefix + "/CellDt", temp);
+
+        if(write_vtu)
+        {
+            vtu_cell_variables.push_back(temp);
+            vtu_cell_variable_names.push_back("CellDt");
+        }
+
         for(std::size_t g=0; g < ENERGY_GROUPS_NUM; ++g){
             for(std::size_t i=0; i < Ncells; ++i){
                 temp[i] = cells[cell_idx(i)].Eg[g];
@@ -559,6 +571,7 @@ VTU_Output WriteSnapshot3DHelper(HDF5Writer &file, const std::string &prefix, co
             {
                 globalFileWriter->WriteElement("/Time", sim.getTime());
                 globalFileWriter->WriteElement("/Cycle", sim.getCycle());
+                globalFileWriter->WriteElement("/TimeStep", sim.getTimeStep());
             }
 
             writeVTU(filename, sim, vtu);
@@ -674,6 +687,7 @@ namespace
         #endif // RICH_MPI
             filewriter->WriteElement("/Time", sim.getTime());
             filewriter->WriteElement("/Cycle", sim.getCycle());
+            filewriter->WriteElement("/TimeStep", sim.getTimeStep());
         #ifdef RICH_MPI
             }
         #endif // RICH_MPI

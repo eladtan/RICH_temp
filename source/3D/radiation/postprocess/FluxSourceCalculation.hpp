@@ -41,6 +41,15 @@ std::vector<unsigned char> BuildOutsideFluxSourceMask(
     Config const& cfg,
     PostprocessRuntime const& runtime);
 
+// Evaluates the compact-support C1 angular CER surface radius along `direction`
+// (vector from cfg.center) using pre-mapping fluxSourceSmoothedRadius (falling
+// back to fluxSourceRadius if empty). Returns -1.0 when the nearest
+// construction ray is unresolved (open funnel).
+double EvaluateSmoothC1FluxSourceRadius(
+    Config const& cfg,
+    PostprocessRuntime const& runtime,
+    Vector3D const& direction);
+
 // Installs the face sources of the current decomposition on `physics`, and,
 // when volume emission is enabled, the mask of outside cells whose thermal
 // emission (Planck-mean of `emissionOpacity`) passes the cutoff.
@@ -49,7 +58,8 @@ void ConfigureFluxSourceForCurrentDecomposition(
     PostprocessRuntime& runtime,
     RadiationIMC& physics,
     OpacityCalculator const& emissionOpacity,
-    bool multigroupPass);
+    bool multigroupPass,
+    std::vector<std::uint8_t> const* fleckZeroMask = nullptr);
 
 FluxSourcePolarizationSummary ComputeFluxSourcePolarizationSummary(
     SphericalObserver::ObserverQualitySnapshot const& snapshot);

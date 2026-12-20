@@ -14,6 +14,7 @@
 
 #include "AdaptiveStatistics.hpp"
 #include "FluxSourceCalculation.hpp"
+#include "TemperatureRelaxation.hpp"
 #include "source/newtonian/three_dimensional/CourantFriedrichsLewy.hpp"
 #include "source/newtonian/three_dimensional/SourceTerm3D.hpp"
 #include "source/Radiation/conj_grad_solve.hpp"
@@ -88,7 +89,8 @@ double CourantHydroTime(Config const& cfg, PostprocessRuntime& runtime, CourantC
         velocity[3 * i + 2] = runtime.cells[i].velocity.z;
     }
 #ifdef RICH_MPI
-    MPI_exchange_data(tess, velocity, true, 3);
+    double const zeroProto = 0.0;
+    MPI_exchange_data(tess, velocity, true, 3, &zeroProto);
 #endif
     size_t const nPoints = velocity.size() / 3;
     auto hasVelocity = [&](size_t point) {
@@ -255,80 +257,115 @@ namespace {
 // Global counters of one limit sweep.
 struct LimitSweep
 {
-    uint64_t counts[3] = {0, 0, 0};  // outside, hot limited, cold limited
+    uint64_t counts[3] = {0, 0, 0};  // processed outside, hot limited, cold limited
     double sums[2] = {0.0, 0.0};      // net before, net after
     double maxChange = 0.0;
 };
 
-// (ID, value) pairs of every rank, sorted by ID. Collective.
-std::vector<std::pair<size_t, double>> GatherSortedByID(
-    std::vector<uint64_t> const& ids,
-    std::vector<double> const& values,
-    char const* what)
+enum class LimitStage { Stage1, Stage2, Grey };
+
+// Recomputes opacity scale factors alpha_i(T_snap) evaluated at origT for all
+// owned cells (used when Rosseland scaling clears factors during Stage-1 and
+// Phase B requires frozen alpha(T_snap)).
+void RestoreSnapshotOpacityScaleFactors(
+    Config const& cfg,
+    PostprocessRuntime& runtime)
 {
-    std::vector<uint64_t> allIDs = ids;
-    std::vector<double> allValues = values;
-#ifdef RICH_MPI
-    int size = 1;
-    MPI_Comm_size(MPI_COMM_WORLD, &size);
-    int const localCount = static_cast<int>(ids.size());
-    std::vector<int> counts(static_cast<size_t>(size), 0), displs(counts.size(), 0);
-    MPI_Allgather(&localCount, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
-    long long total = 0;
-    for(size_t r = 0; r < counts.size(); ++r)
+#if ENERGY_GROUPS_NUM > 1
+    if(cfg.opacityScaleMode == OpacityScaleMode::None || !runtime.opacity || !runtime.greyOpacity ||
+       !runtime.applyOpacityScaleFactors)
+        return;
+    // Clear existing scale factors before evaluating unscaled MG opacity.
+    runtime.applyOpacityScaleFactors(std::unordered_map<size_t, double>());
+    size_t const nCells = runtime.tess.GetPointNo();
+    std::unordered_map<size_t, double> factors;
+    factors.reserve(nCells);
+    for(size_t i = 0; i < nCells && i < runtime.cells.size(); ++i)
     {
-        displs[r] = static_cast<int>(total);
-        total += counts[r];
+        ComputationalCell3D atSnap = runtime.cells[i];
+        if(runtime.localCellStateInitialized && i < runtime.localCellState.size() &&
+           runtime.localCellState[i].origT > 0.0 && std::isfinite(runtime.localCellState[i].origT))
+            atSnap.temperature = runtime.localCellState[i].origT;
+        double alpha = 1.0;
+        if(ComputeOpacityScaleFactor(*runtime.opacity, *runtime.greyOpacity, atSnap,
+                                     cfg.opacityScaleMode, alpha))
+        {
+            if(cfg.opacityScaleAlphaMin > 0.0)
+                alpha = std::max(alpha, cfg.opacityScaleAlphaMin);
+            if(cfg.opacityScaleAlphaMax > 0.0)
+                alpha = std::min(alpha, cfg.opacityScaleAlphaMax);
+        }
+        else
+        {
+            alpha = 1.0;
+        }
+        factors.emplace(runtime.cells[i].ID, alpha);
     }
-    if(total > static_cast<long long>(std::numeric_limits<int>::max()))
-        throw UniversalError(std::string("Cooling limit: too many ") + what + " to gather");
-    allIDs.assign(static_cast<size_t>(total), 0);
-    allValues.assign(static_cast<size_t>(total), 0.0);
-    MPI_Allgatherv(ids.data(), localCount, MPI_UINT64_T,
-                   allIDs.data(), counts.data(), displs.data(), MPI_UINT64_T, MPI_COMM_WORLD);
-    MPI_Allgatherv(values.data(), localCount, MPI_DOUBLE,
-                   allValues.data(), counts.data(), displs.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+    runtime.applyOpacityScaleFactors(std::move(factors));
 #else
-    (void)what;
+    (void)cfg;
+    (void)runtime;
 #endif
-    std::vector<std::pair<size_t, double>> sorted;
-    sorted.reserve(allIDs.size());
-    for(size_t k = 0; k < allIDs.size(); ++k)
-        sorted.emplace_back(static_cast<size_t>(allIDs[k]), allValues[k]);
-    std::sort(sorted.begin(), sorted.end());
-    return sorted;
 }
 
-// LimitCellCooling on every owned cell at or beyond the flux-source surface
-// with the Planck mean of `planckOpacity` (times alpha(T') with Rosseland
-// scaling, whose factors the caller has cleared). A cell whose temperature
-// changes (every limited cell in temperature mode, cold ones in emission mode)
-// takes the limited temperature, and `changedTemperatures`, when given,
-// receives its ID and previous temperature. Emission mode: hot-limited cells
-// keep their temperature and runtime.coolingLimitEmissionCaps becomes their
-// caps. Collective.
-LimitSweep LimitOutsideCells(
+// Rank-local LimitCellCooling sweep over owned outside cells for Stage-1,
+// Stage-2 fallback, or Grey pass (zero Allgatherv). Collective.
+LimitSweep LimitLocalCells(
     Config const& cfg,
     PostprocessRuntime& runtime,
-    double hydroTime,
+    double fallbackHydroTime,
     OpacityCalculator const& planckOpacity,
     bool rosselandScaled,
-    std::vector<std::pair<uint64_t, double>>* changedTemperatures)
+    LimitStage stage)
 {
     size_t const nCells = runtime.tess.GetPointNo();
     if(runtime.cells.size() < nCells)
         throw UniversalError("Cooling limit: fewer cells than tessellation points");
+    if(!runtime.localCellStateInitialized || runtime.localCellState.size() < nCells)
+        throw UniversalError("Cooling limit: rank-local post-process cell state is not initialized");
 
-    std::vector<unsigned char> const outside = BuildOutsideFluxSourceMask(cfg, runtime);
-    LimitSweep sweep;
+    using State = PostprocessRuntime::LocalCellPostProcessState;
     bool const emissionMode = cfg.volumeEmissionCoolingLimitMode == CoolingLimitMode::Emission;
-    std::vector<uint64_t> capIDs;     // emission mode: hot-limited cells and their caps
-    std::vector<double> capValues;
+    bool const phaseBEnabled = cfg.temperatureRelaxationIterations > 0;
+    LimitSweep sweep;
+    int localHasCap = 0;
+
     for(size_t i = 0; i < nCells; ++i)
     {
-        if(i >= outside.size() || outside[i] == 0)
+        State& st = runtime.localCellState[i];
+        if((st.flags & State::kOutside) == 0)
             continue;
+        if(stage == LimitStage::Stage1)
+        {
+            // When Phase B is enabled, Stage-1 caps only non-LTE shock cells
+            // (!kLteEligible); LTE cells are relaxed in Phase B (with Stage-2
+            // fallback for under-sampled ones).
+            if(phaseBEnabled && (st.flags & State::kLteEligible) != 0)
+                continue;
+        }
+        else if(stage == LimitStage::Stage2)
+        {
+            if((st.flags & State::kLteEligible) == 0)
+                continue;
+            if(st.cumulativeLambda >= cfg.temperatureRelaxationMinCumulativeConfidence)
+                continue;
+            // Restore original snapshot state before applying fallback cooling limit.
+            runtime.cells[i].temperature = st.origT;
+            runtime.cells[i].Erad = st.origErad;
+            st.effectiveElectronT = st.origT;
+            st.emissionCap = 0.0;
+            st.flags &= ~State::kPhaseBUpdated;
+            if(runtime.localComptonEgActive && i < runtime.localComptonEg.size())
+            {
+                InitializeCellComptonEgFromSnapshot(
+                    cfg, runtime.opacity.get(), runtime.cells[i], st.origErad, runtime.localComptonEg[i]);
+            }
+        }
+
         ComputationalCell3D& cell = runtime.cells[i];
+        double const cellDt = (cfg.volumeEmissionCoolingLimitDt > 0.0)
+            ? cfg.volumeEmissionCoolingLimitDt
+            : ((cell.dt > 0.0 && std::isfinite(cell.dt)) ? cell.dt : fallbackHydroTime);
         double const rho = cell.density;
         CoolingLimitMaterial material;
         // Rosseland scaling: the cell at the trial temperature, copied once.
@@ -364,12 +401,13 @@ LimitSweep LimitOutsideCells(
         try
         {
             outcome = LimitCellCooling(
-                cell.temperature, rho * cell.Erad, runtime.tess.GetVolume(i), hydroTime, material);
+                cell.temperature, rho * cell.Erad, runtime.tess.GetVolume(i), cellDt, material);
         }
         catch(UniversalError& eo)
         {
             eo.addEntry("Cell ID", cell.ID);
             eo.addEntry("Density", rho);
+            eo.addEntry("Cell dt", cellDt);
             throw;
         }
         ++sweep.counts[0];
@@ -378,40 +416,53 @@ LimitSweep LimitOutsideCells(
         if(outcome.kind == CoolingLimitKind::Unchanged)
             continue;
         ++sweep.counts[outcome.kind == CoolingLimitKind::Hot ? 1 : 2];
-        if(emissionMode && outcome.kind == CoolingLimitKind::Hot)
+        uint32_t const stageFlag = (stage == LimitStage::Stage2)
+            ? State::kStage2Cooled : State::kStage1Cooled;
+        st.flags |= stageFlag;
+        if(outcome.kind == CoolingLimitKind::Hot)
         {
-            // The cell keeps its temperature; its emission is scaled at each
-            // source setup so that its net emission equals the cap.
-            capIDs.push_back(static_cast<uint64_t>(cell.ID));
-            capValues.push_back(outcome.netAfter);
-            continue;
+            // Thermal-balance capped electron temperature for Compton and DDMC
+            // Morel T_F in both Emission and Temperature modes.
+            st.effectiveElectronT = outcome.temperature;
+            if(emissionMode)
+            {
+                if(!(outcome.netAfter > 0.0) || !std::isfinite(outcome.netAfter))
+                {
+                    UniversalError eo("Cooling limit: a hot-limited cell has an invalid cap");
+                    eo.addEntry("Cell ID", cell.ID);
+                    eo.addEntry("Cap", outcome.netAfter);
+                    throw eo;
+                }
+                st.emissionCap = outcome.netAfter;
+                localHasCap = 1;
+                continue;
+            }
+            sweep.maxChange = std::max(
+                sweep.maxChange, std::abs(outcome.temperature - cell.temperature) / cell.temperature);
+            cell.temperature = outcome.temperature;
+            st.emissionCap = 0.0;
         }
-        sweep.maxChange = std::max(sweep.maxChange, std::abs(outcome.temperature - cell.temperature) / cell.temperature);
-        if(changedTemperatures)
-            changedTemperatures->emplace_back(static_cast<uint64_t>(cell.ID), cell.temperature);
-        // The post-process transport reads only the temperature (it never
-        // recomputes it from the internal energy).
-        cell.temperature = outcome.temperature;
+        else
+        {
+            sweep.maxChange = std::max(
+                sweep.maxChange, std::abs(outcome.temperature - cell.temperature) / cell.temperature);
+            cell.temperature = outcome.temperature;
+            st.effectiveElectronT = outcome.temperature;
+            st.emissionCap = 0.0;
+        }
     }
+
+    int globalHasCap = localHasCap;
 #ifdef RICH_MPI
     MPI_Allreduce(MPI_IN_PLACE, sweep.counts, 3, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, sweep.sums, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &sweep.maxChange, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &globalHasCap, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 #endif
-    if(emissionMode)
-    {
-        runtime.coolingLimitEmissionCaps = GatherSortedByID(capIDs, capValues, "limited cells");
-        for(auto const& cap : runtime.coolingLimitEmissionCaps)
-        {
-            if(!(cap.second > 0.0) || !std::isfinite(cap.second))
-            {
-                UniversalError eo("Cooling limit: a hot-limited cell has an invalid cap");
-                eo.addEntry("Cell ID", cap.first);
-                eo.addEntry("Cap", cap.second);
-                throw eo;
-            }
-        }
-    }
+    if(stage == LimitStage::Stage2)
+        runtime.coolingLimitHasEmissionCaps = runtime.coolingLimitHasEmissionCaps || (globalHasCap != 0);
+    else
+        runtime.coolingLimitHasEmissionCaps = (globalHasCap != 0);
     return sweep;
 }
 
@@ -463,7 +514,126 @@ void PrintCoolingLimit(
 
 } // namespace
 
+void InitializeCellComptonEgFromSnapshot(
+    Config const& cfg,
+    OpacityCalculator const* multigroupOpacity,
+    ComputationalCell3D const& cell,
+    double origErad,
+    std::array<double, ENERGY_GROUPS_NUM>& outEg)
+{
+    outEg.fill(0.0);
+    if(!(cell.density > 0.0) || !std::isfinite(cell.density))
+        return;
+    if(cfg.snapshotGroupEnergyUsable && cell.Eg.size() == static_cast<size_t>(ENERGY_GROUPS_NUM))
+    {
+        for(size_t g = 0; g < static_cast<size_t>(ENERGY_GROUPS_NUM); ++g)
+        {
+            double const egVol = cell.density * cell.Eg[g];
+            outEg[g] = (egVol > 0.0 && std::isfinite(egVol)) ? egVol : 0.0;
+        }
+        return;
+    }
+    // Grey snapshot: split volumetric rho * E_rad by integrated Planck
+    // fractions evaluated at T_rad = (rho * E_rad / a)^(1/4) (never at T_gas).
+    double const eRadVol = cell.density * origErad;
+    if(!(eRadVol > 0.0) || !std::isfinite(eRadVol))
+        return;
+    double const tRad = std::pow(eRadVol / CG::radiation_constant, 0.25);
+    double const kTrad = CG::boltzmann_constant * tRad;
+    if(!(kTrad > 0.0) || !std::isfinite(kTrad) || multigroupOpacity == nullptr ||
+       multigroupOpacity->energy_groups_boundary.size() != static_cast<size_t>(ENERGY_GROUPS_NUM) + 1)
+    {
+        double const uniform = eRadVol / static_cast<double>(ENERGY_GROUPS_NUM);
+        outEg.fill(uniform);
+        return;
+    }
+    std::vector<double> const& edges = multigroupOpacity->energy_groups_boundary;
+    std::array<double, ENERGY_GROUPS_NUM> weights{};
+    double sumW = 0.0;
+    for(size_t g = 0; g < static_cast<size_t>(ENERGY_GROUPS_NUM); ++g)
+    {
+        double const a = edges[g] / kTrad;
+        double const b = std::min(edges[g + 1] / kTrad, 500.0);
+        if(b > a && a < 500.0)
+        {
+            double const w = planck_integral::planck_integral(a, b);
+            if(w > 0.0 && std::isfinite(w))
+            {
+                weights[g] = w;
+                sumW += w;
+            }
+        }
+    }
+    if(sumW > 0.0)
+    {
+        for(size_t g = 0; g < static_cast<size_t>(ENERGY_GROUPS_NUM); ++g)
+            outEg[g] = eRadVol * (weights[g] / sumW);
+    }
+}
+
+void InitializeLocalCellPostProcessState(
+    Config const& cfg,
+    PostprocessRuntime& runtime)
+{
+    size_t const nCells = runtime.tess.GetPointNo();
+    if(runtime.cells.size() < nCells)
+        throw UniversalError("InitializeLocalCellPostProcessState: fewer cells than tessellation points");
+
+    using State = PostprocessRuntime::LocalCellPostProcessState;
+    std::vector<unsigned char> const outside =
+        cfg.fluxSourceCompare ? BuildOutsideFluxSourceMask(cfg, runtime) : std::vector<unsigned char>();
+
+    runtime.localCellState.assign(nCells, State{});
+    bool const wantComptonEg = cfg.compton && (ENERGY_GROUPS_NUM > 1);
+    runtime.localComptonEgActive = wantComptonEg;
+    if(wantComptonEg)
+        runtime.localComptonEg.resize(nCells);
+    else
+    {
+        runtime.localComptonEg.clear();
+        runtime.localComptonEg.shrink_to_fit();
+    }
+
+    for(size_t i = 0; i < nCells; ++i)
+    {
+        ComputationalCell3D const& cell = runtime.cells[i];
+        State& st = runtime.localCellState[i];
+        st.origT = cell.temperature;
+        st.origErad = cell.Erad;
+        st.effectiveElectronT = cell.temperature;
+        st.emissionCap = 0.0;
+        st.cumulativeLambda = 0.0;
+        uint32_t flags = 0;
+        bool const isOutside = (i < outside.size() && outside[i] != 0) &&
+            (!runtime.fluxSourceEnclosedComputed ||
+             runtime.fluxSourceEnclosedCellIDs.find(cell.ID) == runtime.fluxSourceEnclosedCellIDs.end());
+        if(isOutside)
+        {
+            flags |= State::kOutside;
+            double const eRadVol = cell.density * cell.Erad;
+            double const tRadSnap = (eRadVol > 0.0 && std::isfinite(eRadVol))
+                ? std::pow(eRadVol / CG::radiation_constant, 0.25) : 0.0;
+            if(IsCellLteEligible(cell.temperature, tRadSnap, cfg.temperatureRelaxationMaxLteRatio))
+                flags |= State::kLteEligible;
+        }
+        st.flags = flags;
+        if(wantComptonEg)
+            InitializeCellComptonEgFromSnapshot(
+                cfg, runtime.opacity.get(), cell, cell.Erad, runtime.localComptonEg[i]);
+    }
+    runtime.localCellStateInitialized = true;
+    runtime.coolingLimitHasEmissionCaps = false;
+    runtime.greySnapshotRestored = false;
+}
+
 void ApplyVolumeEmissionCoolingLimit(
+    Config const& cfg,
+    PostprocessRuntime& runtime)
+{
+    ApplyStage1CoolingLimit(cfg, runtime);
+}
+
+void ApplyStage1CoolingLimit(
     Config const& cfg,
     PostprocessRuntime& runtime)
 {
@@ -475,18 +645,9 @@ void ApplyVolumeEmissionCoolingLimit(
         throw UniversalError("Cooling limit needs the EOS and the grey opacity");
     if(cfg.opacityScaleMode == OpacityScaleMode::Auto)
         throw UniversalError("Cooling limit: opacity scaling mode auto was not resolved from the snapshot");
-    // The cell's net emission is c kappa_P (aT^4 - E) V with the Planck mean
-    // the multigroup transport emits with. With opacity scaling the group
-    // opacities reproduce the grey Planck mean, so the grey table gives it.
-    // Without scaling (post-processing a multigroup hydro run) it is the
-    // Planck mean of the unscaled group opacities, typically far below the
-    // grey one; the grey table would then over-cool the cells.
-    // With Rosseland scaling the scaled group opacities match the grey
-    // Rosseland mean, not the Planck one: the Planck mean is the scaled group
-    // one, alpha(T') times the unscaled mean at T'. The scale factors are
-    // cleared for the limit and rebuilt after it.
-    // In the last two cases the grey pass, which emits with the grey table,
-    // redoes the limit with it (ApplyGreyPassCoolingLimit).
+    if(!runtime.localCellStateInitialized)
+        InitializeLocalCellPostProcessState(cfg, runtime);
+
     bool const multigroupPlanck = ENERGY_GROUPS_NUM > 1 && cfg.opacityScaleMode == OpacityScaleMode::None;
     bool const rosselandScaled = ENERGY_GROUPS_NUM > 1 && cfg.opacityScaleMode == OpacityScaleMode::Rosseland;
     if((multigroupPlanck || rosselandScaled) && !runtime.opacity)
@@ -500,41 +661,92 @@ void ApplyVolumeEmissionCoolingLimit(
     OpacityCalculator const& planckOpacity = (multigroupPlanck || rosselandScaled) ? *runtime.opacity : *runtime.greyOpacity;
 
     PostprocessRuntime::CoolingLimitSummary summary;
-    CourantCell courantCell;
     summary.hydroTimeFromCourant = !(cfg.volumeEmissionCoolingLimitDt > 0.0);
-    summary.hydroTime = summary.hydroTimeFromCourant
-        ? CourantHydroTime(cfg, runtime, courantCell)
-        : cfg.volumeEmissionCoolingLimitDt;
-    summary.courantCellID = courantCell.id;
-    summary.courantCellRadius = courantCell.radius;
-    summary.courantCellDensity = courantCell.density;
-    summary.courantCellTemperature = courantCell.temperature;
+    if(!summary.hydroTimeFromCourant)
+    {
+        summary.hydroTime = cfg.volumeEmissionCoolingLimitDt;
+    }
+    else if(runtime.startupPerCellDtComputed && runtime.startupMinDt > 0.0 && std::isfinite(runtime.startupMinDt))
+    {
+        summary.hydroTime = runtime.startupMinDt;
+        summary.courantCellID = runtime.startupMinDtCellID;
+        summary.courantCellRadius = runtime.startupMinDtCellRadius;
+        summary.courantCellDensity = runtime.startupMinDtCellDensity;
+        summary.courantCellTemperature = runtime.startupMinDtCellTemperature;
+    }
+    else
+    {
+        CourantCell courantCell;
+        summary.hydroTime = CourantHydroTime(cfg, runtime, courantCell);
+        summary.courantCellID = courantCell.id;
+        summary.courantCellRadius = courantCell.radius;
+        summary.courantCellDensity = courantCell.density;
+        summary.courantCellTemperature = courantCell.temperature;
+    }
     summary.greyPlanckOpacity = !(multigroupPlanck || rosselandScaled);
 
-    // The grey pass's limit starts from the snapshot temperatures.
-    bool const keepSnapshotTemperatures = cfg.volumeEmissionCoolingLimitPerPass && !summary.greyPlanckOpacity;
-    std::vector<std::pair<uint64_t, double>> changed;
-    LimitSweep const sweep = LimitOutsideCells(
-        cfg, runtime, summary.hydroTime, planckOpacity, rosselandScaled,
-        keepSnapshotTemperatures ? &changed : nullptr);
-    runtime.coolingLimitSnapshotTemperatures.clear();
-    if(keepSnapshotTemperatures)
+    LimitSweep const sweep = LimitLocalCells(
+        cfg, runtime, summary.hydroTime, planckOpacity, rosselandScaled, LimitStage::Stage1);
+
+    if(rosselandScaled && cfg.temperatureRelaxationIterations > 0)
     {
-        std::vector<uint64_t> ids;
-        std::vector<double> temperatures;
-        ids.reserve(changed.size());
-        temperatures.reserve(changed.size());
-        for(auto const& entry : changed)
-        {
-            ids.push_back(entry.first);
-            temperatures.push_back(entry.second);
-        }
-        runtime.coolingLimitSnapshotTemperatures = GatherSortedByID(ids, temperatures, "changed cells");
+        // Phase B keeps opacity scale factors frozen at alpha_i(T_snap).
+        RestoreSnapshotOpacityScaleFactors(cfg, runtime);
     }
+
     StoreSweep(sweep, summary);
     runtime.coolingLimit = summary;
     runtime.greyCoolingLimit = PostprocessRuntime::CoolingLimitSummary();
-    PrintCoolingLimit(cfg, runtime, summary, "",
+    PrintCoolingLimit(cfg, runtime, summary,
+                      cfg.temperatureRelaxationIterations > 0 ? "stage1_non_lte" : "",
+                      multigroupPlanck ? "multigroup" : rosselandScaled ? "multigroup-rosseland-scaled" : "grey");
+}
+
+void ApplyStage2CoolingLimitFallback(
+    Config const& cfg,
+    PostprocessRuntime& runtime)
+{
+    if(!cfg.fluxSourceCompare || !cfg.volumeEmissionEnabled || !cfg.volumeEmissionCoolingLimit ||
+       !runtime.temperatureRelaxation.applied || !runtime.localCellStateInitialized)
+        return;
+    if(!runtime.eos || !runtime.greyOpacity)
+        throw UniversalError("Stage-2 cooling limit needs the EOS and the grey opacity");
+    if(cfg.opacityScaleMode == OpacityScaleMode::Auto)
+        throw UniversalError("Stage-2 cooling limit: opacity scaling mode auto was not resolved");
+
+    bool const multigroupPlanck = ENERGY_GROUPS_NUM > 1 && cfg.opacityScaleMode == OpacityScaleMode::None;
+    bool const rosselandScaled = ENERGY_GROUPS_NUM > 1 && cfg.opacityScaleMode == OpacityScaleMode::Rosseland;
+    if((multigroupPlanck || rosselandScaled) && !runtime.opacity)
+        throw UniversalError("Stage-2 cooling limit with multigroup Planck opacity needs the multigroup opacity");
+    if(rosselandScaled)
+    {
+        if(!runtime.applyOpacityScaleFactors)
+            throw UniversalError("Stage-2 cooling limit with Rosseland scaling needs the opacity scaling policy");
+        runtime.applyOpacityScaleFactors(std::unordered_map<size_t, double>());
+    }
+    OpacityCalculator const& planckOpacity = (multigroupPlanck || rosselandScaled) ? *runtime.opacity : *runtime.greyOpacity;
+
+    double const fallbackHydroTime = runtime.coolingLimit.applied && runtime.coolingLimit.hydroTime > 0.0
+        ? runtime.coolingLimit.hydroTime
+        : (cfg.volumeEmissionCoolingLimitDt > 0.0 ? cfg.volumeEmissionCoolingLimitDt : runtime.startupMinDt);
+
+    LimitSweep const sweep = LimitLocalCells(
+        cfg, runtime, fallbackHydroTime, planckOpacity, rosselandScaled, LimitStage::Stage2);
+
+    PostprocessRuntime::CoolingLimitSummary stage2Summary = runtime.coolingLimit;
+    StoreSweep(sweep, stage2Summary);
+    stage2Summary.greyPlanckOpacity = !(multigroupPlanck || rosselandScaled);
+
+    runtime.coolingLimit.applied = true;
+    runtime.coolingLimit.outsideCells += sweep.counts[0];
+    runtime.coolingLimit.hotLimitedCells += sweep.counts[1];
+    runtime.coolingLimit.coldLimitedCells += sweep.counts[2];
+    runtime.coolingLimit.netEmissionBefore += sweep.sums[0];
+    runtime.coolingLimit.netEmissionAfter += sweep.sums[1];
+    runtime.coolingLimit.maxRelativeTemperatureChange =
+        std::max(runtime.coolingLimit.maxRelativeTemperatureChange, sweep.maxChange);
+
+    PrintCoolingLimit(cfg, runtime, stage2Summary, "stage2_fallback",
                       multigroupPlanck ? "multigroup" : rosselandScaled ? "multigroup-rosseland-scaled" : "grey");
 }
 
@@ -543,53 +755,74 @@ void ApplyGreyPassCoolingLimit(
     PostprocessRuntime& runtime)
 {
     PostprocessRuntime::CoolingLimitSummary const& transport = runtime.coolingLimit;
-    if(!transport.applied || transport.greyPlanckOpacity || !cfg.volumeEmissionCoolingLimitPerPass)
+    bool const needRestore = runtime.temperatureRelaxation.applied ||
+        (transport.applied && cfg.volumeEmissionCoolingLimitPerPass && !transport.greyPlanckOpacity);
+    if(!needRestore)
         return;
     if(runtime.greyCoolingLimit.applied)
         throw UniversalError("Grey-pass cooling limit applied twice");
+    if(!runtime.localCellStateInitialized)
+        return;
+    size_t const nCells = runtime.tess.GetPointNo();
+    if(runtime.cells.size() < nCells || runtime.localCellState.size() < nCells)
+        throw UniversalError("Grey-pass cooling limit: cell or local state size mismatch");
+
+    // O(N_owned) rank-local restore of original snapshot (T, Erad).
+    using State = PostprocessRuntime::LocalCellPostProcessState;
+    for(size_t i = 0; i < nCells; ++i)
+    {
+        State& st = runtime.localCellState[i];
+        runtime.cells[i].temperature = st.origT;
+        runtime.cells[i].Erad = st.origErad;
+        st.effectiveElectronT = st.origT;
+        st.emissionCap = 0.0;
+        st.cumulativeLambda = 0.0;
+        st.flags &= ~(State::kStage1Cooled | State::kPhaseBUpdated | State::kStage2Cooled);
+    }
+    runtime.coolingLimitHasEmissionCaps = false;
+    runtime.fluxSourceLuminosityScale = 1.0;
+    runtime.greySnapshotRestored = true;
+
+    if(!cfg.fluxSourceCompare || !cfg.volumeEmissionEnabled || !cfg.volumeEmissionCoolingLimit)
+        return;
     if(!runtime.eos || !runtime.greyOpacity)
         throw UniversalError("Grey-pass cooling limit needs the EOS and the grey opacity");
 
-    // Back to the snapshot temperatures. The cells may have migrated since the
-    // multigroup limit, so they are found by ID.
-    auto const& snapshot = runtime.coolingLimitSnapshotTemperatures;
-    size_t const nCells = runtime.tess.GetPointNo();
-    if(runtime.cells.size() < nCells)
-        throw UniversalError("Grey-pass cooling limit: fewer cells than tessellation points");
-    uint64_t restored = 0;
-    for(size_t i = 0; i < nCells; ++i)
-    {
-        size_t const id = runtime.cells[i].ID;
-        auto const it = std::lower_bound(
-            snapshot.begin(), snapshot.end(), std::make_pair(id, -std::numeric_limits<double>::infinity()));
-        if(it == snapshot.end() || it->first != id)
-            continue;
-        runtime.cells[i].temperature = it->second;
-        ++restored;
-    }
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &restored, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
-#endif
-    if(restored != snapshot.size())
-    {
-        UniversalError eo("Grey-pass cooling limit: not every cell the multigroup limit changed is owned by a rank");
-        eo.addEntry("Changed cells", snapshot.size());
-        eo.addEntry("Restored cells", restored);
-        throw eo;
-    }
-
     PostprocessRuntime::CoolingLimitSummary summary;
-    summary.hydroTime = transport.hydroTime;
-    summary.hydroTimeFromCourant = transport.hydroTimeFromCourant;
-    summary.courantCellID = transport.courantCellID;
-    summary.courantCellRadius = transport.courantCellRadius;
-    summary.courantCellDensity = transport.courantCellDensity;
-    summary.courantCellTemperature = transport.courantCellTemperature;
+    summary.hydroTimeFromCourant = !(cfg.volumeEmissionCoolingLimitDt > 0.0);
+    if(transport.applied && transport.hydroTime > 0.0)
+    {
+        summary.hydroTime = transport.hydroTime;
+        summary.hydroTimeFromCourant = transport.hydroTimeFromCourant;
+        summary.courantCellID = transport.courantCellID;
+        summary.courantCellRadius = transport.courantCellRadius;
+        summary.courantCellDensity = transport.courantCellDensity;
+        summary.courantCellTemperature = transport.courantCellTemperature;
+    }
+    else if(!summary.hydroTimeFromCourant)
+    {
+        summary.hydroTime = cfg.volumeEmissionCoolingLimitDt;
+    }
+    else if(runtime.startupPerCellDtComputed && runtime.startupMinDt > 0.0 && std::isfinite(runtime.startupMinDt))
+    {
+        summary.hydroTime = runtime.startupMinDt;
+        summary.courantCellID = runtime.startupMinDtCellID;
+        summary.courantCellRadius = runtime.startupMinDtCellRadius;
+        summary.courantCellDensity = runtime.startupMinDtCellDensity;
+        summary.courantCellTemperature = runtime.startupMinDtCellTemperature;
+    }
+    else
+    {
+        CourantCell courantCell;
+        summary.hydroTime = CourantHydroTime(cfg, runtime, courantCell);
+        summary.courantCellID = courantCell.id;
+        summary.courantCellRadius = courantCell.radius;
+        summary.courantCellDensity = courantCell.density;
+        summary.courantCellTemperature = courantCell.temperature;
+    }
     summary.greyPlanckOpacity = true;
-    StoreSweep(LimitOutsideCells(cfg, runtime, summary.hydroTime, *runtime.greyOpacity, false, nullptr), summary);
+    StoreSweep(LimitLocalCells(cfg, runtime, summary.hydroTime, *runtime.greyOpacity, false, LimitStage::Grey), summary);
     runtime.greyCoolingLimit = summary;
-    runtime.coolingLimitSnapshotTemperatures.clear();
-    runtime.coolingLimitSnapshotTemperatures.shrink_to_fit();
     PrintCoolingLimit(cfg, runtime, summary, "grey", "grey");
 }
 
@@ -654,21 +887,25 @@ void BuildEscapeOriginHotCells(
 
 double CoolingLimitEmissionScale(
     PostprocessRuntime const& runtime,
-    size_t cellID,
+    size_t localCellIndex,
     double gross,
     double absorbed)
 {
-    auto const& caps = runtime.coolingLimitEmissionCaps;
-    if(caps.empty() || !(gross > 0.0))
+    if(!runtime.coolingLimitHasEmissionCaps ||
+       !runtime.localCellStateInitialized ||
+       localCellIndex >= runtime.localCellState.size() ||
+       !(gross > 0.0))
         return 1.0;
-    auto const it = std::lower_bound(caps.begin(), caps.end(), std::make_pair(cellID, -1.0));
-    if(it == caps.end() || it->first != cellID)
+    double const cap = runtime.localCellState[localCellIndex].emissionCap;
+    if(!(cap > 0.0))
         return 1.0;
-    double const scale = (it->second + std::max(0.0, absorbed)) / gross;
+    double const scale = (cap + std::max(0.0, absorbed)) / gross;
     if(!std::isfinite(scale))
     {
         UniversalError eo("Cooling limit: invalid emission scale");
-        eo.addEntry("Cell ID", cellID);
+        eo.addEntry("Local cell index", localCellIndex);
+        if(localCellIndex < runtime.cells.size())
+            eo.addEntry("Cell ID", runtime.cells[localCellIndex].ID);
         eo.addEntry("Gross emission", gross);
         eo.addEntry("Absorbed", absorbed);
         throw eo;
@@ -728,7 +965,7 @@ void ReportVolumeSourceGroups(
         double const radiationEnergy = cell.density * cell.Erad;
         double const absorbed = aT4 > 0.0 && std::isfinite(radiationEnergy) && radiationEnergy > 0.0
             ? gross * radiationEnergy / aT4 : 0.0;
-        double const scale = CoolingLimitEmissionScale(runtime, cell.ID, gross, absorbed);
+        double const scale = CoolingLimitEmissionScale(runtime, i, gross, absorbed);
         gross *= scale;
         for(size_t g = 0; g < groups; ++g)
         {
@@ -789,7 +1026,7 @@ void PrintCompressionReport(
 {
     if (!cfg.ddmc)
         return;
-    double values[9] = {
+    double values[10] = {
         static_cast<double>(physics.getDDMCCompressionCutoffCount()),
         physics.getDDMCCompressionCutoffEnergy(),
         static_cast<double>(physics.getDDMCCompressionLimitedStepCount()),
@@ -798,9 +1035,10 @@ void PrintCompressionReport(
         static_cast<double>(physics.getDDMCStepCount()),
         static_cast<double>(physics.getDDMCCompressionMovingStepCount()),
         static_cast<double>(physics.getDDMCLeakCount()),
-        static_cast<double>(physics.getDDMCCensusCount())};
+        static_cast<double>(physics.getDDMCCensusCount()),
+        static_cast<double>(physics.getPostProcessImcClockExpiredSteps())};
 #ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, values, 9, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, values, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 #endif
     if (rank != 0)
         return;
@@ -810,6 +1048,7 @@ void PrintCompressionReport(
          << " band_top_conversions=" << values[0]
          << " conversion_energy=" << values[1] << " erg"
          << " clock_ran_out=" << values[2]
+         << " imc_clock_expired_steps=" << values[9]
          << " work_gain=" << values[3] << " work_loss=" << values[4] << " erg"
          << " ddmc_steps=" << values[5] << " moving_steps=" << values[6]
          << " leaks=" << values[7] << " census=" << values[8];

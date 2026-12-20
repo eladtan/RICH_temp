@@ -39,12 +39,44 @@ std::string OptionValueName(FluxSourceFaceFlux mode)
     return "unknown";
 }
 
+std::string OptionValueName(FluxSourceBoundaryMode mode)
+{
+    switch (mode) {
+    case FluxSourceBoundaryMode::NetReflective: return "net-reflective";
+    case FluxSourceBoundaryMode::Marshak: return "marshak";
+    case FluxSourceBoundaryMode::LegacyClipped: return "legacy-clipped";
+    }
+    return "unknown";
+}
+
+std::string OptionValueName(CoolingLimitTimeMode mode)
+{
+    switch (mode) {
+    case CoolingLimitTimeMode::Auto: return "auto";
+    case CoolingLimitTimeMode::Snapshot: return "snapshot";
+    case CoolingLimitTimeMode::ItsRung: return "its-rung";
+    case CoolingLimitTimeMode::LocalCourant: return "local-courant";
+    case CoolingLimitTimeMode::GlobalCourant: return "global-courant";
+    }
+    return "unknown";
+}
+
 std::string OptionValueName(MissingRadiation mode)
 {
     switch (mode) {
     case MissingRadiation::Auto: return "auto";
     case MissingRadiation::ConserveEnergy: return "conserve-energy";
     case MissingRadiation::GasTemperature: return "gas-temperature";
+    }
+    return "unknown";
+}
+
+std::string OptionValueName(TemperatureRelaxationCerFlux mode)
+{
+    switch (mode) {
+    case TemperatureRelaxationCerFlux::Auto: return "auto";
+    case TemperatureRelaxationCerFlux::Fld: return "fld";
+    case TemperatureRelaxationCerFlux::Hydro: return "hydro";
     }
     return "unknown";
 }
@@ -369,8 +401,8 @@ void AddOpacityMode(std::vector<Option>& options, OpacityScaleMode& target)
 {
     options.push_back(Option{
         "opacity-scaling.mode", "auto|none|rosseland|planck",
-        "Multigroup absorption normalization. auto: none for a multigroup snapshot (the hydro's group opacities), "
-        "planck for a grey one or one with a different group count; a mismatch with the snapshot is refused.",
+        "Multigroup absorption normalization. auto: none for all snapshots (raw multigroup opacities, paired with "
+        "automatic temperature relaxation on non-multigroup snapshots); explicit planck or rosseland is allowed on non-multigroup snapshots.",
         [&target](std::string const& text, std::string& error) {
             if (text == "auto")
                 target = OpacityScaleMode::Auto;
@@ -382,6 +414,113 @@ void AddOpacityMode(std::vector<Option>& options, OpacityScaleMode& target)
                 target = OpacityScaleMode::Planck;
             else {
                 error = "expected auto, none, rosseland, or planck";
+                return false;
+            }
+            return true;
+        },
+        [&target]() { return OptionValueName(target); }});
+}
+
+void AddTemperatureRelaxationIterations(std::vector<Option>& options, size_t& target)
+{
+    options.push_back(Option{
+        "temperature-relaxation.iterations", "auto|integer",
+        "Fleck=0 Lucy radiative-equilibrium iterations before the multigroup Fleck=1 pass. "
+        "auto: " + std::to_string(kDefaultAutoTemperatureRelaxationIterations) +
+        " on grey, group-mismatch, and no-radiation snapshots when flux-source is enabled and opacity-scaling resolves to none; "
+        "0 on multigroup snapshots or with planck/rosseland scaling. Explicit 0 disables it.",
+        [&target](std::string const& text, std::string& error) {
+            if (text == "auto") {
+                target = kAutoTemperatureRelaxationIterations;
+                return true;
+            }
+            size_t parsed = 0;
+            if (!ParseSize(text, parsed)) {
+                error = "expected auto or a non-negative integer";
+                return false;
+            }
+            if (parsed == kAutoTemperatureRelaxationIterations) {
+                error = "integer value out of range";
+                return false;
+            }
+            target = parsed;
+            return true;
+        },
+        [&target]() {
+            if (target == kAutoTemperatureRelaxationIterations)
+                return std::string("auto");
+            return std::to_string(target);
+        }});
+}
+
+void AddTemperatureRelaxationCerFlux(
+    std::vector<Option>& options, TemperatureRelaxationCerFlux& target)
+{
+    options.push_back(Option{
+        "temperature-relaxation.cer-flux", "auto|fld|hydro",
+        "CER boundary luminosity during temperature relaxation (and the subsequent multigroup Fleck=1 pass): "
+        "auto selects hydro for net-reflective/marshak and fld for legacy-clipped; "
+        "fld rescales CER faces uniformly (keeping their 3D angular pattern) so Phase-B escaping luminosity matches outer L_FLD; "
+        "hydro keeps the raw hydro FLD face flux.",
+        [&target](std::string const& text, std::string& error) {
+            if (text == "auto")
+                target = TemperatureRelaxationCerFlux::Auto;
+            else if (text == "fld")
+                target = TemperatureRelaxationCerFlux::Fld;
+            else if (text == "hydro")
+                target = TemperatureRelaxationCerFlux::Hydro;
+            else {
+                error = "expected auto, fld, or hydro";
+                return false;
+            }
+            return true;
+        },
+        [&target]() { return OptionValueName(target); }});
+}
+
+void AddFluxSourceBoundaryMode(
+    std::vector<Option>& options, FluxSourceBoundaryMode& target)
+{
+    options.push_back(Option{
+        "flux-source.boundary-mode", "net-reflective|marshak|legacy-clipped",
+        "CER surface and boundary condition: net-reflective (smooth C1 surface, per-patch net/pos flux scaling, reflective re-emission), "
+        "marshak (half-range diffusive emission with inward core sink), or legacy-clipped (legacy nearest-ray mapping and raw positive clip).",
+        [&target](std::string const& text, std::string& error) {
+            if (text == "net-reflective")
+                target = FluxSourceBoundaryMode::NetReflective;
+            else if (text == "marshak")
+                target = FluxSourceBoundaryMode::Marshak;
+            else if (text == "legacy-clipped")
+                target = FluxSourceBoundaryMode::LegacyClipped;
+            else {
+                error = "expected net-reflective, marshak, or legacy-clipped";
+                return false;
+            }
+            return true;
+        },
+        [&target]() { return OptionValueName(target); }});
+}
+
+void AddCoolingLimitTimeMode(
+    std::vector<Option>& options, CoolingLimitTimeMode& target)
+{
+    options.push_back(Option{
+        "volume-emission.cooling-limit-time-mode", "auto|snapshot|its-rung|local-courant|global-courant",
+        "Source of the per-cell hydro time step for the cooling limit: auto (snapshot /CellDt if present else its-rung), "
+        "snapshot, its-rung, local-courant, or global-courant.",
+        [&target](std::string const& text, std::string& error) {
+            if (text == "auto")
+                target = CoolingLimitTimeMode::Auto;
+            else if (text == "snapshot")
+                target = CoolingLimitTimeMode::Snapshot;
+            else if (text == "its-rung")
+                target = CoolingLimitTimeMode::ItsRung;
+            else if (text == "local-courant")
+                target = CoolingLimitTimeMode::LocalCourant;
+            else if (text == "global-courant")
+                target = CoolingLimitTimeMode::GlobalCourant;
+            else {
+                error = "expected auto, snapshot, its-rung, local-courant, or global-courant";
                 return false;
             }
             return true;
@@ -422,7 +561,7 @@ std::vector<Option> MakeRegistry(PostProcessConfig& c)
     AddBool(options, "transport.ddmc-advection", "Advect DDMC radiation with the gas (cell velocities).", c.transport.ddmcAdvection);
     AddDouble(options, "transport.split-observer-fraction", "Weight window: split packets in cells that escape, so none exceeds this fraction of the average observer energy per generation (0 = off).", c.transport.splitObserverFraction);
     AddDouble(options, "transport.split-escape-reference", "Weight window: escape probability at which a cell's window reaches the full split-observer-fraction target, in (0, 1].", c.transport.splitEscapeReference);
-    AddSize(options, "transport.split-max-copies", "Weight window: maximum copies per split (>= 2).", c.transport.splitMaxCopies);
+    AddSize(options, "transport.split-max-copies", "Weight window: maximum copies per split and cumulative lineage split factor (>= 2).", c.transport.splitMaxCopies);
     AddBool(options, "transport.split-per-group", "Weight window per group (multigroup pass): the window of a packet in group g is split-observer-fraction x split-group-scale x max(split-group-floor, share of g in the previous generation's escaping energy).", c.transport.splitPerGroup);
     AddDouble(options, "transport.split-group-scale", "Per-group weight window: scale beta of every group window, in (0, 1].", c.transport.splitGroupScale);
     AddDouble(options, "transport.split-group-floor", "Per-group weight window: smallest escaping-energy share a group window uses, in (0, 1].", c.transport.splitGroupFloor);
@@ -431,7 +570,7 @@ std::vector<Option> MakeRegistry(PostProcessConfig& c)
     AddSize(options, "transport.generation-batch-packets", "Generate and transport each generation in batches of about this many packets per rank (whole cells); the busiest rank sets the batch count. 0 = all at once.", c.transport.generationBatchPackets);
     AddSize(options, "transport.split-copy-budget", "Weight window: maximum copies per rank per generation; splits beyond it are reduced or refused.", c.transport.splitCopyBudget);
     AddDouble(options, "transport.ddmc-max-cell-advection-peclet", "Cells whose advection Peclet number |v|(L/2)/D exceeds this stay in IMC (default: no limit).", c.transport.ddmcMaxCellAdvectionPeclet);
-    AddLimit(options, "transport.ddmc-compression-max-dynamical-times", "Frozen-flow limit on the DDMC compression shift: a packet's frequency and weight follow the gas compression only until it has spent this many local dynamical times min(1/|div v|, r/|v|) in the flow (0 = no shift, inf = unlimited).", c.transport.ddmcCompressionMaxDynamicalTimes);
+    AddLimit(options, "transport.ddmc-compression-max-dynamical-times", "Frozen-flow limit on moving-gas compression and IMC/face Doppler shifts: a packet's frequency and weight follow the gas motion only until it has spent this many local dynamical times min(1/|div v|, r/|v|) in the flow (0 = no shift, inf = unlimited).", c.transport.ddmcCompressionMaxDynamicalTimes);
     AddBool(options, "transport.use-cell-velocities", "Include snapshot cell velocities.", c.transport.useCellVelocities);
     AddCommunicationMode(options, c.transport.communication);
     AddBool(options, "transport.compton.enabled", "Enable Compton transport.", c.transport.compton.enabled);
@@ -451,11 +590,13 @@ std::vector<Option> MakeRegistry(PostProcessConfig& c)
     AddBool(options, "flux-source.smoothing-photosphere-cap", "Never let smoothing raise a direction above its own photosphere (the deepest total-depth-2/3 radius along the same ray).", c.fluxSource.smoothingPhotosphereCap);
     AddSize(options, "flux-source.mapping-neighbours", "A cell is inside only if below the surface of its nearest construction ray and of this many nearest neighbouring rays (0 = nearest ray only).", c.fluxSource.mappingNeighbours);
     AddDouble(options, "flux-source.mapping-max-depth-factor", "The neighbour mapping never lowers a ray below its own tau_eff = this x thermalization-tau (0 = no floor).", c.fluxSource.mappingMaxDepthFactor);
+    AddDouble(options, "flux-source.mg-min-group-planck-fraction", "Minimum local Planck fraction b_g(T_rad) for a group to pull the mg-innermost CER inward (0 = all groups, or 1e-4 when temperature-relaxation is enabled).", c.fluxSource.mgMinGroupPlanckFraction);
     AddBool(options, "flux-source.remove-enclosed-outside", "Make outside regions enclosed by the source surface (packet traps) inside.", c.fluxSource.removeEnclosedOutside);
     AddDouble(options, "flux-source.ddmc-face-optical-depth", "DDMC face optical-depth threshold.", c.fluxSource.ddmcFaceOpticalDepth);
     AddFluxSourceSurfaceMode(options, c.fluxSource.surfaceMode);
     AddFluxSourceSpectrumTemperature(options, c.fluxSource.spectrumTemperature);
     AddFluxSourceFaceFlux(options, c.fluxSource.faceFlux);
+    AddFluxSourceBoundaryMode(options, c.fluxSource.boundaryMode);
     AddBool(options, "volume-emission.enabled", "Thermal emission from cells outside the flux-source surface.", c.volumeEmission.enabled);
     AddDouble(options, "volume-emission.cutoff-fraction", "Minimum cell luminosity as a fraction of the total emission.", c.volumeEmission.cutoffFraction);
     AddSize(options, "volume-emission.burnin-packets-target", "Volume packets per burn-in generation (cell subsampling).", c.volumeEmission.burninPacketsTarget);
@@ -472,10 +613,23 @@ std::vector<Option> MakeRegistry(PostProcessConfig& c)
     AddDouble(options, "volume-emission.cooling-limit-cfl", "Courant number for the hydro time step of the cooling limit, in (0, 1).", c.volumeEmission.coolingLimitCfl);
     AddDouble(options, "volume-emission.cooling-limit-dt", "Hydro time step [s] for the cooling limit; 0 uses the Courant step.", c.volumeEmission.coolingLimitDt);
     AddCoolingLimitMode(options, c.volumeEmission.coolingLimitMode);
+    AddCoolingLimitTimeMode(options, c.volumeEmission.coolingLimitTimeMode);
+    AddDouble(options, "volume-emission.cooling-limit-bh-mass", "Central BH mass [g] for ItsRung/LocalCourant acceleration time step (0 = none).", c.volumeEmission.coolingLimitBhMass);
+    AddDouble(options, "volume-emission.cooling-limit-source-cfl", "Acceleration/source CFL factor for ItsRung/LocalCourant time-step reconstruction.", c.volumeEmission.coolingLimitSourceCfl);
     AddBool(options, "volume-emission.cooling-limit-per-pass", "Limit each pass with the Planck mean it emits with: the grey pass redoes the limit from the snapshot temperatures with the grey table when the multigroup limit used group opacities (false: the grey pass inherits the multigroup limit).", c.volumeEmission.coolingLimitPerPass);
     AddOpacityMode(options, c.opacityScaling.mode);
     AddDouble(options, "opacity-scaling.alpha-min", "Lower bound on the per-cell multigroup scale factor (0 = none).", c.opacityScaling.alphaMin);
     AddDouble(options, "opacity-scaling.alpha-max", "Upper bound on the per-cell multigroup scale factor (0 = none).", c.opacityScaling.alphaMax);
+    AddTemperatureRelaxationIterations(options, c.temperatureRelaxation.iterations);
+    AddSize(options, "temperature-relaxation.packets-per-iteration", "Approximate total CER packets launched per temperature-relaxation iteration (0 = auto: max(25 * CER_cells, ceil(300 * outside_cells^(2/3)))).", c.temperatureRelaxation.packetsPerIteration);
+    AddDouble(options, "temperature-relaxation.damping", "Base log-space temperature damping factor in (0, 1].", c.temperatureRelaxation.damping);
+    AddDouble(options, "temperature-relaxation.min-crossings", "Confidence-damping step-count scale n0 >= 0 (lambda_i = damping * n_i / (n_i + n0)).", c.temperatureRelaxation.minCrossings);
+    AddDouble(options, "temperature-relaxation.max-step-factor", "Maximum multiplicative temperature change per relaxation iteration (>= 1).", c.temperatureRelaxation.maxStepFactor);
+    AddLimit(options, "temperature-relaxation.max-lte-ratio", "Relax outside cells with max(T_gas/T_rad, T_rad/T_gas) <= this (inf relaxes all outside cells).", c.temperatureRelaxation.maxLteRatio);
+    AddDouble(options, "temperature-relaxation.transport-time", "Transport duration [s] during relaxation iterations (0 = max(20 * transport.duration, 2e7)).", c.temperatureRelaxation.transportTime);
+    AddTemperatureRelaxationCerFlux(options, c.temperatureRelaxation.cerFlux);
+    AddDouble(options, "temperature-relaxation.min-cumulative-confidence", "Minimum cumulative Lucy confidence Lambda_i to skip Stage-2 cooling-limit fallback.", c.temperatureRelaxation.minCumulativeConfidence);
+    AddDouble(options, "temperature-relaxation.shock-packet-fraction", "Fraction of Phase-B packets allocated to non-LTE shock volume emission.", c.temperatureRelaxation.shockPacketFraction);
 
     AddBool(options, "adaptive.source.enabled", "Learn source-cell allocation.", c.adaptive.source.enabled);
     AddSize(options, "adaptive.source.burnin-generations", "Compatibility burn-in generation count.", c.adaptive.source.burninGenerations);

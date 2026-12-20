@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -257,6 +258,44 @@ public:
     }
 
     bool ComptonIncludedInTransport() const override { return true; }
+
+    double CalcFreeElectronsPerAmu(ComputationalCell3D const& cell) const override
+    {
+        return CalcFreeElectronsPerAmuAtTemperature(cell, cell.temperature);
+    }
+
+    double CalcFreeElectronsPerAmuAtTemperature(
+        ComputationalCell3D const& cell, double temperature) const override
+    {
+        if (!(cell.density > 0.0) || !std::isfinite(cell.density) ||
+            !(temperature > 0.0) || !std::isfinite(temperature) ||
+            energy_groups_center.empty() || T_.empty() || rho_.empty())
+            return 0.0;
+        double const sigmaS0 = CalcScatteringOpacityAtTemperature(
+            cell, energy_groups_center[0], temperature);
+        double const denom = cell.density * units::Navogadro * units::sigma_thomson;
+        if (!(sigmaS0 >= 0.0) || !std::isfinite(sigmaS0) ||
+            !(denom > 0.0) || !std::isfinite(denom))
+            return 0.0;
+        double ye = sigmaS0 / denom;
+        double const tMin = std::exp(T_[0]);
+        if (temperature < tMin && tMin > 0.0 && std::isfinite(tMin))
+        {
+            // Smooth Saha hydrogen-recombination decay below the lowest STA table temperature:
+            // Y_e(T) / Y_e(T_min) = (T / T_min)^(3/4) * exp(-(I_H / (2 k_B)) * (1/T - 1/T_min))
+            constexpr double kHalfIonizationTempK = 13.5984 * units::ev_kelvin * 0.5;
+            double const exponent = -kHalfIonizationTempK * (1.0 / temperature - 1.0 / tMin);
+            if (exponent <= -700.0)
+                return 0.0;
+            double const decay = std::pow(temperature / tMin, 0.75) * std::exp(exponent);
+            if (!std::isfinite(decay) || decay <= 0.0)
+                return 0.0;
+            ye *= decay;
+        }
+        if (!std::isfinite(ye))
+            return 0.0;
+        return std::clamp(ye, 0.0, 1.0);
+    }
 };
 
 
@@ -351,6 +390,8 @@ public:
     std::vector<std::vector<int>> fluxSourceGroupPhotosphereResolved;
     std::vector<double> fluxSourceSurfacePhotosphere;
     double fluxSourceDirectlyResolvedFraction = 0.0;
+    double fluxSourceRawLuminosity = 0.0;
+    double fluxSourceLuminosityScale = 1.0;
     double fluxSourceInjectedLuminosity = 0.0;
     double fluxSourceNetLuminosity = 0.0;
     double fluxSourceInwardLuminosity = 0.0;
@@ -428,11 +469,22 @@ public:
     // opacity, which the grey pass releases) and read by every later setup,
     // so both passes and every repartition emit the same faces. Flat, sorted
     // arrays: every rank holds the whole table.
+    struct FluxSourceFaceRecord
+    {
+        double const* signedFlux = nullptr;   // [channels] erg/s
+        double const* faceEnergy = nullptr;   // [channels] erg/cm^3 (optional)
+        double tradSnap = 0.0;                // K (frozen snapshot T_rad,f)
+        double advectiveVelocityNormal = 0.0; // cm/s (v_n on face)
+    };
+
     struct FluxSourceFaceTable
     {
         size_t channels = 0;
         std::vector<std::pair<uint64_t, uint64_t>> keys;  // sorted
         std::vector<double> values;                      // channels per key, in key order
+        std::vector<double> faceEnergies;                // optional channels per key (erg/cm^3)
+        std::vector<double> faceTradSnap;                // optional K per key
+        std::vector<double> faceVn;                      // optional cm/s per key
 
         bool empty() const { return keys.empty(); }
 
@@ -477,6 +529,21 @@ public:
                 return nullptr;
             return values.data() + static_cast<size_t>(it - keys.begin()) * channels;
         }
+
+        bool FindRecord(uint64_t outer, uint64_t interior, FluxSourceFaceRecord& out) const
+        {
+            auto const key = std::make_pair(outer, interior);
+            auto const it = std::lower_bound(keys.begin(), keys.end(), key);
+            if(it == keys.end() || *it != key)
+                return false;
+            size_t const idx = static_cast<size_t>(it - keys.begin());
+            out.signedFlux = values.data() + idx * channels;
+            out.faceEnergy = (faceEnergies.size() == keys.size() * channels)
+                ? (faceEnergies.data() + idx * channels) : nullptr;
+            out.tradSnap = (idx < faceTradSnap.size()) ? faceTradSnap[idx] : 0.0;
+            out.advectiveVelocityNormal = (idx < faceVn.size()) ? faceVn[idx] : 0.0;
+            return true;
+        }
     } fluxSourceFaceTable;
     // Temperatures of the owned cells before the cooling limit, for the face
     // fluxes of the first source setup (then released).
@@ -510,23 +577,81 @@ public:
     // The grey pass's own limit (ApplyGreyPassCoolingLimit), when the
     // multigroup one did not use the grey table; applied = false otherwise.
     CoolingLimitSummary greyCoolingLimit;
-    // (cell ID, snapshot temperature) of every cell, in the whole snapshot,
-    // whose temperature the multigroup limit changed, sorted by ID. Kept only
-    // when the grey pass redoes the limit, which starts from these.
-    std::vector<std::pair<size_t, double>> coolingLimitSnapshotTemperatures;
-    // volume-emission.cooling-limit-mode emission: (cell ID, cap on the net
-    // emission in erg/s) of every hot-limited cell of the whole snapshot,
-    // sorted by ID. The cells keep their temperature; each source setup turns
-    // the cap into an emission scale (CoolingLimitEmissionScale).
-    std::vector<std::pair<size_t, double>> coolingLimitEmissionCaps;
+    // Startup per-cell hydro time-step summary populated by ComputeStartupPerCellDt.
+    bool startupPerCellDtComputed = false;
+    CoolingLimitTimeMode resolvedCoolingLimitTimeMode = CoolingLimitTimeMode::GlobalCourant;
+    double startupMinDt = 0.0;
+    double startupMaxDt = 0.0;
+    double startupGlobalCourantDt = 0.0;
+    size_t startupMinDtCellID = 0;
+    double startupMinDtCellRadius = 0.0;
+    double startupMinDtCellDensity = 0.0;
+    double startupMinDtCellTemperature = 0.0;
+    // True iff any cell (globally) holds an emission-mode cooling cap in localCellState.
+    bool coolingLimitHasEmissionCaps = false;
     // Escape-origin diagnostic: (cell ID, class) of every volume cell at or
     // beyond the flux-source surface hotter than 1e5 K after the cooling limit
     // (class 2 [1e5,1e6) K, 3 [1e6,1e7) K, 4 >= 1e7 K), sorted by ID, the same
     // on every rank. See SphericalObserver::setEscapeOriginClassification.
     std::vector<std::pair<size_t, unsigned char>> escapeOriginHotCells;
+    // Radiative-equilibrium temperature relaxation summary (Phase B).
+    struct TemperatureRelaxationSummary
+    {
+        bool applied = false;
+        size_t iterations = 0;
+        uint64_t targetPacketsPerIteration = 0;
+        uint64_t eligibleCells = 0;
+        uint64_t updatedCells = 0;
+        uint64_t totalSubsetRandomWalkSteps = 0;
+        double cerLuminosityScale = 1.0;
+        double finalLuminosityIn = 0.0;
+        double finalLuminosityOut = 0.0;
+        double finalTimedOutFraction = 0.0;
+        double finalMedianRelDeltaT = 0.0;
+        double finalP90RelDeltaT = 0.0;
+        double finalMedianTempRatio = 1.0;
+    } temperatureRelaxation;
+    // Rank-local per-cell post-process state (zero-Allgatherv architecture,
+    // migrated across MPI rebalances via MPI_exchange_data).
+    struct LocalCellPostProcessState
+    {
+        static constexpr uint32_t kOutside       = 1u << 0;
+        static constexpr uint32_t kLteEligible   = 1u << 1;
+        static constexpr uint32_t kStage1Cooled  = 1u << 2;
+        static constexpr uint32_t kPhaseBUpdated = 1u << 3;
+        static constexpr uint32_t kStage2Cooled  = 1u << 4;
+        double origT = 0.0;
+        double origErad = 0.0;
+        double effectiveElectronT = 0.0; // >0 => overrides T_e in Compton & DDMC Morel T_F
+        double emissionCap = 0.0;        // >0 => net emission cap [erg/s] in Emission mode
+        double cumulativeLambda = 0.0;   // 1 - prod_k (1 - lambda_{i,k})
+        uint32_t flags = 0;
+        uint32_t reserved = 0;
+    };
+    static_assert(std::is_trivially_copyable<LocalCellPostProcessState>::value,
+                  "LocalCellPostProcessState must be trivially copyable for MPI_exchange_data");
+    std::vector<LocalCellPostProcessState> localCellState;
+    std::vector<std::array<double, ENERGY_GROUPS_NUM>> localComptonEg;
+    bool localCellStateInitialized = false;
+    bool localComptonEgActive = false;
+    bool phaseBActive = false;
+    bool greySnapshotRestored = false;
+    bool temperatureRelaxationRestoredFromRestart = false;
 };
 
 using PostprocessRuntime = PostProcessSession;
+
+// Migrates rank-local post-process state (localCellState, localComptonEg)
+// unconditionally across MPI load-balance decompositions (empty-rank safe).
+void MigrateLocalPostProcessState(PostprocessRuntime& runtime);
+
+// Re-installs rank-local physics overrides (effectiveElectronT, localComptonEg,
+// fleckZeroMask when active, absorbInward) onto `physics` after any rebuild.
+void InstallLocalPhysicsOverrides(
+    Config const& cfg,
+    PostprocessRuntime& runtime,
+    RadiationIMC& physics,
+    bool multigroupPass);
 
 struct ForwardPostprocessResult
 {
@@ -561,6 +686,9 @@ struct ForwardPostprocessResult
     double crossingLuminosity = 0.0;
     double crossingLuminosityStderr = 0.0;
     double emittedEnergy = 0.0;
+    double coreSinkEnergy = 0.0;
+    double comptonWork = 0.0;
+    double dopplerWork = 0.0;
     double timedOutFraction = 0.0;
     double luminosityWeightedPolarizationDegree = 0.0;
     uint64_t polarizedObserverCount = 0;

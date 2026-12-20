@@ -240,8 +240,10 @@ PostProcessIMC::PostProcessScenario MakeScenario(bool plant)
     // Grey pass follows the MG values (the library defaults set its own).
     c.volumeEmission.explorationWeightFractionGrey = -1.0;
     c.volumeEmission.learnedPhotonsPerCellBudgetGrey = 0;
-    // Cooling limit in temperature mode, as the checks were written for.
+    // Cooling limit in temperature mode with explicit GlobalCourant for the
+    // legacy CourantFriedrichsLewy parity check below.
     c.volumeEmission.coolingLimitMode = CoolingLimitMode::Temperature;
+    c.volumeEmission.coolingLimitTimeMode = CoolingLimitTimeMode::GlobalCourant;
     // Exercises the alpha rebuild after the limit (the synthetic scenario's
     // scale hook is a no-op, so transport is unchanged).
     c.opacityScaling.mode = OpacityScaleMode::Planck;
@@ -380,6 +382,18 @@ int main(int argc, char* argv[])
         auto const E1 = Run("E1", false, true, 0.0);
         auto const H0 = Run("H0", true, false, 0.0);
         auto const H1 = Run("H1", true, true, kHydroTime);
+        // Verify new Auto -> ItsRung per-cell dt mode on the equilibrium envelope.
+        PostProcessIMC::PostProcessResult E1Auto;
+        {
+            PostProcessIMC::PostProcessScenario const scenario = MakeScenario(false);
+            PostProcessIMC::PostProcessConfig config = scenario.defaults;
+            config.output.stem = kOutputDir + "/E1_auto_itsrung";
+            config.volumeEmission.coolingLimit = true;
+            config.volumeEmission.coolingLimitDt = 0.0;
+            config.volumeEmission.coolingLimitTimeMode = PostProcessIMC::CoolingLimitTimeMode::Auto;
+            E1Auto = PostProcessIMC::RunPostProcess(
+                config, scenario, PostProcessIMC::ParallelContext{gRank, gSize});
+        }
 
         if (gRank == 0) {
             check(!E0.coolingLimit.applied && E1.coolingLimit.applied && E1.coolingLimit.hydroTimeFromCourant,
@@ -392,6 +406,10 @@ int main(int argc, char* argv[])
                 E1.grey.emittedEnergy == E0.grey.emittedEnergy &&
                 E1.forward.emittedEnergy == E0.forward.emittedEnergy;
             check(identical, "equilibrium envelope: limit on reproduces limit off bit for bit");
+            check(E1Auto.coolingLimit.applied && E1Auto.coolingLimit.hydroTime > 0.0 &&
+                  E1Auto.coolingLimit.hotLimitedCells == 0 && E1Auto.coolingLimit.coldLimitedCells == 0 &&
+                  E1Auto.forward.crossingLuminosity == E0.forward.crossingLuminosity,
+                  "Auto -> ItsRung mode preserves equilibrium envelope bit for bit");
 
             if (gSize == 1) {
                 // Direct Courant step on the same mesh (static gas: face velocity 0).

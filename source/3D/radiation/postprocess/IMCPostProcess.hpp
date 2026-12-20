@@ -22,10 +22,11 @@ struct ComputationalCell3D;
 
 namespace PostProcessIMC {
 
-// Multigroup absorption normalization. Auto (default) follows the snapshot:
-// none for a multigroup snapshot (the hydro's own group opacities), planck
-// for a grey one or one whose group count differs from the table; see
-// ResolveSnapshotRadiation.
+// Multigroup absorption normalization. Auto (default) resolves to none for
+// all snapshot types (raw multigroup opacities, paired with automatic
+// temperature relaxation on grey / group-mismatch / no-radiation snapshots);
+// explicit planck or rosseland remains available on non-multigroup snapshots.
+// See ResolveSnapshotRadiation.
 enum class OpacityScaleMode { None, Rosseland, Planck, Auto };
 
 //! \brief Monte Carlo particle-exchange engine.  TwoSided has the smaller memory
@@ -64,6 +65,15 @@ enum class FluxSourceSpectrumTemperature { Radiation, Gas };
 // otherwise (ResolveSnapshotRadiation).
 enum class FluxSourceFaceFlux { Hydro, CellAverage, HydroMultigroup, Auto };
 
+// CER boundary formulation. NetReflective: smooth C1 surface with per-patch
+// signed/positive flux scaling and 100% reflective re-emission. Marshak:
+// half-range diffusive emission with inward core sink absorption.
+// LegacyClipped: legacy nearest-ray/min-neighbour surface and raw positive clip.
+enum class FluxSourceBoundaryMode { NetReflective, Marshak, LegacyClipped };
+
+// Hydro time-step source for the volume-emission cooling limit.
+enum class CoolingLimitTimeMode { Auto, Snapshot, ItsRung, LocalCourant, GlobalCourant };
+
 // A snapshot without radiation (Erad and E_g zero everywhere) is given LTE
 // radiation before the post-process. ConserveEnergy (Auto): each cell's gas
 // and radiation share its snapshot internal energy at one temperature,
@@ -80,11 +90,33 @@ enum class MissingRadiation { Auto, ConserveEnergy, GasTemperature };
 // (default). Cold cells (net absorption capped) are heated in both modes.
 enum class CoolingLimitMode { Temperature, Emission };
 
+// CER boundary luminosity used during radiative-equilibrium temperature
+// relaxation (and kept for the subsequent multigroup Fleck=1 pass).
+// Auto (default): Hydro when flux-source.boundary-mode != legacy-clipped,
+// Fld when legacy-clipped (or when continuing legacy Schema-2/3 restarts).
+// Fld: rescale CER face fluxes uniformly (preserving their 3D angular pattern)
+// so Phase-B escaping luminosity matches the outer-sphere L_FLD(R_obs) (minus
+// escaping non-LTE shock power).
+// Hydro: keep the raw hydro FLD face flux on the CER without rescaling.
+enum class TemperatureRelaxationCerFlux { Auto, Fld, Hydro };
+
+// Sentinel for temperatureRelaxation.iterations meaning "auto":
+// ResolveSnapshotRadiation resolves it to
+// kDefaultAutoTemperatureRelaxationIterations on grey, group-mismatch, and
+// no-radiation snapshots when flux-source is enabled, tableGroups > 1, and
+// opacity-scaling resolves to none; otherwise 0.
+constexpr size_t kAutoTemperatureRelaxationIterations =
+    std::numeric_limits<size_t>::max();
+constexpr size_t kDefaultAutoTemperatureRelaxationIterations = 8;
+
 // Command-line spelling of option values, shared by the parser, the logs and
 // the error messages.
 std::string OptionValueName(OpacityScaleMode mode);
 std::string OptionValueName(FluxSourceFaceFlux mode);
+std::string OptionValueName(FluxSourceBoundaryMode mode);
+std::string OptionValueName(CoolingLimitTimeMode mode);
 std::string OptionValueName(MissingRadiation mode);
+std::string OptionValueName(TemperatureRelaxationCerFlux mode);
 
 struct PostProcessConfig
 {
@@ -148,14 +180,14 @@ struct PostProcessConfig
         // Cells whose advection Peclet number |v| (L/2) / D exceeds this stay
         // in IMC (STORM's ddmcMaxCellAdvectionPeclet); infinity disables it.
         double ddmcMaxCellAdvectionPeclet = std::numeric_limits<double>::infinity();
-        // Frozen-flow limit on the DDMC comoving-frame compression shift
-        // (STORM's postProcess.compressionMaxDynamicalTimes): each packet's
-        // clock advances at max(|div v|, |v| / max(r, cell size)) on every
-        // step, with r measured from the observer center, and the shift of
-        // its frequency and weight stops once the clock reaches this value.
-        // 1 allows the compression of one local dynamical time, the most the
-        // frozen snapshot can justify; 0 turns the shift off; infinity is the
-        // unlimited shift.
+        // Frozen-flow limit on moving-gas compression and IMC/face Doppler
+        // shifts (STORM's postProcess.compressionMaxDynamicalTimes): each
+        // packet's clock advances at max(|div v|, |v| / max(r, cell size)) on
+        // every step, with r measured from the observer center, and both DDMC
+        // compression and IMC/face-bounce moving-gas Lorentz boosts stop once
+        // the clock reaches this value. 1 allows one local dynamical time, the
+        // most the frozen snapshot can justify; 0 turns moving-gas shifts off;
+        // infinity is unlimited.
         double ddmcCompressionMaxDynamicalTimes = 1.0;
         // Weight window (importance splitting): a packet that starts a step
         // in a cell whose measured escape probability is p splits into equal
@@ -244,8 +276,13 @@ struct PostProcessConfig
         // opaque cells whose gross emission dwarfs the escaping light).
         // 0 = no floor.
         double mappingMaxDepthFactor = 3.0;
+        // Minimum local Planck fraction b_g(T_rad) at a group's thermalization
+        // crossing for that group to pull the mg-innermost CER inward. 0 keeps
+        // all groups (or defaults to 1e-4 when temperature-relaxation is on).
+        double mgMinGroupPlanckFraction = 0.0;
         FluxSourceSpectrumTemperature spectrumTemperature = FluxSourceSpectrumTemperature::Radiation;
         FluxSourceFaceFlux faceFlux = FluxSourceFaceFlux::Auto;
+        FluxSourceBoundaryMode boundaryMode = FluxSourceBoundaryMode::NetReflective;
     } fluxSource;
 
     // Thermal emission from every cell outside the flux-source surface at its
@@ -308,6 +345,11 @@ struct PostProcessConfig
         // Explicit hydro time step in seconds; 0 uses the Courant step.
         double coolingLimitDt = 0.0;
         CoolingLimitMode coolingLimitMode = CoolingLimitMode::Emission;
+        CoolingLimitTimeMode coolingLimitTimeMode = CoolingLimitTimeMode::Auto;
+        // Central BH mass [g] for source-term acceleration time step in ItsRung/LocalCourant (0 = none).
+        double coolingLimitBhMass = 0.0;
+        // Acceleration/source CFL factor for ItsRung/LocalCourant time-step reconstruction.
+        double coolingLimitSourceCfl = 0.3;
         // Limit each pass with the Planck mean it emits with. The multigroup
         // pass's limit uses the unscaled group opacities when post-processing
         // a multigroup hydro run (or alpha-scaled ones with Rosseland
@@ -328,6 +370,46 @@ struct PostProcessConfig
         double alphaMin = 0.0;
         double alphaMax = 0.0;
     } opacityScaling;
+
+    // Optional Fleck=0 Lucy radiative-equilibrium temperature relaxation
+    // before the fixed-T (Fleck=1) multigroup pass. Relaxes thermally coupled
+    // (near-LTE) envelope cells outside the CER into equilibrium with the
+    // multigroup transport opacities while leaving decoupled shock-heated
+    // corona cells and the grey control pass untouched.
+    struct TemperatureRelaxation
+    {
+        // Number of Fleck=0 Lucy iterations. kAutoTemperatureRelaxationIterations
+        // ("auto", default) resolves via ResolveSnapshotRadiation to
+        // kDefaultAutoTemperatureRelaxationIterations (8) on grey,
+        // group-mismatch, and no-radiation snapshots when flux-source is enabled
+        // and opacity-scaling resolves to none, and to 0 on multigroup snapshots
+        // or when opacity-scaling is planck/rosseland. Explicit 0 disables it.
+        size_t iterations = kAutoTemperatureRelaxationIterations;
+        // Approximate total CER packets launched per iteration.
+        // 0 (default) scales automatically with mesh and CER size:
+        //   max(25 * N_cer_cells, ceil(300 * N_outside^(2/3))).
+        size_t packetsPerIteration = 0;
+        // Base log-space damping factor in (0, 1].
+        double damping = 0.5;
+        // Confidence-damping step-count scale n0 >= 0:
+        // lambda_i = damping * n_i / (n_i + n0).
+        double minCrossings = 10.0;
+        // Maximum multiplicative temperature change per iteration (>= 1).
+        double maxStepFactor = 2.0;
+        // Dimensionless LTE eligibility ratio: outside cells with
+        // max(T_gas/T_rad, T_rad/T_gas) <= maxLteRatio are relaxed; cells
+        // outside this bound (optically thin shocked corona) keep their
+        // snapshot (T, Erad). Use inf to relax every outside cell.
+        double maxLteRatio = 3.0;
+        // Transport duration [s] during relaxation iterations
+        // (0 = max(20 * transport.duration, 2e7)).
+        double transportTime = 0.0;
+        TemperatureRelaxationCerFlux cerFlux = TemperatureRelaxationCerFlux::Auto;
+        // Minimum cumulative Lucy confidence Lambda_i required to skip Stage-2 cooling-limit fallback.
+        double minCumulativeConfidence = 0.5;
+        // Fraction of Phase-B packets allocated to non-LTE shock volume emission (rest to CER faces).
+        double shockPacketFraction = 0.25;
+    } temperatureRelaxation;
 
     struct Adaptive
     {
@@ -504,6 +586,9 @@ struct PostProcessPassResult
     double crossingLuminosity = 0.0;
     double crossingLuminosityStderr = 0.0;
     double emittedEnergy = 0.0;
+    double coreSinkEnergy = 0.0;
+    double comptonWork = 0.0;
+    double dopplerWork = 0.0;
     double timedOutFraction = 0.0;
     double luminosityWeightedPolarizationDegree = 0.0;
     uint64_t polarizedObserverCount = 0;
@@ -538,6 +623,25 @@ struct PostProcessCoolingLimitResult
     double netEmissionAfter = 0.0;
 };
 
+// Radiative-equilibrium temperature relaxation applied before the multigroup
+// Fleck=1 pass (global values).
+struct PostProcessTemperatureRelaxationResult
+{
+    bool applied = false;
+    size_t iterations = 0;
+    uint64_t targetPacketsPerIteration = 0;
+    uint64_t eligibleCells = 0;
+    uint64_t updatedCells = 0;
+    uint64_t totalSubsetRandomWalkSteps = 0;
+    double cerLuminosityScale = 1.0;
+    double finalLuminosityIn = 0.0;
+    double finalLuminosityOut = 0.0;
+    double finalTimedOutFraction = 0.0;
+    double finalMedianRelDeltaT = 0.0;
+    double finalP90RelDeltaT = 0.0;
+    double finalMedianTempRatio = 1.0;
+};
+
 struct PostProcessResult
 {
     PostProcessPassResult forward;
@@ -547,6 +651,7 @@ struct PostProcessResult
     // multigroup one used the group opacities; applied = false when the grey
     // pass uses coolingLimit's.
     PostProcessCoolingLimitResult greyCoolingLimit;
+    PostProcessTemperatureRelaxationResult temperatureRelaxation;
     std::string hdf5Path;
     std::string vtkPath;
 };

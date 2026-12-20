@@ -15,20 +15,20 @@
 // Each flow is run with explicit IMC and with DDMC in the envelope (its cells
 // are thick enough for the DDMC threshold set below), in both the multigroup and grey
 // passes. These cases run with the production compression clock of one local
-// dynamical time (transport.ddmc-compression-max-dynamical-times = 1). In the
-// outflow DDMC must match IMC: it carries radiation with the gas through its
-// advection leaks. In the inflow the clock stops DDMC's compression, which
-// IMC's Doppler shifts never do, so DDMC gains energy but less than IMC. (An
-// unlimited clock is not usable here: the neighbour-mapped source surface
-// leaves static, very opaque core cells outside, and the frozen-flow shift of
-// a packet trapped in one grows without bound.)
+// dynamical time (transport.ddmc-compression-max-dynamical-times = 1). Both
+// DDMC and IMC obey the same frozen-flow dynamical-time clock, so DDMC matches
+// IMC in both outflow and inflow. (An unlimited clock in DDMC is not usable
+// here: the neighbour-mapped source surface leaves static, very opaque core
+// cells outside, and the frozen-flow shift of a packet trapped in one grows
+// without bound.)
 //
 // The frozen-flow compression clock: DDMC reports the pdV work of its shift
 // (diagnostics/compression_work). It is zero without DDMC and in the static
 // envelope, positive in the inflow, negative in the outflow. In the inflow a
 // packet's shift stops once it has spent the given number of local dynamical
-// times min(1/|div v|, r/|v|) in the flow, so the work is exactly zero with a
-// limit of 0 and grows with the limit (0.25, then the 1 used above).
+// times min(1/|div v|, r/|v|) in the flow, so DDMC work and IMC inflow gain
+// are both zero with a limit of 0 and grow monotonically with the limit (0.25,
+// 1, and inf for IMC).
 
 #include <cmath>
 #include <cstddef>
@@ -53,6 +53,10 @@
 #include "source/misc/universal_error.hpp"
 #include "source/newtonian/common/ideal_gas.hpp"
 #include "source/Radiation/conj_grad_solve.hpp"
+
+#ifdef RICH_MPI
+#include <mpi.h>
+#endif
 
 static_assert(ENERGY_GROUPS_NUM == 4,
               "imc_postprocess_moving_frame is built with --energy_groups_num=4");
@@ -299,8 +303,23 @@ Gain RunCase(std::string const& name, int flowSign, bool ddmc,
 
 } // namespace
 
-int main()
+int main(int argc, char* argv[])
 {
+#ifdef RICH_MPI
+    MPI_Init(&argc, &argv);
+    int mpiRank = 0, mpiSize = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpiRank);
+    MPI_Comm_size(MPI_COMM_WORLD, &mpiSize);
+    if (mpiSize != 1) {
+        if (mpiRank == 0)
+            std::cerr << "imc_postprocess_moving_frame expects 1 rank" << std::endl;
+        MPI_Finalize();
+        return 1;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     std::filesystem::remove_all(kOutputDir);
     std::filesystem::create_directories(kOutputDir);
     std::ofstream metrics("imc_postprocess_moving_frame_metrics.txt");
@@ -378,6 +397,32 @@ int main()
                       tag + ": the 0.25 limit gives part of the work of the limit of 1 (" +
                       std::to_string(wq) + " of " + std::to_string(wInf) + ")");
             }
+            // The same frozen-flow clock in pure IMC inflow: no gain with a
+            // limit of 0, growing gain across 0.25 -> 1 -> inf (proving the
+            // clock caps runaway frozen-flow Doppler pumping in IMC too).
+            Gain const imcOff = RunCase("imc_inflow_clock0", -1, false, limited(0.0));
+            Gain const imcQuarter = RunCase("imc_inflow_clock025", -1, false, limited(0.25));
+            Gain const imcUnlim = RunCase("imc_inflow_clockInf", -1, false,
+                                          limited(std::numeric_limits<double>::infinity()));
+            for (auto const& [pass_name, g0, gq, g1, gInf] : {
+                     std::tuple<std::string, double, double, double, double>{
+                         "forward", imcOff.forward, imcQuarter.forward, imcIn.forward, imcUnlim.forward},
+                     std::tuple<std::string, double, double, double, double>{
+                         "grey", imcOff.grey, imcQuarter.grey, imcIn.grey, imcUnlim.grey}}) {
+                std::string const tag = "imc_inflow_" + pass_name;
+                metrics << tag << "_clock0 " << g0 << "\n"
+                        << tag << "_clock025 " << gq << "\n"
+                        << tag << "_clock1 " << g1 << "\n"
+                        << tag << "_clockInf " << gInf << "\n";
+                check(std::abs(g0 - 1.0) < 1e-6,
+                      tag + ": no moving-gas gain with a limit of 0 (G-1=" + std::to_string(g0 - 1.0) + ")");
+                check(gq > 1.0 && gq < g1,
+                      tag + ": 0.25 dynamical-time limit gives part of the limit-1 gain (" +
+                      std::to_string(gq) + " vs " + std::to_string(g1) + ")");
+                check(g1 < gInf,
+                      tag + ": limit-1 clock caps runaway IMC inflow pumping below unlimited (" +
+                      std::to_string(g1) + " vs " + std::to_string(gInf) + ")");
+            }
         }
         // Without polarization DDMC runs through the shared AdvanceDDMC kernel
         // instead of the host engine; its energy bookkeeping must close too.
@@ -404,15 +449,15 @@ int main()
                   " (G_ddmc - G_imc=" + std::to_string(ddmc - imc) +
                   ", G_imc - 1=" + std::to_string(imc - 1.0) + ")");
         }
-        // In the inflow the clock of one dynamical time stops the DDMC shift
-        // that IMC's Doppler shifts continue: DDMC gains energy, but no more
-        // than IMC.
+        // In the inflow both DDMC and IMC obey the same one-dynamical-time
+        // frozen-flow clock, so both gain energy and agree within the upwind
+        // advection tolerance (as in outflow).
         for (auto const& [tag, imc, ddmc] : {
                  std::tuple<std::string, double, double>{"inflow_forward", imcIn.forward, ddmcIn.forward},
                  std::tuple<std::string, double, double>{"inflow_grey", imcIn.grey, ddmcIn.grey}}) {
             metrics << "ddmc_minus_imc_" << tag << " " << (ddmc - imc) << "\n";
-            check(ddmc > 1.0 && ddmc <= imc,
-                  "DDMC with the clock gains energy but no more than IMC, " + tag +
+            check(ddmc > 1.0 && imc > 1.0 && std::abs(ddmc - imc) <= 0.25 * std::abs(imc - 1.0),
+                  "DDMC and IMC with the 1-dynamical-time clock both gain energy and match, " + tag +
                   " (G_ddmc=" + std::to_string(ddmc) + ", G_imc=" + std::to_string(imc) + ")");
         }
     } catch (UniversalError const& eo) {
@@ -425,5 +470,8 @@ int main()
 
     metrics << "pass " << (pass ? 1 : 0) << "\n";
     std::cout << (pass ? "imc_postprocess_moving_frame PASSED" : "imc_postprocess_moving_frame FAILED") << std::endl;
+#ifdef RICH_MPI
+    MPI_Finalize();
+#endif
     return pass ? 0 : 1;
 }

@@ -49,10 +49,17 @@ For the multigroup pass only:
 - The single per-rank copy budget (`split-copy-budget`) is kept; a run that
   reduces or refuses any split is not an accepted setting (`WEIGHT_SPLIT
   ranks_with_refusals`).
-- `splitFactor` (a float) stays an exact integer, at most 2^24: a packet whose
-  lineage would pass it splits into fewer copies (none at the limit) and keeps
-  the rest of its weight (`WEIGHT_SPLIT split_factor_limited`, all windows). A
-  stored factor outside [1, 2^24] is a data error and stops the run.
+- `splitFactor` (a float) stays an exact integer, at most
+  `min(2^24, split-max-copies)` in the post-process (so a single emitted
+  ancestor produces at most `split-max-copies` total descendants across its
+  entire lineage): a packet whose lineage would pass it splits into fewer copies
+  (none at the limit) and keeps the rest of its weight (`WEIGHT_SPLIT
+  split_factor_limited`, all windows). A stored factor outside [1, 2^24] is a
+  data error and stops the run.
+- During `final_budget_ramp`, `InstallWeightSplit` scales the scalar (and
+  derived per-group) weight window by `rampWeightScale` so the window matches
+  the ramp stage's packet weights instead of splitting at the full-budget
+  threshold.
 - The split itself is `STORM::postprocess_split::apply`
   (`radiation/transport/PostProcessWeightSplit.hpp`), called by the transport
   before every step and exercised directly by the unit test.

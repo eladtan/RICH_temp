@@ -3465,6 +3465,142 @@ check_imc_postprocess_cooling_limit_case() {
     return 0
 }
 
+check_imc_postprocess_snapshot_radiation_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_snapshot_radiation_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_snapshot_radiation_metrics.txt"
+        return 1
+    fi
+
+    local pass_flag energy_err
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    energy_err=$(awk '$1 == "lte_energy_rel_error" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_postprocess_snapshot_radiation metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "imc_postprocess_snapshot_radiation reported pass=0; see the FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "snapshot radiation rules resolved and refused as specified; LTE energy rel error ${energy_err:-?}"
+    return 0
+}
+
+check_imc_postprocess_temperature_relaxation_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/imc_postprocess_temperature_relaxation_metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_temperature_relaxation_metrics.txt"
+        return 1
+    fi
+
+    local pass_flag lucy_rel l_mg
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    lucy_rel=$(awk '$1 == "lucy_exact_rel" { print $2 }' "$metrics_file")
+    l_mg=$(awk '$1 == "L_MG" { print "R0=" $3 " R1=" $5 " R2=" $9 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        set_check_msg "failed to parse imc_postprocess_temperature_relaxation metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        set_check_msg "imc_postprocess_temperature_relaxation reported pass=0; see the FAIL lines in stdout"
+        return 1
+    fi
+    set_check_msg "temperature relaxation exact (Lucy rel ${lucy_rel:-?}), MG L ${l_mg:-?}"
+    return 0
+}
+
+check_imc_postprocess_cell_dt_and_its_rung_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_cell_dt_and_its_rung metrics.txt"
+        return 1
+    fi
+
+    local failures mpi_size
+    failures=$(awk '$1 == "failures" { print $2 }' "$metrics_file")
+    mpi_size=$(awk '$1 == "mpi_size" { print $2 }' "$metrics_file")
+    if [[ -z "$failures" ]]; then
+        set_check_msg "failed to parse imc_postprocess_cell_dt_and_its_rung metrics.txt"
+        return 1
+    fi
+    if [[ "$failures" != "0" ]]; then
+        set_check_msg "imc_postprocess_cell_dt_and_its_rung reported failures=${failures}"
+        return 1
+    fi
+    set_check_msg "cell dt & ItsRung passed (failures=0, mpi_size=${mpi_size:-1})"
+    return 0
+}
+
+check_imc_postprocess_cer_boundary_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! grep -q "ALL imc_postprocess_cer_boundary CHECKS PASSED" "$stdout_log"; then
+        set_check_msg "imc_postprocess_cer_boundary did not report ALL CHECKS PASSED"
+        return 1
+    fi
+    set_check_msg "CER smooth C1 surface, NetReflective/Marshak & Wave DDMC ledger passed"
+    return 0
+}
+
+check_imc_postprocess_compton_ddmc_polarization_case() {
+    local run_dir="$1"
+    local run_start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/metrics.txt"
+
+    if ! check_no_fatal_markers "$stdout_log" "$stderr_log"; then
+        return 1
+    fi
+    if ! is_nonempty_and_newer "$metrics_file" "$run_start_epoch"; then
+        set_check_msg "missing or stale imc_postprocess_compton_ddmc_polarization metrics.txt"
+        return 1
+    fi
+
+    local status drift static_err moving_err
+    status=$(awk -F= '$1 == "status" { print $2 }' "$metrics_file")
+    drift=$(awk -F= '$1 == "planck_stationarity_rel_drift" { print $2 }' "$metrics_file")
+    static_err=$(awk -F= '$1 == "static_ledger_rel_err" { print $2 }' "$metrics_file")
+    moving_err=$(awk -F= '$1 == "moving_ledger_rel_err" { print $2 }' "$metrics_file")
+    if [[ "$status" != "PASS" ]]; then
+        set_check_msg "imc_postprocess_compton_ddmc_polarization reported status=${status:-missing}"
+        return 1
+    fi
+    set_check_msg "Compton+DDMC+KN pol passed (drift=${drift:-?}, static_err=${static_err:-?}, moving_err=${moving_err:-?})"
+    return 0
+}
+
 check_imc_postprocess_weight_split_case() {
     local run_dir="$1"
     local run_start_epoch="$2"
