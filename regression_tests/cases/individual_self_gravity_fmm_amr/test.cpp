@@ -44,6 +44,7 @@
 #include "source/newtonian/three_dimensional/simulation/IndividualTimeStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 
 #ifdef RICH_MPI
 #include <mpi.h>
@@ -280,7 +281,7 @@ double verifyCachedGravityAgainstDirectSum(
     std::size_t max_samples)
 {
     IndividualTimeStepScheduler const* const sched =
-        sim.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(sim);
     requireCheck(sched != nullptr && sched->initialized(),
                  "Direct-sum check requires initialized ITS scheduler");
     std::vector<ComputationalCell3D> const& cells = sim.getCells();
@@ -548,7 +549,7 @@ struct GravityApp
 void clampTerminal(Simulation& simulation, double tf)
 {
     IndividualTimeStepScheduler* const sched =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(sched == nullptr || !sched->initialized())
         return;
     long double const rel =
@@ -652,7 +653,7 @@ int main(int argc, char* argv[])
         opts.active_hilbert_cache = true;
         opts.active_hilbert_segment_bins = true;
 #endif
-        iapp.simulation->SetAdaptiveIntegrationMode(true, opts);
+        SetAdaptiveIntegrationMode(*iapp.simulation, true, opts);
 
         // Permanent AMR callback: triggers once at t >= 0.35 * t_cmp on an all-active
         // synchronized event so both core refinements and outer-envelope removals execute.
@@ -661,7 +662,7 @@ int main(int argc, char* argv[])
         std::uint64_t total_refined = 0;
         std::uint64_t total_removed = 0;
         int perm_amr_calls = 0;
-        iapp.simulation->SetIndividualAMR(
+        SetIndividualAMR(*iapp.simulation, 
             [&](IndividualStepContext const& ctx) -> IndividualAMRChangeSet {
                 ++perm_amr_calls;
                 if(perm_amr_done || ctx.event_time < 0.35 * t_cmp)
@@ -707,7 +708,7 @@ int main(int argc, char* argv[])
         while(iapp.simulation->GetTime() < t_cmp - 1e-12)
         {
             bool const in_its_before =
-                iapp.simulation->GetTimeIntegrationMode() == TimeIntegrationMode::Individual;
+                GetTimeIntegrationMode(*iapp.simulation) == TimeIntegrationMode::Individual;
             if(in_its_before)
             {
                 clampTerminal(*iapp.simulation, t_cmp);
@@ -715,14 +716,14 @@ int main(int argc, char* argv[])
                    iapp.simulation->GetTime() >= 0.35 * t_cmp)
                 {
                     perm_amr_requested = true;
-                    iapp.simulation->RequestSynchronizedIndividualEvent();
+                    RequestSynchronizedIndividualEvent(*iapp.simulation);
                 }
                 // Schedule one-shot RequestIndividualAMR at t >= 0.65 * t_cmp.
                 if(perm_amr_done && !one_shot_amr_requested &&
                    iapp.simulation->GetTime() >= 0.65 * t_cmp)
                 {
                     one_shot_amr_requested = true;
-                    iapp.simulation->RequestIndividualAMR(
+                    RequestIndividualAMR(*iapp.simulation, 
                         [&](IndividualStepContext const& ctx) -> IndividualAMRChangeSet {
                             ++one_shot_amr_executed;
                             iapp.refine.enabled = true;
@@ -751,7 +752,7 @@ int main(int argc, char* argv[])
             std::uint64_t const removed_before = total_removed;
             iapp.simulation->step();
 
-            if(iapp.simulation->GetTimeIntegrationMode() == TimeIntegrationMode::Individual)
+            if(GetTimeIntegrationMode(*iapp.simulation) == TimeIntegrationMode::Individual)
             {
                 entered_individual_adaptively = 1;
                 ++its_events;
@@ -802,7 +803,7 @@ int main(int argc, char* argv[])
                 }
 
                 IndividualTimeStepScheduler const* const sched =
-                    iapp.simulation->GetIndividualTimeStepScheduler();
+                    GetIndividualTimeStepScheduler(*iapp.simulation);
                 if(sched != nullptr && sched->initialized())
                 {
                     std::uint64_t const cur_tick = sched->currentTick();
@@ -833,7 +834,7 @@ int main(int argc, char* argv[])
                 }
 
                 // Direct-sum gravity spot-check right after AMR at a synchronized state!
-                if(perm_amr_done && !post_amr_checked && iapp.simulation->StateSynchronized())
+                if(perm_amr_done && !post_amr_checked && StateSynchronized(*iapp.simulation))
                 {
                     direct_err_post_amr =
                         verifyCachedGravityAgainstDirectSum(*iapp.simulation, iapp.tess, G, 64);
@@ -842,7 +843,7 @@ int main(int argc, char* argv[])
             }
         }
 
-        iapp.simulation->SynchronizeIndividualState();
+        SynchronizeIndividualState(*iapp.simulation);
         if(!post_amr_checked)
         {
             direct_err_post_amr =
@@ -911,8 +912,8 @@ int main(int argc, char* argv[])
                 }
             }
         }
-        Simulation::DomainGrowthReport const growth_report =
-            iapp.simulation->GrowDomainAtSynchronizedIndividualState(
+        IndividualStep::DomainGrowthReport const growth_report =
+            FindIndividualStep(*iapp.simulation)->GrowDomainAtSynchronizedIndividualState(
                 new_ll, new_ur, added_pts, added_cells);
         requireCheck(growth_report.added_cells > 0 &&
                          growth_report.cells_after == growth_report.cells_before + growth_report.added_cells,
@@ -920,7 +921,7 @@ int main(int argc, char* argv[])
         requireCheck(growth_report.accelerations_refreshed,
                      "Gravity box growth did not refresh FMM acceleration cache");
         int local_all_pending = 1;
-        for(CellTimeState const& cs : iapp.simulation->GetIndividualTimeStepScheduler()->states())
+        for(CellTimeState const& cs : GetIndividualTimeStepScheduler(*iapp.simulation)->states())
             if(!cs.gravity_half_kick_pending)
                 local_all_pending = 0;
         int global_all_pending = local_all_pending;
@@ -936,7 +937,7 @@ int main(int argc, char* argv[])
         // Advance 4 post-growth ITS events (first event kicks from refreshed cache!).
         for(int k = 0; k < 4; ++k)
             iapp.simulation->step();
-        iapp.simulation->SynchronizeIndividualState();
+        SynchronizeIndividualState(*iapp.simulation);
         GravityTotals const post_growth = computeGravityTotals(
             iapp.tess, iapp.simulation->getCells(),
             iapp.simulation->getExtensives(), prof);

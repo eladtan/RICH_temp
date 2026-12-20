@@ -19,7 +19,7 @@
 class OpacityCalculator
 {
 public:
-    using MCParticle = MonteCarloParticle<Vector3D>;
+    using MCParticle = STORM::Particle<Vector3D>;
 
     OpacityCalculator()
     {

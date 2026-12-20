@@ -17,6 +17,7 @@
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/common/ideal_gas.hpp"
 #include "source/newtonian/three_dimensional/AMR3D.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/ConditionActionFlux1.hpp"
 #include "source/newtonian/three_dimensional/ConditionExtensiveUpdater3D.hpp"
 #include "source/newtonian/three_dimensional/CourantFriedrichsLewy.hpp"
@@ -555,18 +556,18 @@ int main()
                     Vector3D(-4 * marker, 5 * marker, -6 * marker);
                 migration_states[i].gravity_half_kick_pending = (id % 2) != 0;
             }
-            simulation.EnableIndividualTimeSteps(scheduler_options);
-            simulation.GetIndividualTimeStepScheduler()->restore(
+            EnableIndividualTimeSteps(simulation, scheduler_options);
+            GetIndividualTimeStepScheduler(simulation)->restore(
                 simulation.getCells(), simulation.GetTime(), 1.0 / 16.0, 0,
                 std::move(migration_states));
 
             std::vector<double> weights(tess.GetPointNo(), rank == 0 ? 100.0 : 1.0);
             tess.Rebalance(weights);
-            simulation.buildDataTransfer();
+            FindIndividualStep(simulation)->transferData();
 
             size_t migrated_cells_local = 0;
             std::vector<CellTimeState> const& migrated_states =
-                simulation.GetIndividualTimeStepScheduler()->states();
+                GetIndividualTimeStepScheduler(simulation)->states();
             load_balance_migration_valid =
                 migrated_states.size() == simulation.getCells().size();
             for(size_t i = 0; i < simulation.getCells().size(); ++i) {

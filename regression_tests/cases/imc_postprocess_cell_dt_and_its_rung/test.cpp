@@ -49,6 +49,7 @@
 #include "source/newtonian/three_dimensional/simulation/IndividualTimeStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/utils/hdf5/HDF5Writer.hpp"
 
 namespace fs = std::filesystem;
@@ -585,14 +586,14 @@ void TestActiveItsStampingAndCgsScaling(fs::path const& workDir)
         opts.time_quantum = std::ldexp(initDt, -static_cast<int>(opts.initial_bin));
         opts.force_synchronized = false;
         opts.mesh_build_policy = IndividualMeshBuildPolicy::FullReference;
-        sim.EnableIndividualTimeSteps(opts);
+        EnableIndividualTimeSteps(sim, opts);
 #ifdef RICH_MPI
         sim.PresetLoadBalance("hydro");
 #endif
         for (int stepIdx = 0; stepIdx < 4; ++stepIdx)
             sim.step();
 
-        IndividualTimeStepScheduler const* sched = sim.GetIndividualTimeStepScheduler();
+        IndividualTimeStepScheduler const* sched = GetIndividualTimeStepScheduler(sim);
         bool itsOk = (sched != nullptr && sched->initialized());
         double const quantum = itsOk ? sched->timeQuantum() : 0.0;
         std::vector<CellTimeState> const& states = sched->states();
@@ -638,7 +639,7 @@ void TestActiveItsStampingAndCgsScaling(fs::path const& workDir)
 #else
         ReadSimulation(simPath, rSim);
 #endif
-        IndividualTimeStepScheduler const* rSched = rSim.GetIndividualTimeStepScheduler();
+        IndividualTimeStepScheduler const* rSched = GetIndividualTimeStepScheduler(rSim);
         bool restoreOk = (rSched != nullptr && rSched->initialized() &&
                           rSched->states().size() == rSim.getCells().size());
         for (size_t i = 0; restoreOk && i < rSim.getCells().size(); ++i) {

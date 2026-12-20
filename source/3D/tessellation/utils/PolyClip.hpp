@@ -11,9 +11,6 @@
 #include "newtonian/three_dimensional/computational_cell.hpp"
 
 struct Plane
-    #ifdef RICH_MPI
-        : public Serializable
-    #endif // RICH_MPI
 {
     Vector3D normal;
     Vector3D point;
@@ -42,7 +39,7 @@ struct Plane
     }
 
 #ifdef RICH_MPI
-    size_t dump(Serializer *serializer) const override
+    size_t dump(Serializer *serializer) const
     {
         size_t bytes = 0;
         bytes += serializer->insert(this->normal);
@@ -50,7 +47,7 @@ struct Plane
         return bytes;
     }
     
-    size_t load(const Serializer *serializer, size_t byteOffset) override
+    size_t load(const Serializer *serializer, size_t byteOffset)
     {
         size_t bytes = 0;
         bytes += serializer->extract(this->normal, byteOffset + bytes);

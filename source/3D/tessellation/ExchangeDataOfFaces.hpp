@@ -10,12 +10,12 @@ boost::container::flat_map<size_t, T> ExchangeDataOfFaces(const Tessellation3D &
 {
     boost::container::flat_map<size_t, std::pair<rank_t, size_t>> faces_map = ExchangeFaces(tess, facesList);
 
-    struct FaceData : public Serializable
+    struct FaceData
     {
         size_t faceIdx;
         T data;
 
-		force_inline size_t dump(Serializer *serializer) const override
+		force_inline size_t dump(Serializer *serializer) const
 		{
 			size_t bytes = 0;
 			bytes += serializer->insert(this->faceIdx);
@@ -23,7 +23,7 @@ boost::container::flat_map<size_t, T> ExchangeDataOfFaces(const Tessellation3D &
 			return bytes;
 		}
 
-		force_inline size_t load(const Serializer *serializer, size_t byteOffset) override
+		force_inline size_t load(const Serializer *serializer, size_t byteOffset)
 		{
 			size_t bytes = 0;
 			bytes += serializer->extract(this->faceIdx, byteOffset);

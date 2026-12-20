@@ -8,8 +8,19 @@ ExchangeChain::ExchangeChain(const MPI_Comm &comm) : comm(comm)
     MPI_Comm_size(comm, &size);
 }
 
+size_t ExchangeChain::PointsBefore(const std::vector<std::vector<size_t>> &sent, const std::vector<size_t> &kept)
+{
+    size_t pointsBefore = kept.size();
+    for(const std::vector<size_t> &vec : sent)
+    {
+        pointsBefore += vec.size();
+    }
+    return pointsBefore;
+}
+
 void ExchangeChain::Reset(size_t num)
 {
+    this->started = true;
     this->lastTransfer.resize(num);
     for(size_t i = 0; i < num; i++)
     {
@@ -45,11 +56,7 @@ void ExchangeChain::UpdateTransferMap(const std::vector<rank_t> &ranks, const st
     MPI_Alltoall(offsets.data(), 1, MPI_UNSIGNED_LONG_LONG, otherRanksOffsets.data(), 1, MPI_UNSIGNED_LONG_LONG, comm);
 
     // Every point before the transfer either stays or is sent
-    size_t pointsBefore = localIndices.size();
-    for(const std::vector<size_t> &sent : indices)
-    {
-        pointsBefore += sent.size();
-    }
+    const size_t pointsBefore = ExchangeChain::PointsBefore(indices, localIndices);
     this->lastTransfer.resize(pointsBefore);
     for(size_t i = 0; i < localIndices.size(); i++)
     {
@@ -71,6 +78,7 @@ void ExchangeChain::UpdateTransferMap(const std::vector<rank_t> &ranks, const st
 ExchangeChain ExchangeChain::Reverse(void) const
 {
     ExchangeChain reversed(this->comm);
+    reversed.started = this->started;
     reversed.globalTransfer = this->globalTransferOrigins;
     reversed.globalTransferOrigins = this->globalTransfer;
     reversed.lastTransfer = this->origins;
@@ -119,9 +127,29 @@ void ExchangeChain::Exchange(const std::vector<rank_t> &ranks, const std::vector
     this->ExchangeAll(ranks, indices, localIndices);
 }
 
+void ExchangeChain::Append(const ExchangeChain &other)
+{
+    if(not other.started)
+    {
+        return;
+    }
+    if(not this->started)
+    {
+        *this = other;
+        return;
+    }
+    this->lastTransfer = other.globalTransfer;
+    this->ComposeLastTransfer();
+}
+
 void ExchangeChain::ExchangeAll(const std::vector<rank_t> &ranks, const std::vector<std::vector<size_t>> &indices, const std::vector<size_t> &localIndices)
 {
     this->UpdateTransferMap(ranks, indices, localIndices);
+    this->ComposeLastTransfer();
+}
+
+void ExchangeChain::ComposeLastTransfer(void)
+{
     {
         struct ForwardInformation
         {

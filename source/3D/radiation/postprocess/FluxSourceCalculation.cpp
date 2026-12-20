@@ -37,7 +37,7 @@
 #include "source/3D/radiation/PolarizationStatistics.hpp"
 #include "PostProcessConfig.hpp"
 #include "source/monte/particle/StepResult.hpp"
-#include "source/monte/particle/ParticleStatus.hpp"
+#include "source/monte/particle/StepResult.hpp"
 #include "source/monte/boundary/Vacuum.hpp"
 #include "source/monte/population/NoPopulationControl.hpp"
 #include "source/monte/physics/MonteCarloPhysics.hpp"
@@ -309,8 +309,8 @@ class ThermalizationProbePhysics
     : public MonteCarloPhysics<Vector3D, Tessellation3D>
 {
 public:
-    using Particle = MonteCarloParticle<Vector3D>;
-    using Functionality = MonteCarloFunctionality;
+    using Particle = STORM::Particle<Vector3D>;
+    using Functionality = STORM::StepResult;
     using BoundaryCond = BoundaryCondition<Vector3D, Tessellation3D>;
 
     // One particle per (ray, channel), with id = ray * channelCount + channel,
@@ -360,7 +360,7 @@ public:
     {
         slowRayMonitor_->poll();
         Functionality result;
-        result.change = MonteCarloParticleStatus::REMOVE;
+        result.change = STORM::ParticleStatus::REMOVE;
         size_t const channelCount = channels_.size();
         if(particle.id >= rayCount_ * channelCount || particle.cellIndex >= cells_.size())
             return result;
@@ -473,7 +473,7 @@ public:
             slowRayMonitor_->unregisterRay(particle.id);
             return result;
         }
-        result.change = MonteCarloParticleStatus::CELL_MOVE;
+        result.change = STORM::ParticleStatus::CELL_MOVE;
         result.nextCellIndex = nextCell;
         return result;
     }

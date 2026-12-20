@@ -61,7 +61,7 @@ ForwardPostprocessResult RunGreyPostprocess(
     auto& manager = runtime.manager;
     size_t Ncells = runtime.nCells;
 
-            using Particle3D = MonteCarloParticle<Vector3D>;
+            using Particle3D = STORM::Particle<Vector3D>;
 
             SphericalObserver::PhotosphereData greyPhotosphere;
             bool hasGreyPhotosphere = false;

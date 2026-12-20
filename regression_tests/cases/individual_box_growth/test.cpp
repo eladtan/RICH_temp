@@ -122,6 +122,7 @@
 #include "source/newtonian/three_dimensional/default_cell_updater.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
 #include "source/newtonian/three_dimensional/timing/advance/TimeStepUtils.hpp"
 
@@ -421,10 +422,10 @@ Snapshot TakeSnapshot(Simulation const& simulation, Voronoi3D const& tess)
 	snapshot.cells = simulation.getCells();
 	snapshot.extensives = simulation.getExtensives();
 	IndividualTimeStepScheduler const* scheduler =
-		simulation.GetIndividualTimeStepScheduler();
+		GetIndividualTimeStepScheduler(simulation);
 	snapshot.states = scheduler->states();
 	snapshot.current_tick = scheduler->currentTick();
-	snapshot.committed_points = simulation.CommittedGeneratorPoints();
+	snapshot.committed_points = CommittedGeneratorPoints(simulation);
 	snapshot.mesh_points.resize(tess.GetPointNo());
 	for(size_t i = 0; i < snapshot.mesh_points.size(); ++i)
 		snapshot.mesh_points[i] = tess.GetMeshPoint(i);
@@ -473,7 +474,7 @@ std::vector<CellRecord> AfterRecords(Simulation const& simulation, Voronoi3D con
 	std::vector<ComputationalCell3D> const& cells = simulation.getCells();
 	std::vector<Conserved3D> const& extensives = simulation.getExtensives();
 	std::vector<CellTimeState> const& states =
-		simulation.GetIndividualTimeStepScheduler()->states();
+		GetIndividualTimeStepScheduler(simulation)->states();
 	size_t const n = std::min(std::min(cells.size(), extensives.size()),
 		std::min(states.size(), tess.GetPointNo()));
 	std::vector<CellRecord> records(n);
@@ -543,9 +544,9 @@ bool NothingChanged(Snapshot const& before, Simulation const& simulation,
 	std::vector<ComputationalCell3D> const& cells = simulation.getCells();
 	std::vector<Conserved3D> const& extensives = simulation.getExtensives();
 	IndividualTimeStepScheduler const* scheduler =
-		simulation.GetIndividualTimeStepScheduler();
+		GetIndividualTimeStepScheduler(simulation);
 	std::vector<CellTimeState> const& states = scheduler->states();
-	std::vector<Vector3D> const committed = simulation.CommittedGeneratorPoints();
+	std::vector<Vector3D> const committed = CommittedGeneratorPoints(simulation);
 	same = same && cells.size() == before.cells.size() &&
 		extensives.size() == before.extensives.size() &&
 		states.size() == before.states.size() &&
@@ -615,14 +616,14 @@ void Require(GrowthResult& result, bool condition, std::string const& what)
 	}
 }
 
-GrowthResult VerifyGrowth(Snapshot const& before, Simulation::DomainGrowthReport const& growth,
+GrowthResult VerifyGrowth(Snapshot const& before, IndividualStep::DomainGrowthReport const& growth,
 	Simulation& simulation, Voronoi3D& tess, CourantFriedrichsLewy const& cfl,
 	EquationOfState const& eos, ComputationalCell3D const& reference_cell,
 	LimitSettings const& settings)
 {
 	GrowthResult result;
 	IndividualTimeStepScheduler const* scheduler =
-		simulation.GetIndividualTimeStepScheduler();
+		GetIndividualTimeStepScheduler(simulation);
 	std::pair<Vector3D, Vector3D> const old_box = before.box;
 	std::pair<Vector3D, Vector3D> const new_box = tess.GetBoxCoordinates();
 	double const old_volume = BoxVolume(old_box);
@@ -656,7 +657,7 @@ GrowthResult VerifyGrowth(Snapshot const& before, Simulation::DomainGrowthReport
 		"wall shift below the legacy floor 5 * 0.03 * V^(1/3)");
 
 	// State after growth.
-	Require(result, simulation.IndividualStateSynchronized(),
+	Require(result, IndividualStateSynchronized(simulation),
 		"state not synchronized after growth");
 	std::vector<ComputationalCell3D> const& cells = simulation.getCells();
 	std::vector<Conserved3D> const& extensives = simulation.getExtensives();
@@ -997,7 +998,7 @@ GrowthResult VerifyGrowth(Snapshot const& before, Simulation::DomainGrowthReport
 	}
 
 	// Generators strictly inside the new box, mesh and committed positions agree.
-	std::vector<Vector3D> const committed = simulation.CommittedGeneratorPoints();
+	std::vector<Vector3D> const committed = CommittedGeneratorPoints(simulation);
 	bool inside = committed.size() == n;
 	for(size_t i = 0; inside && i < n; ++i)
 		inside = StrictlyInside(tess.GetMeshPoint(i), new_box) &&
@@ -1478,7 +1479,7 @@ int main(void)
 		options.mesh_build_policy = force_synchronized ?
 			IndividualMeshBuildPolicy::FullReference : IndividualMeshBuildPolicy::AutoPartial;
 		options.force_synchronized = force_synchronized;
-		simulation.EnableIndividualTimeSteps(options);
+		EnableIndividualTimeSteps(simulation, options);
 #ifdef RICH_MPI
 		simulation.PresetLoadBalance("hydro");
 #endif
@@ -1649,7 +1650,7 @@ int main(void)
 					<< " growths=" << growths << std::endl;
 			// The driver idiom (runs/BaseTDEComptonIndividual): grow only at a
 			// synchronized state; request one when growth is due.
-			if(simulation.IndividualStateSynchronized())
+			if(IndividualStateSynchronized(simulation))
 			{
 				++synchronized_states;
 				Totals const totals = ComputeTotals(simulation);
@@ -1660,7 +1661,7 @@ int main(void)
 				bool const due_here = BoxGrowthDue(simulation, min_velocity);
 				Snapshot const before = TakeSnapshot(simulation, tess);
 				bool const was_pending = pending;
-				Simulation::DomainGrowthReport growth;
+				IndividualStep::DomainGrowthReport growth;
 				auto const growth_start = std::chrono::steady_clock::now();
 				bool const grew = UpdateBoxSynchronized(tess, simulation, min_velocity,
 					volume_fraction, ambient, &growth);
@@ -1688,7 +1689,7 @@ int main(void)
 						for(size_t i = 0; i < before.cells.size(); ++i)
 							old_cache[before.cells[i].ID] = before.states[i].cached_acceleration;
 						std::vector<CellTimeState>& live =
-							simulation.GetIndividualTimeStepScheduler()->states();
+							GetIndividualTimeStepScheduler(simulation)->states();
 						std::vector<ComputationalCell3D> const& live_cells = simulation.getCells();
 						for(size_t i = 0; i < live.size() && i < live_cells.size(); ++i)
 						{
@@ -1704,7 +1705,7 @@ int main(void)
 						// The cache the next event's first half must kick with.
 						expected_cache.clear();
 						std::vector<CellTimeState> const& live =
-							simulation.GetIndividualTimeStepScheduler()->states();
+							GetIndividualTimeStepScheduler(simulation)->states();
 						std::vector<ComputationalCell3D> const& live_cells = simulation.getCells();
 						for(size_t i = 0; i < live.size() && i < live_cells.size(); ++i)
 							expected_cache.push_back({{static_cast<double>(live_cells[i].ID),
@@ -1762,7 +1763,7 @@ int main(void)
 						std::cout << std::setprecision(12) << "RICH_TEST_BOX_GROWTH index=" << growths
 							<< " event=" << events << " cycle=" << simulation.GetCycle()
 							<< " time=" << simulation.GetTime()
-							<< " tick=" << simulation.GetIndividualTimeStepScheduler()->currentTick()
+							<< " tick=" << GetIndividualTimeStepScheduler(simulation)->currentTick()
 							<< " after_request=" << (was_pending ? 1 : 0)
 							<< " due=" << (due_here ? 1 : 0)
 							<< " old_ll=" << before.box.first.x << "," << before.box.first.y << "," << before.box.first.z
@@ -1831,7 +1832,7 @@ int main(void)
 							<< simulation.GetTime() << std::endl;
 				}
 				pending = true;
-				simulation.RequestSynchronizedIndividualEvent();
+				RequestSynchronizedIndividualEvent(simulation);
 			}
 			else
 				++due_false_between_events;

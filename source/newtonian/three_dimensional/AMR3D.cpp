@@ -1,4 +1,6 @@
 #include "AMR3D.hpp"
+#include "newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
+#include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include <boost/array.hpp>
 #include <algorithm>
 #include <atomic>
@@ -3263,7 +3265,7 @@ namespace
 #endif
 
 #ifdef RICH_MPI
-	class RemovalSourcePacket : public Serializable
+	class RemovalSourcePacket
 	{
 	public:
 		size_t source_index;
@@ -3277,7 +3279,7 @@ namespace
 
 		RemovalSourcePacket(void): source_index(0), source_id(0), source_volume(0) {}
 
-		size_t dump(Serializer *serializer) const override
+		size_t dump(Serializer *serializer) const
 		{
 			size_t bytes = 0;
 			bytes += serializer->insert(source_index);
@@ -3291,7 +3293,7 @@ namespace
 			return bytes;
 		}
 
-		size_t load(const Serializer *serializer, size_t offset) override
+		size_t load(const Serializer *serializer, size_t offset)
 		{
 			size_t bytes = 0;
 			bytes += serializer->extract(source_index, offset + bytes);
@@ -4891,19 +4893,19 @@ AMR3D::AMR3D(EquationOfState const& eos,
 
 void AMR3D::operator() (Simulation &sim)
 {
-	if(sim.GetTimeIntegrationMode() == TimeIntegrationMode::Individual)
+	if(GetTimeIntegrationMode(sim) == TimeIntegrationMode::Individual)
 	{
-		Simulation::IndividualAMRCallback immediate_cb =
+		IndividualStep::IndividualAMRCallback immediate_cb =
 			[this, &sim](IndividualStepContext const& context)
 			{
 				return this->ApplyIndividual(sim, context);
 			};
-		if(!sim.ApplySynchronizedIndividualAMR(immediate_cb))
+		if(!ApplySynchronizedIndividualAMR(sim, immediate_cb))
 		{
 			last_change_set_ = IndividualAMRChangeSet();
 			std::shared_ptr<std::atomic<bool> > alive_token =
 				AcquireAMRLivenessToken(this);
-			Simulation::IndividualAMRCallback deferred_cb =
+			IndividualStep::IndividualAMRCallback deferred_cb =
 				[this, &sim, alive_token = std::move(alive_token)](
 					IndividualStepContext const& context)
 				{
@@ -4916,14 +4918,14 @@ void AMR3D::operator() (Simulation &sim)
 						return IndividualAMRChangeSet();
 					return this->ApplyIndividual(sim, context);
 				};
-			sim.RequestIndividualAMR(std::move(deferred_cb));
+			RequestIndividualAMR(sim, std::move(deferred_cb));
 		}
 		return;
 	}
 	std::uint64_t const local_cells_before = static_cast<std::uint64_t>(
 		sim.getTessellation().GetPointNo());
 	last_change_set_ = Apply(sim, nullptr, nullptr);
-	sim.ReportRuntimeAMREvent(
+	ReportRuntimeAMREvent(
 		"global", sim.GetCycle(), sim.GetTime(), local_cells_before,
 		static_cast<std::uint64_t>(last_change_set_.child_parent_ids.size()),
 		static_cast<std::uint64_t>(last_change_set_.removed_cell_ids.size()),
@@ -4947,7 +4949,10 @@ IndividualAMRChangeSet AMR3D::ApplyIndividual(
     MPI_Allreduce(MPI_IN_PLACE, Flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 #endif
     if(Flags[1] == 0) {
-        LazyPoints = sim.CommittedGeneratorPoints();
+        IndividualStep const* const individual = FindIndividualStep(sim);
+        if(individual == nullptr)
+            throw UniversalError("AMR3D::ApplyIndividual: the simulation has no IndividualStep");
+        LazyPoints = individual->CommittedGeneratorPoints();
         Generators = &LazyPoints;
     }
     else if(Flags[0] != 0)

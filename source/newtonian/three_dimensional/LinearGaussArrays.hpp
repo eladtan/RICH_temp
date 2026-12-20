@@ -54,7 +54,7 @@ struct LinearGaussArrays
 	template<typename Stage>
 	gauss::Mesh MeshView(Stage &stage) const
 	{
-		return this->MakeMesh([&stage](const auto &values) { return values.empty() ? nullptr : stage.Read(values).data(); });
+		return this->MakeMesh([&stage](const auto &values) { return stage.Read(values); });
 	}
 
 	gauss::State StateView(void) const
@@ -65,7 +65,7 @@ struct LinearGaussArrays
 	template<typename Stage>
 	gauss::State StateView(Stage &stage) const
 	{
-		return this->MakeState([&stage](const auto &values) { return values.empty() ? nullptr : stage.Read(values).data(); });
+		return this->MakeState([&stage](const auto &values) { return stage.Read(values); });
 	}
 
 private:

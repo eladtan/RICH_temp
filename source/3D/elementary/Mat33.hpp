@@ -14,9 +14,6 @@
 //! \brief A 3x3 matrix
 template <typename T>
 class Mat33 
-			#ifdef RICH_MPI
-				: public Serializable
-			#endif // RICH_MPI
 {
 private:
 	T _data[3][3];
@@ -162,7 +159,7 @@ public:
 
 
 #ifdef RICH_MPI
-    force_inline size_t dump(Serializer *serializer) const override
+    force_inline size_t dump(Serializer *serializer) const
 	{
 		size_t bytes = 0;
 		bytes += serializer->insert(this->_data[0][0]);
@@ -177,7 +174,7 @@ public:
 		return bytes;
 	}
 
-    force_inline size_t load(const Serializer *serializer, std::size_t byteOffset) override
+    force_inline size_t load(const Serializer *serializer, std::size_t byteOffset)
 	{
 		size_t bytes = 0;
 		bytes += serializer->extract(this->_data[0][0], byteOffset);

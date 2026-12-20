@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "3D/monte/STORMVoronoi3DMovement.hpp"
 #include "3D/tessellation/Tessellation3D.hpp"
 #include "monte/manager/MonteCarloManager.hpp"
 #include "newtonian/three_dimensional/computational_cell.hpp"
@@ -18,7 +19,7 @@ using STORM::PopulationControl;
 
 class MonteCarloManager3D
 {
-    using MCParticle = MonteCarloParticle<Vector3D>;
+    using MCParticle = STORM::Particle<Vector3D>;
 
 public:
     template<typename Physics>
@@ -26,9 +27,12 @@ public:
                         const std::shared_ptr<Physics> &physics,
                         const std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> &populationControl,
                         const std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> &boundaryCondition,
-                        const MonteCarloConfig &config = MonteCarloConfig(),
-                        std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine =
-                            std::make_unique<STORM::SerialCommunicationEngine<Vector3D>>());
+#ifdef RICH_MPI
+                        const MonteCarloConfig &config,
+                        std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine);
+#else
+                        const MonteCarloConfig &config = MonteCarloConfig());
+#endif
 
     const std::vector<size_t> &GetCellsStepsCounters(void) const;
     std::vector<size_t> &GetCellsStepsCounters(void);
@@ -37,7 +41,6 @@ public:
     size_t GetInitialParticleCount(void) const;
     size_t GetPreStepParticleCount(void) const;
     size_t GetEndParticleCount(void) const;
-    double GetPureComputeTime(void) const;
     const std::vector<size_t> &GetBeginningParticleCount(void) const;
     std::vector<size_t> &GetBeginningParticleCount(void);
     size_t GetHandlerMemoryBytes(void) const;
@@ -46,6 +49,18 @@ public:
     const std::vector<MCParticle> &getParticles(void) const;
     std::vector<MCParticle> &getParticles(void);
     void step(const std::vector<ComputationalCell3D> &cells, dt_t fullDt);
+
+    /// Puts the census in its cells of the mesh as it is now (after the mesh moved or was rebuilt): by the cell IDs the
+    /// particles carry, then by position, and stamps their cell IDs from cells. On the host for now.
+    void UpdateNewCells(const std::vector<ComputationalCell3D> &cells);
+
+#ifdef RICH_MPI
+    /// After a rebalance: moves the census to its cells' new ranks and indices. Where the transport keeps the census (a
+    /// GPU) and onDevice, it moves there, GPU to GPU, at the start of the next step (a cell keeps its ID through a
+    /// rebalance, so the particles' cell IDs stay right); otherwise now, on the host, stamping their cell IDs from cells.
+    /// Every rank must pass the same onDevice.
+    void UpdateNewCellsAfterExchange(const std::vector<ComputationalCell3D> &cells, bool onDevice);
+#endif // RICH_MPI
 
     /// Drop the cached cells pointer used to stamp particle cellIDs. A mesh
     /// rebalance renumbers cells, so that cache and the particles" cell
@@ -66,13 +81,16 @@ private:
         virtual size_t GetInitialParticleCount(void) const = 0;
         virtual size_t GetPreStepParticleCount(void) const = 0;
         virtual size_t GetEndParticleCount(void) const = 0;
-        virtual double GetPureComputeTime(void) const = 0;
         virtual const std::vector<size_t> &GetBeginningParticleCount(void) const = 0;
         virtual std::vector<size_t> &GetBeginningParticleCount(void) = 0;
         virtual size_t GetHandlerMemoryBytes(void) const = 0;
         virtual const std::vector<MCParticle> &GetParticles(void) const = 0;
         virtual std::vector<MCParticle> &GetParticles(void) = 0;
         virtual void Step(const std::vector<ComputationalCell3D> &cells, dt_t fullDt) = 0;
+        virtual void UpdateNewCells(const std::vector<ComputationalCell3D> &cells) = 0;
+#ifdef RICH_MPI
+        virtual void UpdateNewCellsAfterExchange(const std::vector<ComputationalCell3D> &cells, bool onDevice) = 0;
+#endif // RICH_MPI
         virtual void InvalidateCellCache(void) = 0;
     };
 
@@ -86,9 +104,15 @@ private:
                             const std::shared_ptr<Physics> &physics,
                             const std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> &populationControl,
                             const std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> &boundaryCondition,
+#ifdef RICH_MPI
                             const MonteCarloConfig &config,
                             std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine)
-            : manager(grid, physics, populationControl, boundaryCondition, config, std::move(engine)), latestCells(nullptr)
+            : manager(grid, physics, populationControl, boundaryCondition, config, std::move(engine)), grid(grid),
+#else
+                            const MonteCarloConfig &config)
+            : manager(grid, physics, populationControl, boundaryCondition, config), grid(grid),
+#endif
+              latestCells(nullptr)
         {
         }
 
@@ -127,11 +151,6 @@ private:
             return this->manager.GetEndParticleCount();
         }
 
-        double GetPureComputeTime(void) const override
-        {
-            return this->manager.GetPureComputeTime();
-        }
-
         const std::vector<size_t> &GetBeginningParticleCount(void) const override
         {
             return this->manager.GetBeginningParticleCount();
@@ -165,6 +184,41 @@ private:
             this->manager.step(fullDt);
         }
 
+        void UpdateNewCells(const std::vector<ComputationalCell3D> &cells) override
+        {
+            ::UpdateNewCells(this->grid, this->manager.getParticles(), cells);
+        }
+
+#ifdef RICH_MPI
+        void UpdateNewCellsAfterExchange(const std::vector<ComputationalCell3D> &cells, bool onDevice) override
+        {
+            if(onDevice)
+            {
+                rich_storm_movement_detail::RequireVoronoi(this->grid);
+                STORM::VoronoiMeshMovement<Vector3D, Tessellation3D>::UpdateNewCellsAfterExchange(this->grid, this->manager);
+                if(this->manager.CensusRemapPending())
+                {
+                    return;
+                }
+            }
+            else
+            {
+                ::UpdateNewCellsAfterExchange(this->grid, this->manager.getParticles());
+            }
+            for(MCParticle &particle : this->manager.getParticles())
+            {
+                if(particle.cellIndex >= cells.size())
+                {
+                    UniversalError eo("MonteCarloManager3D::UpdateNewCellsAfterExchange: particle cellIndex out of cell range");
+                    eo.addEntry("cellIndex", particle.cellIndex);
+                    eo.addEntry("cells.size()", cells.size());
+                    throw eo;
+                }
+                particle.cellID = cells[particle.cellIndex].ID;
+            }
+        }
+#endif // RICH_MPI
+
         void InvalidateCellCache(void) override
         {
             this->latestCells = nullptr;
@@ -172,6 +226,7 @@ private:
 
     private:
         Manager manager;
+        const Tessellation3D &grid;
         mutable const std::vector<ComputationalCell3D> *latestCells;
 
         void SyncCellIDs(void) const
@@ -209,10 +264,16 @@ MonteCarloManager3D::MonteCarloManager3D(
     const std::shared_ptr<Physics> &physics,
     const std::shared_ptr<PopulationControl<Vector3D, Tessellation3D>> &populationControl,
     const std::shared_ptr<BoundaryCondition<Vector3D, Tessellation3D>> &boundaryCondition,
+#ifdef RICH_MPI
     const MonteCarloConfig &config,
     std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine)
     : implementation(std::make_unique<TypedImplementation<Physics>>(
           grid, physics, populationControl, boundaryCondition, config, std::move(engine)))
+#else
+    const MonteCarloConfig &config)
+    : implementation(std::make_unique<TypedImplementation<Physics>>(
+          grid, physics, populationControl, boundaryCondition, config))
+#endif
 {
 }
 
@@ -251,11 +312,6 @@ inline size_t MonteCarloManager3D::GetEndParticleCount(void) const
     return this->GetImplementation().GetEndParticleCount();
 }
 
-inline double MonteCarloManager3D::GetPureComputeTime(void) const
-{
-    return this->GetImplementation().GetPureComputeTime();
-}
-
 inline const std::vector<size_t> &MonteCarloManager3D::GetBeginningParticleCount(void) const
 {
     return this->GetImplementation().GetBeginningParticleCount();
@@ -285,6 +341,18 @@ inline void MonteCarloManager3D::step(const std::vector<ComputationalCell3D> &ce
 {
     this->GetImplementation().Step(cells, fullDt);
 }
+
+inline void MonteCarloManager3D::UpdateNewCells(const std::vector<ComputationalCell3D> &cells)
+{
+    this->GetImplementation().UpdateNewCells(cells);
+}
+
+#ifdef RICH_MPI
+inline void MonteCarloManager3D::UpdateNewCellsAfterExchange(const std::vector<ComputationalCell3D> &cells, bool onDevice)
+{
+    this->GetImplementation().UpdateNewCellsAfterExchange(cells, onDevice);
+}
+#endif // RICH_MPI
 
 inline void MonteCarloManager3D::invalidateCellCache(void)
 {

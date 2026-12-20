@@ -44,6 +44,7 @@
 #include "newtonian/three_dimensional/IndividualChangeWakeAccounting.hpp"
 #include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include "newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "newtonian/three_dimensional/simulation/steps/RemeshStep.hpp"
 #include "newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "newtonian/three_dimensional/simulation/steps/RadiationMCStep.hpp"
@@ -626,14 +627,15 @@ public:
         ++absorption_diffusion_commits;
         double constexpr positive_extent = 2.5792383680236759e29;
         double constexpr negative_extent = 6.3799634091935332e27;
+        extensives.at(0).Eg.fill(0.0);
         extensives.at(0).Eg[0] = positive_extent;
-        extensives.at(0).Eg[1] = -negative_extent;
-        for(std::size_t group = 2;
-            group < extensives.at(0).Eg.size(); ++group)
-            extensives.at(0).Eg[group] = 0;
+        if constexpr (ENERGY_GROUPS_NUM >= 2)
+            extensives.at(0).Eg[1] = -negative_extent;
         extensives.at(0).Erad = positive_extent - negative_extent;
+        cells.at(0).Eg.fill(0.0);
         cells.at(0).Eg[0] = extensives.at(0).Eg[0] / extensives.at(0).mass;
-        cells.at(0).Eg[1] = extensives.at(0).Eg[1] / extensives.at(0).mass;
+        if constexpr (ENERGY_GROUPS_NUM >= 2)
+            cells.at(0).Eg[1] = extensives.at(0).Eg[1] / extensives.at(0).mass;
         cells.at(0).Erad = extensives.at(0).Erad / extensives.at(0).mass;
     }
 
@@ -7140,15 +7142,17 @@ void testCanonicalGlobalMaximumNegativePolicyMPI()
 #ifndef RICH_MPI
 void testRepairOrderingAroundComptonSubsteps()
 {
+#if ENERGY_GROUPS_NUM < 2
+    return;
+#else
     Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
     tess.Build(std::vector<Vector3D>{
         Vector3D(0.25, 0.5, 0.5), Vector3D(0.75, 0.5, 0.5)});
     std::vector<ComputationalCell3D> cells(2);
     std::vector<Conserved3D> extensives(2);
     for(std::size_t cell = 0; cell < cells.size(); ++cell) {
-        // This synthetic driver tests two spectral groups even in a gray build.
-        cells[cell].Eg.resize(2, 0);
-        extensives[cell].Eg.resize(2, 0);
+        cells[cell].Eg.fill(0.0);
+        extensives[cell].Eg.fill(0.0);
         cells[cell].ID = 8100 + cell;
         cells[cell].density = 1;
         cells[cell].temperature = 1;
@@ -7208,6 +7212,7 @@ void testRepairOrderingAroundComptonSubsteps()
             extensives[1].internal_energy ==
                 inactive_extensive_before.internal_energy,
             "production individual radiation path changed an inactive cell");
+#endif
 }
 #endif
 
@@ -7274,7 +7279,7 @@ void testActiveHilbertSelectorCompatibility()
         options.time_quantum = 0.125;
         options.active_hilbert_cache = tc.cache;
         options.active_hilbert_require = tc.require_support;
-        simulation.EnableIndividualTimeSteps(options);
+        EnableIndividualTimeSteps(simulation, options);
 
         bool caught = false;
         std::string diagnostic;
@@ -7428,8 +7433,8 @@ void testRuntimeStepStdout()
     options.initial_bin = 0;
     options.time_quantum = 0.0004;
     options.active_hilbert_cache = false;
-    individual.EnableIndividualTimeSteps(options);
-    individual.SetIndividualAMR([](IndividualStepContext const&) {
+    EnableIndividualTimeSteps(individual, options);
+    FindIndividualStep(individual)->SetIndividualAMR([](IndividualStepContext const&) {
         IndividualAMRChangeSet changes;
         changes.mesh_build_timing.seconds = 0.06;
         changes.mesh_build_timing.builds = 2;
@@ -7613,7 +7618,7 @@ void testRuntimeStepStdout()
         std::streambuf* const original = std::cout.rdbuf(output.rdbuf());
         try
         {
-            individual.ReportRuntimeAMREvent(
+            ReportRuntimeAMREvent(
                 mode, 77, 1.25,
                 static_cast<std::uint64_t>(individual.getCells().size()),
                 local_added_cells, 0, local_cells_after);
@@ -8023,7 +8028,7 @@ void testSimulationSynchronizedEventLifecycle()
     IndividualTimeStepOptions options;
     options.initial_bin = 0;
     options.time_quantum = 0.125;
-    simulation.EnableIndividualTimeSteps(options);
+    EnableIndividualTimeSteps(simulation, options);
 
     auto make_sparse_states = [&]() {
         std::vector<CellTimeState> states(points.size());
@@ -8038,7 +8043,7 @@ void testSimulationSynchronizedEventLifecycle()
         return states;
     };
     IndividualTimeStepScheduler* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     scheduler->restore(simulation.getCells(), simulation.GetTime(), 0.125, 0,
                        make_sparse_states());
     require(scheduler->prepareEvent(simulation.getCells()).active_indices.size() == 1,
@@ -8046,14 +8051,14 @@ void testSimulationSynchronizedEventLifecycle()
 
     std::vector<std::size_t> callback_active_counts;
     bool all_callbacks_saw_in_flight_state = true;
-    simulation.SetIndividualPostPhysics(
+    FindIndividualStep(simulation)->SetIndividualPostPhysics(
         [&](IndividualStepContext const& context) {
             callback_active_counts.push_back(context.active_indices.size());
             all_callbacks_saw_in_flight_state =
                 all_callbacks_saw_in_flight_state &&
-                !simulation.IndividualStateSynchronized();
+                !IndividualStateSynchronized(simulation);
         });
-    simulation.RequestSynchronizedIndividualEvent();
+    RequestSynchronizedIndividualEvent(simulation);
     simulation.step();
 
     require(callback_active_counts.size() == 1,
@@ -8062,7 +8067,7 @@ void testSimulationSynchronizedEventLifecycle()
             "one-shot synchronized event did not activate every cell");
     require(all_callbacks_saw_in_flight_state,
             "in-flight individual event was reported as committed");
-    require(simulation.IndividualStateSynchronized(),
+    require(IndividualStateSynchronized(simulation),
             "committed one-shot individual event was not synchronized");
     require(!scheduler->forceAllActiveLatched(),
             "one-shot synchronized event set the permanent scheduler latch");
@@ -8076,7 +8081,7 @@ void testSimulationSynchronizedEventLifecycle()
             "one-shot synchronized-event request did not clear after commit");
     require(all_callbacks_saw_in_flight_state,
             "later sparse event was reported as committed during its callback");
-    require(!simulation.IndividualStateSynchronized(),
+    require(!IndividualStateSynchronized(simulation),
             "later sparse event was incorrectly reported as synchronized");
 }
 
@@ -8158,12 +8163,13 @@ void testRestoreBinSpreadCap()
 // in individual mode.
 struct AdaptiveControllerTestAccess
 {
-    static Simulation::AdaptiveModeState& state(Simulation& simulation) { return simulation.adaptiveMode; }
+    static IndividualStep::AdaptiveModeState& state(Simulation& simulation) { return FindIndividualStep(simulation)->adaptiveMode; }
     static void step(Simulation& simulation, double seconds, double advance)
     {
-        simulation.lastStepSecondsMax = seconds;
-        simulation.lastStepAdvance = advance;
-        simulation.adaptiveAfterStep(simulation.GetTimeIntegrationMode());
+        IndividualStep& individual = *FindIndividualStep(simulation);
+        individual.lastStepSecondsMax = seconds;
+        individual.lastStepAdvance = advance;
+        individual.adaptiveAfterStep(individual.GetTimeIntegrationMode());
     }
 };
 
@@ -8199,8 +8205,8 @@ void testAdaptiveControllerBackoff()
         auto simulation = std::make_unique<Simulation>(tess, cells, eos);
         IndividualTimeStepOptions options;
         options.adaptive_dwell_wall_max_seconds = wall_limit;
-        simulation->EnableIndividualTimeSteps(options);
-        simulation->SetAdaptiveIntegrationMode(true, options);
+        EnableIndividualTimeSteps(*simulation, options);
+        FindIndividualStep(*simulation)->SetAdaptiveIntegrationMode(true, options);
         return simulation;
     };
     {
@@ -8212,8 +8218,8 @@ void testAdaptiveControllerBackoff()
         Access::state(*simulation).dwellMultiplier = 16;
         for(std::size_t i = 0; i < gate + 2; ++i)
             Access::step(*simulation, seconds, 1e-3);
-        simulation->NotifyDomainChanged();
-        Simulation::AdaptiveModeState const& a = Access::state(*simulation);
+        FindIndividualStep(*simulation)->NotifyDomainChanged();
+        auto const& a = Access::state(*simulation);
         require(a.dwellMultiplier == 1 && a.stepsInMode == 0 && a.wallTotalInMode == 0 && a.wallMeasured == 0 &&
             !a.probing, "a domain change during a dwell kept its backoff or samples");
         for(std::size_t i = 0; i + 1 < 12 + 64; ++i)
@@ -8226,13 +8232,13 @@ void testAdaptiveControllerBackoff()
         // Domain change during a probe: its spent wall and budget stay.
         Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
         std::unique_ptr<Simulation> simulation = fresh(tess);
-        Simulation::AdaptiveModeState& a = Access::state(*simulation);
+        auto& a = Access::state(*simulation);
         a.dwellMultiplier = 16;
         a.probing = true;
         a.probeWallBudget = 500;
         for(int i = 0; i < 5; ++i)
             Access::step(*simulation, 10, 1e-3);
-        simulation->NotifyDomainChanged();
+        FindIndividualStep(*simulation)->NotifyDomainChanged();
         require(a.dwellMultiplier == 1 && a.stepsInMode == 0 && a.wallMeasured == 0 && a.probing &&
             a.wallTotalInMode == 50 && a.probeWallBudget == 500, "a domain change during a probe reset it wrongly");
     }
@@ -8243,7 +8249,7 @@ void testAdaptiveControllerBackoff()
         // after 12 + 64 x 16 events.
         Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
         std::unique_ptr<Simulation> simulation = fresh(tess, wall_limit);
-        Simulation::AdaptiveModeState const& a = Access::state(*simulation);
+        auto const& a = Access::state(*simulation);
         Access::state(*simulation).dwellMultiplier = 16;
         std::size_t const by_steps = 12 + 64 * 16;
         std::size_t const expected = wall_limit > 0 ?
@@ -8259,7 +8265,7 @@ void testAdaptiveControllerBackoff()
         // global at multiplier 1.
         Voronoi3D tess(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
         std::unique_ptr<Simulation> simulation = fresh(tess);
-        Simulation::AdaptiveModeState& a = Access::state(*simulation);
+        auto& a = Access::state(*simulation);
         a.dwellMultiplier = 16;
         a.probing = true;
         a.probeWallBudget = 0;
@@ -8347,9 +8353,9 @@ void testExplicitQuantumAfterGlobalStep()
     IndividualTimeStepOptions options;
     options.initial_bin = 0;
     options.time_quantum = 0.0625;
-    simulation.EnableIndividualTimeSteps(options);
+    EnableIndividualTimeSteps(simulation, options);
     simulation.step();
-    IndividualTimeStepScheduler const* scheduler = simulation.GetIndividualTimeStepScheduler();
+    IndividualTimeStepScheduler const* scheduler = GetIndividualTimeStepScheduler(simulation);
     require(scheduler != nullptr && scheduler->initialized() && scheduler->timeQuantum() == 0.0625,
         "an explicit individual quantum did not survive a preceding global step");
 }
@@ -8384,12 +8390,11 @@ void testMonteCarloRejection()
             if(add_monte_carlo_first)
             {
                 simulation.addPhysics(monte_carlo);
-                simulation.EnableIndividualTimeSteps();
+                EnableIndividualTimeSteps(simulation);
             }
             else
             {
-                simulation.EnableIndividualTimeSteps();
-                simulation.addPhysics(monte_carlo);
+                EnableIndividualTimeSteps(simulation)->addPhysics(monte_carlo);
             }
         }
         catch(std::invalid_argument const& error)

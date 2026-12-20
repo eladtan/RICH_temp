@@ -1,5 +1,4 @@
 #include "mpi/MPI_Particle3D_dtype.hpp"
-#include "monte/wave/WaveParticle.hpp"
 #include "monte/utils/CounterRNG.hpp"
 #include <array>
 #include <cstddef>
@@ -61,12 +60,75 @@ Particle3D makeParticle(int rank, int slot)
     return p;
 }
 
+// Every logical field of a particle, in bytes (not its padding): an independent list to compare the datatype against
+Serializer LogicalFields(const Particle3D &p)
+{
+    Serializer s;
+    s.insert(p.rank);
+    s.insert(p.id);
+    s.insert(p.cellID);
+    s.insert(p.sourceCellID);
+    s.insert(p.location);
+    s.insert(p.velocity);
+    s.insert(p.cellIndex);
+    s.insert(p.timeLeft);
+    s.insert(p.frequency);
+    s.insert(p.weight);
+    s.insert(p.initialWeight);
+    s.insert(p.rngKey);
+    s.insert(p.rngCounter);
+    s.insert(p.radiationState.flags);
+    s.insert(p.radiationState.pendingFlux);
+    s.insert(p.radiationState.bypassCellID);
+#ifdef MONTECARLO_POLARIZATION
+    s.insert(p.stokesQ);
+    s.insert(p.stokesU);
+    s.insert(p.polarizationBasis);
+    s.insert(p.polarizationInitialized);
+    s.insert(p.radiationState.pendingMeanScatterings);
+#endif
+    s.insert(p.steps);
+    s.insert(p.birthGroup);
+    s.insert(p.provenance0);
+    s.insert(p.provenance1);
+    s.insert(p.splitFactor);
+    s.insert(p.compressionClock);
+    s.insert(p.sent);
+#ifdef STORM_DEBUG
+    s.insert(p.checkedHere);
+    s.insert(p.ghostIndex);
+    s.insert(p.newCellValue);
+    s.insert(p.nextRank);
+    s.insert(p.removedFromRank);
+    s.insert(p.sentByRank);
+    s.insert(p.lastSeen);
+    s.insert(p.lastSeenRank);
+    s.insert(p.lastSeenRankBuf);
+    s.insert(p.lastSeenIndex);
+#endif
+#ifdef STORM_WITH_TRACING_HISTORY
+    for(size_t h = 0; h < STORM_WITH_TRACING_HISTORY; h++)
+    {
+        const auto &entry = p.tracingHistory[h];
+        s.insert(entry.cellIndex);
+        s.insert(entry.rank);
+        s.insert(entry.operation);
+        s.insert(entry.step);
+        s.insert(entry.reflected);
+        s.insert(entry.location);
+        s.insert(entry.velocity);
+        s.insert(entry.preReflectLocation);
+        s.insert(entry.preReflectVelocity);
+    }
+    s.insert(p.tracingHistoryIndex);
+    s.insert(p.tracingHistoryCount);
+#endif
+    return s;
+}
+
 void check(const Particle3D &actual, const Particle3D &expected)
 {
-    // The independent serializer covers every logical field (not vtables or padding).
-    Serializer a, b;
-    actual.dump(&a);
-    expected.dump(&b);
+    const Serializer a = LogicalFields(actual), b = LogicalFields(expected);
     if(a.size() != b.size() || std::memcmp(a.getData(), b.getData(), a.size()))
         throw std::runtime_error("MPI datatype lost particle state");
     for(std::uint64_t draw = 0; draw < 16; ++draw)
@@ -77,13 +139,13 @@ void check(const Particle3D &actual, const Particle3D &expected)
 
 // The provenance bytes live in the 4-byte slot between steps and splitFactor:
 // they must not shift compressionClock or grow the particle.
-static_assert(offsetof(STORM::ParticleTransportData<Vector3D>, birthGroup) ==
-                  offsetof(STORM::ParticleTransportData<Vector3D>, steps) +
+static_assert(offsetof(STORM::Particle<Vector3D>, birthGroup) ==
+                  offsetof(STORM::Particle<Vector3D>, steps) +
                       sizeof(STORM::particle_step_t) &&
-              offsetof(STORM::ParticleTransportData<Vector3D>, provenance1) + 1 <=
-                  offsetof(STORM::ParticleTransportData<Vector3D>, splitFactor) &&
-              offsetof(STORM::ParticleTransportData<Vector3D>, splitFactor) + sizeof(float) ==
-                  offsetof(STORM::ParticleTransportData<Vector3D>, compressionClock),
+              offsetof(STORM::Particle<Vector3D>, provenance1) + 1 <=
+                  offsetof(STORM::Particle<Vector3D>, splitFactor) &&
+              offsetof(STORM::Particle<Vector3D>, splitFactor) + sizeof(float) ==
+                  offsetof(STORM::Particle<Vector3D>, compressionClock),
               "packet provenance does not fit the padding before splitFactor");
 
 int main(int argc, char **argv)
@@ -109,32 +171,6 @@ int main(int argc, char **argv)
             MPI_Sendrecv(send.data(), 3, dtype, 1-rank, pass,
                          receive.data(), 3, dtype, 1-rank, pass, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
             for(int i = 0; i < 3; ++i) check(receive[i], makeParticle(1-rank, i));
-        }
-        // The wave transport's packed wire (WaveParticle + WaveParticleCold)
-        // must carry the split factor, compression clock, and provenance too.
-        for(int i = 0; i < 3; ++i)
-        {
-            Particle3D const original = makeParticle(rank, i);
-            STORM::wave::WaveParticle hot;
-            STORM::wave::WaveParticleCold cold;
-            STORM::wave::PackParticle(original, hot, cold);
-            Particle3D unpacked;
-            STORM::wave::UnpackParticle(hot, cold, unpacked);
-            if(unpacked.splitFactor != original.splitFactor ||
-               unpacked.compressionClock != original.compressionClock)
-                throw std::runtime_error("Wave packed wire lost the split factor or compression clock");
-            if(unpacked.birthGroup != original.birthGroup ||
-               unpacked.provenance0 != original.provenance0 ||
-               unpacked.provenance1 != original.provenance1)
-                throw std::runtime_error("Wave packed wire lost the packet provenance");
-            // AssignCold (device-side copies) carries it too.
-            STORM::wave::WaveParticleCold copied;
-            STORM::wave::AssignCold(copied, cold);
-            if(copied.splitFactor != cold.splitFactor ||
-               copied.compressionClock != cold.compressionClock ||
-               copied.birthGroup != cold.birthGroup || copied.provenance0 != cold.provenance0 ||
-               copied.provenance1 != cold.provenance1)
-                throw std::runtime_error("AssignCold lost the split factor, compression clock, or packet provenance");
         }
         if(rank == 0) std::cout << "Particle MPI state and RNG continuation preserved in fresh/reused buffers\n";
     }

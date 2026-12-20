@@ -7,29 +7,30 @@
 [submodule "source/utils/rma"]
 	path = source/utils/rma
 	url = git@github.com:maormizrachi/EasyRMA.git
+	branch = gpu_v2
 [submodule "source/utils/mpi_utils"]
 	path = source/utils/mpi_utils
 	url = git@github.com:maormizrachi/mpi_utils.git
-	branch = main
+	branch = feat/gravity-phase0-phase1
 [submodule "source/utils/spatial_ds"]
 	path = source/utils/spatial_ds
 	url = git@github.com:maormizrachi/spatial_ds.git
-	branch = master
+	branch = feat/gravity-phase0-phase1
 [submodule "source/3D/tessellation/MeshDecomposer3D"]
 	path = source/3D/tessellation/MeshDecomposer3D
 	url = git@github.com:maormizrachi/MeshDecomposer3D.git
-	branch = master
+	branch = feat/gravity-phase0-phase1
 [submodule "source/3D/tessellation/voronoi"]
 	path = source/3D/tessellation/voronoi
 	url = git@github.com:maormizrachi/MadVoro.git
-	branch = master
+	branch = feat/gravity-phase0-phase1
 [submodule "source/3D/tessellation/cartesian"]
 	path = source/3D/tessellation/cartesian
 	url = git@github.com:maormizrachi/MadCart.git
 [submodule "source/monte"]
 	path = source/monte
 	url = git@github.com:maormizrachi/STORM.git
-	branch = main
+	branch = feat/gravity-phase0-phase1
 [submodule "regression_tests/THUNDER"]
 	path = regression_tests/THUNDER
 	url = git@github.com:maormizrachi/THUNDER.git
@@ -40,4 +41,4 @@
 [submodule "source/utils/VOLT"]
 	path = source/utils/VOLT
 	url = git@github.com:maormizrachi/VOLT.git
-	branch = main
+	branch = gpu_v2

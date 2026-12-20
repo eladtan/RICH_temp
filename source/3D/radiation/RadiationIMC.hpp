@@ -541,19 +541,19 @@ public:
         this->impl_.postStep(particles, fullDt);
     }
 
-    Particle generateSingleParticle(std::size_t cellIndex, const ComputationalCell3D &cell) const override
+    Particle generateSingleParticle(std::size_t cellIndex, const ComputationalCell3D &cell) override
     {
-        return this->impl_.sourceProcess_->generateSingleParticle(cellIndex, cell);
+        return this->impl_.generateSingleParticle(cellIndex, cell);
     }
 
     std::vector<Particle> generateInitialParticles(std::size_t particlesPerCell) override
     {
-        return this->impl_.sourceProcess_->generateInitialParticles(particlesPerCell);
+        return this->impl_.generateInitialParticles(particlesPerCell);
     }
 
     void adjustExistingParticles(std::vector<Particle> &particles, double fullDt) override
     {
-        this->impl_.sourceProcess_->adjustExistingParticles(particles, fullDt);
+        this->impl_.adjustExistingParticles(particles, fullDt);
     }
 
     const std::vector<double> &getEradTimeAvg(void) const override { return this->impl_.getEradTimeAvg(); }
@@ -563,7 +563,7 @@ public:
 
     const std::vector<double> &getFactorFleck() const { return this->impl_.getFactorFleck(); }
     const std::vector<double> &getPlanckOpacities() const { return this->impl_.getPlanckOpacities(); }
-    const std::vector<ComptonCellData> &getComptonData() const { return this->impl_.getComptonData(); }
+    const auto &getComptonData() const { return this->impl_.getComptonData(); }
     const GroupArray &getComptonGroupCenters() const { return this->impl_.getComptonGroupCenters(); }
     const GroupArray &getComptonGroupWidths() const { return this->impl_.getComptonGroupWidths(); }
 
@@ -578,7 +578,7 @@ public:
         return this->impl_.UsesWaveTransport();
     }
 
-    STORM::wave::GreyIMCViews<STORM::wave::WaveVec3> GetWaveTransportViews() const
+    STORM::wave::GreyIMCViews<Vector3D> GetWaveTransportViews() const
     {
         return this->impl_.GetWaveTransportViews();
     }
@@ -602,7 +602,7 @@ public:
         return this->impl_.SupportsWaveSourceGeneration();
     }
 
-    std::vector<Particle> preStepWave(STORM::wave::WaveSourceContext &context)
+    std::vector<Particle> preStepWave(STORM::wave::WaveSourceContext<Vector3D> &context)
     {
         return this->impl_.preStepWave(context);
     }
@@ -627,7 +627,7 @@ public:
         this->impl_.setObserver(observerAdapter_);
     }
 
-    void setNewPhotonsPerCell(std::size_t n) { this->impl_.lifecycleProcess_->setNewPhotonsPerCell(n); }
+    void setNewPhotonsPerCell(std::size_t n) { this->impl_.setNewPhotonsPerCell(n); }
 
     void reseedRNG(std::uint64_t seed)
     {
@@ -678,13 +678,13 @@ public:
 
     std::string getDDMCFaceDiagnosticsTSV(double xMin, double xMax) const
     {
-        return this->impl_.ddmcEngine_->getDDMCFaceDiagnosticsTSV(xMin, xMax);
+        return this->impl_.getDDMCFaceDiagnosticsTSV(xMin, xMax);
     }
 
     std::string getDDMCInterfaceEventDiagnosticsTSV(
         double xMin, double xMax) const
     {
-        return this->impl_.ddmcEngine_->getDDMCInterfaceEventDiagnosticsTSV(xMin, xMax);
+        return this->impl_.getDDMCInterfaceEventDiagnosticsTSV(xMin, xMax);
     }
 
     void setAdaptiveSourceCellScores(std::unordered_map<std::size_t, double> scores,
@@ -698,7 +698,7 @@ public:
                                      double scorePower = 1.0,
                                      double globalScoreSum = std::numeric_limits<double>::quiet_NaN())
     {
-        this->impl_.lifecycleProcess_->setAdaptiveSourceCellScores(std::move(scores),
+        this->impl_.setAdaptiveSourceCellScores(std::move(scores),
                                                                    strength,
                                                                    maxFactor,
                                                                    learnedReserveFrac,
@@ -712,7 +712,7 @@ public:
 
     void clearAdaptiveSourceCellScores()
     {
-        this->impl_.lifecycleProcess_->clearAdaptiveSourceCellScores();
+        this->impl_.clearAdaptiveSourceCellScores();
     }
 
     void setAdaptiveSourceCellGroupScores(std::unordered_map<std::size_t, GroupArray> scores,
@@ -721,7 +721,7 @@ public:
                                           double maxBias,
                                           double maxWeightCorrection)
     {
-        this->impl_.lifecycleProcess_->setAdaptiveSourceCellGroupScores(std::move(scores),
+        this->impl_.setAdaptiveSourceCellGroupScores(std::move(scores),
                                                                         strength,
                                                                         pdfFloor,
                                                                         maxBias,
@@ -730,7 +730,7 @@ public:
 
     void clearAdaptiveSourceCellGroupScores()
     {
-        this->impl_.lifecycleProcess_->clearAdaptiveSourceCellGroupScores();
+        this->impl_.clearAdaptiveSourceCellGroupScores();
     }
 
     GroupSamplingDiagnostics getLastGroupSamplingDiagnostics() const
@@ -745,7 +745,7 @@ public:
                                   std::size_t learnedBoostFactor = 20,
                                   std::size_t learnedExtraBudget = 0)
     {
-        this->impl_.lifecycleProcess_->setSourceEmissionControl(useLearnedScores,
+        this->impl_.setSourceEmissionControl(useLearnedScores,
                                                                 includeUniformBase,
                                                                 baseMultiplier,
                                                                 learnedBoostFactor,
@@ -754,7 +754,7 @@ public:
 
     void clearSourceEmissionControl()
     {
-        this->impl_.lifecycleProcess_->clearSourceEmissionControl();
+        this->impl_.clearSourceEmissionControl();
     }
 
     SourceAllocationSummary getLastSourceAllocationSummary() const
@@ -792,12 +792,12 @@ public:
             }
             converted.push_back(target);
         }
-        this->impl_.observerProcess_->setPostProcessExternalSources(std::move(converted));
+        this->impl_.setPostProcessExternalSources(std::move(converted));
     }
 
     void clearPostProcessExternalSources()
     {
-        this->impl_.observerProcess_->clearPostProcessExternalSources();
+        this->impl_.clearPostProcessExternalSources();
     }
 
     bool hasPostProcessExternalSources() const
@@ -824,27 +824,27 @@ public:
     {
         this->impl_.setPostProcessWeightSplit(maxWeight, std::move(importance), maxCopies, copyBudget, maxSplitFactor);
     }
-    std::size_t getPostProcessSplitRefused() const { return this->impl_.getPostProcessSplitRefused(); }
     void setPostProcessExternalSourceSpectrumTemperatures(std::unordered_map<std::size_t, double> temperatures)
     {
         this->impl_.setPostProcessExternalSourceSpectrumTemperatures(std::move(temperatures));
     }
-    std::size_t getPostProcessSplitEvents() const { return this->impl_.getPostProcessSplitEvents(); }
-    // DDMC comoving-frame compression since the last step (STORM DDMCDiagnostics).
-    std::size_t getDDMCCompressionCutoffCount() const { return this->impl_.getDDMCCompressionCutoffCount(); }
-    double getDDMCCompressionCutoffEnergy() const { return this->impl_.getDDMCCompressionCutoffEnergy(); }
-    std::size_t getDDMCCompressionLimitedStepCount() const { return this->impl_.getDDMCCompressionLimitedStepCount(); }
-    std::size_t getDDMCCompressionMovingStepCount() const { return this->impl_.getDDMCCompressionMovingStepCount(); }
-    double getDDMCCompressionWorkGain() const { return this->impl_.getDDMCCompressionWorkGain(); }
-    double getDDMCCompressionWorkLoss() const { return this->impl_.getDDMCCompressionWorkLoss(); }
+    // STORM's split counters and DDMC counters (DDMCDiagnostics: compression since the last step, among others)
+    const auto &getPostProcessSplitCounters() const { return this->impl_.getPostProcessSplitCounters(); }
+    const auto &getDDMCDiagnostics() const { return this->impl_.getDDMCDiagnostics(); }
     std::size_t getPostProcessImcClockExpiredSteps() const { return this->impl_.getPostProcessImcClockExpiredSteps(); }
-    std::size_t getPostProcessSplitCopies() const { return this->impl_.getPostProcessSplitCopies(); }
-    std::size_t getPostProcessSplitCapped() const { return this->impl_.getPostProcessSplitCapped(); }
-    std::size_t getPostProcessSplitFactorLimited() const { return this->impl_.getPostProcessSplitFactorLimited(); }
-    // Steps heavier than the smallest window taken without a split
-    // opportunity (DDMC resident or pending flux; no cell importance).
-    std::size_t getPostProcessSplitSkippedResidentSteps() const { return this->impl_.getPostProcessSplitSkippedResidentSteps(); }
-    std::size_t getPostProcessSplitSkippedNoImportanceSteps() const { return this->impl_.getPostProcessSplitSkippedNoImportanceSteps(); }
+    std::size_t getPostProcessSplitEvents() const { return this->impl_.getPostProcessSplitCounters().events; }
+    std::size_t getPostProcessSplitCopies() const { return this->impl_.getPostProcessSplitCounters().copies; }
+    std::size_t getPostProcessSplitCapped() const { return this->impl_.getPostProcessSplitCounters().capped; }
+    std::size_t getPostProcessSplitRefused() const { return this->impl_.getPostProcessSplitCounters().refused; }
+    std::size_t getPostProcessSplitSkippedResidentSteps() const { return this->impl_.getPostProcessSplitCounters().skippedResident; }
+    std::size_t getPostProcessSplitSkippedNoImportanceSteps() const { return this->impl_.getPostProcessSplitCounters().skippedNoImportance; }
+    std::size_t getPostProcessSplitFactorLimited() const { return this->impl_.getPostProcessSplitCounters().factorLimited; }
+    std::size_t getDDMCCompressionCutoffCount() const { return this->impl_.getDDMCDiagnostics().compressionCutoffCount; }
+    std::size_t getDDMCCompressionLimitedStepCount() const { return this->impl_.getDDMCDiagnostics().compressionLimitedStepCount; }
+    std::size_t getDDMCCompressionMovingStepCount() const { return this->impl_.getDDMCDiagnostics().compressionMovingStepCount; }
+    double getDDMCCompressionCutoffEnergy() const { return this->impl_.getDDMCDiagnostics().compressionCutoffEnergy; }
+    double getDDMCCompressionWorkGain() const { return this->impl_.getDDMCDiagnostics().compressionWorkGain; }
+    double getDDMCCompressionWorkLoss() const { return this->impl_.getDDMCDiagnostics().compressionWorkLoss; }
     // Per-group window and packet provenance (STORM setPostProcessGroupWindow);
     // call after setPostProcessWeightSplit, which clears them.
     void setPostProcessGroupWindow(PostProcessGroupWindow window)
@@ -1040,10 +1040,8 @@ private:
         target.adaptiveScoreMax = source.adaptiveScoreMax;
         target.adaptiveScoreSpanLow = source.adaptiveScoreSpanLow;
         target.adaptiveScoreSpanHigh = source.adaptiveScoreSpanHigh;
-        target.learnedPhotonsAtLeast1000 =
-            source.learnedPhotonsAtLeast1000;
-        target.learnedPhotonsAtLeast2000 =
-            source.learnedPhotonsAtLeast2000;
+        target.learnedPhotonsAtLeast1000 = source.learnedPhotonsAtLeast1000;
+        target.learnedPhotonsAtLeast2000 = source.learnedPhotonsAtLeast2000;
         target.weightCappedCells = source.weightCappedCells;
         target.weightCapExtraPhotons = source.weightCapExtraPhotons;
         return target;
@@ -1066,8 +1064,7 @@ private:
         target.sampledEnergy = source.sampledEnergy;
         target.cappedEnergy = source.cappedEnergy;
         target.cappedEnergyFraction = source.cappedEnergyFraction;
-        target.estimatorPotentiallyBiased =
-            source.estimatorPotentiallyBiased;
+        target.estimatorPotentiallyBiased = source.estimatorPotentiallyBiased;
         static_assert(ImplGroupSamplingDiagnostics::kBirthKinds ==
                           GroupSamplingDiagnostics::kBirthKinds,
                       "birth diagnostics kinds differ between STORM and RICH");

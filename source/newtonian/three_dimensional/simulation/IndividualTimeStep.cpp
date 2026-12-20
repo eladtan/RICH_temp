@@ -255,12 +255,12 @@ std::uint64_t checked_add(std::uint64_t left, std::uint64_t right)
 }
 
 #ifdef RICH_MPI
-struct NeighborBinRequest : public Serializable
+struct NeighborBinRequest
 {
     std::size_t cell_id = 0;
     std::uint8_t maximum_bin = 0;
 
-    force_inline std::size_t dump(Serializer* serializer) const override
+    force_inline std::size_t dump(Serializer* serializer) const
     {
         std::size_t bytes = 0;
         bytes += serializer->insert(cell_id);
@@ -269,7 +269,7 @@ struct NeighborBinRequest : public Serializable
     }
 
     force_inline std::size_t load(const Serializer* serializer,
-                                  std::size_t byte_offset) override
+                                  std::size_t byte_offset)
     {
         std::size_t bytes = 0;
         bytes += serializer->extract(cell_id, byte_offset + bytes);
@@ -278,12 +278,12 @@ struct NeighborBinRequest : public Serializable
     }
 };
 
-struct AMRPendingBinRequest : public Serializable
+struct AMRPendingBinRequest
 {
     std::size_t source_cell_id = 0;
     std::size_t recipient_cell_id = 0;
 
-    force_inline std::size_t dump(Serializer* serializer) const override
+    force_inline std::size_t dump(Serializer* serializer) const
     {
         std::size_t bytes = 0;
         bytes += serializer->insert(source_cell_id);
@@ -292,7 +292,7 @@ struct AMRPendingBinRequest : public Serializable
     }
 
     force_inline std::size_t load(const Serializer* serializer,
-                                  std::size_t byte_offset) override
+                                  std::size_t byte_offset)
     {
         std::size_t bytes = 0;
         bytes += serializer->extract(source_cell_id, byte_offset + bytes);
@@ -301,14 +301,14 @@ struct AMRPendingBinRequest : public Serializable
     }
 };
 
-struct AMRPendingBinResponse : public Serializable
+struct AMRPendingBinResponse
 {
     std::size_t recipient_cell_id = 0;
     std::uint8_t time_bin = 0;
     std::uint8_t pending_bin = std::numeric_limits<std::uint8_t>::max();
     double radiation_accuracy_limit = 0;
 
-    force_inline std::size_t dump(Serializer* serializer) const override
+    force_inline std::size_t dump(Serializer* serializer) const
     {
         std::size_t bytes = 0;
         bytes += serializer->insert(recipient_cell_id);
@@ -319,7 +319,7 @@ struct AMRPendingBinResponse : public Serializable
     }
 
     force_inline std::size_t load(const Serializer* serializer,
-                                  std::size_t byte_offset) override
+                                  std::size_t byte_offset)
     {
         std::size_t bytes = 0;
         bytes += serializer->extract(recipient_cell_id, byte_offset + bytes);

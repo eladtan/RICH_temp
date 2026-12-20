@@ -379,7 +379,7 @@ void RadiationMCStep::step(double dt)
         if(this->withHydro)
         {
             // update to current cells first
-            UpdateNewCells(this->tess, this->manager->getParticles(), this->cells);
+            this->manager->UpdateNewCells(this->cells);
         }
     }
 
@@ -388,12 +388,14 @@ void RadiationMCStep::step(double dt)
         // The rebalance renumbered the cells, so the manager's cached pointer
         // to the pre-rebalance cells no longer matches the particles' cell
         // indices. Drop it before touching the particles: indexing it here is
-        // out of bounds, and the SyncParticleCellIDs call below re-stamps every
-        // cellID against the live cells anyway.
+        // out of bounds, and the manager re-stamps every cellID against the
+        // live cells anyway.
         this->manager->invalidateCellCache();
-        UpdateNewCellsAfterExchange(this->tess, this->manager->getParticles());
-        SyncParticleCellIDs(this->cells, this->manager->getParticles(),
-                            "RadiationMCStep::afterLB");
+        // The census stays where the transport keeps it (GPU to GPU) unless
+        // this step brings it to the host before transport anyway (hydro's
+        // UpdateNewCells, host particle adjustment)
+        const bool onDevice = not this->withHydro and not this->physics->requiresHostParticleAdjustment();
+        this->manager->UpdateNewCellsAfterExchange(this->cells, onDevice);
     }
 
     void RadiationMCStep::dumpCost(size_t cycle) const

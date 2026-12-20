@@ -298,7 +298,7 @@ void InitUniformState(Voronoi3D const& tess,
         cells[i].pressure = (2.0 / 3.0) * rho * cells[i].internal_energy;
         cells[i].velocity = velocity;
         cells[i].Erad = (rho > 0.0) ? (eRadVol / rho) : 0.0;
-        cells[i].Eg.resize(ENERGY_GROUPS_NUM, 0.0);
+        cells[i].Eg.fill(0.0);
         for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
             cells[i].Eg[g] = (rho > 0.0) ? (eRadVol * pdf[g] / rho) : 0.0;
 
@@ -308,7 +308,7 @@ void InitUniformState(Voronoi3D const& tess,
         extensives[i].energy = extensives[i].internal_energy +
                                0.5 * extensives[i].mass * ScalarProd(velocity, velocity);
         extensives[i].Erad = eRadVol * vol;
-        extensives[i].Eg.resize(ENERGY_GROUPS_NUM, 0.0);
+        extensives[i].Eg.fill(0.0);
         for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
             extensives[i].Eg[g] = eRadVol * pdf[g] * vol;
     }

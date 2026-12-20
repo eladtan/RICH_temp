@@ -56,9 +56,6 @@ using NeighborsList = boost::container::flat_set<RemotePoint>;
 using PointsToNeighborsMap = boost::container::flat_map<size_t, NeighborsList>;
 
 struct ComputationalCell3DVector3D 
-                    #ifdef RICH_MPI
-                        : public Serializable
-                    #endif // RICH_MPI
 {
     ComputationalCell3D cell;
     Vector3D point;
@@ -67,7 +64,7 @@ struct ComputationalCell3DVector3D
     ComputationalCell3DVector3D(const ComputationalCell3D &_cell = ComputationalCell3D(), const Vector3D &_point = Vector3D(), size_t _local_index = 0): cell(_cell), point(_point), local_index(_local_index){};
 
 	#ifdef RICH_MPI
-		force_inline size_t dump(Serializer *serializer) const override
+		force_inline size_t dump(Serializer *serializer) const
 		{
 			size_t bytes = 0;
 			bytes += serializer->insert(this->cell);
@@ -75,7 +72,7 @@ struct ComputationalCell3DVector3D
 			return bytes;
 		}
 
-		force_inline size_t load(const Serializer *serializer, size_t byteOffset) override
+		force_inline size_t load(const Serializer *serializer, size_t byteOffset)
 		{
 			size_t bytes = 0;
 			bytes += serializer->extract(this->cell, byteOffset);

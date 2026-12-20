@@ -1,4 +1,5 @@
 #include "computational_cell.hpp"
+#include "misc/universal_error.hpp"
 #include <cstring>  // for memcpy
 
 static std::array<double, ENERGY_GROUPS_NUM + 1> InitializeEnergyBoundaries(void)
@@ -11,17 +12,17 @@ static std::array<double, ENERGY_GROUPS_NUM + 1> InitializeEnergyBoundaries(void
 std::array<double, ENERGY_GROUPS_NUM + 1> ComputationalCell3D::energyBoundaries = InitializeEnergyBoundaries();
 
 ComputationalCell3D::ComputationalCell3D(void):
-  density(0), pressure(0), internal_energy(0), temperature(0), ID(0), velocity(), dt(0), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0),
+  density(0), pressure(0), internal_energy(0), temperature(0), ID(0), velocity(), dt(0), Erad(0), Eg(), Erad_dt(0),
   	Erad_dt_dt(0), cs(0), tracers({}), stickers() {}
 
 ComputationalCell3D::ComputationalCell3D(double density_i, double pressure_i, double internal_energy_i, size_t ID_i, const Vector3D& velocity_i):
   density(density_i), pressure(pressure_i), internal_energy(internal_energy_i), temperature(0), ID(ID_i),
-  velocity(velocity_i), dt(0), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0), Erad_dt_dt(0), cs(0), tracers({}), stickers() {}
+  velocity(velocity_i), dt(0), Erad(0), Eg(), Erad_dt(0), Erad_dt_dt(0), cs(0), tracers({}), stickers() {}
 
 ComputationalCell3D::ComputationalCell3D(double density_i, double pressure_i, double internal_energy_i, size_t ID_i, const Vector3D& velocity_i, 
 										const std::array<double,MAX_TRACERS>& tracers_i, const std::array<bool,MAX_STICKERS>& stickers_i):
   density(density_i), pressure(pressure_i), internal_energy(internal_energy_i), temperature(0), ID(ID_i),
-  velocity(velocity_i), dt(0), Erad(0), Eg(ENERGY_GROUPS_NUM, 0), Erad_dt(0), Erad_dt_dt(0), cs(0), tracers(tracers_i), stickers(stickers_i) {}
+  velocity(velocity_i), dt(0), Erad(0), Eg(), Erad_dt(0), Erad_dt_dt(0), cs(0), tracers(tracers_i), stickers(stickers_i) {}
 
 ComputationalCell3D::ComputationalCell3D(const ComputationalCell3D& other):
 density(other.density),
@@ -217,7 +218,8 @@ size_t ComputationalCell3D::load(const Serializer *serializer, std::size_t byteO
 	bytesRead += serializer->extract_array(this->stickers, byteOffset + bytesRead);
 	size_t EgSize;
 	bytesRead += serializer->extract(EgSize, byteOffset + bytesRead);
-	this->Eg.resize(EgSize);
+	if(EgSize != ENERGY_GROUPS_NUM)
+		throw UniversalError("ComputationalCell3D::load: the message has another number of energy groups than ENERGY_GROUPS_NUM");
 	bytesRead += serializer->extract_array(this->Eg.data(), EgSize, byteOffset + bytesRead);
 	return bytesRead;
 }
@@ -429,11 +431,7 @@ void ReplaceComputationalCell(ComputationalCell3D & cell, ComputationalCell3D co
 	std::memcpy(cell.tracers.data(), other.tracers.data(), MAX_TRACERS * sizeof(double));
 	std::memcpy(cell.stickers.data(), other.stickers.data(), MAX_STICKERS * sizeof(bool));
 	
-	// Copy Eg vector (small_vector - need to handle size)
-	const size_t eg_size = other.Eg.size();
-	cell.Eg.resize(eg_size);
-	if (eg_size > 0)
-		std::memcpy(cell.Eg.data(), other.Eg.data(), eg_size * sizeof(double));
+	cell.Eg = other.Eg;
 }
 
 

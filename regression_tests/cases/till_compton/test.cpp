@@ -2,6 +2,7 @@
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/SeveralSources3D.hpp"
 #include "source/misc/mesh_generator3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -93,7 +94,7 @@ std::string ParseIndividualMode() {
 
 bool PrepareIndividualTerminalEvent(Simulation& simulation, double final_time) {
   IndividualTimeStepScheduler* scheduler =
-      simulation.GetIndividualTimeStepScheduler();
+      GetIndividualTimeStepScheduler(simulation);
   if (scheduler == nullptr || !scheduler->initialized()) {
     return true;
   }
@@ -377,7 +378,7 @@ int main(int argc, char* argv[]) {
     options.verify_partial_build =
         EnvironmentFlag("RICH_VERIFY_PARTIAL_BUILD");
     simulation.SetTimeStep(base_dt);
-    simulation.EnableIndividualTimeSteps(options);
+    EnableIndividualTimeSteps(simulation, options);
   }
 
   std::size_t const maximum_cycles = EnvironmentSize(
@@ -426,7 +427,7 @@ int main(int argc, char* argv[]) {
       throw;
     }
   }
-  std::vector<Vector3D> const final_points = simulation.CommittedGeneratorPoints();
+  std::vector<Vector3D> const final_points = CommittedGeneratorPoints(simulation);
   (void)final_points;
   const char *envArtifact = std::getenv("THUNDER_ARTIFACT_DIR");
   std::string const case_dir = (envArtifact && envArtifact[0] != '\0')

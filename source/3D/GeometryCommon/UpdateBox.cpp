@@ -189,21 +189,22 @@ namespace
 
 void UpdateBox(Voronoi3D &tess, Simulation &sim, double const min_velocity, double const volume_fraction, ComputationalCell3D const& reference_cell)
 {
-	if(sim.GetTimeIntegrationMode() == TimeIntegrationMode::Individual)
+	IndividualStep * const individual = FindIndividualStep(sim);
+	if(individual != nullptr && individual->GetTimeIntegrationMode() == TimeIntegrationMode::Individual)
 	{
-		if(sim.IndividualStateSynchronized())
+		if(individual->IndividualStateSynchronized())
 		{
 			UpdateBoxSynchronized(tess, sim, min_velocity, volume_fraction, reference_cell);
 			return;
 		}
 		if(BoxGrowthDue(sim, min_velocity))
 		{
-			sim.SynchronizeIndividualState();
-			if(sim.GetTimeIntegrationMode() != TimeIntegrationMode::Individual ||
-			   sim.IndividualStateSynchronized())
+			individual->SynchronizeIndividualState();
+			if(individual->GetTimeIntegrationMode() != TimeIntegrationMode::Individual ||
+			   individual->IndividualStateSynchronized())
 				UpdateBoxSynchronized(tess, sim, min_velocity, volume_fraction, reference_cell);
 			else
-				sim.RequestSynchronizedIndividualEvent();
+				individual->RequestSynchronizedIndividualEvent();
 		}
 		return;
 	}
@@ -244,15 +245,16 @@ void UpdateBox(Voronoi3D &tess, Simulation &sim, double const min_velocity, doub
 
 bool UpdateBoxSynchronized(Voronoi3D &tess, Simulation &sim, double const min_velocity,
 	double const volume_fraction, ComputationalCell3D const& reference_cell,
-	Simulation::DomainGrowthReport* report)
+	IndividualStep::DomainGrowthReport* report)
 {
-	if(sim.GetTimeIntegrationMode() != TimeIntegrationMode::Individual)
+	IndividualStep* const individual = FindIndividualStep(sim);
+	if(individual == nullptr || individual->GetTimeIntegrationMode() != TimeIntegrationMode::Individual)
 	{
 		std::pair<Vector3D, Vector3D> const old_box = tess.GetBoxCoordinates();
 		UpdateBox(tess, sim, min_velocity, volume_fraction, reference_cell);
 		return !(old_box == tess.GetBoxCoordinates());
 	}
-	if(!sim.IndividualStateSynchronized())
+	if(!individual->IndividualStateSynchronized())
 		throw std::logic_error("Individual box growth requires a synchronized individual state");
 	std::vector<ComputationalCell3D> const& cells = sim.getCells();
 	size_t const N = cells.size();
@@ -271,7 +273,7 @@ bool UpdateBoxSynchronized(Voronoi3D &tess, Simulation &sim, double const min_ve
 	}
 	// The event mesh is built at the positions the event commits; the
 	// growth rebuild starts from the committed ones.
-	std::vector<Vector3D> const committed = sim.CommittedGeneratorPoints();
+	std::vector<Vector3D> const committed = individual->CommittedGeneratorPoints();
 	bool same = committed.size() == N;
 	for(size_t i = 0; same && i < N; ++i)
 		same = committed[i].x == positions[i].x && committed[i].y == positions[i].y &&
@@ -291,8 +293,8 @@ bool UpdateBoxSynchronized(Voronoi3D &tess, Simulation &sim, double const min_ve
 	std::vector<Vector3D> added_points;
 	std::vector<ComputationalCell3D> added_cells;
 	AppendGrowthCells(plan, cur_min, cur_max, sim, reference_cell, rank, added_points, added_cells);
-	Simulation::DomainGrowthReport const growth =
-		sim.GrowDomainAtSynchronizedIndividualState(plan.ll, plan.ur, added_points, added_cells);
+	IndividualStep::DomainGrowthReport const growth =
+		individual->GrowDomainAtSynchronizedIndividualState(plan.ll, plan.ur, added_points, added_cells);
 	if(report != nullptr)
 		*report = growth;
 	return true;
@@ -300,14 +302,15 @@ bool UpdateBoxSynchronized(Voronoi3D &tess, Simulation &sim, double const min_ve
 
 bool BoxGrowthDue(Simulation const& sim, double const min_velocity)
 {
-	RequireOnAllRanks(sim.GetTimeIntegrationMode() == TimeIntegrationMode::Individual,
+	IndividualStep const* const individual = FindIndividualStep(sim);
+	RequireOnAllRanks(individual != nullptr && individual->GetTimeIntegrationMode() == TimeIntegrationMode::Individual,
 		"BoxGrowthDue evaluates the committed state of an individual run");
 	std::vector<ComputationalCell3D> const& cells = sim.getCells();
 	std::vector<Conserved3D> const& extensives = sim.getExtensives();
 	RequireOnAllRanks(extensives.size() == cells.size(),
 		"BoxGrowthDue found misaligned committed state");
 	size_t const N = cells.size();
-	std::vector<Vector3D> const points = sim.CommittedGeneratorPoints();
+	std::vector<Vector3D> const points = individual->CommittedGeneratorPoints();
 	// Width from the committed volume, as Voronoi3D::GetWidth from a volume;
 	// a cell without a usable volume contributes no width (the floor stays).
 	auto const width = [&cells, &extensives](size_t const i)

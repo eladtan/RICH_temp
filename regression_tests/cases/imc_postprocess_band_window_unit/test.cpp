@@ -39,7 +39,7 @@
 #include "source/3D/radiation/postprocess/WeightSplit.hpp"
 #include "source/misc/universal_error.hpp"
 #include "monte/particle/PacketProvenance.hpp"
-#include "monte/radiation/imc/IMCComponentBase.hpp"
+#include "monte/radiation/imc/IMCMaterialAccess.hpp"
 
 namespace
 {

@@ -41,6 +41,7 @@
 #include "source/newtonian/three_dimensional/simulation/IndividualTimeStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 
 #ifdef RICH_MPI
 #include <mpi.h>
@@ -370,7 +371,7 @@ struct HydroApp
 void clampTerminal(Simulation& simulation, double tf)
 {
     IndividualTimeStepScheduler* const sched =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(sched == nullptr || !sched->initialized())
         return;
     long double const rel =
@@ -396,10 +397,10 @@ void runVerifyPartialBuildSpotCheck(Vector3D const& ll, Vector3D const& ur,
     opts.maximum_bin = 40;
     opts.mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
     opts.verify_partial_build = true;
-    app.simulation->EnableIndividualTimeSteps(opts);
+    EnableIndividualTimeSteps(*app.simulation, opts);
     for(int ev = 0; ev < 6; ++ev)
         app.simulation->step();
-    app.simulation->SynchronizeIndividualState();
+    SynchronizeIndividualState(*app.simulation);
 }
 
 } // namespace
@@ -513,7 +514,7 @@ int main(int argc, char* argv[])
                 ++partial_mesh_events;
 
             IndividualTimeStepScheduler const* const sched =
-                app.simulation->GetIndividualTimeStepScheduler();
+                GetIndividualTimeStepScheduler(*app.simulation);
             if(sched != nullptr && sched->initialized())
             {
                 max_effective_k = std::max(max_effective_k,
@@ -589,7 +590,7 @@ int main(int argc, char* argv[])
             opts.active_hilbert_cache = true;
             opts.active_hilbert_segment_bins = true;
 #endif
-            its_app.simulation->EnableIndividualTimeSteps(opts);
+            EnableIndividualTimeSteps(*its_app.simulation, opts);
 
             double const t_mid = 0.45 * tf;
             while(its_app.simulation->GetTime() < t_mid)
@@ -603,12 +604,12 @@ int main(int argc, char* argv[])
 #else
             WriteSnapshot3D(*its_app.simulation, *its_app.sim, snap_file, {}, false);
 #endif
-            requireCheck(its_app.simulation->StateSynchronized(),
+            requireCheck(StateSynchronized(*its_app.simulation),
                          "WriteSnapshot3D failed to synchronize ITS state");
             snapshot_autosync_ok = 1;
 
             ckpt_time = its_app.simulation->GetTime();
-            ckpt_tick = its_app.simulation->GetIndividualTimeStepScheduler()->currentTick();
+            ckpt_tick = GetIndividualTimeStepScheduler(*its_app.simulation)->currentTick();
             ckpt_totals = computeTotals(its_app.simulation->getExtensives());
             WriteSimulation(*its_app.simulation, ckpt_file);
             mpiBarrier();
@@ -621,11 +622,11 @@ int main(int argc, char* argv[])
             ReadSimulation(ckpt_file, *resumed.simulation);
             HydroTotals const resumed_totals =
                 computeTotals(resumed.simulation->getExtensives());
-            requireCheck(resumed.simulation->GetTimeIntegrationMode() ==
+            requireCheck(GetTimeIntegrationMode(*resumed.simulation) ==
                              TimeIntegrationMode::Individual,
                          "Restored hydro simulation not in Individual mode");
             requireCheck(std::abs(resumed.simulation->GetTime() - ckpt_time) <= 1e-14 &&
-                             resumed.simulation->GetIndividualTimeStepScheduler()->currentTick() == ckpt_tick,
+                             GetIndividualTimeStepScheduler(*resumed.simulation)->currentTick() == ckpt_tick,
                          "Restored hydro simulation time/tick mismatch");
             requireCheck(resumed_totals.cells == ckpt_totals.cells &&
                              std::abs(resumed_totals.mass - ckpt_totals.mass) <= 1e-12 * ckpt_totals.mass &&
@@ -639,7 +640,7 @@ int main(int argc, char* argv[])
                 resumed.simulation->step();
                 observeStep(resumed);
             }
-            resumed.simulation->SynchronizeIndividualState();
+            SynchronizeIndividualState(*resumed.simulation);
             its_final = computeTotals(resumed.simulation->getExtensives());
             its_profile = computeRadialProfile(
                 resumed.tess, resumed.simulation->getCells(), blast_center);

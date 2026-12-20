@@ -2,6 +2,7 @@
 #include "misc/memory_debug.hpp"
 #include "misc/universal_error.hpp"
 #include "newtonian/three_dimensional/simulation/ActiveMeshView.hpp"
+#include "newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include <memory>
 
 struct VTU_Output
@@ -143,7 +144,7 @@ namespace
                 UniversalError eo(
                     "WriteSnapshot3D: tessellation does not contain all owned cells "
                     "(non-synchronized partial individual-timestep mesh); call "
-                    "simulation.SynchronizeIndividualState() or use "
+                    "SynchronizeIndividualState(simulation) or use "
                     "WriteSnapshot3D(simulation, sim, ...) before writing a snapshot");
                 eo.addEntry("Tessellation owned points", owned_n);
                 eo.addEntry("Tessellation all points", all_points_n);
@@ -597,10 +598,10 @@ VTU_Output WriteSnapshot3DHelper(HDF5Writer &file, const std::string &prefix, co
 
     void WriteSnapshot3DParallel(Simulation& simulation, HDSim3D& sim, std::string const& filename, const vector<DiagnosticAppendix3D*>& appendices, bool write_vtu)
     {
-        if(!simulation.StateSynchronized())
-            simulation.SynchronizeIndividualState();
+        if(!StateSynchronized(simulation))
+            SynchronizeIndividualState(simulation);
         bool const force_guard =
-            simulation.GetTimeIntegrationMode() == TimeIntegrationMode::Individual;
+            GetTimeIntegrationMode(simulation) == TimeIntegrationMode::Individual;
         WriteSnapshot3DParallelImpl(static_cast<HDSim3D const&>(sim), filename, appendices, write_vtu, force_guard);
     }
 #endif // RICH_MPI
@@ -739,10 +740,10 @@ void WriteSnapshot3D(Simulation& simulation, HDSim3D& sim, std::string const& fi
 #endif
     , bool write_vtu)
 {
-    if(!simulation.StateSynchronized())
-        simulation.SynchronizeIndividualState();
+    if(!StateSynchronized(simulation))
+        SynchronizeIndividualState(simulation);
     bool const force_guard =
-        simulation.GetTimeIntegrationMode() == TimeIntegrationMode::Individual;
+        GetTimeIntegrationMode(simulation) == TimeIntegrationMode::Individual;
     WriteSnapshot3DImpl(static_cast<HDSim3D const&>(sim), filename, appendices
 #ifdef RICH_MPI
         , mpi_write

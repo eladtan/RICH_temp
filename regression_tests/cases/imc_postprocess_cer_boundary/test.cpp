@@ -59,7 +59,7 @@
 #include "source/monte/radiation/ddmc/DDMCWollaegerInterface.hpp"
 #include "source/monte/radiation/observer/PlanckFrequencySampler.hpp"
 #include "source/monte/wave/GreyIMCData.hpp"
-#include "source/monte/wave/WaveParticle.hpp"
+#include "source/monte/particle/Particle.hpp"
 #include "source/newtonian/common/ideal_gas.hpp"
 #include "source/newtonian/three_dimensional/computational_cell.hpp"
 #include "source/newtonian/three_dimensional/conserved_3d.hpp"
@@ -574,7 +574,7 @@ CorrugatedCavitySetup BuildCorrugatedCavity(
         c.pressure = (2.0 / 3.0) * rho * c.internal_energy;
         c.velocity = velocity;
         c.Erad = eVol / rho;
-        c.Eg.resize(ENERGY_GROUPS_NUM, 0.0);
+        c.Eg.fill(0.0);
         for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
             c.Eg[g] = (eVol * basePdf[g]) / rho;
 
@@ -585,7 +585,7 @@ CorrugatedCavitySetup BuildCorrugatedCavity(
         out.extensives[i].energy = out.extensives[i].internal_energy +
                                    0.5 * out.extensives[i].mass * ScalarProd(velocity, velocity);
         out.extensives[i].Erad = eVol * vol;
-        out.extensives[i].Eg.resize(ENERGY_GROUPS_NUM, 0.0);
+        out.extensives[i].Eg.fill(0.0);
         for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
             out.extensives[i].Eg[g] = eVol * basePdf[g] * vol;
     }
@@ -820,13 +820,13 @@ void TestCorrugatedSawtoothCavity()
             cells[i].internal_energy = 1.0e8 * tIso;
             cells[i].pressure = (2.0 / 3.0) * rhoThin * cells[i].internal_energy;
             cells[i].Erad = CG::radiation_constant * std::pow(tIso, 4) / rhoThin;
-            cells[i].Eg.assign(ENERGY_GROUPS_NUM, cells[i].Erad / ENERGY_GROUPS_NUM);
+            cells[i].Eg.fill(cells[i].Erad / ENERGY_GROUPS_NUM);
             double const vol = tess.GetVolume(i);
             extensives[i].mass = rhoThin * vol;
             extensives[i].internal_energy = extensives[i].mass * cells[i].internal_energy;
             extensives[i].energy = extensives[i].internal_energy;
             extensives[i].Erad = cells[i].Erad * extensives[i].mass;
-            extensives[i].Eg.assign(ENERGY_GROUPS_NUM, extensives[i].Erad / ENERGY_GROUPS_NUM);
+            extensives[i].Eg.fill(extensives[i].Erad / ENERGY_GROUPS_NUM);
         }
 
         auto thinOp = std::make_shared<CerTestOpacity>(
@@ -946,7 +946,7 @@ void TestDDMCCoreSinkAndFluorescence()
             cells[i].internal_energy = 1.0e8 * t0;
             cells[i].pressure = (2.0 / 3.0) * rho * cells[i].internal_energy;
             cells[i].Erad = eVol / rho;
-            cells[i].Eg.resize(ENERGY_GROUPS_NUM);
+            cells[i].Eg.fill(0.0);
             for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
                 cells[i].Eg[g] = eVol * pdf[g] / rho;
             double const vol = tess.GetVolume(i);
@@ -954,7 +954,7 @@ void TestDDMCCoreSinkAndFluorescence()
             extensives[i].internal_energy = extensives[i].mass * cells[i].internal_energy;
             extensives[i].energy = extensives[i].internal_energy;
             extensives[i].Erad = eVol * vol;
-            extensives[i].Eg.resize(ENERGY_GROUPS_NUM);
+            extensives[i].Eg.fill(0.0);
             for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
                 extensives[i].Eg[g] = eVol * pdf[g] * vol;
         }
@@ -1073,10 +1073,10 @@ void TestDDMCCoreSinkAndFluorescence()
     }
 
     // 3b. Direct WaveTransport / GreyIMCData ObserverCoreSinkEnergy & AdvanceDDMC
-    //     Eg_time_avg_ fluorescence weighting test using WaveParticle + WaveParticleCold.
+    //     Eg_time_avg_ fluorescence weighting test using flat STORM::Particle.
     {
-        using Vec3 = STORM::wave::WaveVec3;
-        STORM::wave::GreyIMCData waveData;
+        using Vec3 = Vector3D;
+        STORM::wave::GreyIMCData<Vec3> waveData;
         std::vector<std::size_t> cellFaceOffsets = {0, 6};
         std::vector<Vec3> cellCenters = {Vec3(0.5, 0.5, 0.5)};
         std::vector<STORM::cell_id_t> cellIDs = {0};
@@ -1088,8 +1088,9 @@ void TestDDMCCoreSinkAndFluorescence()
         std::vector<std::uint8_t> boundaryCrossings = {1, 1, 1, 1, 1, 1};
         std::vector<std::uint8_t> boundaryBehaviors(
             6, static_cast<std::uint8_t>(STORM::DeviceBoundaryFaceBehavior::ReflectingRigid));
+        std::vector<std::uint8_t> escapeBins(6, 0);
         waveData.UploadGrid(cellFaceOffsets, cellCenters, cellIDs, normals, facePlaneOffsets,
-                            nextCellIndices, boundaryCrossings, boundaryBehaviors);
+                            nextCellIndices, boundaryCrossings, boundaryBehaviors, escapeBins);
 
         double const tCell = 3.0e4;
         double const kT = units::k_boltz * tCell;
@@ -1148,7 +1149,7 @@ void TestDDMCCoreSinkAndFluorescence()
             waveData.UploadDDMC(snap);
 
             auto views = waveData.Views(units::clight, false, false, false, true, true, true);
-            STORM::wave::WaveParticle ptcl;
+            STORM::Particle<Vec3> ptcl;
             ptcl.location = Vec3(0.5, 0.5, 0.5);
             ptcl.velocity = Vec3(units::clight, 0.0, 0.0);
             ptcl.frequency = std::sqrt(bounds[startGroup] * bounds[startGroup + 1]);
@@ -1156,17 +1157,16 @@ void TestDDMCCoreSinkAndFluorescence()
             ptcl.initialWeight = weight0;
             ptcl.timeLeft = dtLeft;
             ptcl.cellIndex = 0;
+            ptcl.cellID = 0;
+            ptcl.sourceCellID = 0;
             ptcl.rngKey = 123456789ULL;
             ptcl.rngCounter = 1;
-            ptcl.radiationFlags = static_cast<std::uint8_t>(
+            ptcl.radiationState.flags = static_cast<std::uint8_t>(
                 STORM::RadiationTransportState<Vec3>::DDMCMode |
                 STORM::RadiationTransportState<Vec3>::DDMCCellResident |
                 STORM::RadiationTransportState<Vec3>::DDMCComovingFrame);
 
-            STORM::wave::WaveParticleCold cold;
-            cold.cellID = 0;
-            cold.sourceCellID = 0;
-            outRes = STORM::ddmc::AdvanceDDMC(ptcl, cold, views);
+            outRes = STORM::ddmc::AdvanceDDMC(ptcl, views);
 
             double absE = 0.0, toE = 0.0, cutE = 0.0, compW = 0.0;
             outCoreSink = 0.0;
@@ -1174,8 +1174,8 @@ void TestDDMCCoreSinkAndFluorescence()
 
             std::vector<double> mat(1, 0.0), rad(1, 0.0), grpRad(ENERGY_GROUPS_NUM, 0.0);
             std::vector<Vec3> mom, flux;
-            std::size_t rw = 0, ds = 0, dl = 0, drl = 0, dtl = 0, drrl = 0, dc = 0;
-            waveData.AddTallies(mat, rad, grpRad, mom, flux, rw, ds, dl, drl, dtl, drrl, dc);
+            std::size_t rw = 0;
+            waveData.AddTallies(mat, rad, grpRad, mom, flux, rw);
             for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
                 outGroupRad[g] = grpRad[g];
         };
@@ -1357,7 +1357,7 @@ void TestMovingBlackbodyMarshakParity()
             cells[i].pressure = (2.0 / 3.0) * rhoThick * cells[i].internal_energy;
             cells[i].velocity = Vector3D(vx, 0.0, 0.0);
             cells[i].Erad = e0 / rhoThick;
-            cells[i].Eg.resize(ENERGY_GROUPS_NUM);
+            cells[i].Eg.fill(0.0);
             for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
                 cells[i].Eg[g] = e0 * pdf[g] / rhoThick;
             double const vol = tess.GetVolume(i);
@@ -1367,7 +1367,7 @@ void TestMovingBlackbodyMarshakParity()
             extensives[i].energy = extensives[i].internal_energy +
                                    0.5 * extensives[i].mass * vx * vx;
             extensives[i].Erad = e0 * vol;
-            extensives[i].Eg.resize(ENERGY_GROUPS_NUM);
+            extensives[i].Eg.fill(0.0);
             for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
                 extensives[i].Eg[g] = e0 * pdf[g] * vol;
         }

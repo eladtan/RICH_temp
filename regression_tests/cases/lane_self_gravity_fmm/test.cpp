@@ -1,6 +1,7 @@
 #include "source/3D/tessellation/voronoi/Voronoi3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
 #include "source/3D/GeometryCommon/RoundGrid3D.hpp"
 #include "source/newtonian/three_dimensional/LinearGauss3D.hpp"
@@ -84,7 +85,7 @@ bool GetIndividualTerminalTarget(Simulation& simulation, double final_time,
                                  IndividualTerminalTarget& target)
 {
     IndividualTimeStepScheduler* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         return false;
 
@@ -108,7 +109,7 @@ bool PrepareIndividualTerminalEvent(
     Simulation& simulation, IndividualTerminalTarget const& target)
 {
     IndividualTimeStepScheduler* scheduler =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(scheduler == nullptr || !scheduler->initialized())
         throw std::logic_error(
             "individual terminal event requires an initialized scheduler");
@@ -163,7 +164,7 @@ void RestoreCanonicalFullMeshIfNeeded(Voronoi3D& tess,
     if(IsCanonicalFullMeshGlobal(tess, final_owned_count))
         return;
 
-    std::vector<Vector3D> final_points = simulation.CommittedGeneratorPoints();
+    std::vector<Vector3D> final_points = CommittedGeneratorPoints(simulation);
     bool valid = final_points.size() == final_owned_count;
 #ifdef RICH_MPI
     int valid_local = valid ? 1 : 0;
@@ -456,7 +457,7 @@ int main(void)
     {
         ReadSimulation(restart_input, simulation);
         individual_enabled =
-            simulation.GetTimeIntegrationMode() == TimeIntegrationMode::Individual;
+            GetTimeIntegrationMode(simulation) == TimeIntegrationMode::Individual;
     }
     else if(individual_enabled)
     {
@@ -479,7 +480,7 @@ int main(void)
         char const* verify_env = std::getenv("RICH_VERIFY_PARTIAL_BUILD");
         options.verify_partial_build = verify_env != nullptr &&
             verify_env[0] != '\0' && std::string(verify_env) != "0";
-        simulation.EnableIndividualTimeSteps(options);
+        EnableIndividualTimeSteps(simulation, options);
 
         char const* sparse_env = std::getenv("RICH_TEST_SPARSE_INITIAL_BIN");
         if(sparse_env != nullptr && sparse_env[0] != '\0' &&
@@ -489,7 +490,7 @@ int main(void)
                 throw std::invalid_argument(
                     "RICH_TEST_SPARSE_INITIAL_BIN requires variable individual timesteps");
             IndividualTimeStepScheduler* scheduler =
-                simulation.GetIndividualTimeStepScheduler();
+                GetIndividualTimeStepScheduler(simulation);
             scheduler->initialize(simulation.getCells(), simulation.GetTime(),
                                   simulation.GetTimeStep());
             std::vector<CellTimeState>& states = scheduler->states();
@@ -536,7 +537,7 @@ int main(void)
             has_terminal_target = GetIndividualTerminalTarget(
                 simulation, final_time, terminal_target);
         IndividualTimeStepScheduler const* scheduler =
-            simulation.GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(simulation);
         if(has_terminal_target && scheduler != nullptr && scheduler->initialized())
             return scheduler->currentTick() < terminal_target.tick;
         return simulation.GetTime() + final_time_tolerance < final_time;
@@ -556,7 +557,7 @@ int main(void)
         else
         {
             IndividualTimeStepScheduler* scheduler =
-                simulation.GetIndividualTimeStepScheduler();
+                GetIndividualTimeStepScheduler(simulation);
             if(scheduler != nullptr && scheduler->initialized())
             {
                 if(!has_terminal_target)
@@ -655,7 +656,7 @@ int main(void)
         }
 
         IndividualTimeStepScheduler const* scheduler =
-            simulation.GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(simulation);
         if(scheduler != nullptr && scheduler->initialized())
         {
             std::ofstream scheduler_out(output_dir + "/lane_scheduler.txt");

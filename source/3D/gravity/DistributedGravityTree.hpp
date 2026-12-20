@@ -13,9 +13,6 @@
 #define DEFAULT_OWNER_SPLIT 2
 
 struct GravityNodeData
-                    #ifdef RICH_MPI
-                        : public Serializable
-                    #endif // RICH_MPI
 {
     BoundingBox<Vector3D> boundingBox;
     gravity_result_t mass;
@@ -23,7 +20,7 @@ struct GravityNodeData
     std::array<double, 6> Q;
 
     #ifdef RICH_MPI
-        force_inline size_t dump(Serializer *serializer) const override
+        force_inline size_t dump(Serializer *serializer) const
         {
             size_t bytes = 0;
             bytes += serializer->insert(this->boundingBox);
@@ -33,7 +30,7 @@ struct GravityNodeData
             return bytes;
         }
 
-        force_inline size_t load(const Serializer *serializer, size_t byteOffset) override
+        force_inline size_t load(const Serializer *serializer, size_t byteOffset)
         {
             size_t bytes = 0;
             bytes += serializer->extract(this->boundingBox, byteOffset);

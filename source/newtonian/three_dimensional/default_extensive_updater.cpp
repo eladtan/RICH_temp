@@ -147,14 +147,14 @@ struct ActiveFaceDelta
 };
 
 #ifdef RICH_MPI
-struct IndividualHydroDelta : public Serializable
+struct IndividualHydroDelta
 {
 	size_t cell_id = 0;
 	size_t counterpart_cell_id = 0;
 	int counterpart_owner = -1;
 	Conserved3D delta;
 
-	force_inline size_t dump(Serializer* serializer) const override
+	force_inline size_t dump(Serializer* serializer) const
 	{
 		size_t bytes = 0;
 		bytes += serializer->insert(cell_id);
@@ -164,7 +164,7 @@ struct IndividualHydroDelta : public Serializable
 		return bytes;
 	}
 
-	force_inline size_t load(const Serializer* serializer, size_t byte_offset) override
+	force_inline size_t load(const Serializer* serializer, size_t byte_offset)
 	{
 		size_t bytes = 0;
 		bytes += serializer->extract(cell_id, byte_offset);
@@ -175,13 +175,13 @@ struct IndividualHydroDelta : public Serializable
 	}
 };
 
-struct IndividualHydroScale : public Serializable
+struct IndividualHydroScale
 {
 	size_t cell_id = 0;
 	size_t counterpart_cell_id = 0;
 	double scale = 1;
 
-	force_inline size_t dump(Serializer* serializer) const override
+	force_inline size_t dump(Serializer* serializer) const
 	{
 		size_t bytes = 0;
 		bytes += serializer->insert(cell_id);
@@ -191,7 +191,7 @@ struct IndividualHydroScale : public Serializable
 	}
 
 	force_inline size_t load(const Serializer* serializer,
-		size_t byte_offset) override
+		size_t byte_offset)
 	{
 		size_t bytes = 0;
 		bytes += serializer->extract(cell_id, byte_offset);
@@ -3498,14 +3498,14 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 			{
 				VOLT::Stage stage("rich.hydro.update");
 				extensive::IndividualApplyAndCheck kernel;
-				kernel.deltaOffsets = stage.Read(data.indDeltaOffsets).data();
-				kernel.deltaIndices = stage.Read(data.indDeltaIndices).data();
-				kernel.deltas = stage.Read(data.indDeltas).data();
-				kernel.extensives = stage.Write(data.indExtensives).data();
-				kernel.oldEk = stage.Write(data.indOldEk).data();
-				kernel.oldEtherm = stage.Write(data.indOldEtherm).data();
-				kernel.oldE = stage.Write(data.indOldE).data();
-				kernel.invalidMask = stage.Write(data.indInvalidMask).data();
+				kernel.deltaOffsets = stage.Read(data.indDeltaOffsets);
+				kernel.deltaIndices = stage.Read(data.indDeltaIndices);
+				kernel.deltas = stage.Read(data.indDeltas);
+				kernel.extensives = stage.Write(data.indExtensives);
+				kernel.oldEk = stage.Write(data.indOldEk);
+				kernel.oldEtherm = stage.Write(data.indOldEtherm);
+				kernel.oldE = stage.Write(data.indOldE);
+				kernel.invalidMask = stage.Write(data.indInvalidMask);
 				stage.For(touched_count, kernel);
 			}
 		}
@@ -3628,11 +3628,11 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 				{
 					VOLT::Stage stage("rich.hydro.update");
 					extensive::IndividualSyncDualEnergy kernel;
-					kernel.oldEk = stage.Read(data.indOldEk).data();
-					kernel.oldEtherm = stage.Read(data.indOldEtherm).data();
-					kernel.oldE = stage.Read(data.indOldE).data();
-					kernel.extensives = stage.Write(data.indExtensives).data();
-					kernel.invalidMask = stage.Write(data.indInvalidMask).data();
+					kernel.oldEk = stage.Read(data.indOldEk);
+					kernel.oldEtherm = stage.Read(data.indOldEtherm);
+					kernel.oldE = stage.Read(data.indOldE);
+					kernel.extensives = stage.Write(data.indExtensives);
+					kernel.invalidMask = stage.Write(data.indInvalidMask);
 					stage.For(touched_count, kernel);
 				}
 				const VOLT::vector<double>& updated = data.indExtensives;
@@ -4041,12 +4041,12 @@ void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, cons
 	{
 		VOLT::Stage stage("rich.hydro.update");
 		extensive::DefaultCellUpdates kernel;
-		kernel.faceOffsets = stage.Read(data.faceOffsets).data();
-		kernel.faces = stage.Read(data.faces).data();
-		kernel.first = stage.Read(data.first).data();
-		kernel.deltas = stage.Read(data.deltas).data();
-		kernel.velocities = stage.Read(data.velocities).data();
-		kernel.extensives = stage.Write(data.extensives).data();
+		kernel.faceOffsets = stage.Read(data.faceOffsets);
+		kernel.faces = stage.Read(data.faces);
+		kernel.first = stage.Read(data.first);
+		kernel.deltas = stage.Read(data.deltas);
+		kernel.velocities = stage.Read(data.velocities);
+		kernel.extensives = stage.Write(data.extensives);
 		stage.For(N, kernel);
 	}
 	const VOLT::vector<double> &updated = data.extensives;

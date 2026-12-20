@@ -48,6 +48,7 @@
 #include "source/newtonian/three_dimensional/simulation/IndividualTimeStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 
 #ifdef RICH_MPI
@@ -400,7 +401,7 @@ std::vector<ComputationalCell3D> buildInitialRadCells(
 void clampTerminal(Simulation& simulation, double tf)
 {
     IndividualTimeStepScheduler* const sched =
-        simulation.GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(simulation);
     if(sched == nullptr || !sched->initialized())
         return;
     long double const rel =
@@ -766,7 +767,7 @@ int main(int argc, char* argv[])
             opts.mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
             opts.radiation_entry_probe = true;
             opts.radiation_anchor_band = 0.125;
-            iapp.simulation->EnableIndividualTimeSteps(opts);
+            EnableIndividualTimeSteps(*iapp.simulation, opts);
 
             while(iapp.simulation->GetTime() < tf_grey - 1e-18)
             {
@@ -781,7 +782,7 @@ int main(int argc, char* argv[])
                 if(glob_p != 0)
                     ++grey_partial_events;
                 IndividualTimeStepScheduler const* const sc =
-                    iapp.simulation->GetIndividualTimeStepScheduler();
+                    GetIndividualTimeStepScheduler(*iapp.simulation);
                 if(sc != nullptr && sc->initialized())
                 {
                     int bmin = 255, bmax = 0;
@@ -799,10 +800,10 @@ int main(int argc, char* argv[])
                             grey_max_spread, static_cast<std::uint8_t>(bmax - bmin));
                 }
             }
-            iapp.simulation->SynchronizeIndividualState();
+            SynchronizeIndividualState(*iapp.simulation);
             validateRadCellsPositive(iapp.simulation->getCells(), false);
             grey_dirichlet_accepted =
-                iapp.simulation->GetIndividualTimeStepScheduler()
+                GetIndividualTimeStepScheduler(*iapp.simulation)
                     ->radiationDefectAccounting().accepted_dirichlet_candidates;
             grey_its_final = computeRadTotals(
                 iapp.tess, iapp.simulation->getCells(),
@@ -886,7 +887,7 @@ int main(int argc, char* argv[])
             if(glob_p != 0)
                 ++mg_partial_events;
             IndividualTimeStepScheduler const* const sc =
-                app.simulation->GetIndividualTimeStepScheduler();
+                GetIndividualTimeStepScheduler(*app.simulation);
             if(sc != nullptr && sc->initialized())
             {
                 std::uint64_t const cur_tick = sc->currentTick();
@@ -943,11 +944,11 @@ int main(int argc, char* argv[])
             opts.mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
             opts.radiation_entry_probe = true;
             opts.radiation_anchor_band = 0.125;
-            iapp.simulation->EnableIndividualTimeSteps(opts);
+            EnableIndividualTimeSteps(*iapp.simulation, opts);
 
             bool amr_requested = false;
             bool amr_done = false;
-            iapp.simulation->SetIndividualAMR(
+            SetIndividualAMR(*iapp.simulation, 
                 [&](IndividualStepContext const& ctx) -> IndividualAMRChangeSet {
                     if(amr_done || ctx.event_time < 0.30 * tf_mg)
                         return IndividualAMRChangeSet();
@@ -982,20 +983,20 @@ int main(int argc, char* argv[])
                 if(!amr_done && !amr_requested && iapp.simulation->GetTime() >= 0.30 * tf_mg)
                 {
                     amr_requested = true;
-                    iapp.simulation->RequestSynchronizedIndividualEvent();
+                    RequestSynchronizedIndividualEvent(*iapp.simulation);
                 }
                 else if(amr_done && !post_amr_sync_triggered)
                 {
                     // Explicitly exercise the post-AMR all-active MG fast path!
-                    iapp.simulation->RequestSynchronizedIndividualEvent();
+                    RequestSynchronizedIndividualEvent(*iapp.simulation);
                     post_amr_sync_triggered = true;
                 }
                 iapp.simulation->step();
                 observeMgStep(iapp, amr_done);
             }
-            iapp.simulation->SynchronizeIndividualState();
+            SynchronizeIndividualState(*iapp.simulation);
             IndividualTimeStepScheduler const* const sc =
-                iapp.simulation->GetIndividualTimeStepScheduler();
+                GetIndividualTimeStepScheduler(*iapp.simulation);
             saved_dirichlet_accepted =
                 sc->radiationDefectAccounting().accepted_dirichlet_candidates;
             saved_signed_defect =
@@ -1015,8 +1016,8 @@ int main(int argc, char* argv[])
             MgRadApp resumed(ll, ur, initial_points, center, core_r, group_centers, group_bounds);
             ReadSimulation(ckpt_file, *resumed.simulation);
             IndividualTimeStepScheduler const* const rsc =
-                resumed.simulation->GetIndividualTimeStepScheduler();
-            requireCheck(resumed.simulation->GetTimeIntegrationMode() ==
+                GetIndividualTimeStepScheduler(*resumed.simulation);
+            requireCheck(GetTimeIntegrationMode(*resumed.simulation) ==
                              TimeIntegrationMode::Individual,
                          "MG restart did not restore Individual mode");
             requireCheck(std::abs(resumed.simulation->GetTime() - saved_mg_time) <= 1e-22,
@@ -1046,7 +1047,7 @@ int main(int argc, char* argv[])
                 resumed.simulation->step();
                 observeMgStep(resumed, true);
             }
-            resumed.simulation->SynchronizeIndividualState();
+            SynchronizeIndividualState(*resumed.simulation);
             mg_defect_final = rsc->radiationDefectAccounting();
             mg_repair_final = rsc->radiationRepairAccounting();
             mg_its_final = computeRadTotals(

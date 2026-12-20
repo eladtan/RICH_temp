@@ -16,9 +16,6 @@ using std::string;
 
 //! \brief Extensive variables
 class Extensive
-#ifdef RICH_MPI
-  : public Serializable
-#endif // RICH_MPI
 {
 public:
   //! \brief mass
@@ -72,9 +69,9 @@ public:
   explicit Extensive(tvector const& Tracers);
 
 #ifdef RICH_MPI
-  size_t load(const Serializer *serializer, size_t byteOffset) override;
+  size_t load(const Serializer *serializer, size_t byteOffset);
 
-  size_t dump(Serializer *serializer) const override;
+  size_t dump(Serializer *serializer) const;
 #endif
 
 };

@@ -208,14 +208,11 @@ namespace densmore2012_interface_test
     }};
 
     struct CellRecord
-#ifdef RICH_MPI
-        : public Serializable
-#endif
     {
         std::array<double, CELL_FIELD_COUNT> value{};
 
 #ifdef RICH_MPI
-        std::size_t dump(Serializer *serializer) const override
+        std::size_t dump(Serializer *serializer) const
         {
             std::size_t offset = 0;
             for(double const x : value)
@@ -224,7 +221,7 @@ namespace densmore2012_interface_test
         }
 
         std::size_t load(const Serializer *serializer,
-                         std::size_t byteOffset) override
+                         std::size_t byteOffset)
         {
             std::size_t read = 0;
             for(double &x : value)

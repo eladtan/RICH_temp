@@ -46,6 +46,7 @@
 #include "newtonian/three_dimensional/simulation/IndividualTimeStep.hpp"
 #include "newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 
 #ifdef RICH_MPI
 #include <mpi.h>
@@ -345,36 +346,36 @@ void testOneLineDropInApiAndSnapshotSync(std::filesystem::path const& scratch)
     // 1. Verify 1-line SetAdaptiveIntegrationMode(true) default-arg overload &
     //    SynchronizeIndividualState() no-op in Global mode.
     MiniHydroFixture fix(10, 4000.0, 1.0, Vector3D(-0.6, -0.6, -0.6), 0.35);
-    requireCond(fix.simulation->StateSynchronized(),
+    requireCond(StateSynchronized(*fix.simulation),
                 "Global mode must start synchronized");
-    fix.simulation->SetAdaptiveIntegrationMode(true);
-    requireCond(fix.simulation->AdaptiveIntegrationModeEnabled(),
+    SetAdaptiveIntegrationMode(*fix.simulation, true);
+    requireCond(AdaptiveIntegrationModeEnabled(*fix.simulation),
                 "SetAdaptiveIntegrationMode(true) did not enable adaptive mode");
     std::size_t const cycle_before_global_sync = fix.simulation->GetCycle();
-    fix.simulation->SynchronizeIndividualState();
+    SynchronizeIndividualState(*fix.simulation);
     requireCond(fix.simulation->GetCycle() == cycle_before_global_sync,
                 "SynchronizeIndividualState must be a no-op in Global mode");
 
     // Step once globally so individualAnchorReference() is populated cleanly.
     fix.simulation->step();
-    requireCond(fix.simulation->StateSynchronized(),
+    requireCond(StateSynchronized(*fix.simulation),
                 "State must remain synchronized after a global step");
 
     // 2. Switch to Individual mode (AutoPartial) and check pre-first-step sync no-op.
-    fix.simulation->SetAdaptiveIntegrationMode(false);
+    SetAdaptiveIntegrationMode(*fix.simulation, false);
     IndividualTimeStepOptions opts;
     opts.initial_bin = 30;
     opts.maximum_bin = 40;
     opts.mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
-    fix.simulation->EnableIndividualTimeSteps(opts);
+    EnableIndividualTimeSteps(*fix.simulation, opts);
     std::size_t const cycle_pre_first = fix.simulation->GetCycle();
-    fix.simulation->SynchronizeIndividualState();
+    SynchronizeIndividualState(*fix.simulation);
     requireCond(fix.simulation->GetCycle() == cycle_pre_first,
                 "SynchronizeIndividualState must be a no-op before first ITS step");
 
     // Register permanent AMR callback (no-op change set, counts calls).
     int permanent_amr_calls = 0;
-    fix.simulation->SetIndividualAMR(
+    SetIndividualAMR(*fix.simulation, 
         [&permanent_amr_calls](IndividualStepContext const&) -> IndividualAMRChangeSet {
             ++permanent_amr_calls;
             return IndividualAMRChangeSet();
@@ -386,7 +387,7 @@ void testOneLineDropInApiAndSnapshotSync(std::filesystem::path const& scratch)
     for(int ev = 0; ev < 32; ++ev)
     {
         fix.simulation->step();
-        bool const synced = fix.simulation->StateSynchronized();
+        bool const synced = StateSynchronized(*fix.simulation);
         int local_partial =
             (fix.tess.GetPointNo() < fix.simulation->getCells().size()) ? 1 : 0;
         int global_partial = local_partial;
@@ -406,7 +407,7 @@ void testOneLineDropInApiAndSnapshotSync(std::filesystem::path const& scratch)
 
     // 3. ApplySynchronizedIndividualAMR must return false when unsynchronized.
     int immediate_amr_calls = 0;
-    bool const applied_unsync = fix.simulation->ApplySynchronizedIndividualAMR(
+    bool const applied_unsync = ApplySynchronizedIndividualAMR(*fix.simulation, 
         [&immediate_amr_calls](IndividualStepContext const&) -> IndividualAMRChangeSet {
             ++immediate_amr_calls;
             return IndividualAMRChangeSet();
@@ -445,7 +446,7 @@ void testOneLineDropInApiAndSnapshotSync(std::filesystem::path const& scratch)
 #else
     WriteSnapshot3D(*fix.simulation, *fix.sim, auto_snap, {}, false);
 #endif
-    requireCond(fix.simulation->StateSynchronized(),
+    requireCond(StateSynchronized(*fix.simulation),
                 "WriteSnapshot3D(simulation, sim, ...) must leave state synchronized");
     mpiBarrier();
     if(getMpiRank() == 0)
@@ -465,12 +466,12 @@ void testOneLineDropInApiAndSnapshotSync(std::filesystem::path const& scratch)
 
     // 6. SynchronizeIndividualState() must now be an exact no-op.
     std::size_t const cycle_at_sync = fix.simulation->GetCycle();
-    fix.simulation->SynchronizeIndividualState();
+    SynchronizeIndividualState(*fix.simulation);
     requireCond(fix.simulation->GetCycle() == cycle_at_sync,
                 "SynchronizeIndividualState must be a no-op when already synchronized");
 
     // 7. ApplySynchronizedIndividualAMR must succeed immediately when synchronized.
-    bool const applied_sync = fix.simulation->ApplySynchronizedIndividualAMR(
+    bool const applied_sync = ApplySynchronizedIndividualAMR(*fix.simulation, 
         [&immediate_amr_calls](IndividualStepContext const&) -> IndividualAMRChangeSet {
             ++immediate_amr_calls;
             return IndividualAMRChangeSet();
@@ -483,17 +484,17 @@ void testOneLineDropInApiAndSnapshotSync(std::filesystem::path const& scratch)
     for(int ev = 0; ev < 8; ++ev)
     {
         fix.simulation->step();
-        if(!fix.simulation->StateSynchronized())
+        if(!StateSynchronized(*fix.simulation))
             break;
     }
     int one_shot_calls = 0;
     int const perm_before = permanent_amr_calls;
-    fix.simulation->RequestIndividualAMR(
+    RequestIndividualAMR(*fix.simulation, 
         [&one_shot_calls](IndividualStepContext const&) -> IndividualAMRChangeSet {
             ++one_shot_calls;
             return IndividualAMRChangeSet();
         });
-    fix.simulation->SynchronizeIndividualState();
+    SynchronizeIndividualState(*fix.simulation);
     requireCond(one_shot_calls == 1,
                 "RequestIndividualAMR one-shot callback did not execute exactly once");
     requireCond(permanent_amr_calls > perm_before,
@@ -517,19 +518,19 @@ void testMidItsCheckpointRestartRoundTrip(std::filesystem::path const& scratch)
     opts.initial_bin = 30;
     opts.maximum_bin = 40;
     opts.mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
-    orig.simulation->EnableIndividualTimeSteps(opts);
+    EnableIndividualTimeSteps(*orig.simulation, opts);
 
     // Run several ITS events, then synchronize cleanly.
     for(int ev = 0; ev < 12; ++ev)
         orig.simulation->step();
-    orig.simulation->SynchronizeIndividualState();
-    requireCond(orig.simulation->StateSynchronized(),
+    SynchronizeIndividualState(*orig.simulation);
+    requireCond(StateSynchronized(*orig.simulation),
                 "Checkpoint test failed to synchronize");
 
     // Populate radiation repair/defect accounting & cached acceleration markers
     // so checkpoint/restart verifies every persistent scheduler ledger!
     IndividualTimeStepScheduler* const sched =
-        orig.simulation->GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(*orig.simulation);
     requireCond(sched != nullptr && sched->initialized(),
                 "Scheduler must be initialized before checkpoint");
     sched->radiationRepairAccounting().repaired_cells = 7;
@@ -566,13 +567,13 @@ void testMidItsCheckpointRestartRoundTrip(std::filesystem::path const& scratch)
     MiniHydroFixture restored(8, 1.0, 1.0, Vector3D(0.0, 0.0, 0.0), 0.1);
     ReadSimulation(ckpt_file, *restored.simulation);
 
-    requireCond(restored.simulation->GetTimeIntegrationMode() ==
+    requireCond(GetTimeIntegrationMode(*restored.simulation) ==
                     TimeIntegrationMode::Individual,
                 "ReadSimulation did not restore Individual time integration mode");
     requireCond(std::abs(restored.simulation->GetTime() - saved_time) <= 1e-14,
                 "ReadSimulation time mismatch");
     IndividualTimeStepScheduler const* const rsched =
-        restored.simulation->GetIndividualTimeStepScheduler();
+        GetIndividualTimeStepScheduler(*restored.simulation);
     requireCond(rsched != nullptr && rsched->initialized(),
                 "ReadSimulation did not initialize restored scheduler");
     requireCond(rsched->currentTick() == saved_tick,
@@ -675,7 +676,7 @@ void testFourOnlineAutoTuners()
         opts.active_hilbert_cache = true;
         opts.active_hilbert_segment_bins = true;
 #endif
-        fix.simulation->EnableIndividualTimeSteps(opts);
+        EnableIndividualTimeSteps(*fix.simulation, opts);
 
         int max_effective_k = 0;
         std::uint8_t max_observed_spread = 0;
@@ -683,7 +684,7 @@ void testFourOnlineAutoTuners()
         {
             fix.simulation->step();
             IndividualTimeStepScheduler const* const sched =
-                fix.simulation->GetIndividualTimeStepScheduler();
+                GetIndividualTimeStepScheduler(*fix.simulation);
             if(sched != nullptr && sched->initialized())
             {
                 max_effective_k = std::max(max_effective_k,
@@ -696,7 +697,7 @@ void testFourOnlineAutoTuners()
                         static_cast<std::uint8_t>(bmax - bmin));
             }
             // Exercise Tuner 2 EMA reset hook midway through.
-            if(ev == 15 && fix.simulation->StateSynchronized())
+            if(ev == 15 && StateSynchronized(*fix.simulation))
                 fix.sim->ResetIndividualMeshState();
         }
         requireCond(max_observed_spread >= 2,
@@ -709,7 +710,7 @@ void testFourOnlineAutoTuners()
 
         // Verify explicit runtime spread cap clamps occupied bins to initial_bin + K cleanly.
         IndividualTimeStepScheduler* const sched =
-            fix.simulation->GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(*fix.simulation);
         if(!IndividualTimeStepScheduler::maximumBinSpreadOverridden())
         {
             sched->setRuntimeMaximumBinSpread(2);
@@ -736,13 +737,13 @@ void testFourOnlineAutoTuners()
         opts.maximum_bin = 40;
         opts.bin_anchor_margin = requested_margin;
         opts.mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
-        fix.simulation->EnableIndividualTimeSteps(opts);
+        EnableIndividualTimeSteps(*fix.simulation, opts);
 
         // Immediately inject a steep temperature/pressure jump in the corner via
         // post-physics callback so minimumOccupiedBin drops strictly below initial_bin=30
         // across consecutive coarse sync cycles, triggering Tuner 4!
         bool heated = false;
-        fix.simulation->SetIndividualPostPhysics(
+        SetIndividualPostPhysics(*fix.simulation, 
             [&fix, &heated](IndividualStepContext const&) {
                 if(heated)
                     return;
@@ -772,7 +773,7 @@ void testFourOnlineAutoTuners()
         for(int ev = 0; ev < 256 && coarse_syncs < 4; ++ev)
         {
             fix.simulation->step();
-            if(fix.simulation->StateSynchronized())
+            if(StateSynchronized(*fix.simulation))
                 ++coarse_syncs;
         }
         return capture.finish();
@@ -818,7 +819,7 @@ void testMultiScaleTwoPlyWakeAndConservation()
     opts.initial_bin = 30;
     opts.maximum_bin = 40;
     opts.mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
-    fix.simulation->EnableIndividualTimeSteps(opts);
+    EnableIndividualTimeSteps(*fix.simulation, opts);
 
     int partial_events = 0;
     std::uint8_t max_spread = 0;
@@ -834,7 +835,7 @@ void testMultiScaleTwoPlyWakeAndConservation()
         if(global_partial != 0)
             ++partial_events;
         IndividualTimeStepScheduler const* const sched =
-            fix.simulation->GetIndividualTimeStepScheduler();
+            GetIndividualTimeStepScheduler(*fix.simulation);
         if(sched != nullptr && sched->initialized())
         {
             std::uint8_t bmin = 0, bmax = 0;
@@ -853,7 +854,7 @@ void testMultiScaleTwoPlyWakeAndConservation()
         }
     }
 
-    fix.simulation->SynchronizeIndividualState();
+    SynchronizeIndividualState(*fix.simulation);
     ConservedTotals const final_totals =
         computeGlobalTotals(fix.simulation->getExtensives());
     double const mass_rel =

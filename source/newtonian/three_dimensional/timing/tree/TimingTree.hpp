@@ -61,9 +61,6 @@ class TimingTree
 {
 public:
     class NodeData
-        #ifdef RICH_MPI
-            : public Serializable
-        #endif // RICH_MPI
     {
     public:
         using coord_type = typename T::coord_type;
@@ -120,7 +117,7 @@ public:
         };
     
     #ifdef RICH_MPI
-        force_inline size_t dump(Serializer *serializer) const override
+        force_inline size_t dump(Serializer *serializer) const
         {
             size_t bytes = 0;
             bytes += this->value.dump(serializer);
@@ -138,7 +135,7 @@ public:
             return bytes;
         }
 
-        force_inline size_t load(const Serializer *serializer, size_t byteOffset) override
+        force_inline size_t load(const Serializer *serializer, size_t byteOffset)
         {
             size_t bytesRead = 0;
             bytesRead += this->value.load(serializer, byteOffset);

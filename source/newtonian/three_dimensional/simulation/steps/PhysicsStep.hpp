@@ -5,11 +5,14 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef RICH_MPI
 #include "mpi/ExchangeChain.hpp"
+#endif // RICH_MPI
 #include "newtonian/three_dimensional/simulation/IndividualTimeStep.hpp"
 #include "newtonian/three_dimensional/simulation/StepDiagnostics.hpp"
 
@@ -21,6 +24,8 @@ public:
     virtual void step(double) = 0;
 
     virtual double suggestTimeStep(void) const = 0;
+
+    virtual void onTimeStepSet(double /*dt*/) {}
 
     virtual bool supportsIndividualTimeSteps(void) const
     {
@@ -209,6 +214,28 @@ public:
 
     virtual std::string getName(void) const = 0;
 
+    //! \brief The steps this one runs itself (a wrapper of other steps), which the simulation runs only through it
+    virtual std::vector<std::shared_ptr<PhysicsStep>> getInnerSteps(void) const
+    {
+        return std::vector<std::shared_ptr<PhysicsStep>>();
+    }
+
+    //! \brief The step moved the simulation clock itself, so the simulation does not add the time step
+    virtual bool advancesTime(void) const
+    {
+        return false;
+    }
+
+    //! \brief The step wrote this step's RICH_STEP record itself, so the simulation does not
+    virtual bool writesOwnStepLog(void) const
+    {
+        return false;
+    }
+
+    //! \brief Collective. Runs after the whole simulation step committed (time, cycle, post-step callback)
+    virtual void afterStep(void)
+    {}
+
     virtual std::map<std::string, double>
     getIndividualPerformanceCounters(void) const
     {
@@ -245,6 +272,15 @@ public:
     {}
 
     virtual void afterLB(void)
+    {}
+
+    /*! \brief For a step that keeps its own per-cell data (Simulation moves the cells and the migration buffers):
+        where the cells went since the steps of this step's load balance last ran, through every exchange in between
+        (balance switches, rebalances, the exchanges steps report through GetExchangeChain, this step's own
+        included). Called on every step of that load balance right before one of them runs, and at the end of each
+        Simulation::step for the current load balance, so the caller sees its steps' data where the cells are.
+        Collective. */
+    virtual void afterExchange(const ExchangeChain &/*chain*/)
     {}
 
     // a physics is required to exchange points, as long it loggs the changes in an 'ExchangeChain'

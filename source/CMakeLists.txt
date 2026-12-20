@@ -290,6 +290,7 @@ set(STORM_DEFAULT_COMPTON_MASTER_TABLE "${PROJECT_SOURCE_DIR}/../data/compton/ma
 set(MADVORO_DEPS_DIR "${PROJECT_SOURCE_DIR}/utils")
 set(MADCART_DEPS_DIR "${PROJECT_SOURCE_DIR}/utils")
 set(STORM_DEPS_DIR "${PROJECT_SOURCE_DIR}/utils")
+set(STORM_POINT_HEADER "3D/elementary/Vector3D.hpp" CACHE STRING "The header of STORM's particles' point type" FORCE)
 set(STORM_MADVORO_DIR "${MADVORO_DIR}")
 set(STORM_MADCART_DIR "${MADCART_DIR}")
 set(STORM_MESH_DECOMPOSER_DIR "${MESH_DECOMP_DIR}")
@@ -338,6 +339,10 @@ if(VOLT_WITH_KOKKOS AND Kokkos_FOUND)
             set_property(TARGET Kokkos::kokkos APPEND PROPERTY
                 INTERFACE_LINK_OPTIONS "-Wl,-rpath,${RICH_HIP_LIBOMP_DIR}")
         endif()
+        # The link driver (hipcc) adds that runtime only when it is told -fopenmp; the libgomp that g++'s
+        # FindOpenMP gives the dependencies' OpenMP::OpenMP_CXX is dropped below, after they are added
+        set_property(TARGET Kokkos::kokkos APPEND PROPERTY INTERFACE_LINK_OPTIONS "-fopenmp")
+        set(RICH_HIP_ONE_OPENMP ON)
     endif()
 endif()
 
@@ -351,6 +356,9 @@ add_subdirectory("${MADCART_DIR}" "${CMAKE_BINARY_DIR}/dependencies/madcart"
                  EXCLUDE_FROM_ALL)
 add_subdirectory("${STORM_DIR}" "${CMAKE_BINARY_DIR}/dependencies/storm"
                  EXCLUDE_FROM_ALL)
+if(RICH_HIP_ONE_OPENMP AND TARGET OpenMP::OpenMP_CXX)
+    set_property(TARGET OpenMP::OpenMP_CXX PROPERTY INTERFACE_LINK_LIBRARIES "")
+endif()
 
 # STORM's Compton tables (MACE) are OpenMP code inside static libraries, so the
 # final link must bring in the OpenMP runtime after them. FindOpenMP does not
