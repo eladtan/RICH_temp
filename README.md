@@ -641,3 +641,8 @@ synchronized with the superproject.
   [ApJS 216, 35](https://doi.org/10.1088/0067-0049/216/2/35).
 - Parallel RICH: Steinberg, Yalinewich & Sari (2015),
   [ApJS 216, 14](https://ui.adsabs.harvard.edu/abs/2015ApJS..216...14S/abstract).
+
+## License
+
+RICH is licensed under the [MIT License](LICENSE). Embedded submodules and
+bundled third-party libraries remain subject to their respective licenses.
