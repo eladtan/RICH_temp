@@ -2130,16 +2130,170 @@ void TestStage8ARadiativeTransferFixes(int mpiRank, int mpiSize)
         AssertNear(tBoAuto, 99000.0, 1.0e-6, "Auto-detected t_breakout_s exact linear interpolation");
     }
 
+    // -------------------------------------------------------------------------
+    // Part D (RC-1E): High-tau_es (tau_es = 20) continuum-Stokes energy conservation & bounded p_cont
+    // -------------------------------------------------------------------------
+    double contConsSphTau20 = 0.0;
+    double oblatePContTau20Pct = 0.0;
+    double mpiErrTau20 = 0.0;
+    {
+        MultiSnapshotLineDriver::Config contCfg;
+        contCfg.observerDirections = {
+            Vector3D(0.0, 0.0, 1.0), // pole-on
+            Vector3D(1.0, 0.0, 0.0)  // edge-on
+        };
+        contCfg.timeEdges = {0.0, 50000.0};
+        contCfg.velocityEdgesKmS = MakeUniformEdges(-200.0, 200.0, 40);
+        contCfg.referenceOrigin = Vector3D(0.0, 0.0, 0.0);
+        contCfg.referencePlaneOffset = 0.0;
+        contCfg.lightSpeed = kLightSpeedCgs;
+        contCfg.timeSubSamplesPerFrame = 2;
+        contCfg.use3DLOSCellIntegration = true;
+        contCfg.max3DLOSCells = 4096;
+        contCfg.includeCentralDirectContinuum = true;
+        contCfg.includeThomsonContinuumScattering = true;
+
+        double const rShell = 2.0e14;
+        double const dr = 2.0e13;
+        std::size_t const nMu = 24;
+        std::size_t const nPhi = 32;
+        double const cellVol = (4.0 * kPi * rShell * rShell * dr) / static_cast<double>(nMu * nPhi);
+        double const lCont = 1.0e43;
+        double const dtCont = 1000.0;
+        double const expectedContI = (lCont / (4.0 * kPi)) * dtCont;
+        // Mean radial tau_es = 20.0 across thickness dr = 2.0e13 cm:
+        double const rhoTau20 = (20.0 / dr) / (nePerRho * kThomsonCrossSection);
+
+        auto buildTau20Frames = [&](bool oblate, bool splitByRank) -> std::vector<SnapshotFrame> {
+            SnapshotFrame fr;
+            fr.time = 15000.0;
+            fr.dt = dtCont;
+            fr.centralContinuumLuminosity = lCont;
+            fr.photosphereRadius = 5.0e13;
+            fr.center = Vector3D(0.0, 0.0, 0.0);
+
+            if (!oblate) {
+                // Exact cubic-symmetric 26-cell spherical shell (faces + edges + corners of cube
+                // projected onto rShell): strictly invariant under 90-deg rotations around x, y, z
+                // so BOTH pole-on (+z) and edge-on (+x) have exact |Q|/I == 0 and |U|/I == 0!
+                double const sphCellVol = (4.0 * kPi * rShell * rShell * dr) / 26.0;
+                std::size_t cid = 0;
+                for (int ix = -1; ix <= 1; ++ix) {
+                    for (int iy = -1; iy <= 1; ++iy) {
+                        for (int iz = -1; iz <= 1; ++iz) {
+                            if (ix == 0 && iy == 0 && iz == 0)
+                                continue;
+                            std::size_t const curId = cid++;
+                            if (splitByRank && static_cast<int>(curId % static_cast<std::size_t>(mpiSize)) != mpiRank)
+                                continue;
+                            Vector3D v(static_cast<double>(ix), static_cast<double>(iy), static_cast<double>(iz));
+                            Vector3D const rHat = v * (1.0 / abs(v));
+                            SnapshotCellState c;
+                            c.cellID = curId;
+                            c.position = rHat * rShell;
+                            c.volume = sphCellVol;
+                            c.density = rhoTau20;
+                            c.temperature = 2.0e4;
+                            c.velocity = Vector3D(0.0, 0.0, 0.0);
+                            c.electronFraction = 1.0;
+                            c.fateFractions = {0.0, 0.1, 0.0, 0.0, 0.9, 0.0};
+                            fr.cells.push_back(c);
+                        }
+                    }
+                }
+                return {fr};
+            }
+
+            std::size_t cid = 0;
+            for (std::size_t im = 0; im < nMu; ++im) {
+                double const mu = -1.0 + 2.0 * (static_cast<double>(im) + 0.5) / static_cast<double>(nMu);
+                double const sinT = std::sqrt(std::max(0.0, 1.0 - mu * mu));
+                double const mod = 0.2 + 2.8 * (1.0 - mu * mu);
+                for (std::size_t ip = 0; ip < nPhi; ++ip) {
+                    std::size_t const curId = cid++;
+                    if (splitByRank && static_cast<int>(curId % static_cast<std::size_t>(mpiSize)) != mpiRank)
+                        continue;
+                    double const phi = 2.0 * kPi * static_cast<double>(ip) / static_cast<double>(nPhi);
+                    Vector3D const rHat(sinT * std::cos(phi), sinT * std::sin(phi), mu);
+                    SnapshotCellState c;
+                    c.cellID = curId;
+                    c.position = rHat * rShell;
+                    c.volume = cellVol;
+                    c.density = rhoTau20 * mod;
+                    c.temperature = 2.0e4;
+                    c.velocity = Vector3D(0.0, 0.0, 0.0);
+                    c.electronFraction = 1.0;
+                    c.fateFractions = {0.0, 0.1, 0.0, 0.0, 0.9, 0.0};
+                    fr.cells.push_back(c);
+                }
+            }
+            return {fr};
+        };
+
+        // 1. Spherical tau_es = 20 shell: exact continuum energy conservation & zero polarization!
+        MultiSnapshotLineDriver sphDrv(contCfg);
+        sphDrv.processSnapshots(buildTau20Frames(false, true));
+        auto const sphSum = sphDrv.summarizeEpochs();
+        contConsSphTau20 = sphSum[0].continuumI / expectedContI;
+        AssertNear(contConsSphTau20, 1.0, 1.0e-12, "RC-1E spherical tau=20 continuum I conservation");
+        AssertTrue(std::abs(sphSum[0].qFrac) < 1.0e-14 && std::abs(sphSum[0].uFrac) < 1.0e-14,
+                   "RC-1E spherical tau=20 pole-on |Q|/I and |U|/I must vanish (< 1e-14)");
+        AssertTrue(std::abs(sphSum[1].qFrac) < 1.0e-14 && std::abs(sphSum[1].uFrac) < 1.0e-14,
+                   "RC-1E spherical tau=20 edge-on |Q|/I and |U|/I must vanish (< 1e-14)");
+
+        // 2. Oblate tau_es = 20 breakout shell: conserved continuum_I, bounded p_cont < 3%, MPI parity < 1e-12!
+        MultiSnapshotLineDriver obMpi(contCfg);
+        MultiSnapshotLineDriver obRef(contCfg);
+        obMpi.processSnapshots(buildTau20Frames(true, true));
+#ifdef RICH_MPI
+        obRef.processSnapshots(buildTau20Frames(true, false), MPI_COMM_SELF, false);
+#else
+        obRef.processSnapshots(buildTau20Frames(true, false), false);
+#endif
+        auto const obSum = obMpi.summarizeEpochs();
+        AssertTrue(obSum[0].continuumI >= expectedContI * (1.0 - 1.0e-12),
+                   "RC-1E oblate tau=20 pole continuum_I must stay conserved");
+        AssertTrue(obSum[1].continuumI >= expectedContI * (1.0 - 1.0e-12),
+                   "RC-1E oblate tau=20 edge continuum_I must stay conserved (no exp(-20) collapse)");
+        AssertTrue(std::abs(obSum[0].qFrac) < 1.0e-14 && std::abs(obSum[0].uFrac) < 1.0e-14,
+                   "RC-1E oblate tau=20 pole polarization must vanish (< 1e-14)");
+        AssertTrue(std::abs(obSum[1].uFrac) < 1.0e-14,
+                   "RC-1E axisymmetric oblate tau=20 edge |U|/I must vanish (< 1e-14)");
+        double const pContEdge = std::hypot(obSum[1].qFrac, obSum[1].uFrac);
+        oblatePContTau20Pct = 100.0 * pContEdge;
+        AssertTrue(pContEdge < 0.03,
+                   "RC-1E oblate tau=20 edge p_cont must stay physically bounded (< 3%)");
+
+        mpiErrTau20 = CompareTalliesMaxRelDiff(obMpi.hAlphaTally(), obRef.hAlphaTally());
+        AssertTrue(mpiErrTau20 < 1.0e-12, "RC-1E tau=20 continuum-Stokes MPI parity must be < 1e-12");
+
+        // 3. Exact 0.0 invariance of line channels & provenance [R_low, R_high] vs continuum-off run:
+        MultiSnapshotLineDriver::Config noContCfg = contCfg;
+        noContCfg.includeCentralDirectContinuum = false;
+        noContCfg.includeThomsonContinuumScattering = false;
+        MultiSnapshotLineDriver noContDrv(noContCfg);
+        noContDrv.processSnapshots(buildTau20Frames(true, true));
+        auto const noContSum = noContDrv.summarizeEpochs();
+        AssertNear(obSum[1].bounds.haTotal, noContSum[1].bounds.haTotal, 0.0,
+                   "RC-1E must leave H-alpha line tally bit-identical");
+        AssertNear(obSum[1].bounds.R_low, noContSum[1].bounds.R_low, 0.0,
+                   "RC-1E must leave R_low bit-identical");
+        AssertNear(obSum[1].haCentroidKmS, noContSum[1].haCentroidKmS, 0.0,
+                   "RC-1E must leave H-alpha centroid bit-identical");
+    }
+
     if (mpiRank == 0) {
-        std::cout << "[PASS 3] Stage 8A RC-1A/1B/1C/1D physics fixes (np=" << mpiSize
+        std::cout << "[PASS 3] Stage 8A RC-1A/1B/1C/1D/1E physics fixes (np=" << mpiSize
                   << "): tau=5 photon_cons=" << std::fixed << std::setprecision(12)
                   << ((eDir + eRes + eEs) / intrinsicHa)
                   << ", phot_cons=" << ((eDirPhot + eResPhot + eEsPhot) / intrinsicHa + oneMinusExpNeg5 * fOccExact)
                   << ", ff_csm_surv=" << std::setprecision(4) << esSurvCsm
                   << ", ff_deep_surv=" << std::scientific << esSurvDeep
                   << ", L4686/LHa(beta=0.25)=" << std::fixed << std::setprecision(4) << ratio4686OverHa
+                  << ", tau20_cont_cons=" << std::setprecision(12) << contConsSphTau20
+                  << ", tau20_oblate_p=" << std::setprecision(4) << oblatePContTau20Pct << "%"
                   << ", mirror_err=" << std::scientific << maxMirrorRel
-                  << ", mpi_err=" << mpiErrTau5 << std::endl;
+                  << ", mpi_err=" << std::max(mpiErrTau5, mpiErrTau20) << std::endl;
     }
 }
 

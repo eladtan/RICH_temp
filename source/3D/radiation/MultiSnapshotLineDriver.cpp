@@ -928,6 +928,27 @@ void MultiSnapshotLineDriver::processSnapshots(std::vector<SnapshotFrame> const&
 #endif
     bool const isRootRank = (rank == 0);
 
+    auto sumContinuumByObserver = [&]() -> std::vector<double> {
+        std::size_t const nObs = haTally_.numObservers();
+        std::size_t const nT = haTally_.numTimeBins();
+        std::size_t const nV = haTally_.numVelocityBins();
+        std::vector<double> totals(nObs, 0.0);
+        for (std::size_t o = 0; o < nObs; ++o) {
+            double s = 0.0;
+            for (std::size_t t = 0; t < nT; ++t) {
+                for (std::size_t v = 0; v < nV; ++v) {
+                    for (std::size_t k = 0; k < LineProvenanceObserverTally::kFateClasses; ++k) {
+                        s += haTally_.fateChannelValue(
+                            o, t, v, line_provenance::ProvenanceChannel::ContinuumTransmitted,
+                            static_cast<line_provenance::FateClass>(k));
+                    }
+                }
+            }
+            totals[o] = s;
+        }
+        return totals;
+    };
+
     std::vector<double> const durations = resolveFrameDurations(frames);
     for (std::size_t f = 0; f < frames.size(); ++f) {
 #ifdef RICH_MPI
@@ -935,7 +956,117 @@ void MultiSnapshotLineDriver::processSnapshots(std::vector<SnapshotFrame> const&
 #else
         FrameLosModel const losModel = buildFrameLosModel(frames[f]);
 #endif
+        bool const conserveCentralContinuum =
+            config_.includeCentralDirectContinuum &&
+            frames[f].centralContinuumLuminosity > 0.0 &&
+            std::isfinite(frames[f].centralContinuumLuminosity);
+
+        std::vector<double> contBefore;
+        if (conserveCentralContinuum)
+            contBefore = sumContinuumByObserver();
+
         accumulateFrame(frames[f], durations[f], losModel, isRootRank);
+
+        // RC-1E: Pure-scattering (omega = 1) central-continuum energy conservation.
+        // Direct central continuum deposits I_dir = (L_cont / 4pi) * exp(-tau_dir) and
+        // single-scattered Thomson peel-off deposits (Delta I_1, Q_1, U_1). Return the
+        // unpolarized multiply-scattered central continuum share:
+        //   I_multi = max(0, (L_cont / 4pi) * (1 - exp(-tau_dir)) - Delta I_1)
+        //           = max(0, (L_cont / 4pi) - (I_dir + Delta I_1))
+        // into unpolarized ContinuumTransmitted (Q = U = 0), preserving exact Brown-McLean
+        // optically thin polarization while preventing continuum_I collapse & p_cont spikes
+        // at high breakout optical depths (tau_es = 10-40) with zero impact on line channels.
+        if (conserveCentralContinuum) {
+            std::vector<double> const contAfter = sumContinuumByObserver();
+            std::size_t const nObs = haTally_.numObservers();
+            std::vector<double> localContAdded(nObs, 0.0);
+            for (std::size_t o = 0; o < nObs; ++o)
+                localContAdded[o] = std::max(0.0, contAfter[o] - contBefore[o]);
+
+            std::vector<double> globalContAdded = localContAdded;
+#ifdef RICH_MPI
+            MPI_Allreduce(localContAdded.data(), globalContAdded.data(),
+                          static_cast<int>(nObs), MPI_DOUBLE, MPI_SUM, comm);
+#endif
+            if (isRootRank) {
+                using namespace line_provenance;
+                double const frameDt = durations[f];
+                // Spread unpolarized multiply-scattered continuum across the full inter-snapshot
+                // cadence span (preserving total frame energy multiScatEnergy identically!) so
+                // fine observer time bins narrower than snapshot spacing never fall into empty
+                // gaps between short hydro CFL dt pulses while single-scattered echoes fill them.
+                double cadenceSpanDt = frameDt;
+                if (frames.size() > 1) {
+                    if (f == 0)
+                        cadenceSpanDt = std::max(frameDt, frames[1].time - frames[0].time);
+                    else if (f + 1 == frames.size())
+                        cadenceSpanDt = std::max(frameDt, frames[f].time - frames[f - 1].time);
+                    else
+                        cadenceSpanDt = std::max(frameDt, 0.5 * (frames[f + 1].time - frames[f - 1].time));
+                }
+                std::size_t const nSub = config_.timeSubSamplesPerFrame;
+                std::size_t const nMultiSub = (frames.size() > 1) ? std::max<std::size_t>(nSub, 16) : nSub;
+                double const eHa = WavelengthAngstromToEnergyErg(kHAlphaVacAngstrom, config_.lightSpeed);
+                LinePacketProvenance contMultiProv = LinePacketProvenance::CreatePhysical(
+                    LineSpecies::Continuum, EmissionTag::PhysicalContinuum,
+                    std::numeric_limits<std::size_t>::max(),
+                    {0.0, 0.0, 0.0, 1.0, 0.0, 0.0});
+                contMultiProv.recordElectronScattering();
+
+                for (std::size_t o = 0; o < nObs; ++o) {
+                    Vector3D const& nhat = config_.observerDirections[o];
+                    std::size_t nDirInRange = 0;
+                    for (std::size_t s = 0; s < nSub; ++s) {
+                        double const tEmit = frames[f].time +
+                            frameDt * ((static_cast<double>(s) + 0.5) / static_cast<double>(nSub) - 0.5);
+                        double const tObs = haTally_.computeArrivalTime(tEmit, frames[f].center, nhat);
+                        std::size_t binTmp = 0;
+                        if (haTally_.findTimeBin(tObs, binTmp))
+                            ++nDirInRange;
+                    }
+                    if (nDirInRange == 0)
+                        continue;
+
+                    double const inRangeFrac = static_cast<double>(nDirInRange) / static_cast<double>(nSub);
+                    double const targetContEnergy =
+                        (frames[f].centralContinuumLuminosity / (4.0 * kPi)) * frameDt * inRangeFrac;
+                    double const multiScatEnergy = std::max(0.0, targetContEnergy - globalContAdded[o]);
+                    if (!(multiScatEnergy > 0.0))
+                        continue;
+
+                    std::size_t nMultiInRange = 0;
+                    for (std::size_t s = 0; s < nMultiSub; ++s) {
+                        double const tEmit = frames[f].time +
+                            cadenceSpanDt * ((static_cast<double>(s) + 0.5) / static_cast<double>(nMultiSub) - 0.5);
+                        double const tObs = haTally_.computeArrivalTime(tEmit, frames[f].center, nhat);
+                        std::size_t binTmp = 0;
+                        if (haTally_.findTimeBin(tObs, binTmp))
+                            ++nMultiInRange;
+                    }
+                    if (nMultiInRange == 0)
+                        continue;
+
+                    double const perSubWeight = (4.0 * kPi * multiScatEnergy) / static_cast<double>(nMultiInRange);
+                    for (std::size_t s = 0; s < nMultiSub; ++s) {
+                        double const tEmit = frames[f].time +
+                            cadenceSpanDt * ((static_cast<double>(s) + 0.5) / static_cast<double>(nMultiSub) - 0.5);
+                        double const tObs = haTally_.computeArrivalTime(tEmit, frames[f].center, nhat);
+                        std::size_t binTmp = 0;
+                        if (!haTally_.findTimeBin(tObs, binTmp))
+                            continue;
+                        PeelOffEvent ev;
+                        ev.position = frames[f].center;
+                        ev.gasVelocity = Vector3D(0.0, 0.0, 0.0);
+                        ev.emissionTime = tEmit;
+                        ev.comovingEnergyErg = eHa;
+                        ev.emittedWeight = perSubWeight;
+                        ev.phaseWeight = 1.0;
+                        ev.provenance = contMultiProv;
+                        haTally_.recordPeelOff(ev, o, 0.0);
+                    }
+                }
+            }
+        }
         ++processedFrames_;
     }
 
