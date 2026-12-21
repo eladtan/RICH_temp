@@ -145,6 +145,12 @@ public:
         double losMaxOpticalDepth = 50.0;
         bool includeCentralDirectContinuum = true;     // include unpolarized direct central continuum in I
         bool includeThomsonContinuumScattering = true; // include single-scattered central continuum Stokes (I,Q,U)
+        // Stage 8A (RC-1F): track dynamic moving continuum photosphere r_phot(t) >= frame.photosphereRadius
+        // where outward radial Thomson optical depth tau_es_out(r) == dynamicPhotosphereTauEs (default 2/3),
+        // preventing opaque expanding ejecta shells (tau_in ~ 50-100) from crushing outer-CSM Stokes (Q, U)
+        // while leaving line emission (H-alpha, He II) bit-for-bit unchanged.
+        bool useDynamicPhotosphere = true;
+        double dynamicPhotosphereTauEs = 2.0 / 3.0;
         double coreWindowVMinKmS = -150.0;
         double coreWindowVMaxKmS = 150.0;
 
@@ -169,6 +175,7 @@ public:
     LineProvenanceObserverTally const& hAlphaTally() const { return haTally_; }
     LineProvenanceObserverTally const& heII4686Tally() const { return heII4686Tally_; }
     std::size_t processedFrames() const { return processedFrames_; }
+    std::vector<double> const& framePhotosphereRadiiCm() const { return framePhotosphereRadiiCm_; }
 
     void reset();
 
@@ -212,13 +219,17 @@ private:
     {
         bool use3DCells = false;
         Vector3D center = Vector3D(0.0, 0.0, 0.0);
-        double photosphereRadius = 0.0;
+        double photosphereRadius = 0.0;          // static frame photosphere radius R_* (used by line transfer)
+        double continuumPhotosphereRadius = 0.0; // RC-1F dynamic moving photosphere r_phot(t) >= R_* (continuum Stokes)
         double maxRadius = 0.0;
         std::vector<RayCellOccluder> cells3D;
         std::vector<double> radialEdges;
         std::vector<double> radialSigmaThomson;
         std::vector<double> radialAlphaFreeFreeHa;
 
+        bool isOccludedBySphere(Vector3D const& origin,
+                                Vector3D const& unitDir,
+                                double sphereRadius) const;
         bool isOccludedByPhotosphere(Vector3D const& origin, Vector3D const& unitDir) const;
         LosOpticalDepths computeOpticalDepths(Vector3D const& origin,
                                               Vector3D const& unitDir,
@@ -226,7 +237,13 @@ private:
         double computeOpticalDepth(Vector3D const& origin,
                                    Vector3D const& unitDir,
                                    double maxTau) const;
+        double computeContinuumOpticalDepth(Vector3D const& origin,
+                                            Vector3D const& unitDir,
+                                            double maxTau) const;
         double computeRadialInwardOpticalDepth(Vector3D const& targetPoint, double maxTau) const;
+        double computeRadialInwardOpticalDepthFrom(Vector3D const& targetPoint,
+                                                   double innerRadius,
+                                                   double maxTau) const;
     };
 
     static LineProvenanceObserverTally::Config makeHAlphaTallyConfig(Config const& cfg);
@@ -248,6 +265,8 @@ private:
     LineProvenanceObserverTally haTally_;
     LineProvenanceObserverTally heII4686Tally_;
     std::size_t processedFrames_ = 0;
+    std::vector<double> framePhotosphereRadiiCm_;
+    std::vector<double> maxDirectContinuumArrivalSec_;
 };
 
 #endif // RICH_MULTI_SNAPSHOT_LINE_DRIVER_HPP

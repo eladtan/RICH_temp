@@ -2282,8 +2282,216 @@ void TestStage8ARadiativeTransferFixes(int mpiRank, int mpiSize)
                    "RC-1E must leave H-alpha centroid bit-identical");
     }
 
+    // -------------------------------------------------------------------------
+    // Part E (RC-1F): Dynamic Moving Photosphere r_phot(t) over opaque tau_es = 50 inner shell
+    // -------------------------------------------------------------------------
+    double dynRphotOverRstar = 0.0;
+    double dynOblateQEdgePct = 0.0;
+    double staticOblateQEdgePct = 0.0;
+    double dynSphContCons = 0.0;
+    double mpiErrDynPhot = 0.0;
+    {
+        double const rStar = 5.0e13;
+        double const lCont = 1.0e43;
+        double const dtCont = 1000.0;
+        double const expectedContI = (lCont / (4.0 * kPi)) * dtCont;
+
+        auto makeDynCfg = [&](bool useDynPhot) {
+            MultiSnapshotLineDriver::Config c;
+            c.observerDirections = {
+                Vector3D(0.0, 0.0, 1.0), // pole-on
+                Vector3D(1.0, 0.0, 0.0)  // edge-on
+            };
+            // Bin 0 [0, 30000] covers active frame (t=15000); Bin 1 [30000, 60000] verifies empty echo-tail guard.
+            c.timeEdges = {0.0, 30000.0, 60000.0};
+            c.velocityEdgesKmS = MakeUniformEdges(-200.0, 200.0, 40);
+            c.referenceOrigin = Vector3D(0.0, 0.0, 0.0);
+            c.referencePlaneOffset = 0.0;
+            c.lightSpeed = kLightSpeedCgs;
+            c.timeSubSamplesPerFrame = 2;
+            c.use3DLOSCellIntegration = false;
+            c.losRadialBins = 64;
+            c.includeCentralDirectContinuum = true;
+            c.includeThomsonContinuumScattering = true;
+            c.useDynamicPhotosphere = useDynPhot;
+            c.dynamicPhotosphereTauEs = 2.0 / 3.0;
+            return c;
+        };
+
+        auto buildInnerShockPlusOuterCsm = [&](bool oblateOuter, bool splitByRank) -> std::vector<SnapshotFrame> {
+            SnapshotFrame fr;
+            fr.time = 15000.0;
+            fr.dt = dtCont;
+            fr.centralContinuumLuminosity = lCont;
+            fr.photosphereRadius = rStar;
+            fr.center = Vector3D(0.0, 0.0, 0.0);
+
+            std::size_t cid = 0;
+
+            // 1. Opaque inner spherical shocked ejecta shell across [1.0, 2.0] R_* (20 contiguous layers, total tau_es = 50.0):
+            constexpr int kInnerLayers = 20;
+            double const innerDr = rStar / static_cast<double>(kInnerLayers);
+            double const rhoInner = (50.0 / rStar) / (nePerRho * kThomsonCrossSection);
+            for (int lay = 0; lay < kInnerLayers; ++lay) {
+                double const rLo = rStar + static_cast<double>(lay) * innerDr;
+                double const rHi = rLo + innerDr;
+                double const rLay = 0.5 * (rLo + rHi);
+                double const shellVol = (4.0 / 3.0) * kPi * (rHi * rHi * rHi - rLo * rLo * rLo);
+                double const cellVol = shellVol / 26.0;
+                for (int ix = -1; ix <= 1; ++ix) {
+                    for (int iy = -1; iy <= 1; ++iy) {
+                        for (int iz = -1; iz <= 1; ++iz) {
+                            if (ix == 0 && iy == 0 && iz == 0)
+                                continue;
+                            std::size_t const curId = cid++;
+                            if (splitByRank && static_cast<int>(curId % static_cast<std::size_t>(mpiSize)) != mpiRank)
+                                continue;
+                            Vector3D v(static_cast<double>(ix), static_cast<double>(iy), static_cast<double>(iz));
+                            Vector3D const rHat = v * (1.0 / abs(v));
+                            SnapshotCellState cell;
+                            cell.cellID = curId;
+                            cell.position = rHat * rLay;
+                            cell.volume = cellVol;
+                            cell.density = rhoInner;
+                            cell.temperature = 3.0e4;
+                            cell.electronFraction = 1.0;
+                            cell.fateFractions = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0};
+                            fr.cells.push_back(cell);
+                        }
+                    }
+                }
+            }
+
+            // 2. Outer optically-thin CSM shell at r = 3.2 R_* (dr = 0.4 R_*, solid-angle mean tau_es = 0.25 < 2/3):
+            double const rOuter = 3.2 * rStar;
+            double const outerDr = 0.4 * rStar;
+            double const rhoOuter = (0.25 / outerDr) / (nePerRho * kThomsonCrossSection);
+            if (!oblateOuter) {
+                double const rLo = rOuter - 0.5 * outerDr;
+                double const rHi = rOuter + 0.5 * outerDr;
+                double const cellVol = ((4.0 / 3.0) * kPi * (rHi * rHi * rHi - rLo * rLo * rLo)) / 26.0;
+                for (int ix = -1; ix <= 1; ++ix) {
+                    for (int iy = -1; iy <= 1; ++iy) {
+                        for (int iz = -1; iz <= 1; ++iz) {
+                            if (ix == 0 && iy == 0 && iz == 0)
+                                continue;
+                            std::size_t const curId = cid++;
+                            if (splitByRank && static_cast<int>(curId % static_cast<std::size_t>(mpiSize)) != mpiRank)
+                                continue;
+                            Vector3D v(static_cast<double>(ix), static_cast<double>(iy), static_cast<double>(iz));
+                            Vector3D const rHat = v * (1.0 / abs(v));
+                            SnapshotCellState cell;
+                            cell.cellID = curId;
+                            cell.position = rHat * rOuter;
+                            cell.volume = cellVol;
+                            cell.density = rhoOuter;
+                            cell.temperature = 1.8e4;
+                            cell.electronFraction = 1.0;
+                            cell.fateFractions = {0.0, 0.05, 0.0, 0.0, 0.95, 0.0};
+                            fr.cells.push_back(cell);
+                        }
+                    }
+                }
+            } else {
+                std::size_t const nMu = 24;
+                std::size_t const nPhi = 32;
+                double const cellVol = (4.0 * kPi * rOuter * rOuter * outerDr) / static_cast<double>(nMu * nPhi);
+                constexpr double kMeanOblateMod = 0.2 + 2.8 * (2.0 / 3.0);
+                for (std::size_t im = 0; im < nMu; ++im) {
+                    double const mu = -1.0 + 2.0 * (static_cast<double>(im) + 0.5) / static_cast<double>(nMu);
+                    double const sinT = std::sqrt(std::max(0.0, 1.0 - mu * mu));
+                    double const mod = (0.2 + 2.8 * (1.0 - mu * mu)) / kMeanOblateMod;
+                    for (std::size_t ip = 0; ip < nPhi; ++ip) {
+                        std::size_t const curId = cid++;
+                        if (splitByRank && static_cast<int>(curId % static_cast<std::size_t>(mpiSize)) != mpiRank)
+                            continue;
+                        double const phi = 2.0 * kPi * static_cast<double>(ip) / static_cast<double>(nPhi);
+                        Vector3D const rHat(sinT * std::cos(phi), sinT * std::sin(phi), mu);
+                        SnapshotCellState cell;
+                        cell.cellID = curId;
+                        cell.position = rHat * rOuter;
+                        cell.volume = cellVol;
+                        cell.density = rhoOuter * mod;
+                        cell.temperature = 1.8e4;
+                        cell.electronFraction = 1.0;
+                        cell.fateFractions = {0.0, 0.05, 0.0, 0.0, 0.95, 0.0};
+                        fr.cells.push_back(cell);
+                    }
+                }
+            }
+            return {fr};
+        };
+
+        // 1. Static photosphere baseline (crushed by inner tau_es = 50 shell!):
+        MultiSnapshotLineDriver drvStatic(makeDynCfg(false));
+        drvStatic.processSnapshots(buildInnerShockPlusOuterCsm(true, true));
+        auto const stSum = drvStatic.summarizeEpochs();
+        // Summaries indexed as [o * nT + t]: obs 1, bin 0 is index 2.
+        staticOblateQEdgePct = 100.0 * stSum[2].qFrac;
+        AssertTrue(std::abs(stSum[2].qFrac) < 1.0e-12,
+                   "Static R_* photosphere behind tau_es=50 shell crushes outer-CSM Q/I (< 1e-12)");
+
+        // 2. Dynamic moving photosphere (RC-1F default) on oblate outer CSM + MPI parity:
+        MultiSnapshotLineDriver drvDynMpi(makeDynCfg(true));
+        MultiSnapshotLineDriver drvDynRef(makeDynCfg(true));
+        drvDynMpi.processSnapshots(buildInnerShockPlusOuterCsm(true, true));
+#ifdef RICH_MPI
+        drvDynRef.processSnapshots(buildInnerShockPlusOuterCsm(true, false), MPI_COMM_SELF, false);
+#else
+        drvDynRef.processSnapshots(buildInnerShockPlusOuterCsm(true, false), false);
+#endif
+        AssertTrue(drvDynMpi.framePhotosphereRadiiCm().size() == 1,
+                   "framePhotosphereRadiiCm must record 1 entry per processed frame");
+        dynRphotOverRstar = drvDynMpi.framePhotosphereRadiiCm()[0] / rStar;
+        AssertTrue(dynRphotOverRstar >= 1.75 && dynRphotOverRstar <= 2.25,
+                   "RC-1F r_phot(t) must track outer edge of opaque tau=50 shocked shell (~2 R_*)");
+
+        auto const dySum = drvDynMpi.summarizeEpochs();
+        // obs 0, bin 0 = idx 0 (pole-on); obs 1, bin 0 = idx 2 (edge-on); bin 1 = idx 1, 3 (empty echo bin)
+        AssertTrue(std::abs(dySum[0].qFrac) < 1.0e-14 && std::abs(dySum[0].uFrac) < 1.0e-14,
+                   "RC-1F oblate pole-on polarization must vanish (< 1e-14)");
+        AssertTrue(std::abs(dySum[2].uFrac) < 1.0e-14,
+                   "RC-1F axisymmetric oblate edge-on |U|/I must vanish (< 1e-14)");
+        dynOblateQEdgePct = 100.0 * dySum[2].qFrac;
+        AssertTrue(dySum[2].qFrac >= 0.003 && dySum[2].qFrac <= 0.035,
+                   "RC-1F must restore physical edge-on outer-CSM polarization in [0.3%, 3.5%], got " +
+                       std::to_string(dynOblateQEdgePct) + "% (r_phot=" + std::to_string(dynRphotOverRstar) + " R*)");
+        AssertTrue(dySum[1].qFrac == 0.0 && dySum[1].uFrac == 0.0 && dySum[3].qFrac == 0.0 && dySum[3].uFrac == 0.0,
+                   "RC-1F empty post-simulation echo bin must have exact 0.0 qFrac/uFrac");
+
+        // Exact 0.0 bit-identical line channels vs static photosphere run:
+        AssertNear(dySum[2].bounds.haTotal, stSum[2].bounds.haTotal, 0.0,
+                   "RC-1F dynamic photosphere must leave H-alpha line tally bit-identical");
+        AssertNear(dySum[2].bounds.R_low, stSum[2].bounds.R_low, 0.0,
+                   "RC-1F dynamic photosphere must leave R_low bit-identical");
+        AssertNear(dySum[2].haCentroidKmS, stSum[2].haCentroidKmS, 0.0,
+                   "RC-1F dynamic photosphere must leave H-alpha centroid bit-identical");
+
+        mpiErrDynPhot = CompareTalliesMaxRelDiff(drvDynMpi.hAlphaTally(), drvDynRef.hAlphaTally());
+        AssertTrue(mpiErrDynPhot < 1.0e-12, "RC-1F dynamic photosphere MPI parity must be < 1e-12");
+
+        // 3. Spherical outer CSM control: exact continuum_cons == 1.0 and zero polarization!
+        MultiSnapshotLineDriver drvDynSph(makeDynCfg(true));
+        drvDynSph.processSnapshots(buildInnerShockPlusOuterCsm(false, true));
+        auto const dySphSum = drvDynSph.summarizeEpochs();
+        dynSphContCons = dySphSum[0].continuumI / expectedContI;
+        AssertNear(dynSphContCons, 1.0, 1.0e-12, "RC-1F spherical continuum_I conservation");
+        AssertTrue(std::abs(dySphSum[0].qFrac) < 1.0e-14 && std::abs(dySphSum[0].uFrac) < 1.0e-14 &&
+                       std::abs(dySphSum[2].qFrac) < 1.0e-14 && std::abs(dySphSum[2].uFrac) < 1.0e-14,
+                   "RC-1F spherical outer CSM polarization must vanish (< 1e-14) pole-on and edge-on");
+
+        if (mpiRank == 0) {
+            std::string const dynJson = drvDynMpi.buildProvenanceJson();
+            StrictJsonValidator jv(dynJson);
+            jv.validate();
+            AssertTrue(dynJson.find("\"dynamic_photosphere\": true") != std::string::npos &&
+                           dynJson.find("\"frame_r_phot_cm\":") != std::string::npos,
+                       "RC-1F provenance JSON must export dynamic_photosphere and frame_r_phot_cm");
+        }
+    }
+
     if (mpiRank == 0) {
-        std::cout << "[PASS 3] Stage 8A RC-1A/1B/1C/1D/1E physics fixes (np=" << mpiSize
+        std::cout << "[PASS 3] Stage 8A RC-1A..1F physics fixes (np=" << mpiSize
                   << "): tau=5 photon_cons=" << std::fixed << std::setprecision(12)
                   << ((eDir + eRes + eEs) / intrinsicHa)
                   << ", phot_cons=" << ((eDirPhot + eResPhot + eEsPhot) / intrinsicHa + oneMinusExpNeg5 * fOccExact)
@@ -2291,9 +2499,13 @@ void TestStage8ARadiativeTransferFixes(int mpiRank, int mpiSize)
                   << ", ff_deep_surv=" << std::scientific << esSurvDeep
                   << ", L4686/LHa(beta=0.25)=" << std::fixed << std::setprecision(4) << ratio4686OverHa
                   << ", tau20_cont_cons=" << std::setprecision(12) << contConsSphTau20
-                  << ", tau20_oblate_p=" << std::setprecision(4) << oblatePContTau20Pct << "%"
+                  << ", tau20_oblate_p=" << std::setprecision(3) << oblatePContTau20Pct << "%"
+                  << ", dyn_rphot=" << std::setprecision(3) << dynRphotOverRstar << "R*"
+                  << " (Q_edge static=" << std::scientific << staticOblateQEdgePct
+                  << "% -> dyn=" << std::fixed << std::setprecision(3) << dynOblateQEdgePct << "%"
+                  << ", sph_cons=" << std::setprecision(12) << dynSphContCons << ")"
                   << ", mirror_err=" << std::scientific << maxMirrorRel
-                  << ", mpi_err=" << std::max(mpiErrTau5, mpiErrTau20) << std::endl;
+                  << ", mpi_err=" << std::max({mpiErrTau5, mpiErrTau20, mpiErrDynPhot}) << std::endl;
     }
 }
 

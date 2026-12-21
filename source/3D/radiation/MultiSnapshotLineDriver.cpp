@@ -297,6 +297,8 @@ MultiSnapshotLineDriver::MultiSnapshotLineDriver(Config config)
     if (!std::isfinite(config_.haEscapeProbability) || !(config_.haEscapeProbability > 0.0) ||
         config_.haEscapeProbability > 1.0)
         throw UniversalError("MultiSnapshotLineDriver: haEscapeProbability must be finite in (0, 1]");
+    if (!std::isfinite(config_.dynamicPhotosphereTauEs) || !(config_.dynamicPhotosphereTauEs > 0.0))
+        throw UniversalError("MultiSnapshotLineDriver: dynamicPhotosphereTauEs must be finite and positive");
     config_.observerDirections = haTally_.observerDirections();
 }
 
@@ -305,6 +307,8 @@ void MultiSnapshotLineDriver::reset()
     haTally_.clear();
     heII4686Tally_.clear();
     processedFrames_ = 0;
+    framePhotosphereRadiiCm_.clear();
+    maxDirectContinuumArrivalSec_.clear();
 }
 
 std::vector<double> MultiSnapshotLineDriver::resolveFrameDurations(std::vector<SnapshotFrame> const& frames)
@@ -333,21 +337,28 @@ std::vector<double> MultiSnapshotLineDriver::resolveFrameDurations(std::vector<S
     return durations;
 }
 
-bool MultiSnapshotLineDriver::FrameLosModel::isOccludedByPhotosphere(Vector3D const& origin,
-                                                                     Vector3D const& unitDir) const
+bool MultiSnapshotLineDriver::FrameLosModel::isOccludedBySphere(Vector3D const& origin,
+                                                                 Vector3D const& unitDir,
+                                                                 double sphereRadius) const
 {
-    if (!(photosphereRadius > 0.0))
+    if (!(sphereRadius > 0.0))
         return false;
     Vector3D const rel = origin - center;
     double const rSq = ScalarProd(rel, rel);
-    double const rPhotSq = photosphereRadius * photosphereRadius;
-    if (rSq < rPhotSq * (1.0 - 1.0e-12))
+    double const rSphSq = sphereRadius * sphereRadius;
+    if (rSq < rSphSq * (1.0 - 1.0e-12))
         return true;
     double const b = ScalarProd(rel, unitDir);
     if (b >= 0.0)
         return false;
     double const impactSq = rSq - b * b;
-    return impactSq < rPhotSq;
+    return impactSq < rSphSq;
+}
+
+bool MultiSnapshotLineDriver::FrameLosModel::isOccludedByPhotosphere(Vector3D const& origin,
+                                                                     Vector3D const& unitDir) const
+{
+    return isOccludedBySphere(origin, unitDir, photosphereRadius);
 }
 
 MultiSnapshotLineDriver::LosOpticalDepths
@@ -453,12 +464,29 @@ double MultiSnapshotLineDriver::FrameLosModel::computeOpticalDepth(Vector3D cons
     return std::min(d.tauEs, maxTau);
 }
 
+double MultiSnapshotLineDriver::FrameLosModel::computeContinuumOpticalDepth(Vector3D const& origin,
+                                                                            Vector3D const& unitDir,
+                                                                            double maxTau) const
+{
+    if (isOccludedBySphere(origin, unitDir, continuumPhotosphereRadius))
+        return std::numeric_limits<double>::infinity();
+    return computeOpticalDepth(origin, unitDir, maxTau);
+}
+
 double MultiSnapshotLineDriver::FrameLosModel::computeRadialInwardOpticalDepth(Vector3D const& targetPoint,
                                                                                double maxTau) const
 {
+    return computeRadialInwardOpticalDepthFrom(targetPoint, photosphereRadius, maxTau);
+}
+
+double MultiSnapshotLineDriver::FrameLosModel::computeRadialInwardOpticalDepthFrom(Vector3D const& targetPoint,
+                                                                                   double innerRadius,
+                                                                                   double maxTau) const
+{
     Vector3D const rel = targetPoint - center;
     double const dist = abs(rel);
-    if (!(dist > 0.0) || !std::isfinite(dist))
+    double const rInner = std::max(0.0, innerRadius);
+    if (!(dist > rInner) || !std::isfinite(dist))
         return 0.0;
     Vector3D const rHat = rel * (1.0 / dist);
 
@@ -477,7 +505,7 @@ double MultiSnapshotLineDriver::FrameLosModel::computeRadialInwardOpticalDepth(V
             if (impactSq >= rSq)
                 continue;
             double const halfChord = std::sqrt(std::max(0.0, rSq - impactSq));
-            double const s1 = std::max(photosphereRadius, proj - halfChord);
+            double const s1 = std::max(rInner, proj - halfChord);
             double const s2 = std::min(dist, proj + halfChord);
             if (s2 > s1) {
                 tau += cell.sigmaThomson * (s2 - s1);
@@ -489,7 +517,7 @@ double MultiSnapshotLineDriver::FrameLosModel::computeRadialInwardOpticalDepth(V
     }
 
     for (std::size_t sh = 0; sh < radialSigmaThomson.size(); ++sh) {
-        double const lo = std::max(photosphereRadius, radialEdges[sh]);
+        double const lo = std::max(rInner, radialEdges[sh]);
         double const hi = std::min(dist, radialEdges[sh + 1]);
         if (hi > lo) {
             tau += radialSigmaThomson[sh] * (hi - lo);
@@ -499,6 +527,43 @@ double MultiSnapshotLineDriver::FrameLosModel::computeRadialInwardOpticalDepth(V
     }
     return std::min(tau, maxTau);
 }
+
+namespace
+{
+
+// RC-1F helper: find the outermost radius r_phot >= minRadius where the outward radial
+// Thomson optical depth tau_es(r -> r_max) crosses tauThreshold (default 2/3).
+// Uses solid-angle-safe effective shell sigma = sum(sigma_i V_i) / max(sum(V_i), V_shell)
+// so sparse synthetic shells and dense 3D Voronoi meshes both yield exact optical depths.
+double FindDynamicPhotosphereRadius(std::vector<double> const& radialEdges,
+                                    std::vector<double> const& shellSigmaEs,
+                                    double minRadius,
+                                    double tauThreshold)
+{
+    std::size_t const nBins = shellSigmaEs.size();
+    if (nBins == 0 || radialEdges.size() != nBins + 1 || !(tauThreshold > 0.0))
+        return minRadius;
+
+    double tauOut = 0.0;
+    for (std::size_t rev = 0; rev < nBins; ++rev) {
+        std::size_t const b = nBins - 1 - rev;
+        double const rIn = radialEdges[b];
+        double const rOut = radialEdges[b + 1];
+        double const dr = rOut - rIn;
+        double const dTau = std::max(0.0, shellSigmaEs[b]) * dr;
+        double const tauInner = tauOut + dTau;
+        if (tauInner >= tauThreshold && dTau > 0.0) {
+            double const fracFromOuter = std::clamp((tauThreshold - tauOut) / dTau, 0.0, 1.0);
+            double const rCross = rOut - fracFromOuter * dr;
+            double const rMaxClamp = 0.99 * radialEdges.back();
+            return std::clamp(std::max(minRadius, rCross), minRadius, std::max(minRadius, rMaxClamp));
+        }
+        tauOut = tauInner;
+    }
+    return minRadius;
+}
+
+} // anonymous namespace
 
 #ifdef RICH_MPI
 MultiSnapshotLineDriver::FrameLosModel
@@ -511,6 +576,7 @@ MultiSnapshotLineDriver::buildFrameLosModel(SnapshotFrame const& frame) const
     FrameLosModel model;
     model.center = frame.center;
     model.photosphereRadius = std::max(0.0, frame.photosphereRadius);
+    model.continuumPhotosphereRadius = model.photosphereRadius;
 
     std::vector<RayCellOccluder> localCells;
     localCells.reserve(frame.cells.size());
@@ -612,6 +678,40 @@ MultiSnapshotLineDriver::buildFrameLosModel(SnapshotFrame const& frame) const
                   [](RayCellOccluder const& a, RayCellOccluder const& b) {
                       return a.cellID < b.cellID;
                   });
+        if (config_.useDynamicPhotosphere && globalMaxR > 0.0 && !model.cells3D.empty()) {
+            std::size_t const nBins = config_.losRadialBins;
+            double const rMax = std::max(globalMaxR, 1.0);
+            std::vector<double> rEdges(nBins + 1, 0.0);
+            for (std::size_t b = 0; b <= nBins; ++b)
+                rEdges[b] = rMax * static_cast<double>(b) / static_cast<double>(nBins);
+            std::vector<double> sigVol(nBins, 0.0);
+            std::vector<double> volSum(nBins, 0.0);
+            for (RayCellOccluder const& occ : model.cells3D) {
+                double const dx = occ.x - model.center.x;
+                double const dy = occ.y - model.center.y;
+                double const dz = occ.z - model.center.z;
+                double const r = std::sqrt(dx * dx + dy * dy + dz * dz);
+                double const vCell = (4.0 / 3.0) * line_provenance::kPi *
+                    occ.effRadius * occ.effRadius * occ.effRadius;
+                std::size_t bin = static_cast<std::size_t>(
+                    std::floor((r / rMax) * static_cast<double>(nBins)));
+                bin = std::min(bin, nBins - 1);
+                sigVol[bin] += occ.sigmaThomson * vCell;
+                volSum[bin] += vCell;
+            }
+            std::vector<double> effSigma(nBins, 0.0);
+            for (std::size_t b = 0; b < nBins; ++b) {
+                double const rIn = rEdges[b];
+                double const rOut = rEdges[b + 1];
+                double const shellVol = (4.0 / 3.0) * line_provenance::kPi *
+                    (rOut * rOut * rOut - rIn * rIn * rIn);
+                double const denom = std::max(volSum[b], shellVol);
+                if (denom > 0.0)
+                    effSigma[b] = sigVol[b] / denom;
+            }
+            model.continuumPhotosphereRadius = FindDynamicPhotosphereRadius(
+                rEdges, effSigma, model.photosphereRadius, config_.dynamicPhotosphereTauEs);
+        }
         return model;
     }
 
@@ -651,11 +751,23 @@ MultiSnapshotLineDriver::buildFrameLosModel(SnapshotFrame const& frame) const
 #endif
     model.radialSigmaThomson.assign(nBins, 0.0);
     model.radialAlphaFreeFreeHa.assign(nBins, 0.0);
+    std::vector<double> shellEffSigmaEs(nBins, 0.0);
     for (std::size_t b = 0; b < nBins; ++b) {
         if (volSum[b] > 0.0) {
             model.radialSigmaThomson[b] = sigVol[b] / volSum[b];
             model.radialAlphaFreeFreeHa[b] = affVol[b] / volSum[b];
         }
+        double const rIn = model.radialEdges[b];
+        double const rOut = model.radialEdges[b + 1];
+        double const shellVol = (4.0 / 3.0) * line_provenance::kPi *
+            (rOut * rOut * rOut - rIn * rIn * rIn);
+        double const denom = std::max(volSum[b], shellVol);
+        if (denom > 0.0)
+            shellEffSigmaEs[b] = sigVol[b] / denom;
+    }
+    if (config_.useDynamicPhotosphere) {
+        model.continuumPhotosphereRadius = FindDynamicPhotosphereRadius(
+            model.radialEdges, shellEffSigmaEs, model.photosphereRadius, config_.dynamicPhotosphereTauEs);
     }
     return model;
 }
@@ -674,6 +786,7 @@ void MultiSnapshotLineDriver::accumulateFrame(SnapshotFrame const& frame,
     std::size_t const nObs = haTally_.numObservers();
 
     // Direct unpolarized central continuum emitted from frame.center (added once on root rank for MPI parity).
+    // RC-1F: launch direct continuum rays from dynamic moving photosphere r_phot(t).
     if (isRootRank && config_.includeCentralDirectContinuum &&
         frame.centralContinuumLuminosity > 0.0 && std::isfinite(frame.centralContinuumLuminosity)) {
         LinePacketProvenance const contProv = LinePacketProvenance::CreatePhysical(
@@ -682,9 +795,9 @@ void MultiSnapshotLineDriver::accumulateFrame(SnapshotFrame const& frame,
             {0.0, 0.0, 0.0, 1.0, 0.0, 0.0});
         for (std::size_t o = 0; o < nObs; ++o) {
             Vector3D const& nhat = config_.observerDirections[o];
-            // Start ray just outside photosphere along nhat so central continuum is not self-occulted.
-            Vector3D const launchPos = frame.center + nhat * (losModel.photosphereRadius * (1.0 + 1.0e-9));
-            double const tauDirect = losModel.computeOpticalDepth(launchPos, nhat, config_.losMaxOpticalDepth);
+            // Start ray just outside moving continuum photosphere along nhat so it is not self-occulted.
+            Vector3D const launchPos = frame.center + nhat * (losModel.continuumPhotosphereRadius * (1.0 + 1.0e-9));
+            double const tauDirect = losModel.computeContinuumOpticalDepth(launchPos, nhat, config_.losMaxOpticalDepth);
             if (!std::isfinite(tauDirect))
                 continue;
             for (std::size_t s = 0; s < nSub; ++s) {
@@ -736,8 +849,9 @@ void MultiSnapshotLineDriver::accumulateFrame(SnapshotFrame const& frame,
         if (config_.includeThomsonContinuumScattering &&
             frame.centralContinuumLuminosity > 0.0 &&
             props.sigmaThomson > 0.0 &&
-            rCell > std::max(losModel.photosphereRadius, 1.0)) {
-            double const tauIn = losModel.computeRadialInwardOpticalDepth(cell.position, config_.losMaxOpticalDepth);
+            rCell > std::max(losModel.continuumPhotosphereRadius, 1.0)) {
+            double const tauIn = losModel.computeRadialInwardOpticalDepthFrom(
+                cell.position, losModel.continuumPhotosphereRadius, config_.losMaxOpticalDepth);
             if (std::isfinite(tauIn)) {
                 double const geomFactor = (props.sigmaThomson * cell.volume) / (4.0 * kPi * rCell * rCell);
                 lContScat = frame.centralContinuumLuminosity * geomFactor * std::exp(-tauIn);
@@ -870,7 +984,9 @@ void MultiSnapshotLineDriver::accumulateFrame(SnapshotFrame const& frame,
             }
 
             // Thomson single-scattered central continuum carrying exact Chandrasekhar linear Stokes (Q, U).
-            if (lContScat > 0.0) {
+            // RC-1F: cells behind the moving continuum photosphere r_phot(t) are geometrically occulted.
+            if (lContScat > 0.0 &&
+                !losModel.isOccludedBySphere(cell.position, nhat, losModel.continuumPhotosphereRadius)) {
                 Vector3D const kIn = relCenter * (1.0 / rCell);
                 double phaseW = 1.0;
                 double outQ = 0.0;
@@ -956,6 +1072,7 @@ void MultiSnapshotLineDriver::processSnapshots(std::vector<SnapshotFrame> const&
 #else
         FrameLosModel const losModel = buildFrameLosModel(frames[f]);
 #endif
+        framePhotosphereRadiiCm_.push_back(losModel.continuumPhotosphereRadius);
         bool const conserveCentralContinuum =
             config_.includeCentralDirectContinuum &&
             frames[f].centralContinuumLuminosity > 0.0 &&
@@ -977,8 +1094,29 @@ void MultiSnapshotLineDriver::processSnapshots(std::vector<SnapshotFrame> const&
         // optically thin polarization while preventing continuum_I collapse & p_cont spikes
         // at high breakout optical depths (tau_es = 10-40) with zero impact on line channels.
         if (conserveCentralContinuum) {
-            std::vector<double> const contAfter = sumContinuumByObserver();
             std::size_t const nObs = haTally_.numObservers();
+            if (maxDirectContinuumArrivalSec_.size() != nObs) {
+                maxDirectContinuumArrivalSec_.assign(
+                    nObs, -std::numeric_limits<double>::infinity());
+            }
+            double const frameDtAll = durations[f];
+            double spanDtAll = frameDtAll;
+            if (frames.size() > 1) {
+                if (f == 0)
+                    spanDtAll = std::max(frameDtAll, frames[1].time - frames[0].time);
+                else if (f + 1 == frames.size())
+                    spanDtAll = std::max(frameDtAll, frames[f].time - frames[f - 1].time);
+                else
+                    spanDtAll = std::max(frameDtAll, 0.5 * (frames[f + 1].time - frames[f - 1].time));
+            }
+            double const tEmitEnd = frames[f].time + 0.5 * spanDtAll;
+            for (std::size_t o = 0; o < nObs; ++o) {
+                double const tArrEnd = haTally_.computeArrivalTime(
+                    tEmitEnd, frames[f].center, config_.observerDirections[o]);
+                if (tArrEnd > maxDirectContinuumArrivalSec_[o])
+                    maxDirectContinuumArrivalSec_[o] = tArrEnd;
+            }
+            std::vector<double> const contAfter = sumContinuumByObserver();
             std::vector<double> localContAdded(nObs, 0.0);
             for (std::size_t o = 0; o < nObs; ++o)
                 localContAdded[o] = std::max(0.0, contAfter[o] - contBefore[o]);
@@ -1093,6 +1231,8 @@ MultiSnapshotLineDriver::summarizeEpochs() const
     auto const& vEdgesHe = heII4686Tally_.velocityEdgesKmS();
 
     for (std::size_t o = 0; o < nObs; ++o) {
+        std::size_t const obsStart = summaries.size();
+        double maxObsContI = 0.0;
         for (std::size_t t = 0; t < nT; ++t) {
             EpochProvenanceSummary s;
             s.observerIndex = o;
@@ -1127,18 +1267,36 @@ MultiSnapshotLineDriver::summarizeEpochs() const
                         o, t, v, ProvenanceChannel::ContinuumTransmitted, static_cast<FateClass>(k));
                 }
             }
-            if (s.continuumI > 0.0) {
-                s.qFrac = s.continuumQ / s.continuumI;
-                s.uFrac = s.continuumU / s.continuumI;
-            } else if (s.totalI > 0.0) {
-                s.qFrac = s.totalQ / s.totalI;
-                s.uFrac = s.totalU / s.totalI;
-            }
+            if (s.continuumI > maxObsContI)
+                maxObsContI = s.continuumI;
 
             // Windowed [R_low, R_high] and [R_blend,low, R_blend,high] over [coreWindowVMinKmS, coreWindowVMaxKmS].
             s.bounds = haTally_.computeBounds(
                 o, s.tStartSec, s.tEndSec, config_.coreWindowVMinKmS, config_.coreWindowVMaxKmS);
             summaries.push_back(s);
+        }
+
+        // RC-1F post-simulation echo-tail guard: suppress spurious echo-tail polarization in bins
+        // starting strictly after the final active central-continuum arrival (where simulation ended
+        // and only undiluted back-hemisphere echoes remain) or where continuumI <= 1e-10 * maxObsContI.
+        double const contFloor = 1.0e-10 * maxObsContI;
+        bool const hasMaxArr = (o < maxDirectContinuumArrivalSec_.size() &&
+                                std::isfinite(maxDirectContinuumArrivalSec_[o]));
+        for (std::size_t idx = obsStart; idx < summaries.size(); ++idx) {
+            EpochProvenanceSummary& s = summaries[idx];
+            bool const pastSimEnd = (hasMaxArr && s.tStartSec >= maxDirectContinuumArrivalSec_[o]);
+            if (maxObsContI > 0.0) {
+                if (!pastSimEnd && s.continuumI > contFloor) {
+                    s.qFrac = s.continuumQ / s.continuumI;
+                    s.uFrac = s.continuumU / s.continuumI;
+                } else {
+                    s.qFrac = 0.0;
+                    s.uFrac = 0.0;
+                }
+            } else if (s.totalI > 0.0) {
+                s.qFrac = s.totalQ / s.totalI;
+                s.uFrac = s.totalU / s.totalI;
+            }
         }
     }
     return summaries;
@@ -1189,6 +1347,10 @@ std::string MultiSnapshotLineDriver::buildProvenanceJson() const
         os << "  \"t_breakout_s\": null,\n";
         os << "  \"t_breakout_h\": null,\n";
     }
+    os << "  \"dynamic_photosphere\": " << (config_.useDynamicPhotosphere ? "true" : "false") << ",\n";
+    os << "  \"frame_r_phot_cm\": ";
+    WriteJsonDoubleArray(os, framePhotosphereRadiiCm_);
+    os << ",\n";
     os << "  \"fleck_pseudo_emission_excluded\": true,\n";
     os << "  \"fleck_provenance_contribution\": 0.0,\n";
     os << "  \"excluded_fleck_count\": " << haTally_.excludedFleckCount() << ",\n";
