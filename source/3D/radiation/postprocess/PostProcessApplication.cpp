@@ -212,6 +212,7 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     }
     cfg.polarization = publicConfig.polarization.enabled;
     cfg.photosphere = publicConfig.photosphere.enabled;
+    cfg.greyEnabled = publicConfig.grey.enabled;
     cfg.fluxSourceCompare = publicConfig.fluxSource.enabled;
     cfg.fluxSourceThermalizationTau = publicConfig.fluxSource.thermalizationTau;
     cfg.fluxSourceRays = publicConfig.fluxSource.constructionRays;
@@ -229,6 +230,8 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.fluxSourceSpectrumTemperature = publicConfig.fluxSource.spectrumTemperature;
     cfg.fluxSourceFaceFlux = publicConfig.fluxSource.faceFlux;
     cfg.fluxSourceBoundaryMode = publicConfig.fluxSource.boundaryMode;
+    cfg.fluxSourcePruneInterior = publicConfig.fluxSource.pruneInterior;
+    cfg.fluxSourcePruneInteriorCoarseTarget = publicConfig.fluxSource.pruneInteriorCoarseTarget;
     // Volume emission is the flux-source mode's outside emission: without
     // the flux source it has no surface to be outside of.
     cfg.volumeEmissionEnabled = publicConfig.volumeEmission.enabled && publicConfig.fluxSource.enabled;
@@ -249,6 +252,7 @@ Config ToInternalConfig(PostProcessIMC::PostProcessConfig const& publicConfig)
     cfg.volumeEmissionLearnedPhotonsPerCellBudgetGrey = publicConfig.volumeEmission.learnedPhotonsPerCellBudgetGrey;
     cfg.volumeEmissionLearnedMinPhotons = publicConfig.volumeEmission.learnedMinPhotons;
     cfg.volumeEmissionLearnedMaxPhotons = publicConfig.volumeEmission.learnedMaxPhotons;
+    cfg.volumeEmissionTargetPacketsPerGen = publicConfig.volumeEmission.targetPacketsPerGen;
     cfg.volumeEmissionCoolingLimit = publicConfig.volumeEmission.coolingLimit;
     cfg.volumeEmissionCoolingLimitCfl = publicConfig.volumeEmission.coolingLimitCfl;
     cfg.volumeEmissionCoolingLimitDt = publicConfig.volumeEmission.coolingLimitDt;
@@ -666,7 +670,12 @@ int PostProcessIMC::RunPostProcessMain(
                       << " local dynamical times per packet\n"
                       << "Polarization:    " << (cfg.polarization ? "yes" : "no") << "\n"
                       << "Photosphere:     " << (cfg.photosphere ? "yes" : "no") << "\n"
+                      << "Grey pass:       " << (cfg.greyEnabled ? "yes" : "no") << "\n"
                       << "Flux source test:" << (cfg.fluxSourceCompare ? " yes" : " no") << "\n"
+                      << "Flux source prune interior: "
+                      << (cfg.fluxSourcePruneInterior
+                          ? "yes (coarse target " + std::to_string(cfg.fluxSourcePruneInteriorCoarseTarget) + ")"
+                          : std::string("no")) << "\n"
                       << "Flux source tau: " << cfg.fluxSourceThermalizationTau << "\n"
                       << "Volume emission:  " << (cfg.volumeEmissionEnabled
                           ? "yes (fixed-T, Fleck 1, cutoff " + std::to_string(cfg.volumeEmissionCutoffFraction) +
@@ -1519,6 +1528,10 @@ int PostProcessIMC::RunPostProcessMain(
                 AttachEmissionSurfaceToObserver(cfg, runtime);
             }
 
+            if (cfg.fluxSourcePruneInterior) {
+                PruneInteriorCellsAfterPhotosphere(cfg, runtime);
+            }
+
             // Reset measured-LB step counters after Phase B / Stage-2 before
             // installing Phase-C sources.
             if (runtime.manager) {
@@ -1574,8 +1587,12 @@ int PostProcessIMC::RunPostProcessMain(
                           << std::endl;
             }
         }
-        ForwardPostprocessResult greyResult =
-            RunGreyPostprocess(passConfig, runtime, forwardResult);
+        ForwardPostprocessResult greyResult;
+        if (cfg.greyEnabled) {
+            greyResult = RunGreyPostprocess(passConfig, runtime, forwardResult);
+        } else if (rank == 0) {
+            std::cout << "Grey pass disabled (--grey.enabled false); skipping grey transport." << std::endl;
+        }
         BroadcastPassResult(forwardResult);
         BroadcastPassResult(greyResult);
         FinalizeResultBundle(

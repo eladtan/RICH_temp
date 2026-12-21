@@ -139,7 +139,7 @@ size_t PointCount(std::vector<std::string> const& lines)
     throw UniversalError("Observer VTK is missing POINT_DATA");
 }
 
-void MergeVtk(Config const& config)
+void MergeVtk(Config const& config, bool includeGrey)
 {
     std::string const forwardPath = BaseVtkOutputPath(config);
     std::string const greyPath = GreyVtkOutputPath(config);
@@ -147,9 +147,10 @@ void MergeVtk(Config const& config)
         return;
 
     std::vector<std::string> forwardLines, greyLines;
-    if (!ReadLines(forwardPath, forwardLines) ||
-        !ReadLines(greyPath, greyLines))
-        throw UniversalError("Could not read observer VTK pass outputs");
+    if (!ReadLines(forwardPath, forwardLines))
+        throw UniversalError("Could not read observer VTK forward pass output");
+    if (includeGrey && !ReadLines(greyPath, greyLines))
+        throw UniversalError("Could not read observer VTK grey pass output");
     size_t const pointCount = PointCount(forwardLines);
 
     std::string const scratch = forwardPath + ".bundle-scratch";
@@ -163,42 +164,45 @@ void MergeVtk(Config const& config)
             line, PrefixedField(name, "forward"))) << "\n";
     }
 
-    bool inPointData = false;
-    for (size_t i = 0; i < greyLines.size();) {
-        if (!inPointData) {
-            if (StartsWith(greyLines[i], "POINT_DATA "))
-                inPointData = true;
-            ++i;
-            continue;
-        }
-        std::string const name = ScalarName(greyLines[i]);
-        if (name.empty()) {
-            ++i;
-            continue;
-        }
-        bool const shared = StartsWith(name, "fld_") ||
-            StartsWith(name, "log10_fld_") ||
-            StartsWith(name, "photosphere_");
-        if (!shared) {
-            output << RenameScalar(
-                greyLines[i], PrefixedField(name, "grey")) << "\n";
-            if (i + 1 >= greyLines.size())
-                throw UniversalError("Truncated grey observer VTK scalar");
-            output << greyLines[i + 1] << "\n";
-            for (size_t p = 0; p < pointCount; ++p) {
-                if (i + 2 + p >= greyLines.size())
-                    throw UniversalError("Truncated grey observer VTK values");
-                output << greyLines[i + 2 + p] << "\n";
+    if (includeGrey) {
+        bool inPointData = false;
+        for (size_t i = 0; i < greyLines.size();) {
+            if (!inPointData) {
+                if (StartsWith(greyLines[i], "POINT_DATA "))
+                    inPointData = true;
+                ++i;
+                continue;
             }
+            std::string const name = ScalarName(greyLines[i]);
+            if (name.empty()) {
+                ++i;
+                continue;
+            }
+            bool const shared = StartsWith(name, "fld_") ||
+                StartsWith(name, "log10_fld_") ||
+                StartsWith(name, "photosphere_");
+            if (!shared) {
+                output << RenameScalar(
+                    greyLines[i], PrefixedField(name, "grey")) << "\n";
+                if (i + 1 >= greyLines.size())
+                    throw UniversalError("Truncated grey observer VTK scalar");
+                output << greyLines[i + 1] << "\n";
+                for (size_t p = 0; p < pointCount; ++p) {
+                    if (i + 2 + p >= greyLines.size())
+                        throw UniversalError("Truncated grey observer VTK values");
+                    output << greyLines[i + 2 + p] << "\n";
+                }
+            }
+            i += pointCount + 2;
         }
-        i += pointCount + 2;
     }
     output.close();
     if (std::rename(scratch.c_str(), forwardPath.c_str()) != 0) {
         std::remove(scratch.c_str());
         throw UniversalError("Could not install combined observer VTK");
     }
-    std::remove(greyPath.c_str());
+    if (includeGrey)
+        std::remove(greyPath.c_str());
 }
 
 void PromoteFile(std::string const& source, std::string const& destination)
@@ -255,21 +259,30 @@ void MergeHdf5(
     ForwardPostprocessResult const& forward,
     ForwardPostprocessResult const& grey)
 {
+    bool const hasGreyScratch = grey.ran;
     std::string const scratchPath = GreyHdf5ScratchPath(config);
     size_t previousSegments = 0;
     {
         H5::H5File destination(config.outputPath, H5F_ACC_RDWR);
-        H5::H5File source(scratchPath, H5F_ACC_RDONLY);
         hid_t const dst = destination.getId();
-        hid_t const src = source.getId();
         CreateGroup(dst, "/passes/forward");
         CreateGroup(dst, "/passes/grey");
         CreateGroup(dst, "/photosphere");
-        for (char const* group : {"/tally", "/adaptive", "/diagnostics",
-                                  "/statistics_state", "/learned_state", "/load_balance"}) {
-            CopyIfPresent(dst, group, dst, std::string("/passes/forward") + group);
-            CopyIfPresent(src, group, dst, std::string("/passes/grey") + group);
-            DeleteIfPresent(dst, group);
+        if (hasGreyScratch) {
+            H5::H5File source(scratchPath, H5F_ACC_RDONLY);
+            hid_t const src = source.getId();
+            for (char const* group : {"/tally", "/adaptive", "/diagnostics",
+                                      "/statistics_state", "/learned_state", "/load_balance"}) {
+                CopyIfPresent(dst, group, dst, std::string("/passes/forward") + group);
+                CopyIfPresent(src, group, dst, std::string("/passes/grey") + group);
+                DeleteIfPresent(dst, group);
+            }
+        } else {
+            for (char const* group : {"/tally", "/adaptive", "/diagnostics",
+                                      "/statistics_state", "/learned_state", "/load_balance"}) {
+                CopyIfPresent(dst, group, dst, std::string("/passes/forward") + group);
+                DeleteIfPresent(dst, group);
+            }
         }
         previousSegments = CopyRestartHistory(dst, config.restartFrom);
     }
@@ -414,7 +427,8 @@ void MergeHdf5(
     writer.WriteElement("/passes/grey/summary/doppler_work", grey.dopplerWork);
     writer.Close();
 
-    std::remove(scratchPath.c_str());
+    if (hasGreyScratch)
+        std::remove(scratchPath.c_str());
 }
 
 } // namespace
@@ -454,7 +468,7 @@ void FinalizeResultBundle(
     MergeHdf5(
         passConfig, finalConfig.outputPath, effectiveConfig, scenarioName,
         runtime, forward, grey);
-    MergeVtk(passConfig);
+    MergeVtk(passConfig, grey.ran);
     PromoteFile(passConfig.outputPath, finalConfig.outputPath);
     std::string const passVtk = BaseVtkOutputPath(passConfig);
     std::string const finalVtk = BaseVtkOutputPath(finalConfig);

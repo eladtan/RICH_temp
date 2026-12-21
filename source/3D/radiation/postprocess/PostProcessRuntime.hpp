@@ -259,6 +259,8 @@ public:
 
     bool ComptonIncludedInTransport() const override { return true; }
 
+    bool hasPiecewiseConstantGroupOpacities() const override { return true; }
+
     double CalcFreeElectronsPerAmu(ComputationalCell3D const& cell) const override
     {
         return CalcFreeElectronsPerAmuAtTemperature(cell, cell.temperature);
@@ -371,6 +373,12 @@ public:
     bool fluxSourceEnabled = false;
     double fluxSourceTau = 0.0;
     std::vector<Vector3D> fluxSourceDirections;
+    // Angular patch directions used for NetReflective per-patch flux scaling.
+    // Frozen on the first source setup so every later rebuild — including
+    // RunGreyPostprocess after runtime.observer is released — uses the same
+    // patch grid even when fluxSourceDirections has more construction rays
+    // than observers.
+    std::vector<Vector3D> fluxSourcePatchDirections;
     std::vector<double> fluxSourceRadius;
     std::vector<int> fluxSourceRadiusDirectlyResolved;
     // Probe channels kept for diagnostics: the grey radius per direction, and in

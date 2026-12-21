@@ -404,7 +404,8 @@ AdaptiveGroupSourceUpdateSummary UpdateAdaptiveSourceGroupScores(
     Config const& cfg,
     AdaptiveGroupSourceState& groupState,
     int rank,
-    int mpiSize);
+    int mpiSize,
+    std::vector<SourceCellEmission> const& localEmission = {});
 void PrintAdaptiveIterationSummary(
     std::string const& label,
     AdaptiveSourceState const& state,
@@ -466,11 +467,15 @@ std::unordered_map<size_t, std::array<double, ENERGY_GROUPS_NUM>> BuildGroupScor
     AdaptiveGroupSourceState const& groupState,
     std::vector<ComputationalCell3D> const& localCells,
     size_t nCells);
-// Integrated plus group-layer score of every cell in this rank's shard (both
-// maps are sharded by the same owner hash, so this is local).
+// Integrated plus group-layer score of every cell in this rank's shard.
+// Collective on MPI_COMM_WORLD: when both maps have positive global totals,
+// the group-layer scores are rescaled globally so their total equals
+// groupToIntegratedWeight * (global integrated total), keeping the multi-band
+// group layer balanced with the integrated observer-equity layer.
 std::unordered_map<size_t, double> BuildCombinedSourceScoresForIMC(
     AdaptiveSourceState const& integratedState,
-    AdaptiveGroupSourceState const& groupState);
+    AdaptiveGroupSourceState const& groupState,
+    double groupToIntegratedWeight = 1.0);
 // The opacity scale factor alpha of one cell at its temperature, before the
 // alpha bounds: the factor on its group absorption that reproduces the grey
 // Planck (mode Planck) or Rosseland (mode Rosseland) mean. `opacity` must be

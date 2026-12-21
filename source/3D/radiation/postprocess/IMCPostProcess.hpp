@@ -243,6 +243,11 @@ struct PostProcessConfig
         bool enabled = true;
     } photosphere;
 
+    struct Grey
+    {
+        bool enabled = true;
+    } grey;
+
     struct FluxSource
     {
         bool enabled = false;
@@ -283,6 +288,13 @@ struct PostProcessConfig
         FluxSourceSpectrumTemperature spectrumTemperature = FluxSourceSpectrumTemperature::Radiation;
         FluxSourceFaceFlux faceFlux = FluxSourceFaceFlux::Auto;
         FluxSourceBoundaryMode boundaryMode = FluxSourceBoundaryMode::NetReflective;
+        // After Photosphere #2, prune redundant deep interior cells inside the
+        // CER while preserving the exact Voronoi geometry of all exterior cells
+        // and CER faces via S' = E union B_in union C.
+        bool pruneInterior = true;
+        // Target global number of coarse interior sites C kept from I \ B_in
+        // to keep interior Delaunay tetrahedra well-conditioned (0 drops all).
+        size_t pruneInteriorCoarseTarget = 100000;
     } fluxSource;
 
     // Thermal emission from every cell outside the flux-source surface at its
@@ -329,6 +341,9 @@ struct PostProcessConfig
         size_t learnedPhotonsPerCellBudgetGrey = 500;
         size_t learnedMinPhotons = 1;
         size_t learnedMaxPhotons = 50000;
+        // Global target total packets per final generation for learned volume
+        // emission cells (0 = off; uses learnedPhotonsPerCellBudget * learnedVolumeCells).
+        size_t targetPacketsPerGen = 0;
         // Limit each outside cell's net emission to what the hydro's Fleck
         // step removes per hydro time, (aT^4 - E) V / (beta t_hydro). A cell
         // whose cooling time is far shorter than the hydro step stays too hot
@@ -504,7 +519,10 @@ struct PostProcessConfig
     {
         bool measured = true;
         double weightCompression = -1.0;
-        double imbalanceThreshold = 2.0;
+        // Minimum rank step imbalance (max / mean) required to trigger a
+        // periodic final measured load balance; 0 disables the gate (always
+        // rebalance on the periodic schedule).
+        double imbalanceThreshold = 0.0;
         size_t cooldownGenerations = 2;
         size_t maxRebalances = 6;
         // Rebalance on the measured costs after every finalPeriod-th final

@@ -582,6 +582,7 @@ std::vector<Option> MakeRegistry(PostProcessConfig& c)
     AddDouble(options, "polarization.depolarization-scatterings", "Depolarization scattering scale.", c.polarization.depolarizationScatterings);
     AddString(options, "polarization.accelerated-closure", "Accelerated-polarization closure name.", c.polarization.acceleratedClosure);
     AddBool(options, "photosphere.enabled", "Calculate observer photospheres.", c.photosphere.enabled);
+    AddBool(options, "grey.enabled", "Run the grey control pass after the multigroup pass.", c.grey.enabled);
 
     AddBool(options, "flux-source.enabled", "Compare against an FLD boundary source.", c.fluxSource.enabled);
     AddDouble(options, "flux-source.thermalization-tau", "Flux-source thermalization optical depth.", c.fluxSource.thermalizationTau);
@@ -597,6 +598,8 @@ std::vector<Option> MakeRegistry(PostProcessConfig& c)
     AddFluxSourceSpectrumTemperature(options, c.fluxSource.spectrumTemperature);
     AddFluxSourceFaceFlux(options, c.fluxSource.faceFlux);
     AddFluxSourceBoundaryMode(options, c.fluxSource.boundaryMode);
+    AddBool(options, "flux-source.prune-interior", "Prune redundant deep interior cells inside the CER after Photosphere #2 while preserving exact exterior Voronoi geometry.", c.fluxSource.pruneInterior);
+    AddSize(options, "flux-source.prune-interior-coarse-target", "Target number of coarse interior sites retained inside the CER boundary shell during interior pruning (0 keeps only the shell).", c.fluxSource.pruneInteriorCoarseTarget);
     AddBool(options, "volume-emission.enabled", "Thermal emission from cells outside the flux-source surface.", c.volumeEmission.enabled);
     AddDouble(options, "volume-emission.cutoff-fraction", "Minimum cell luminosity as a fraction of the total emission.", c.volumeEmission.cutoffFraction);
     AddSize(options, "volume-emission.burnin-packets-target", "Volume packets per burn-in generation (cell subsampling).", c.volumeEmission.burninPacketsTarget);
@@ -609,6 +612,7 @@ std::vector<Option> MakeRegistry(PostProcessConfig& c)
     AddSize(options, "volume-emission.learned-photons-per-cell-budget-grey", "Grey-pass average packets per learned volume cell per final generation (0 = same as MG).", c.volumeEmission.learnedPhotonsPerCellBudgetGrey);
     AddSize(options, "volume-emission.learned-min-photons", "Minimum packets per learned volume cell.", c.volumeEmission.learnedMinPhotons);
     AddSize(options, "volume-emission.learned-max-photons", "Maximum packets per learned volume cell.", c.volumeEmission.learnedMaxPhotons);
+    AddSize(options, "volume-emission.target-packets-per-gen", "Target total packets per final generation for learned volume cells (0 = off; caps learned-photons-per-cell-budget * learned volume cells).", c.volumeEmission.targetPacketsPerGen);
     AddBool(options, "volume-emission.cooling-limit", "Limit each outside cell's net emission to the hydro's Fleck-limited cooling rate (aT^4 - E) V / (beta t_hydro).", c.volumeEmission.coolingLimit);
     AddDouble(options, "volume-emission.cooling-limit-cfl", "Courant number for the hydro time step of the cooling limit, in (0, 1).", c.volumeEmission.coolingLimitCfl);
     AddDouble(options, "volume-emission.cooling-limit-dt", "Hydro time step [s] for the cooling limit; 0 uses the Courant step.", c.volumeEmission.coolingLimitDt);
@@ -689,7 +693,7 @@ std::vector<Option> MakeRegistry(PostProcessConfig& c)
 
     AddBool(options, "load-balance.measured", "Use measured first-generation load balancing.", c.loadBalance.measured);
     AddDouble(options, "load-balance.weight-compression", "Measured load-weight compression, or -1 for automatic.", c.loadBalance.weightCompression);
-    AddDouble(options, "load-balance.imbalance-threshold", "Imbalance ratio that triggers adaptive repartitioning.", c.loadBalance.imbalanceThreshold);
+    AddDouble(options, "load-balance.imbalance-threshold", "Minimum rank step imbalance (max/mean) required to trigger a periodic final measured rebalance (0 = always rebalance on schedule).", c.loadBalance.imbalanceThreshold);
     AddSize(options, "load-balance.cooldown-generations", "Generations between adaptive rebalances.", c.loadBalance.cooldownGenerations);
     AddBool(options, "load-balance.clamp-to-active-mean", "Cap measured cell costs relative to the mean of the cells that did work, not of all cells.", c.loadBalance.clampToActiveMean);
     AddDouble(options, "load-balance.clamp-factor", "Measured cell-cost cap factor; 0 keeps the built-in 30.", c.loadBalance.clampFactor);

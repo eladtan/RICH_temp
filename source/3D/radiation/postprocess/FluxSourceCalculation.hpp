@@ -61,6 +61,14 @@ void ConfigureFluxSourceForCurrentDecomposition(
     bool multigroupPass,
     std::vector<std::uint8_t> const* fleckZeroMask = nullptr);
 
+// Prunes redundant deep interior cells inside the CER after Photosphere #2
+// using the exact Voronoi sandwich set S' = E union B_in union C, rebuilds
+// the tessellation and transport runtime, and preserves every exterior cell's
+// Voronoi geometry and every CER face identically. Collective.
+void PruneInteriorCellsAfterPhotosphere(
+    Config const& cfg,
+    PostprocessRuntime& runtime);
+
 FluxSourcePolarizationSummary ComputeFluxSourcePolarizationSummary(
     SphericalObserver::ObserverQualitySnapshot const& snapshot);
 

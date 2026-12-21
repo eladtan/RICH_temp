@@ -22,10 +22,12 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -749,6 +751,73 @@ void TestCorrugatedSawtoothCavity()
                     " signed=" + std::to_string(tableSignedSum));
         Require(rtNet->fluxSourceInjectedLuminosity < rtLegacy->fluxSourceInjectedLuminosity,
                 "Test 2b NetReflective should inject strictly less than LegacyClipped ratchet");
+
+        // NetReflective grey-pass transition: observer has 1 coarse direction while
+        // fluxSourceDirections has 16 finer directions (one per checkerboard column),
+        // mirroring constructionRays > observer.count. After observer.reset() (as in
+        // RunGreyPostprocess), rebuilding must keep the frozen observer patch grid
+        // instead of falling back to the 16 construction-ray directions.
+        {
+            auto makeFineDirections = [&](Vector3D const& center) {
+                std::vector<Vector3D> dirs;
+                double const cellWidth = 2.0 * setup.halfL / 4.0;
+                for (std::size_t iy = 0; iy < 4; ++iy) {
+                    for (std::size_t iz = 0; iz < 4; ++iz) {
+                        double const y = -setup.halfL + (static_cast<double>(iy) + 0.5) * cellWidth;
+                        double const z = -setup.halfL + (static_cast<double>(iz) + 0.5) * cellWidth;
+                        Vector3D d = Vector3D(0.0, y, z) - center;
+                        d *= 1.0 / abs(d);
+                        dirs.push_back(d);
+                    }
+                }
+                return dirs;
+            };
+            auto setFineRays = [&](PostprocessRuntime& rt, Config const& cfgFine) {
+                auto dirs = makeFineDirections(cfgFine.center);
+                std::size_t const nDirs = dirs.size();
+                rt.fluxSourceDirections = std::move(dirs);
+                rt.fluxSourceRadiusDirectlyResolved.assign(nDirs, 1);
+                rt.fluxSourceRadius.assign(nDirs, 100.0 * setup.halfL);
+                rt.fluxSourceSmoothedRadius.assign(nDirs, 100.0 * setup.halfL);
+                rt.fluxSourceSurfacePhotosphere.assign(nDirs, -1.0);
+                rt.fluxSourceGreyPhotosphere.assign(nDirs, -1.0);
+                rt.fluxSourceGreyPhotosphereResolved.assign(nDirs, 0);
+            };
+
+            // Sanity check that the 16 fine directions genuinely produce a strictly
+            // larger NetReflective luminosity than the 1-observer patch grid (so a
+            // fallback after observer.reset() would exceed the 1e-8 rebuild guard).
+            Config cfgFineOnly;
+            auto rtFineOnly = MakeSawtoothRuntime(setup, eos, opacity, params, cfgFineOnly);
+            cfgFineOnly.fluxSourceBoundaryMode = FluxSourceBoundaryMode::NetReflective;
+            setFineRays(*rtFineOnly, cfgFineOnly);
+            rtFineOnly->observer.reset();
+            RadiationIMC physFineOnly(setup.tess, boundary, setup.cells, setup.extensives, eos, opacity, params);
+            ConfigureFluxSourceForCurrentDecomposition(cfgFineOnly, *rtFineOnly, physFineOnly, *opacity, true);
+            Require(rtFineOnly->fluxSourceRawLuminosity > 1.05 * tableSignedSum,
+                    "Test 2b fine-ray NetReflective baseline did not diverge from coarse observer patch grid");
+
+            Config cfgGreyReset;
+            auto rtGreyReset = MakeSawtoothRuntime(setup, eos, opacity, params, cfgGreyReset);
+            cfgGreyReset.fluxSourceBoundaryMode = FluxSourceBoundaryMode::NetReflective;
+            setFineRays(*rtGreyReset, cfgGreyReset);
+            RadiationIMC physMgReset(setup.tess, boundary, setup.cells, setup.extensives, eos, opacity, params);
+            ConfigureFluxSourceForCurrentDecomposition(cfgGreyReset, *rtGreyReset, physMgReset, *opacity, true);
+            Require(rtGreyReset->fluxSourcePatchDirections.size() == 1,
+                    "Test 2b NetReflective did not freeze observer patch directions on first setup");
+            Require(RelDiff(rtGreyReset->fluxSourceRawLuminosity, tableSignedSum) < 1.0e-12,
+                    "Test 2b NetReflective coarse-observer setup luminosity mismatch");
+
+            // Simulate RunGreyPostprocess releasing the MG observer before rebuilding CER sources.
+            rtGreyReset->observer.reset();
+            RadiationIMC physGreyReset(setup.tess, boundary, setup.cells, setup.extensives, eos, opacity, params);
+            ConfigureFluxSourceForCurrentDecomposition(cfgGreyReset, *rtGreyReset, physGreyReset, *opacity, false);
+            Require(rtGreyReset->fluxSourcePatchDirections.size() == 1,
+                    "Test 2b NetReflective patch directions changed after observer.reset()");
+            Require(RelDiff(rtGreyReset->fluxSourceRawLuminosity, tableSignedSum) < 1.0e-12 &&
+                        RelDiff(rtGreyReset->fluxSourceInjectedLuminosity, tableSignedSum) < 1.0e-12,
+                    "Test 2b NetReflective grey rebuild after observer.reset() altered luminosity");
+        }
 
         // Marshak mode: dedicated runtime, first setup at scale=1.0, then rebuild at scale=2.0.
         // Verifies BOTH cerScale scaling ONLY 0.5*L_n AND rebuild rawLuminosity invariance!
@@ -1577,6 +1646,512 @@ void TestObserverLedgerAndHdf5()
     std::cout << "PASS: Test 5 (SphericalObserver HDF5 & statistics round-trip + Schema-2/3 compat)\n";
 }
 
+// ============================================================================
+// Test 6 (Tier-3 Fix #2): STAMGopacityMC flat (abs, scat) cache bit-for-bit
+//                         parity across Doppler shifts, rosselandScale_, and T
+//                         updates + continuous-opacity opt-in guard
+// ============================================================================
+class UncachedSTAMGWrapper final : public OpacityCalculator
+{
+public:
+    explicit UncachedSTAMGWrapper(std::shared_ptr<imc_postprocess_tde::STAMGopacityMC> inner)
+        : inner_(std::move(inner))
+    {
+        energy_groups_boundary = inner_->energy_groups_boundary;
+        energy_groups_center = inner_->energy_groups_center;
+    }
+
+    bool hasPiecewiseConstantGroupOpacities() const override { return false; }
+
+    double CalcPlanckOpacity(ComputationalCell3D const& cell) const override
+    { return inner_->CalcPlanckOpacity(cell); }
+    double CalcPlanckOpacityAtTemperature(ComputationalCell3D const& cell, double T) const override
+    { return inner_->CalcPlanckOpacityAtTemperature(cell, T); }
+    double CalcAbsorptionOpacity(ComputationalCell3D const& cell, double energy) const override
+    { return inner_->CalcAbsorptionOpacity(cell, energy); }
+    double CalcAbsorptionOpacityAtTemperature(ComputationalCell3D const& cell, double energy, double T) const override
+    { return inner_->CalcAbsorptionOpacityAtTemperature(cell, energy, T); }
+    double CalcScatteringOpacity(ComputationalCell3D const& cell) const override
+    { return inner_->CalcScatteringOpacity(cell); }
+    double CalcScatteringOpacityAtTemperature(ComputationalCell3D const& cell, double T) const override
+    { return inner_->CalcScatteringOpacityAtTemperature(cell, T); }
+    double CalcScatteringOpacity(ComputationalCell3D const& cell, double energy) const override
+    { return inner_->CalcScatteringOpacity(cell, energy); }
+    double CalcScatteringOpacityAtTemperature(ComputationalCell3D const& cell, double energy, double T) const override
+    { return inner_->CalcScatteringOpacityAtTemperature(cell, energy, T); }
+    double CalcDiffusionCoefficient(ComputationalCell3D const& cell) const override
+    { return static_cast<OpacityCalculator const*>(inner_.get())->CalcDiffusionCoefficient(cell); }
+    double CalcDiffusionCoefficient(ComputationalCell3D const& cell, double energy) const override
+    { return inner_->CalcDiffusionCoefficient(cell, energy); }
+    bool ComptonIncludedInTransport() const override
+    { return inner_->ComptonIncludedInTransport(); }
+    double CalcFreeElectronsPerAmu(ComputationalCell3D const& cell) const override
+    { return inner_->CalcFreeElectronsPerAmu(cell); }
+    double CalcFreeElectronsPerAmuAtTemperature(ComputationalCell3D const& cell, double T) const override
+    { return inner_->CalcFreeElectronsPerAmuAtTemperature(cell, T); }
+
+private:
+    std::shared_ptr<imc_postprocess_tde::STAMGopacityMC> inner_;
+};
+
+void TestSTAMGOpacityCacheParity()
+{
+    using namespace imc_postprocess_tde;
+    fs::path const tmpDir = fs::path("imc_postprocess_cer_boundary_sta_cache_tmp");
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir);
+    std::string const staDir = tmpDir.string() + "/";
+
+    auto writeVec = [&](std::string const& name, std::vector<double> const& vals) {
+        std::ofstream f(staDir + name);
+        f << std::setprecision(17);
+        for (double v : vals)
+            f << v << "\n";
+    };
+    writeVec("frequency_edges.txt", {0.01, 2.0, 8.0, 30.0, 1000.0});
+    writeVec("T.txt", {1.0e4 / 11604.5, 4.0e4 / 11604.5, 2.0e5 / 11604.5});
+    writeVec("rho.txt", {1.0e-14, 1.0e-11, 1.0e-8});
+
+    // 3 densities x 3 temperatures with distinct per-group mass opacities (cm^2/g;
+    // STAMGopacityMC multiplies by rho ~ 2e-12 g/cm^3 -> on dx=1e12 cm, tau_cell ~ 0.1..160).
+    std::array<std::vector<double>, 4> const absGrids = {{
+        {0.50, 0.80, 1.20,  1.00, 1.50, 2.50,  2.00, 3.50, 6.00},
+        {4.00, 2.50, 1.50,  8.00, 5.00, 3.00,  16.0, 10.0, 6.00},
+        {25.0, 18.0, 9.00,  40.0, 28.0, 14.0,  80.0, 55.0, 26.0},
+        {1.50, 3.00, 5.00,  3.00, 6.00, 10.0,  6.00, 12.0, 20.0},
+    }};
+    std::array<std::vector<double>, 4> const scatGrids = {{
+        {0.20, 0.30, 0.34,  0.22, 0.32, 0.35,  0.25, 0.34, 0.36},
+        {0.40, 0.55, 0.60,  0.45, 0.60, 0.65,  0.50, 0.65, 0.70},
+        {0.80, 1.10, 1.20,  0.90, 1.20, 1.30,  1.00, 1.30, 1.40},
+        {0.31, 0.36, 0.38,  0.33, 0.37, 0.39,  0.34, 0.38, 0.40},
+    }};
+    for (std::size_t g = 0; g < 4; ++g) {
+        std::vector<double> ross(9, 0.0);
+        for (std::size_t k = 0; k < 9; ++k)
+            ross[k] = absGrids[g][k] + scatGrids[g][k];
+        std::string const gs = std::to_string(g + 1);
+        writeVec("sigma_absorption_rossland_" + gs + ".txt", absGrids[g]);
+        writeVec("sigma_scattering_planck_" + gs + ".txt", scatGrids[g]);
+        writeVec("sigma_rossland_" + gs + ".txt", ross);
+    }
+
+    auto staOp = std::make_shared<STAMGopacityMC>(staDir);
+    auto uncachedOp = std::make_shared<UncachedSTAMGWrapper>(staOp);
+    Require(staOp->hasPiecewiseConstantGroupOpacities(),
+            "Test 6 STAMGopacityMC::hasPiecewiseConstantGroupOpacities() must be true");
+    Require(!uncachedOp->hasPiecewiseConstantGroupOpacities(),
+            "Test 6 UncachedSTAMGWrapper::hasPiecewiseConstantGroupOpacities() must be false");
+
+    // Continuous / non-STA OpacityCalculator subclasses keep opt-in flag == false by default.
+    std::array<double, ENERGY_GROUPS_NUM + 1> bounds{};
+    for (std::size_t g = 0; g <= ENERGY_GROUPS_NUM; ++g)
+        bounds[g] = staOp->energy_groups_boundary[g];
+    CerTestOpacity continuousOp(bounds, {0.5, 1.0, 2.0, 0.2}, 0.3, false);
+    Require(!continuousOp.hasPiecewiseConstantGroupOpacities(),
+            "Test 6 non-STA / continuous OpacityCalculator must default hasPiecewiseConstantGroupOpacities() == false");
+
+    // Build a 3x3x3 moving-fluid mesh (strong Doppler shifts, beta ~ 0.05) and
+    // compare cached STAMGopacityMC vs UncachedSTAMGWrapper bit-for-bit across:
+    //  - Pass 1: unscaled, Fleck=1 & Fleck=0, with moving velocities + DDMC
+    //  - Pass 2: after SetRosselandScaleFactors + cell.temperature mutation on the SAME RadiationIMC
+    double const L = 3.0e12;
+    double const dx = L / 3.0;
+    Voronoi3D tess(Vector3D(0.0, 0.0, 0.0), Vector3D(L, L, L));
+    std::vector<Vector3D> pts;
+    for (int ix = 0; ix < 3; ++ix)
+        for (int iy = 0; iy < 3; ++iy)
+            for (int iz = 0; iz < 3; ++iz)
+                pts.emplace_back((ix + 0.5) * dx, (iy + 0.5) * dx, (iz + 0.5) * dx);
+    tess.Build(pts);
+    std::size_t const n = tess.GetPointNo();
+
+    auto makeCells = [&]() {
+        std::vector<ComputationalCell3D> c(n);
+        std::vector<Conserved3D> e(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            Vector3D const p = tess.GetMeshPoint(i);
+            double const rho = 2.0e-12 * (1.0 + 0.4 * static_cast<double>(i % 5));
+            double const T = 2.5e4 * (1.0 + 0.25 * static_cast<double>(i % 4));
+            c[i].ID = i;
+            c[i].density = rho;
+            c[i].temperature = T;
+            c[i].internal_energy = 1.0e8 * T;
+            c[i].pressure = (2.0 / 3.0) * rho * c[i].internal_energy;
+            // Non-uniform 3D velocity field (~0.04c-0.06c) to exercise Doppler shifts.
+            c[i].velocity = Vector3D(
+                0.04 * CG::speed_of_light * (p.x / L - 0.5) * 2.0,
+                -0.03 * CG::speed_of_light * (p.y / L - 0.5) * 2.0,
+                0.02 * CG::speed_of_light * (p.z / L - 0.5) * 2.0);
+            c[i].Erad = CG::radiation_constant * std::pow(T, 4) / rho;
+            PrimitiveToConserved(c[i], tess.GetVolume(i), e[i]);
+        }
+        return std::make_pair(std::move(c), std::move(e));
+    };
+
+    auto eos = std::make_shared<IdealGas>(5.0 / 3.0, 1.0e8, 1.0, 0.0);
+    auto bndCached = std::make_shared<RigidBoundary3D>(tess);
+    auto bndUncached = std::make_shared<RigidBoundary3D>(tess);
+
+    RadiationIMCParameters params;
+    params.newPhotonsPerCell = 1;
+    params.withMultigroupOpacity = true;
+    params.withDDMC = true;
+    params.withMultigroupDDMC = true;
+    params.ddmcMinCellOpticalDepth = 5.0;
+    params.withCompton = false;
+    params.withRandomWalk = false;
+    params.withHydro = false;
+    params.noHydroFeedback = true;
+    params.withEgTimeAvg = true;
+#ifdef MONTECARLO_POLARIZATION
+    params.withPolarization = false;
+    params.postProcess.polarization.enabled = false;
+#endif
+    params.energyBoundaries = bounds;
+    params.energyBoundariesProvided = true;
+    params.postProcess.enabled = true;
+    params.postProcess.sourceDt = 15.0;
+    params.postProcess.transportTime = 15.0;
+    params.postProcess.useCellVelocities = true;
+
+    auto seedParticles = [&](double dtStep, std::uint64_t seed) {
+        std::vector<STORM::Particle<Vector3D>> out;
+        std::mt19937_64 rng(seed);
+        std::uniform_real_distribution<double> u01(1e-6, 1.0 - 1e-6);
+        std::uniform_real_distribution<double> uOff(-0.4 * dx, 0.4 * dx);
+        std::size_t pid = 1;
+        for (std::size_t i = 0; i < n; ++i) {
+            Vector3D const ctr = tess.GetMeshPoint(i);
+            for (std::size_t p = 0; p < 12; ++p) {
+                std::size_t const g = p % ENERGY_GROUPS_NUM;
+                double const freq = bounds[g] * std::pow(bounds[g + 1] / bounds[g], u01(rng));
+                double const mu = 2.0 * u01(rng) - 1.0;
+                double const sinT = std::sqrt(std::max(0.0, 1.0 - mu * mu));
+                double const phi = 2.0 * kPi * u01(rng);
+                STORM::Particle<Vector3D> pt;
+                pt.id = pid++;
+                pt.sourceCellID = i;
+                pt.cellIndex = i;
+                pt.cellID = i;
+                pt.location = ctr + Vector3D(uOff(rng), uOff(rng), uOff(rng));
+                pt.velocity = Vector3D(sinT * std::cos(phi), sinT * std::sin(phi), mu) * CG::speed_of_light;
+                pt.frequency = freq;
+                pt.weight = 1.0e40;
+                pt.initialWeight = 1.0e40;
+                pt.timeLeft = dtStep;
+                pt.rngKey = 0x517cc1b727220a95ULL ^ (pt.id * 0x9e3779b97f4a7c15ULL);
+                pt.rngCounter = 0;
+                out.push_back(pt);
+            }
+        }
+        return out;
+    };
+
+    for (bool withDdmc : {false, true}) {
+    for (bool fleckZero : {false, true}) {
+        RadiationIMCParameters runParams = params;
+        runParams.withDDMC = withDdmc;
+        runParams.withMultigroupDDMC = withDdmc;
+        staOp->SetRosselandScaleFactors({});
+        auto [cellsA, extA] = makeCells();
+        auto [cellsB, extB] = makeCells();
+        auto obsA = std::make_shared<SphericalObserver>(
+            Vector3D(0.5 * L, 0.5 * L, 0.5 * L), 2.0 * L, 4, staOp->energy_groups_boundary);
+        auto obsB = std::make_shared<SphericalObserver>(
+            Vector3D(0.5 * L, 0.5 * L, 0.5 * L), 2.0 * L, 4, staOp->energy_groups_boundary);
+
+        auto physA = std::make_shared<RadiationIMC>(tess, bndCached, cellsA, extA, eos, staOp, runParams);
+        auto physB = std::make_shared<RadiationIMC>(tess, bndUncached, cellsB, extB, eos, uncachedOp, runParams);
+        physA->setObserver(obsA);
+        physB->setObserver(obsB);
+        physA->setPostProcessForceFleckZero(fleckZero);
+        physB->setPostProcessForceFleckZero(fleckZero);
+
+        auto popA = std::make_shared<NoPopulationControl3D>(tess);
+        auto popB = std::make_shared<NoPopulationControl3D>(tess);
+        auto mgrA = MakeManager(tess, physA, popA, bndCached);
+        auto mgrB = MakeManager(tess, physB, popB, bndUncached);
+
+        auto verifyExactParity = [&](std::string const& tag) {
+            auto const& egA = physA->getEgTimeAvg();
+            auto const& egB = physB->getEgTimeAvg();
+            auto const& erA = physA->getEradTimeAvg();
+            auto const& erB = physB->getEradTimeAvg();
+            Require(egA.size() == n && egB.size() == n, "Test 6 " + tag + " Eg size mismatch");
+            double sumEg = 0.0;
+            for (std::size_t i = 0; i < n; ++i) {
+                Require(erA[i] == erB[i],
+                        "Test 6 " + tag + " Erad_time_avg bit mismatch at cell " + std::to_string(i));
+                for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+                    Require(egA[i][g] == egB[i][g],
+                            "Test 6 " + tag + " Eg_time_avg bit mismatch at cell " + std::to_string(i) +
+                            " g=" + std::to_string(g));
+                    sumEg += egA[i][g];
+                }
+            }
+            Require(sumEg > 0.0, "Test 6 " + tag + " zero Eg_time_avg");
+            Require(physA->getDDMCStepCount() == physB->getDDMCStepCount() &&
+                    obsA->getAbsorbedEnergy() == obsB->getAbsorbedEnergy() &&
+                    obsA->getDopplerWork() == obsB->getDopplerWork() &&
+                    obsA->getTimedOutEnergy() == obsB->getTimedOutEnergy(),
+                    "Test 6 " + tag + " observer/DDMC tally bit mismatch");
+            auto const& pA = mgrA.getParticles();
+            auto const& pB = mgrB.getParticles();
+            Require(pA.size() == pB.size(), "Test 6 " + tag + " surviving particle count mismatch");
+            for (std::size_t k = 0; k < pA.size(); ++k) {
+                // Note: DDMC census position reconstruction uses thread_local RandomInCell RNG,
+                // so check full location parity when !withDdmc and exact (id, cell, freq, weight) always.
+                bool const locOk = withDdmc ||
+                    (pA[k].location.x == pB[k].location.x &&
+                     pA[k].location.y == pB[k].location.y &&
+                     pA[k].location.z == pB[k].location.z);
+                Require(pA[k].id == pB[k].id &&
+                        pA[k].cellIndex == pB[k].cellIndex &&
+                        pA[k].frequency == pB[k].frequency &&
+                        pA[k].weight == pB[k].weight &&
+                        locOk,
+                        "Test 6 " + tag + " surviving particle bit mismatch at k=" + std::to_string(k));
+            }
+            return std::vector<std::array<double, ENERGY_GROUPS_NUM>>(egA.begin(), egA.end());
+        };
+
+        // Step 1: unscaled (reseed thread_local RandomInCell RNG identically before each step
+        // so preStep thermal births and DDMC census positions are bit-for-bit deterministic!)
+        std::string const modeTag = std::string(withDdmc ? "DDMC_" : "IMC_") + (fleckZero ? "Fleck0" : "Fleck1");
+        auto const init1 = seedParticles(15.0, fleckZero ? 20262001ULL : 20262002ULL);
+        mgrA.getParticles() = init1;
+        mgrB.getParticles() = init1;
+        random_in_cell_detail::GetRNG().seed(999111ULL);
+        mgrA.step(cellsA, 15.0);
+        random_in_cell_detail::GetRNG().seed(999111ULL);
+        mgrB.step(cellsB, 15.0);
+        auto const egStep1 = verifyExactParity(modeTag + "_step1");
+
+        // Step 2: update rosselandScale_ AND cell.temperature on the SAME RadiationIMC instances
+        std::unordered_map<size_t, double> scales;
+        for (std::size_t i = 0; i < n; ++i) {
+            scales[cellsA[i].ID] = 0.4 + 2.6 * (static_cast<double>(i % 7) / 6.0);
+            cellsA[i].temperature *= 1.35;
+            cellsB[i].temperature *= 1.35;
+        }
+        staOp->SetRosselandScaleFactors(std::move(scales));
+        auto const init2 = seedParticles(15.0, fleckZero ? 20262001ULL : 20262002ULL);
+        mgrA.getParticles() = init2;
+        mgrB.getParticles() = init2;
+        random_in_cell_detail::GetRNG().seed(999222ULL);
+        mgrA.step(cellsA, 15.0);
+        random_in_cell_detail::GetRNG().seed(999222ULL);
+        mgrB.step(cellsB, 15.0);
+        auto const egStep2 = verifyExactParity(modeTag + "_step2_scaled");
+        double maxPerCellGroupDiff = 0.0;
+        for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+                maxPerCellGroupDiff = std::max(maxPerCellGroupDiff, RelDiff(egStep2[i][g], egStep1[i][g]));
+        Require(maxPerCellGroupDiff > 1.0e-3,
+                "Test 6 " + modeTag + " rosselandScale_ + T update did not refresh cached opacities: maxDiff=" +
+                    std::to_string(maxPerCellGroupDiff));
+    }
+    }
+
+    fs::remove_all(tmpDir, ec);
+    std::cout << "PASS: Test 6 (STAMGopacityMC flat (abs,scat) cache bit-for-bit parity across "
+              << "Doppler shifts, rosselandScale_ & T updates + continuous opacity guard)\n";
+}
+
+// ============================================================================
+// Test 7 (Tier-3 Fix #3): Direct PruneInteriorCellsAfterPhotosphere (E u B_in u C)
+//                         exact Voronoi geometry & CER face invariance
+// ============================================================================
+void TestPruneInteriorCellsAfterPhotosphere()
+{
+    using namespace imc_postprocess_tde;
+    double const eV = 1.602176634e-12;
+    std::array<double, ENERGY_GROUPS_NUM + 1> const bounds = {
+        0.1 * eV, 2.0 * eV, 8.0 * eV, 30.0 * eV, 1.0e3 * eV
+    };
+    double const L = 1.0e14;
+    double const rCer = 0.58 * L; // large enough to enclose ~250+ deep interior cells on 12^3 grid
+    std::size_t const nSide = 12;
+    double const spacing = 2.0 * L / static_cast<double>(nSide);
+    std::mt19937_64 rng(20263001ULL);
+    std::uniform_real_distribution<double> jitter(-0.18, 0.18);
+
+    std::vector<Vector3D> pts;
+    pts.reserve(nSide * nSide * nSide);
+    for (std::size_t ix = 0; ix < nSide; ++ix)
+        for (std::size_t iy = 0; iy < nSide; ++iy)
+            for (std::size_t iz = 0; iz < nSide; ++iz)
+                pts.emplace_back(
+                    -L + (static_cast<double>(ix) + 0.5 + jitter(rng)) * spacing,
+                    -L + (static_cast<double>(iy) + 0.5 + jitter(rng)) * spacing,
+                    -L + (static_cast<double>(iz) + 0.5 + jitter(rng)) * spacing);
+
+    Voronoi3D tess(Vector3D(-L, -L, -L), Vector3D(L, L, L));
+    tess.Build(pts);
+    std::size_t const nBefore = tess.GetPointNo();
+
+    std::vector<ComputationalCell3D> cells(nBefore);
+    std::vector<Conserved3D> extensives(nBefore);
+    ComputationalCell3D::energyBoundaries = bounds;
+    for (std::size_t i = 0; i < nBefore; ++i) {
+        double const r = abs(tess.GetMeshPoint(i));
+        bool const inside = (r < rCer);
+        double const rho = inside ? 1.0e-9 : 1.0e-12 * std::pow(rCer / std::max(r, 1.0e12), 2.0);
+        double const T = inside ? 1.2e5 : 4.0e4 * std::pow(rCer / std::max(r, 1.0e12), 0.4);
+        cells[i].ID = i;
+        cells[i].density = rho;
+        cells[i].temperature = T;
+        cells[i].internal_energy = 1.0e8 * T;
+        cells[i].pressure = (2.0 / 3.0) * rho * cells[i].internal_energy;
+        cells[i].velocity = Vector3D(0.0, 0.0, 0.0);
+        cells[i].Erad = CG::radiation_constant * std::pow(T, 4) / rho;
+        cells[i].Eg.fill(cells[i].Erad / ENERGY_GROUPS_NUM);
+        PrimitiveToConserved(cells[i], tess.GetVolume(i), extensives[i]);
+    }
+
+    auto opacity = std::make_shared<CerTestOpacity>(
+        bounds, std::array<double, ENERGY_GROUPS_NUM>{1.0, 0.5, 0.3, 0.2}, 0.2, false);
+    auto eos = std::make_shared<IdealGas>(5.0 / 3.0, 1.0e8, 1.0, 0.0);
+    auto observer = std::make_shared<SphericalObserver>(
+        Vector3D(0.0, 0.0, 0.0), 0.9 * L, 16, std::vector<double>(bounds.begin(), bounds.end()));
+
+    RadiationIMCParameters params;
+    params.newPhotonsPerCell = 8;
+    params.withMultigroupOpacity = true;
+    params.energyBoundaries = bounds;
+    params.energyBoundariesProvided = true;
+    params.postProcess.enabled = true;
+    params.postProcess.sourceDt = 1.0;
+    params.postProcess.transportTime = 1.0e5;
+
+    auto rt = MakeRuntime(tess, cells, extensives, eos, opacity, observer, params);
+    rt->boundary = std::make_shared<VacuumBoundary3D>(tess);
+    rt->physics = std::make_shared<RadiationIMC>(tess, rt->boundary, cells, extensives, eos, opacity, params);
+    rt->physics->setObserver(observer);
+
+    Config cfg;
+    cfg.center = Vector3D(0.0, 0.0, 0.0);
+    cfg.radius = 0.9 * L;
+    cfg.nObservers = 16;
+    cfg.sourceDt = 1.0;
+    cfg.fluxSourceCompare = true;
+    cfg.fluxSourceRemoveEnclosedOutside = true;
+    cfg.fluxSourceFaceFlux = FluxSourceFaceFlux::Hydro;
+    cfg.fluxSourceSpectrumTemperature = FluxSourceSpectrumTemperature::Radiation;
+    cfg.fluxSourceBoundaryMode = FluxSourceBoundaryMode::NetReflective;
+    cfg.fluxSourcePruneInterior = true;
+    cfg.fluxSourcePruneInteriorCoarseTarget = 15;
+    cfg.opacityScaleMode = OpacityScaleMode::None;
+
+    std::vector<Vector3D> const dirs = MakeFibonacciDirections(64);
+    rt->fluxSourceEnabled = true;
+    rt->fluxSourceDirections = dirs;
+    rt->fluxSourceRadiusDirectlyResolved.assign(dirs.size(), 1);
+    rt->fluxSourceRadius.assign(dirs.size(), rCer);
+    rt->fluxSourceSmoothedRadius.assign(dirs.size(), rCer);
+    rt->fluxSourceSurfacePhotosphere.assign(dirs.size(), -1.0);
+    rt->fluxSourceGreyPhotosphere.assign(dirs.size(), -1.0);
+    rt->fluxSourceGreyPhotosphereResolved.assign(dirs.size(), 0);
+
+    // First setup on full unpruned mesh: builds frozen CER face table.
+    ConfigureFluxSourceForCurrentDecomposition(cfg, *rt, *rt->physics, *opacity, true);
+    double const rawBefore = rt->fluxSourceRawLuminosity;
+    double const injBefore = rt->fluxSourceInjectedLuminosity;
+    Require(rawBefore > 0.0 && injBefore > 0.0 && !rt->fluxSourceFaceTable.empty(),
+            "Test 7 unpruned CER setup produced zero flux/faces");
+
+    // Snapshot exterior cells (mesh point + Voronoi volume) and CER face areas before pruning.
+    auto const outsideBefore = BuildOutsideFluxSourceMask(cfg, *rt);
+    std::unordered_map<size_t, std::pair<Vector3D, double>> extGeomBefore;
+    for (std::size_t i = 0; i < nBefore; ++i) {
+        if (outsideBefore[i] != 0 && rt->fluxSourceEnclosedCellIDs.count(cells[i].ID) == 0)
+            extGeomBefore.emplace(cells[i].ID, std::make_pair(tess.GetMeshPoint(i), tess.GetVolume(i)));
+    }
+    Require(extGeomBefore.size() > 100 && extGeomBefore.size() < nBefore - 100,
+            "Test 7 unexpected exterior cell split: ext=" + std::to_string(extGeomBefore.size()) +
+            " total=" + std::to_string(nBefore));
+
+    auto collectCerFaceAreas = [&]() {
+        auto const outside = BuildOutsideFluxSourceMask(cfg, *rt);
+        std::unordered_map<std::uint64_t, double> faceAreas;
+        std::size_t const nCur = tess.GetPointNo();
+        for (std::size_t f = 0; f < tess.GetTotalFacesNumber(); ++f) {
+            auto const nb = tess.GetFaceNeighbors(f);
+            if (nb.first >= nCur || nb.second >= nCur)
+                continue;
+            bool const out1 = (outside[nb.first] != 0 && rt->fluxSourceEnclosedCellIDs.count(cells[nb.first].ID) == 0);
+            bool const out2 = (outside[nb.second] != 0 && rt->fluxSourceEnclosedCellIDs.count(cells[nb.second].ID) == 0);
+            if (out1 == out2)
+                continue;
+            size_t const outID = out1 ? cells[nb.first].ID : cells[nb.second].ID;
+            size_t const inID = out1 ? cells[nb.second].ID : cells[nb.first].ID;
+            std::uint64_t const key = (static_cast<std::uint64_t>(outID) << 32) | static_cast<std::uint64_t>(inID);
+            faceAreas[key] = tess.GetArea(f);
+        }
+        return faceAreas;
+    };
+    auto const cerFacesBefore = collectCerFaceAreas();
+    Require(!cerFacesBefore.empty(), "Test 7 collected zero CER faces before pruning");
+
+    // Verify pruneInterior=false is a strict no-op.
+    cfg.fluxSourcePruneInterior = false;
+    PruneInteriorCellsAfterPhotosphere(cfg, *rt);
+    Require(tess.GetPointNo() == nBefore, "Test 7 pruneInterior=false altered cell count");
+
+    // Prune interior cells with E u B_in u C (coarse target = 15).
+    cfg.fluxSourcePruneInterior = true;
+    PruneInteriorCellsAfterPhotosphere(cfg, *rt);
+    std::size_t const nAfter = tess.GetPointNo();
+    Require(nAfter < nBefore && nAfter >= extGeomBefore.size(),
+            "Test 7 PruneInteriorCellsAfterPhotosphere did not drop deep interior cells: before=" +
+                std::to_string(nBefore) + " after=" + std::to_string(nAfter));
+
+    // Re-run ConfigureFluxSourceForCurrentDecomposition: its built-in <1e-8
+    // CER topology & luminosity invariance guard MUST pass without throwing!
+    ConfigureFluxSourceForCurrentDecomposition(cfg, *rt, *rt->physics, *opacity, true);
+    Require(RelDiff(rt->fluxSourceRawLuminosity, rawBefore) < 1.0e-12 &&
+                RelDiff(rt->fluxSourceInjectedLuminosity, injBefore) < 1.0e-12,
+            "Test 7 CER luminosity changed after interior pruning");
+
+    // Check EVERY exterior cell's mesh point and Voronoi volume are unchanged (< 1e-12).
+    std::unordered_map<size_t, std::size_t> idToIdxAfter;
+    for (std::size_t i = 0; i < nAfter; ++i)
+        idToIdxAfter[cells[i].ID] = i;
+    double maxVolRel = 0.0;
+    for (auto const& kv : extGeomBefore) {
+        auto const it = idToIdxAfter.find(kv.first);
+        Require(it != idToIdxAfter.end(),
+                "Test 7 exterior cell ID " + std::to_string(kv.first) + " missing after pruning");
+        Vector3D const pAfter = tess.GetMeshPoint(it->second);
+        Require(abs(pAfter - kv.second.first) == 0.0,
+                "Test 7 exterior cell generating site moved after pruning");
+        double const volRel = RelDiff(tess.GetVolume(it->second), kv.second.second);
+        maxVolRel = std::max(maxVolRel, volRel);
+    }
+    Require(maxVolRel < 1.0e-12,
+            "Test 7 exterior cell Voronoi volume changed after pruning: maxVolRel=" + std::to_string(maxVolRel));
+
+    // Check EVERY CER face (outID, inID) and area is preserved identically (< 1e-12).
+    auto const cerFacesAfter = collectCerFaceAreas();
+    Require(cerFacesAfter.size() == cerFacesBefore.size(),
+            "Test 7 CER face count changed after pruning: before=" + std::to_string(cerFacesBefore.size()) +
+                " after=" + std::to_string(cerFacesAfter.size()));
+    double maxAreaRel = 0.0;
+    for (auto const& kv : cerFacesBefore) {
+        auto const it = cerFacesAfter.find(kv.first);
+        Require(it != cerFacesAfter.end(), "Test 7 CER face missing after pruning");
+        maxAreaRel = std::max(maxAreaRel, RelDiff(it->second, kv.second));
+    }
+    Require(maxAreaRel < 1.0e-12,
+            "Test 7 CER face area changed after pruning: maxAreaRel=" + std::to_string(maxAreaRel));
+
+    std::cout << "PASS: Test 7 (PruneInteriorCellsAfterPhotosphere: " << nBefore << " -> " << nAfter
+              << " cells, dropped=" << (nBefore - nAfter)
+              << ", maxExtVolRel=" << maxVolRel << ", maxCerAreaRel=" << maxAreaRel << ")\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1607,6 +2182,8 @@ int main(int argc, char** argv)
             TestDDMCCoreSinkAndFluorescence();
             TestMovingBlackbodyMarshakParity();
             TestObserverLedgerAndHdf5();
+            TestSTAMGOpacityCacheParity();
+            TestPruneInteriorCellsAfterPhotosphere();
             std::cout << "\nALL imc_postprocess_cer_boundary CHECKS PASSED!\n";
         }
     } catch (std::exception const& e) {

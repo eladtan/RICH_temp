@@ -118,6 +118,22 @@ public:
         return this->opacity_->GetPortableThermalFrequencyLaw();
     }
 
+    bool hasPiecewiseConstantGroupOpacities() const override
+    {
+        return this->opacity_ && this->opacity_->hasPiecewiseConstantGroupOpacities();
+    }
+
+    const std::vector<double> &energyGroupsBoundary() const override
+    {
+        static const std::vector<double> empty;
+        return this->opacity_ ? this->opacity_->energy_groups_boundary : empty;
+    }
+
+    void invalidateCache() override
+    {
+        this->cumulativeCacheValid_ = false;
+    }
+
     void reseed(std::uint64_t seed) override
     {
         this->opacity_->rng_.seed(seed);

@@ -83,6 +83,7 @@ struct Config
     CommunicationMode communication = CommunicationMode::Auto;
     bool polarization = true;
     bool photosphere = true;
+    bool greyEnabled = true;
     bool fluxSourceCompare = false;
     double fluxSourceThermalizationTau = 10.0;
     size_t fluxSourceRays = 0; // 0 means use nObservers (backward compatible)
@@ -97,6 +98,8 @@ struct Config
     FluxSourceSpectrumTemperature fluxSourceSpectrumTemperature = FluxSourceSpectrumTemperature::Radiation;
     FluxSourceFaceFlux fluxSourceFaceFlux = FluxSourceFaceFlux::Auto;  // resolved from the snapshot
     FluxSourceBoundaryMode fluxSourceBoundaryMode = FluxSourceBoundaryMode::NetReflective;
+    bool fluxSourcePruneInterior = true;
+    size_t fluxSourcePruneInteriorCoarseTarget = 100000;
     bool volumeEmissionEnabled = false;  // set from the public config (only with the flux source)
     double volumeEmissionCutoffFraction = 1e-10;
     size_t volumeEmissionBurninPacketsTarget = 2000000;
@@ -109,6 +112,7 @@ struct Config
     size_t volumeEmissionLearnedPhotonsPerCellBudgetGrey = 500;  // 0 = same as MG
     size_t volumeEmissionLearnedMinPhotons = 1;
     size_t volumeEmissionLearnedMaxPhotons = 50000;
+    size_t volumeEmissionTargetPacketsPerGen = 0;  // 0 = off
     bool volumeEmissionCoolingLimit = true;
     double volumeEmissionCoolingLimitCfl = 0.25;
     double volumeEmissionCoolingLimitDt = 0.0;  // 0 = Courant step
@@ -159,7 +163,7 @@ struct Config
     double adaptiveObserverDeficitMax = 100.0;
     double adaptiveObserverDeficitEma = 0.8;
     double measuredLBWeightCompression = -1.0;
-    double adaptiveLBImbalanceThreshold = 2.0;
+    double adaptiveLBImbalanceThreshold = 0.0;
     size_t adaptiveLBCooldownGenerations = 2;
     size_t adaptiveLBMaxRebalances = 6;
     size_t measuredLBFinalPeriod = 0;  // 0 = built-in (10; grey without flux source 50)

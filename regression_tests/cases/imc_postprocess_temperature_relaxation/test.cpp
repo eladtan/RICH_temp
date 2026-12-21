@@ -308,6 +308,94 @@ private:
     double sigmaScat_;
 };
 
+// Two-region per-group (sigmaAbs, sigmaScat) opacity in cm^-1 keyed by cell.density:
+// density < threshold -> region A, density >= threshold -> region B (MPI ghost-safe!).
+// Leaves GetPortableAbsorptionLaw() == Unsupported so IMCDDMC.hpp runs directly.
+class PerGroupTwoRegionOpacity final : public OpacityCalculator
+{
+public:
+    PerGroupTwoRegionOpacity(
+        std::array<double, ENERGY_GROUPS_NUM> absA,
+        std::array<double, ENERGY_GROUPS_NUM> scatA,
+        std::array<double, ENERGY_GROUPS_NUM> absB,
+        std::array<double, ENERGY_GROUPS_NUM> scatB,
+        double densityThreshold = 1.5e-12)
+        : absA_(absA), scatA_(scatA), absB_(absB), scatB_(scatB), threshold_(densityThreshold)
+    {
+        energy_groups_boundary = MakeSyntheticGroupBoundaries();
+        for (size_t g = 0; g + 1 < energy_groups_boundary.size(); ++g)
+            energy_groups_center.push_back(
+                std::sqrt(energy_groups_boundary[g] * energy_groups_boundary[g + 1]));
+    }
+    PerGroupTwoRegionOpacity(
+        std::array<double, ENERGY_GROUPS_NUM> absUniform,
+        std::array<double, ENERGY_GROUPS_NUM> scatUniform)
+        : PerGroupTwoRegionOpacity(absUniform, scatUniform, absUniform, scatUniform, 1.0e99) {}
+
+    double CalcPlanckOpacity(ComputationalCell3D const& cell) const override
+    { return CalcPlanckOpacityAtTemperature(cell, cell.temperature); }
+    double CalcPlanckOpacityAtTemperature(ComputationalCell3D const& cell, double T) const override
+    {
+        auto const& absArr = (cell.density < threshold_) ? absA_ : absB_;
+        double const kT = CG::boltzmann_constant * std::max(T, 1.0);
+        double sum = 0.0;
+        for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+            double const a = energy_groups_boundary[g] / kT;
+            double const b = std::min(energy_groups_boundary[g + 1] / kT, 500.0);
+            double const bg = (b > a && a < 500.0) ? planck_integral::planck_integral(a, b) : 0.0;
+            sum += absArr[g] * bg;
+        }
+        return sum;
+    }
+    double CalcScatteringOpacity(ComputationalCell3D const& cell) const override
+    { return CalcScatteringOpacityAtTemperature(cell, cell.temperature); }
+    double CalcScatteringOpacityAtTemperature(ComputationalCell3D const& cell, double T) const override
+    {
+        auto const& scatArr = (cell.density < threshold_) ? scatA_ : scatB_;
+        double const kT = CG::boltzmann_constant * std::max(T, 1.0);
+        double sum = 0.0;
+        for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+            double const a = energy_groups_boundary[g] / kT;
+            double const b = std::min(energy_groups_boundary[g + 1] / kT, 500.0);
+            double const bg = (b > a && a < 500.0) ? planck_integral::planck_integral(a, b) : 0.0;
+            sum += scatArr[g] * bg;
+        }
+        return sum;
+    }
+    double CalcScatteringOpacity(ComputationalCell3D const& cell, double energy) const override
+    { return CalcScatteringOpacityAtTemperature(cell, energy, cell.temperature); }
+    double CalcScatteringOpacityAtTemperature(ComputationalCell3D const& cell, double energy, double) const override
+    {
+        auto const& scatArr = (cell.density < threshold_) ? scatA_ : scatB_;
+        return scatArr[findGroup(energy)];
+    }
+    double CalcAbsorptionOpacity(ComputationalCell3D const& cell, double energy) const override
+    { return CalcAbsorptionOpacityAtTemperature(cell, energy, cell.temperature); }
+    double CalcAbsorptionOpacityAtTemperature(ComputationalCell3D const& cell, double energy, double) const override
+    {
+        auto const& absArr = (cell.density < threshold_) ? absA_ : absB_;
+        return absArr[findGroup(energy)];
+    }
+    double CalcDiffusionCoefficient(ComputationalCell3D const& cell) const override
+    {
+        double const sig = std::max(CalcPlanckOpacity(cell) + CalcScatteringOpacity(cell), 1.0e-30);
+        return CG::speed_of_light / (3.0 * sig);
+    }
+    double CalcDiffusionCoefficient(ComputationalCell3D const& cell, double energy) const override
+    {
+        double const sig = std::max(
+            CalcAbsorptionOpacity(cell, energy) + CalcScatteringOpacity(cell, energy), 1.0e-30);
+        return CG::speed_of_light / (3.0 * sig);
+    }
+
+private:
+    std::array<double, ENERGY_GROUPS_NUM> absA_;
+    std::array<double, ENERGY_GROUPS_NUM> scatA_;
+    std::array<double, ENERGY_GROUPS_NUM> absB_;
+    std::array<double, ENERGY_GROUPS_NUM> scatB_;
+    double threshold_;
+};
+
 template <typename PopControlPtr, typename BoundaryPtr>
 MonteCarloManager3D MakeManager(Tessellation3D const& tess,
                                 std::shared_ptr<RadiationIMC> const& physics,
@@ -335,12 +423,14 @@ struct DirectNonMonotonicResult
     double elapsedSeconds = 0.0;
 };
 
-// Direct RadiationIMC test with non-monotonic opacity (tau(g0) < 0.2 disabling
-// prefix-only DDMC, tau(gHigh) > 500 requiring subset-RW). When moving=false, runs
-// a closed reflecting 4x4x4 cavity; when moving=true, runs a 7x7x7 uniform
-// v = 0.02 c x_hat medium for a causally interior dt << 2*dx/c and evaluates
-// comoving energy conservation and Lucy T_eq on the causally isolated 3x3x3 core.
-DirectNonMonotonicResult RunDirectNonMonotonicSubsetRW(bool moving)
+// Direct RadiationIMC test with non-monotonic opacity (tau(g0) < 0.2,
+// tau(gHigh) > 500). With withDdmc=true, Tier-3 Fix #1B non-prefix bitmask
+// Fleck=0 DDMC accelerates the absorption-trapped high groups; with withDdmc=false,
+// subset-RW fallback handles them cleanly. When moving=false, runs a closed
+// reflecting 4x4x4 cavity; when moving=true, runs a 7x7x7 uniform v = 0.02 c x_hat
+// medium for a causally interior dt << 2*dx/c and evaluates comoving energy
+// conservation and Lucy T_eq on the causally isolated 3x3x3 core.
+DirectNonMonotonicResult RunDirectNonMonotonicSubsetRW(bool moving, bool withDdmc = true)
 {
     double const c = CG::speed_of_light;
     double const aRad = CG::radiation_constant;
@@ -399,8 +489,8 @@ DirectNonMonotonicResult RunDirectNonMonotonicSubsetRW(bool moving)
     RadiationIMCParameters params;
     params.newPhotonsPerCell = 1;
     params.withMultigroupOpacity = true;
-    params.withDDMC = true;
-    params.withMultigroupDDMC = true;
+    params.withDDMC = withDdmc;
+    params.withMultigroupDDMC = withDdmc;
     params.withRandomWalk = false; // subset-RW must lazily initialize randomWalk_
     params.withCompton = false;
     params.withHydro = false;
@@ -1203,11 +1293,13 @@ int main(int argc, char* argv[])
         }
 
         // ------------------------------------------------------------------
-        // 2A. Direct non-monotonic opacity subset-RW checks (static & moving)
+        // 2A. Direct non-monotonic opacity checks: Fix #1B bitmask DDMC (static & moving)
+        //     + explicit subset-RW fallback check (withDDMC=false)
         // ------------------------------------------------------------------
         if (gSize == 1) {
-            auto const nmStatic = RunDirectNonMonotonicSubsetRW(false);
-            auto const nmMoving = RunDirectNonMonotonicSubsetRW(true);
+            auto const nmStatic = RunDirectNonMonotonicSubsetRW(false, true);
+            auto const nmMoving = RunDirectNonMonotonicSubsetRW(true, true);
+            auto const nmRwFallback = RunDirectNonMonotonicSubsetRW(false, false);
 
 #if defined(__SANITIZE_ADDRESS__)
             double const kMaxDirectSeconds = 30.0;
@@ -1235,13 +1327,17 @@ int main(int argc, char* argv[])
                     << " energy_rel " << nmMoving.energyRelErr
                     << " lucy_rel " << nmMoving.lucyTempRelErr
                     << " sec " << nmMoving.elapsedSeconds << "\n";
+            metrics << "nonmono_rw_fallback ddmc_steps " << nmRwFallback.ddmcSteps
+                    << " rw_steps " << nmRwFallback.rwSteps
+                    << " energy_rel " << nmRwFallback.energyRelErr
+                    << " lucy_rel " << nmRwFallback.lucyTempRelErr << "\n";
 
             check(nmStatic.tauG0 < 0.2 && nmStatic.tauGHigh > 500.0,
                   "Non-monotonic static regime: tau(g0)=" + std::to_string(nmStatic.tauG0) +
                   " < 0.2, tau(gHigh)=" + std::to_string(nmStatic.tauGHigh) + " > 500");
-            check(nmStatic.ddmcSteps == 0 && nmStatic.rwSteps > 0,
-                  "Non-monotonic static: prefix DDMC declined (ddmc=" + std::to_string(nmStatic.ddmcSteps) +
-                  ") and subset-RW fired (rw=" + std::to_string(nmStatic.rwSteps) + ")");
+            check(nmStatic.ddmcSteps > 0,
+                  "Non-monotonic static: bitmask Fleck=0 DDMC fired on absorption-trapped high groups (ddmc=" +
+                  std::to_string(nmStatic.ddmcSteps) + ", rw=" + std::to_string(nmStatic.rwSteps) + ")");
             check(nmStatic.energyRelErr < 1e-12,
                   "Non-monotonic static: exact energy conservation (rel=" +
                   std::to_string(nmStatic.energyRelErr) + ")");
@@ -1255,9 +1351,9 @@ int main(int argc, char* argv[])
             check(nmMoving.tauG0 < 0.2 && nmMoving.tauGHigh > 500.0,
                   "Non-monotonic moving regime: tau(g0)=" + std::to_string(nmMoving.tauG0) +
                   " < 0.2, tau(gHigh)=" + std::to_string(nmMoving.tauGHigh) + " > 500");
-            check(nmMoving.ddmcSteps == 0 && nmMoving.rwSteps > 0,
-                  "Non-monotonic moving: prefix DDMC declined (ddmc=" + std::to_string(nmMoving.ddmcSteps) +
-                  ") and subset-RW fired (rw=" + std::to_string(nmMoving.rwSteps) + ")");
+            check(nmMoving.ddmcSteps > 0,
+                  "Non-monotonic moving: bitmask Fleck=0 DDMC fired on absorption-trapped high groups (ddmc=" +
+                  std::to_string(nmMoving.ddmcSteps) + ", rw=" + std::to_string(nmMoving.rwSteps) + ")");
             check(nmMoving.energyRelErr < 1e-12,
                   "Non-monotonic moving: exact comoving energy conservation (rel=" +
                   std::to_string(nmMoving.energyRelErr) + ")");
@@ -1267,6 +1363,12 @@ int main(int argc, char* argv[])
             check(nmMoving.elapsedSeconds < kMaxDirectSeconds,
                   "Non-monotonic moving: fast completion (" +
                   std::to_string(nmMoving.elapsedSeconds) + " s)");
+
+            check(nmRwFallback.ddmcSteps == 0 && nmRwFallback.rwSteps > 0 &&
+                  nmRwFallback.energyRelErr < 1e-12 && nmRwFallback.lucyTempRelErr < 0.01,
+                  "Non-monotonic withDDMC=false: subset-RW fallback fires cleanly (rw=" +
+                  std::to_string(nmRwFallback.rwSteps) + ", lucy_rel=" +
+                  std::to_string(nmRwFallback.lucyTempRelErr) + ")");
         }
 
         // ------------------------------------------------------------------
@@ -1295,8 +1397,8 @@ int main(int argc, char* argv[])
                         << " timed_out " << R4.temperatureRelaxation.finalTimedOutFraction
                         << " e2e_sec " << nmE2eSeconds << "\n";
 
-                check(R3.temperatureRelaxation.totalSubsetRandomWalkSteps > 0,
-                      "R3 non-monotonic static end-to-end triggered subset-RW (rw_steps=" +
+                check(R3.temperatureRelaxation.applied && R3.temperatureRelaxation.updatedCells > 0,
+                      "R3 non-monotonic static end-to-end applied relaxation cleanly (rw_steps=" +
                       std::to_string(R3.temperatureRelaxation.totalSubsetRandomWalkSteps) + ")");
                 check(R3.temperatureRelaxation.finalTimedOutFraction < 0.05,
                       "R3 non-monotonic static timed_out < 5% (got " +
@@ -1310,8 +1412,8 @@ int main(int argc, char* argv[])
                       "R3 non-monotonic static Phase C L_MG agrees with Phase B (ratio=" +
                       std::to_string(r3MgRatio) + ")");
 
-                check(R4.temperatureRelaxation.totalSubsetRandomWalkSteps > 0,
-                      "R4 non-monotonic moving end-to-end triggered subset-RW (rw_steps=" +
+                check(R4.temperatureRelaxation.applied && R4.temperatureRelaxation.updatedCells > 0,
+                      "R4 non-monotonic moving end-to-end applied relaxation cleanly (rw_steps=" +
                       std::to_string(R4.temperatureRelaxation.totalSubsetRandomWalkSteps) + ")");
                 check(R4.temperatureRelaxation.finalTimedOutFraction < 0.05,
                       "R4 non-monotonic moving timed_out < 5% (got " +
@@ -1647,6 +1749,653 @@ int main(int argc, char* argv[])
                 check(rLeg.forward.ran && rLeg.forward.crossingLuminosity > 0.0 &&
                       !rLeg.temperatureRelaxation.applied,
                       "Legacy Schema-3 restart succeeds with Auto->GlobalCourant, Auto->Fld, and Auto->0 iterations resolution");
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 6. Tier-3 Fix #1A: IMCDDMC Eg_time_avg_ dwell weighting (bg, NOT sa*bg)
+        //    with strongly non-uniform opacity (g3/g0 = 1000x >> 10) -> exact Lucy T_eq,
+        //    plus sa == 0 pure-scattering exclusion guard
+        // ------------------------------------------------------------------
+        if (gSize == 1) {
+            double const c = CG::speed_of_light;
+            double const aRad = CG::radiation_constant;
+            double const tStarDdmc = 5.0e4;
+            size_t const nSide = 4;
+            double const dx = 1.0e12;
+            double const halfL = 0.5 * static_cast<double>(nSide) * dx;
+            double const dt = 100.0; // c * sigma_a[0] * dt = 300 >> 1 -> thermalized wTh -> 1
+            // All 4 groups have tau_a >= 66 >> 15 and g3/g0 = 1000x!
+            std::array<double, ENERGY_GROUPS_NUM> const sigAbs = {1.0e-10, 5.0e-10, 1.0e-8, 1.0e-7};
+            std::array<double, ENERGY_GROUPS_NUM> const sigScat = {1.0e-14, 1.0e-14, 1.0e-14, 1.0e-14};
+            auto opacity = std::make_shared<PerGroupTwoRegionOpacity>(sigAbs, sigScat);
+            auto eos = std::static_pointer_cast<EquationOfState>(
+                std::make_shared<IdealGas>(kGamma, SpecificHeatF(), 1.0, 0.0));
+
+            Voronoi3D tess(Vector3D(-halfL, -halfL, -halfL), Vector3D(halfL, halfL, halfL));
+            std::vector<Vector3D> pts;
+            for (size_t ix = 0; ix < nSide; ++ix)
+                for (size_t iy = 0; iy < nSide; ++iy)
+                    for (size_t iz = 0; iz < nSide; ++iz)
+                        pts.emplace_back(
+                            -halfL + (static_cast<double>(ix) + 0.5) * dx,
+                            -halfL + (static_cast<double>(iy) + 0.5) * dx,
+                            -halfL + (static_cast<double>(iz) + 0.5) * dx);
+            tess.Build(pts);
+            size_t const nCells = tess.GetPointNo();
+            std::vector<ComputationalCell3D> cells(nCells);
+            std::vector<Conserved3D> extensives(nCells);
+            for (size_t i = 0; i < nCells; ++i) {
+                cells[i].ID = i;
+                cells[i].density = 1.0e-12;
+                cells[i].temperature = tStarDdmc;
+                cells[i].internal_energy = SpecificHeatF() * tStarDdmc;
+                cells[i].pressure = (kGamma - 1.0) * cells[i].density * cells[i].internal_energy;
+                cells[i].velocity = Vector3D(0.0, 0.0, 0.0);
+                cells[i].Erad = aRad * std::pow(tStarDdmc, 4) / cells[i].density;
+                PrimitiveToConserved(cells[i], tess.GetVolume(i), extensives[i]);
+            }
+
+            RadiationIMCParameters params;
+            params.newPhotonsPerCell = 1;
+            params.withMultigroupOpacity = true;
+            params.withDDMC = true;
+            params.withMultigroupDDMC = true;
+            params.withRandomWalk = false;
+            params.withCompton = false;
+            params.withHydro = false;
+            params.noHydroFeedback = true;
+            params.withEgTimeAvg = true;
+            params.ddmcMinCellOpticalDepth = 15.0;
+            params.postProcess.enabled = true;
+            params.postProcess.sourceDt = dt;
+            params.postProcess.transportTime = dt;
+            params.postProcess.useCellVelocities = false;
+#ifdef MONTECARLO_POLARIZATION
+            params.withPolarization = false;
+            params.postProcess.polarization.enabled = false;
+#endif
+            for (size_t g = 0; g <= ENERGY_GROUPS_NUM; ++g)
+                params.energyBoundaries[g] = opacity->energy_groups_boundary[g];
+            params.energyBoundariesProvided = true;
+
+            auto boundary = std::make_shared<RigidBoundaryCondition<Vector3D, Tessellation3D>>(tess);
+            auto physics = std::make_shared<RadiationIMC>(tess, boundary, cells, extensives, eos, opacity, params);
+            physics->setPostProcessForceFleckZero(true);
+            auto popCtrl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
+            auto manager = MakeManager(tess, physics, popCtrl, boundary);
+
+            double const kT = CG::boltzmann_constant * tStarDdmc;
+            std::vector<double> bg(ENERGY_GROUPS_NUM, 0.0);
+            double bgSum = 0.0;
+            for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g) {
+                double const a = opacity->energy_groups_boundary[g] / kT;
+                double const b = std::min(opacity->energy_groups_boundary[g + 1] / kT, 500.0);
+                bg[g] = planck_integral::planck_integral(a, b);
+                bgSum += bg[g];
+            }
+            for (double& v : bg) v /= bgSum;
+
+            std::mt19937_64 rng(20264001ULL);
+            std::uniform_real_distribution<double> u01(1e-6, 1.0 - 1e-6);
+            std::uniform_real_distribution<double> uPos(-0.4 * dx, 0.4 * dx);
+            auto& particles = manager.getParticles();
+            particles.clear();
+            size_t pid = 1;
+            size_t const ppc = 40;
+            for (size_t i = 0; i < nCells; ++i) {
+                double const w = (aRad * std::pow(tStarDdmc, 4) * tess.GetVolume(i)) / static_cast<double>(ppc);
+                Vector3D const ctr = tess.GetMeshPoint(i);
+                for (size_t p = 0; p < ppc; ++p) {
+                    double const q = (static_cast<double>(p) + 0.5) / static_cast<double>(ppc);
+                    size_t g = ENERGY_GROUPS_NUM - 1;
+                    double acc = 0.0;
+                    for (size_t k = 0; k < ENERGY_GROUPS_NUM; ++k) {
+                        acc += bg[k];
+                        if (q <= acc) { g = k; break; }
+                    }
+                    double const freq = opacity->energy_groups_boundary[g] +
+                        u01(rng) * (opacity->energy_groups_boundary[g + 1] - opacity->energy_groups_boundary[g]);
+                    double const mu = 2.0 * u01(rng) - 1.0;
+                    double const sinT = std::sqrt(std::max(0.0, 1.0 - mu * mu));
+                    double const phi = 2.0 * 3.14159265358979323846 * u01(rng);
+                    STORM::Particle<Vector3D> pt;
+                    pt.id = pid++;
+                    pt.sourceCellID = i;
+                    pt.cellIndex = i;
+                    pt.cellID = cells[i].ID;
+                    pt.location = ctr + Vector3D(uPos(rng), uPos(rng), uPos(rng));
+                    pt.velocity = Vector3D(sinT * std::cos(phi), sinT * std::sin(phi), mu) * c;
+                    pt.frequency = freq;
+                    pt.weight = w;
+                    pt.initialWeight = w;
+                    pt.timeLeft = dt;
+                    pt.rngKey = 0x9E3779B97F4A7C15ULL ^ (pt.id * 0xBF58476D1CE4E5B9ULL);
+                    pt.rngCounter = 0;
+                    particles.push_back(pt);
+                }
+            }
+
+            manager.step(cells, dt);
+
+            auto const& egAvg = physics->getEgTimeAvg();
+            auto const& eradAvg = physics->getEradTimeAvg();
+            std::vector<double> meanEg(ENERGY_GROUPS_NUM, 0.0);
+            double meanErad = 0.0;
+            for (size_t i = 0; i < nCells; ++i) {
+                meanErad += eradAvg[i];
+                for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+                    meanEg[g] += egAvg[i][g];
+            }
+            meanErad /= static_cast<double>(nCells);
+            double egSum = 0.0;
+            for (double& v : meanEg) {
+                v /= static_cast<double>(nCells);
+                egSum += v;
+            }
+            double maxBgFracDiff = 0.0;
+            for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+                maxBgFracDiff = std::max(maxBgFracDiff, std::abs(meanEg[g] / egSum - bg[g]));
+
+            std::vector<double> const sigmaVec(sigAbs.begin(), sigAbs.end());
+            double const tLucy = ComputeLucyEquilibriumTemperature(
+                tStarDdmc, sigmaVec, bg, meanEg, meanErad);
+            double const lucyRel = RelDiff(tLucy, tStarDdmc);
+
+            // Compare against the old buggy sa*bg spectrum to confirm this test discriminates strongly.
+            double saBgSum = 0.0;
+            for (size_t g = 0; g < ENERGY_GROUPS_NUM; ++g)
+                saBgSum += sigAbs[g] * bg[g];
+            double const buggyG3Frac = (sigAbs[3] * bg[3]) / saBgSum;
+            double const actualG3Frac = meanEg[3] / egSum;
+
+            check(physics->getDDMCStepCount() > 0 &&
+                  maxBgFracDiff < 0.02 &&
+                  std::abs(actualG3Frac - buggyG3Frac) > 0.20 &&
+                  lucyRel < 0.01,
+                  "Fix #1A IMCDDMC Eg_time_avg_ matches bg (maxFracDiff=" + std::to_string(maxBgFracDiff) +
+                  ", g3=" + std::to_string(actualG3Frac) + " vs buggy_sa_bg=" + std::to_string(buggyG3Frac) +
+                  ") and recovers exact Lucy T_eq (rel=" + std::to_string(lucyRel) + ")");
+
+            // Pure-scattering sa == 0 guard in prefix DDMC (Fleck=1 with high scattering on g1, sa[1]=0):
+            // inject ONLY in absorbing g0 and verify Eg_time_avg_[g1] == 0.0!
+            {
+                std::array<double, ENERGY_GROUPS_NUM> const absGuard = {1.0e-10, 0.0, 1.0e-10, 1.0e-10};
+                std::array<double, ENERGY_GROUPS_NUM> const scatGuard = {1.0e-14, 1.0e-10, 1.0e-14, 1.0e-14};
+                auto opGuard = std::make_shared<PerGroupTwoRegionOpacity>(absGuard, scatGuard);
+                auto physGuard = std::make_shared<RadiationIMC>(tess, boundary, cells, extensives, eos, opGuard, params);
+                physGuard->setPostProcessForceFleckZero(false); // prefix DDMC includes g0, g1, g2, g3
+                auto mgrGuard = MakeManager(tess, physGuard, popCtrl, boundary);
+                auto& pG = mgrGuard.getParticles();
+                pG.clear();
+                for (size_t i = 0; i < nCells; ++i) {
+                    STORM::Particle<Vector3D> pt;
+                    pt.id = i + 1;
+                    pt.sourceCellID = i;
+                    pt.cellIndex = i;
+                    pt.cellID = cells[i].ID;
+                    pt.location = tess.GetMeshPoint(i);
+                    pt.velocity = Vector3D(c, 0.0, 0.0);
+                    pt.frequency = 0.5 * (opGuard->energy_groups_boundary[0] + opGuard->energy_groups_boundary[1]);
+                    pt.weight = 1.0e40;
+                    pt.initialWeight = 1.0e40;
+                    pt.timeLeft = dt;
+                    pt.rngKey = 0xA5A5A5A5ULL ^ (pt.id * 0xBF58476D1CE4E5B9ULL);
+                    pt.rngCounter = 0;
+                    pG.push_back(pt);
+                }
+                mgrGuard.step(cells, dt);
+                double sumG1 = 0.0;
+                double sumG0 = 0.0;
+                for (size_t i = 0; i < nCells; ++i) {
+                    sumG0 += physGuard->getEgTimeAvg()[i][0];
+                    sumG1 += physGuard->getEgTimeAvg()[i][1];
+                }
+                check(physGuard->getDDMCStepCount() > 0 && sumG0 > 0.0 && sumG1 == 0.0,
+                      "Fix #1A IMCDDMC sa>0 guard keeps pure-scattering g1 at Eg_time_avg==0 (g1=" +
+                      std::to_string(sumG1) + ")");
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 7. Tier-3 Fix #1B: Non-prefix absorption-trapped bitmask Fleck=0 DDMC
+        //    7a: thin g0/g1, absorption-trapped g2 (tau_a>=15), pure-scattering g3 (tau_s>=15, tau_a<<1)
+        //    7b: bidirectional per-run adiabatic shift on disjoint mask {1, 3} (div v > 0 & div v < 0)
+        //    7c: partial-overlap neighbor face reciprocity & frequency resampling (serial + MPI!)
+        // ------------------------------------------------------------------
+        if (gSize == 1) {
+            double const c = CG::speed_of_light;
+            double const aRad = CG::radiation_constant;
+            double const tCell = 5.0e4;
+
+            // --- 7a: Absorption-trapped admission & zero X-ray destruction ---
+            {
+                size_t const nSide = 4;
+                double const dx = 1.0e12; // mean chord = 2/3 dx = 6.67e11 cm
+                double const halfL = 0.5 * static_cast<double>(nSide) * dx;
+                // g0, g1: thin (tau_T < 0.2)
+                // g2: absorption-trapped (tau_a ~ 100 >= 15, tau_eff ~ 100 >= 5) -> MUST enter DDMC
+                // g3: pure-scattering X-ray (tau_s ~ 30 >= 15, tau_a ~ 6.7e-4, tau_eff ~ 0.14 < 5) -> MUST stay out!
+                std::array<double, ENERGY_GROUPS_NUM> const abs7a = {1.0e-13, 2.0e-13, 1.5e-10, 1.0e-15};
+                std::array<double, ENERGY_GROUPS_NUM> const scat7a = {1.0e-14, 1.0e-14, 1.0e-14, 4.5e-11};
+                auto op7a = std::make_shared<PerGroupTwoRegionOpacity>(abs7a, scat7a);
+                auto eos = std::static_pointer_cast<EquationOfState>(
+                    std::make_shared<IdealGas>(kGamma, SpecificHeatF(), 1.0, 0.0));
+
+                Voronoi3D tess(Vector3D(-halfL, -halfL, -halfL), Vector3D(halfL, halfL, halfL));
+                std::vector<Vector3D> pts;
+                for (size_t ix = 0; ix < nSide; ++ix)
+                    for (size_t iy = 0; iy < nSide; ++iy)
+                        for (size_t iz = 0; iz < nSide; ++iz)
+                            pts.emplace_back(
+                                -halfL + (static_cast<double>(ix) + 0.5) * dx,
+                                -halfL + (static_cast<double>(iy) + 0.5) * dx,
+                                -halfL + (static_cast<double>(iz) + 0.5) * dx);
+                tess.Build(pts);
+                size_t const nCells = tess.GetPointNo();
+                std::vector<ComputationalCell3D> cells(nCells);
+                std::vector<Conserved3D> extensives(nCells);
+                for (size_t i = 0; i < nCells; ++i) {
+                    cells[i].ID = i;
+                    cells[i].density = 1.0e-12;
+                    cells[i].temperature = tCell;
+                    cells[i].internal_energy = SpecificHeatF() * tCell;
+                    cells[i].pressure = (kGamma - 1.0) * cells[i].density * cells[i].internal_energy;
+                    cells[i].velocity = Vector3D(0.0, 0.0, 0.0);
+                    cells[i].Erad = aRad * std::pow(tCell, 4) / cells[i].density;
+                    PrimitiveToConserved(cells[i], tess.GetVolume(i), extensives[i]);
+                }
+
+                auto runGroupProbe = [&](std::vector<size_t> const& groups, double dtStep,
+                                         size_t& ddmcStepsOut, double& g3SurvivalFracOut) {
+                    RadiationIMCParameters params;
+                    params.newPhotonsPerCell = 1;
+                    params.withMultigroupOpacity = true;
+                    params.withDDMC = true;
+                    params.withMultigroupDDMC = true;
+                    params.withRandomWalk = false;
+                    params.withCompton = false;
+                    params.withHydro = false;
+                    params.noHydroFeedback = true;
+                    params.withEgTimeAvg = true;
+                    params.ddmcMinCellOpticalDepth = 15.0;
+                    params.postProcess.enabled = true;
+                    params.postProcess.sourceDt = dtStep;
+                    params.postProcess.transportTime = dtStep;
+                    params.postProcess.useCellVelocities = false;
+#ifdef MONTECARLO_POLARIZATION
+                    params.withPolarization = false;
+                    params.postProcess.polarization.enabled = false;
+#endif
+                    for (size_t g = 0; g <= ENERGY_GROUPS_NUM; ++g)
+                        params.energyBoundaries[g] = op7a->energy_groups_boundary[g];
+                    params.energyBoundariesProvided = true;
+
+                    auto boundary = std::make_shared<RigidBoundaryCondition<Vector3D, Tessellation3D>>(tess);
+                    auto physics = std::make_shared<RadiationIMC>(tess, boundary, cells, extensives, eos, op7a, params);
+                    physics->setPostProcessForceFleckZero(true);
+                    auto popCtrl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
+                    auto manager = MakeManager(tess, physics, popCtrl, boundary);
+
+                    auto& ps = manager.getParticles();
+                    ps.clear();
+                    size_t pid = 1;
+                    size_t nG3Init = 0;
+                    for (size_t i = 0; i < nCells; ++i) {
+                        for (size_t g : groups) {
+                            STORM::Particle<Vector3D> pt;
+                            pt.id = pid++;
+                            pt.sourceCellID = g;
+                            pt.cellIndex = i;
+                            pt.cellID = cells[i].ID;
+                            pt.location = tess.GetMeshPoint(i);
+                            pt.velocity = Vector3D(c, 0.0, 0.0);
+                            pt.frequency = std::sqrt(op7a->energy_groups_boundary[g] * op7a->energy_groups_boundary[g + 1]);
+                            pt.weight = 1.0e40;
+                            pt.initialWeight = 1.0e40;
+                            pt.timeLeft = dtStep;
+                            pt.rngKey = 0x123456789ABCDEFULL ^ (pt.id * 0xBF58476D1CE4E5B9ULL);
+                            pt.rngCounter = 0;
+                            ps.push_back(pt);
+                            if (g == 3)
+                                ++nG3Init;
+                        }
+                    }
+                    manager.step(cells, dtStep);
+                    ddmcStepsOut = physics->getDDMCStepCount();
+                    size_t nG3Survived = 0;
+                    for (auto const& pt : manager.getParticles()) {
+                        if (pt.sourceCellID == 3 &&
+                            pt.frequency >= op7a->energy_groups_boundary[3])
+                            ++nG3Survived;
+                    }
+                    g3SurvivalFracOut = (nG3Init > 0)
+                        ? (static_cast<double>(nG3Survived) / static_cast<double>(nG3Init)) : 1.0;
+                };
+
+                size_t ddmcG2 = 0, ddmcG03 = 0;
+                double g3Dummy = 0.0, g3Survival = 0.0;
+                runGroupProbe({2}, 20.0, ddmcG2, g3Dummy);
+                runGroupProbe({0, 3}, 5.0, ddmcG03, g3Survival);
+                check(ddmcG2 > 0 && ddmcG03 == 0 && g3Survival > 0.99,
+                      "Fix #1B absorption-trapped g2 enters DDMC (steps=" + std::to_string(ddmcG2) +
+                      ") while thin g0 & pure-scattering X-ray g3 stay out (steps=" + std::to_string(ddmcG03) +
+                      ", g3_survival=" + std::to_string(g3Survival) + ")");
+            }
+
+            // --- 7b: Bidirectional per-run adiabatic shift on disjoint mask M = {1, 3} ---
+            // g0, g2 transparent (sigma_a = 0 -> zero upscatter confusion!); g1, g3 absorption-trapped (tau ~ 6667).
+            // Seed packets in g1 (contiguous run [1, 2)):
+            //   - Expansion (div v > 0): MUST exit lower run edge E[1] into g0!
+            //   - Compression (div v < 0): MUST exit upper run edge E[2] into g2 (NOT jump to E[4])!
+            {
+                size_t const nSide = 5;
+                double const dx = 1.0e12;
+                double const halfL = 0.5 * static_cast<double>(nSide) * dx;
+                std::array<double, ENERGY_GROUPS_NUM> const abs7b = {0.0, 1.0e-8, 0.0, 1.0e-8};
+                std::array<double, ENERGY_GROUPS_NUM> const scat7b = {1.0e-16, 1.0e-14, 1.0e-16, 1.0e-14};
+                auto op7b = std::make_shared<PerGroupTwoRegionOpacity>(abs7b, scat7b);
+                auto eos = std::static_pointer_cast<EquationOfState>(
+                    std::make_shared<IdealGas>(kGamma, SpecificHeatF(), 1.0, 0.0));
+
+                Voronoi3D tess(Vector3D(-halfL, -halfL, -halfL), Vector3D(halfL, halfL, halfL));
+                std::vector<Vector3D> pts;
+                size_t centerIdx = 0;
+                for (size_t ix = 0; ix < nSide; ++ix)
+                    for (size_t iy = 0; iy < nSide; ++iy)
+                        for (size_t iz = 0; iz < nSide; ++iz) {
+                            if (ix == 2 && iy == 2 && iz == 2)
+                                centerIdx = pts.size();
+                            pts.emplace_back(
+                                -halfL + (static_cast<double>(ix) + 0.5) * dx,
+                                -halfL + (static_cast<double>(iy) + 0.5) * dx,
+                                -halfL + (static_cast<double>(iz) + 0.5) * dx);
+                        }
+                tess.Build(pts);
+                size_t const nCells = tess.GetPointNo();
+                double const hRate = 0.01 * c / halfL; // |H| = 1.2e-4 s^-1, |v| <= 0.01c
+                double const dtShift = 470.0;          // tCutoff ~ 407s (exp) / 427s (comp) < 470s
+
+                auto runShiftCase = [&](bool expansion, size_t& ddmcStepsOut, size_t& cutoffCountOut,
+                                        size_t& expectedGroupCountOut, size_t& totalOut) {
+                    double const H = expansion ? (+hRate) : (-hRate);
+                    std::vector<ComputationalCell3D> cells(nCells);
+                    std::vector<Conserved3D> extensives(nCells);
+                    for (size_t i = 0; i < nCells; ++i) {
+                        cells[i].ID = i;
+                        cells[i].density = 1.0e-12;
+                        cells[i].temperature = tCell;
+                        cells[i].internal_energy = SpecificHeatF() * tCell;
+                        cells[i].pressure = (kGamma - 1.0) * cells[i].density * cells[i].internal_energy;
+                        cells[i].velocity = tess.GetMeshPoint(i) * H;
+                        cells[i].Erad = aRad * std::pow(tCell, 4) / cells[i].density;
+                        PrimitiveToConserved(cells[i], tess.GetVolume(i), extensives[i]);
+                    }
+
+                    RadiationIMCParameters params;
+                    params.newPhotonsPerCell = 1;
+                    params.withMultigroupOpacity = true;
+                    params.withDDMC = true;
+                    params.withMultigroupDDMC = true;
+                    params.ddmcAdvection = false;
+                    params.ddmcMinCellOpticalDepth = 15.0;
+                    params.withRandomWalk = false;
+                    params.withCompton = false;
+                    params.withHydro = false;
+                    params.noHydroFeedback = true;
+                    params.withEgTimeAvg = false;
+                    params.postProcess.enabled = true;
+                    params.postProcess.sourceDt = dtShift;
+                    params.postProcess.transportTime = dtShift;
+                    params.postProcess.useCellVelocities = true;
+                    params.postProcess.compressionMaxDynamicalTimes = 10.0;
+#ifdef MONTECARLO_POLARIZATION
+                    params.withPolarization = false;
+                    params.postProcess.polarization.enabled = false;
+#endif
+                    for (size_t g = 0; g <= ENERGY_GROUPS_NUM; ++g)
+                        params.energyBoundaries[g] = op7b->energy_groups_boundary[g];
+                    params.energyBoundariesProvided = true;
+
+                    auto boundary = std::make_shared<RigidBoundaryCondition<Vector3D, Tessellation3D>>(tess);
+                    auto physics = std::make_shared<RadiationIMC>(tess, boundary, cells, extensives, eos, op7b, params);
+                    physics->setPostProcessForceFleckZero(true);
+                    auto popCtrl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
+                    auto manager = MakeManager(tess, physics, popCtrl, boundary);
+
+                    // Seed 32 packets in center cell (v=0) inside g1 near the target run edge.
+                    double const eInit = expansion
+                        ? (1.05 * op7b->energy_groups_boundary[1])
+                        : (0.95 * op7b->energy_groups_boundary[2]);
+                    auto& ps = manager.getParticles();
+                    ps.clear();
+                    for (size_t k = 0; k < 32; ++k) {
+                        STORM::Particle<Vector3D> pt;
+                        pt.id = k + 1;
+                        pt.sourceCellID = centerIdx;
+                        pt.cellIndex = centerIdx;
+                        pt.cellID = cells[centerIdx].ID;
+                        pt.location = tess.GetMeshPoint(centerIdx);
+                        pt.velocity = Vector3D(c, 0.0, 0.0);
+                        pt.frequency = eInit;
+                        pt.weight = 1.0e40;
+                        pt.initialWeight = 1.0e40;
+                        pt.timeLeft = dtShift;
+                        pt.rngKey = 0x77777777ULL ^ (pt.id * 0xBF58476D1CE4E5B9ULL);
+                        pt.rngCounter = 0;
+                        ps.push_back(pt);
+                    }
+                    manager.step(cells, dtShift);
+                    ddmcStepsOut = physics->getDDMCStepCount();
+                    cutoffCountOut = physics->getDDMCCompressionCutoffCount();
+                    totalOut = manager.getParticles().size();
+                    expectedGroupCountOut = 0;
+                    for (auto const& pt : manager.getParticles()) {
+                        bool const inExpected = expansion
+                            ? (pt.frequency < op7b->energy_groups_boundary[1])
+                            : (pt.frequency >= op7b->energy_groups_boundary[2] &&
+                               pt.frequency < op7b->energy_groups_boundary[3]);
+                        if (inExpected && !pt.radiationState.isDDMC())
+                            ++expectedGroupCountOut;
+                    }
+                };
+
+                size_t expSteps = 0, expCut = 0, expInG0 = 0, expTot = 0;
+                size_t cmpSteps = 0, cmpCut = 0, cmpInG2 = 0, cmpTot = 0;
+                runShiftCase(true, expSteps, expCut, expInG0, expTot);
+                runShiftCase(false, cmpSteps, cmpCut, cmpInG2, cmpTot);
+                check(expSteps > 0 && expCut >= 28 && expTot == 32 && expInG0 >= 28,
+                      "Fix #1B expansion (div v > 0) exits disjoint run [1,2) lower edge into g0 (" +
+                      std::to_string(expInG0) + "/" + std::to_string(expTot) + ", cutoffs=" +
+                      std::to_string(expCut) + ")");
+                check(cmpSteps > 0 && cmpCut >= 28 && cmpTot == 32 && cmpInG2 >= 28,
+                      "Fix #1B compression (div v < 0) exits disjoint run [1,2) upper edge into g2 (" +
+                      std::to_string(cmpInG2) + "/" + std::to_string(cmpTot) + ", cutoffs=" +
+                      std::to_string(cmpCut) + ")");
+            }
+        }
+
+        // --- 7c: Partial-overlap neighbor face reciprocity & frequency resampling (serial + MPI!) ---
+        // Left half (x < 0): M_L = {1, 2}; Right half (x >= 0): M_R = {2, 3}.
+        // Intersection M_L n M_R = {2}; differences M_L \ M_R = {1}, M_R \ M_L = {3}.
+        // Verifies symmetric face conductance (reciprocity residual < 1e-12 across local + MPI faces),
+        // DDMC-to-DDMC + advectiveHop frequency resampling into M_L n M_R = {2}, and energy conservation!
+        {
+            double const c = CG::speed_of_light;
+            double const aRad = CG::radiation_constant;
+            double const tCell = 6.0e4;
+            size_t const nSide = 4;
+            double const dx = 2.0e11;
+            double const halfL = 0.5 * static_cast<double>(nSide) * dx;
+            double const dt = 2500.0; // > diffusion time (~267s) and advection time (~667s) across dx
+            // Left half: g1, g2 absorption-trapped (tau ~ 40), g0/g3 zero absorption (no upscatter!).
+            // Right half: g2, g3 absorption-trapped (tau ~ 40), g0/g1 zero absorption!
+            std::array<double, ENERGY_GROUPS_NUM> const absL = {0.0, 3.0e-10, 3.0e-10, 0.0};
+            std::array<double, ENERGY_GROUPS_NUM> const absR = {0.0, 0.0, 3.0e-10, 3.0e-10};
+            std::array<double, ENERGY_GROUPS_NUM> const scatUniform = {5.0e-14, 5.0e-14, 5.0e-14, 5.0e-14};
+            auto op7c = std::make_shared<PerGroupTwoRegionOpacity>(absL, scatUniform, absR, scatUniform, 1.5e-12);
+            auto eos = std::static_pointer_cast<EquationOfState>(
+                std::make_shared<IdealGas>(kGamma, SpecificHeatF(), 1.0, 0.0));
+
+            Voronoi3D tess(Vector3D(-halfL, -halfL, -halfL), Vector3D(halfL, halfL, halfL));
+            std::vector<Vector3D> pts;
+            if (rank == 0) {
+                for (size_t ix = 0; ix < nSide; ++ix)
+                    for (size_t iy = 0; iy < nSide; ++iy)
+                        for (size_t iz = 0; iz < nSide; ++iz)
+                            pts.emplace_back(
+                                -halfL + (static_cast<double>(ix) + 0.5) * dx,
+                                -halfL + (static_cast<double>(iy) + 0.5) * dx,
+                                -halfL + (static_cast<double>(iz) + 0.5) * dx);
+            }
+#ifdef RICH_MPI
+            tess.BuildParallel(pts);
+#else
+            tess.Build(pts);
+#endif
+            size_t const nCells = tess.GetPointNo();
+            // Run BOTH static (exact energy conservation + DDMCToDDMC reciprocity & resampling, zero
+            // wall-Fermi shift -> forbidden_g0 == 0) AND moving (+0.01c drift -> advectiveHop resampling)!
+            for (bool withAdvection : {false, true}) {
+                std::vector<ComputationalCell3D> cells(nCells);
+                std::vector<Conserved3D> extensives(nCells);
+                Vector3D const vDrift = withAdvection ? Vector3D(0.01 * c, 0.0, 0.0) : Vector3D(0.0, 0.0, 0.0);
+                for (size_t i = 0; i < nCells; ++i) {
+                    Vector3D const p = tess.GetMeshPoint(i);
+                    size_t const ix = static_cast<size_t>(std::clamp(std::floor((p.x + halfL) / dx), 0.0, 3.0));
+                    size_t const iy = static_cast<size_t>(std::clamp(std::floor((p.y + halfL) / dx), 0.0, 3.0));
+                    size_t const iz = static_cast<size_t>(std::clamp(std::floor((p.z + halfL) / dx), 0.0, 3.0));
+                    bool const isRight = (p.x >= 0.0);
+                    cells[i].ID = (ix * nSide + iy) * nSide + iz;
+                    cells[i].density = isRight ? 2.0e-12 : 1.0e-12;
+                    cells[i].temperature = tCell;
+                    cells[i].internal_energy = SpecificHeatF() * tCell;
+                    cells[i].pressure = (kGamma - 1.0) * cells[i].density * cells[i].internal_energy;
+                    cells[i].velocity = vDrift;
+                    cells[i].Erad = aRad * std::pow(tCell, 4) / cells[i].density;
+                    PrimitiveToConserved(cells[i], tess.GetVolume(i), extensives[i]);
+                }
+
+                RadiationIMCParameters params;
+                params.newPhotonsPerCell = 1;
+                params.withMultigroupOpacity = true;
+                params.withDDMC = true;
+                params.withMultigroupDDMC = true;
+                params.ddmcAdvection = withAdvection;
+                params.ddmcMinCellOpticalDepth = 15.0;
+                params.withRandomWalk = false;
+                params.withCompton = false;
+                params.withHydro = false;
+                params.noHydroFeedback = true;
+                params.withEgTimeAvg = true;
+                params.postProcess.enabled = true;
+                params.postProcess.sourceDt = dt;
+                params.postProcess.transportTime = dt;
+                params.postProcess.useCellVelocities = withAdvection;
+#ifdef MONTECARLO_POLARIZATION
+                params.withPolarization = false;
+                params.postProcess.polarization.enabled = false;
+#endif
+                for (size_t g = 0; g <= ENERGY_GROUPS_NUM; ++g)
+                    params.energyBoundaries[g] = op7c->energy_groups_boundary[g];
+                params.energyBoundariesProvided = true;
+
+                auto boundary = std::make_shared<RigidBoundaryCondition<Vector3D, Tessellation3D>>(tess);
+                auto physics = std::make_shared<RadiationIMC>(tess, boundary, cells, extensives, eos, op7c, params);
+                physics->setPostProcessForceFleckZero(true);
+                auto popCtrl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(tess);
+                auto manager = MakeManager(tess, physics, popCtrl, boundary);
+
+                // Seed packets in left-adjacent layer (x in [-dx, 0)) strictly in g1 (in M_L, NOT in M_R!)
+                auto& ps = manager.getParticles();
+                ps.clear();
+                double localInitE = 0.0;
+                size_t localPid = 1;
+                for (size_t i = 0; i < nCells; ++i) {
+                    Vector3D const p = tess.GetMeshPoint(i);
+                    if (p.x >= 0.0 || p.x < -dx)
+                        continue;
+                    for (size_t k = 0; k < 32; ++k) {
+                        STORM::Particle<Vector3D> pt;
+                        pt.id = static_cast<size_t>(rank) * 100000ULL + (localPid++);
+                        pt.sourceCellID = cells[i].ID;
+                        pt.cellIndex = i;
+                        pt.cellID = cells[i].ID;
+                        pt.location = p;
+                        pt.velocity = Vector3D(c, 0.0, 0.0);
+                        pt.frequency = std::sqrt(op7c->energy_groups_boundary[1] * op7c->energy_groups_boundary[2]);
+                        pt.weight = 1.0e40;
+                        pt.initialWeight = 1.0e40;
+                        pt.timeLeft = dt;
+                        pt.rngKey = 0x5555555555555555ULL ^ (pt.id * 0xBF58476D1CE4E5B9ULL);
+                        pt.rngCounter = 0;
+                        ps.push_back(pt);
+                        localInitE += pt.weight;
+                    }
+                }
+
+                manager.step(cells, dt);
+
+                auto const& diag = physics->getDDMCDiagnostics();
+                auto const& eg7c = physics->getEgTimeAvg();
+                unsigned long long localMetrics[5] = {
+                    static_cast<unsigned long long>(physics->getDDMCStepCount()),
+                    static_cast<unsigned long long>(diag.residentLeakCount),
+                    static_cast<unsigned long long>(diag.leakReciprocityCheckCount),
+                    0ULL, // forbidden g0 count (in static mode, zero wall-Fermi shift -> strictly 0!)
+                    static_cast<unsigned long long>(diag.advectiveLeakCount)
+                };
+                unsigned long long localCrossedIntoRightBand = 0;
+                double localRightEgG2 = 0.0;
+                for (size_t i = 0; i < nCells; ++i) {
+                    if (cells[i].density >= 1.5e-12)
+                        localRightEgG2 += eg7c[i][2];
+                }
+                double localFinalE = 0.0;
+                for (auto const& pt : manager.getParticles()) {
+                    localFinalE += pt.weight;
+                    if (pt.cellIndex < nCells) {
+                        bool const isRight = (cells[pt.cellIndex].density >= 1.5e-12);
+                        size_t const g = op7c->findGroup(pt.frequency);
+                        if (!withAdvection && g == 0)
+                            ++localMetrics[3];
+                        if (isRight && (g == 2 || g == 3))
+                            ++localCrossedIntoRightBand;
+                    }
+                }
+                double maxRecipRes = diag.leakReciprocityResidualMax;
+                unsigned long long globalMetrics[5] = {
+                    localMetrics[0], localMetrics[1], localMetrics[2], localMetrics[3], localMetrics[4]
+                };
+                unsigned long long globalCrossedRight = localCrossedIntoRightBand;
+                double globalRightEgG2 = localRightEgG2;
+                double globalInitE = localInitE;
+                double globalFinalE = localFinalE;
+#ifdef RICH_MPI
+                MPI_Allreduce(MPI_IN_PLACE, globalMetrics, 5, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE, &globalCrossedRight, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE, &globalRightEgG2, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE, &maxRecipRes, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE, &globalInitE, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE, &globalFinalE, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+                bool const energyOk = withAdvection
+                    ? (std::isfinite(globalFinalE) && globalFinalE > 0.5 * globalInitE && globalFinalE < 2.0 * globalInitE)
+                    : (RelDiff(globalFinalE, globalInitE) < 1e-12);
+                bool const advOk = !withAdvection || (globalMetrics[4] > 0);
+                if (rank == 0) {
+                    check(globalMetrics[0] > 0 && globalMetrics[1] > 0 && globalMetrics[2] > 0 &&
+                          maxRecipRes < 1e-12 && globalMetrics[3] == 0 &&
+                          globalCrossedRight > 0 && globalRightEgG2 > 0.0 && energyOk && advOk,
+                          std::string("Fix #1B partial-overlap M_L={1,2}/M_R={2,3} (") +
+                          (withAdvection ? "advective+diffusive" : "static diffusive") +
+                          ") reciprocity (maxRes=" + std::to_string(maxRecipRes) +
+                          ", checks=" + std::to_string(globalMetrics[2]) +
+                          "), resampling (crossed_right_band=" + std::to_string(globalCrossedRight) +
+                          ", right_Eg_g2=" + std::to_string(globalRightEgG2) +
+                          ", adv_leaks=" + std::to_string(globalMetrics[4]) +
+                          ", energy_rel=" + std::to_string(RelDiff(globalFinalE, globalInitE)) + ")");
+                }
             }
         }
     } catch (UniversalError const& eo) {

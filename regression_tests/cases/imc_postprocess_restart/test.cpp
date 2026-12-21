@@ -850,6 +850,60 @@ int main(int argc, char* argv[])
             check(nextX == nextA + 3.0 && nextZ == nextA + 2.0 && genZ == nextA + 1.0 && greyZ == greyA + 2.0,
                   "absolute generation indices continue from the file whatever the continuation's ramp settings");
         }
+
+        // ---- Tier-3 Fix #3 (CER interior pruning + MPI/restart) & Fix #5b (--grey.enabled false) ----
+        {
+            PostProcessIMC::PostProcessScenario prunedScen = scenario;
+            prunedScen.defaults.photosphere.enabled = true;
+            prunedScen.defaults.fluxSource.pruneInterior = true;
+            prunedScen.defaults.fluxSource.pruneInteriorCoarseTarget = 0;
+            auto const resPruned = Run(prunedScen, "PRUNE_ON", 2, "");
+
+            PostProcessIMC::PostProcessScenario unprunedScen = prunedScen;
+            unprunedScen.defaults.fluxSource.pruneInterior = false;
+            auto const resUnpruned = Run(unprunedScen, "PRUNE_OFF", 2, "");
+
+            // Cross-restart: continue an unpruned run with interior pruning enabled
+            // (exercises MustMatchOptions exclusion + DistributeLoadBalanceMeasurements
+            // skipping zero-work dropped interior cells in serial and MPI!).
+            auto const resPrunedRestart = Run(prunedScen, "PRUNE_CONT", 1, ResultFile("PRUNE_OFF"));
+
+            // --grey.enabled false with VTK enabled: skips Grey pass cleanly and merges HDF5 + VTK.
+            PostProcessIMC::PostProcessScenario noGreyScen = prunedScen;
+            noGreyScen.defaults.grey.enabled = false;
+            noGreyScen.defaults.output.writeVtk = true;
+            auto const resNoGrey = Run(noGreyScen, "NO_GREY", 1, "");
+
+            if (gRank == 0) {
+                double const rawPruned = ReadScalar<double>(
+                    ResultFile("PRUNE_ON"), "/comparison/source_surface/raw_luminosity");
+                double const rawUnpruned = ReadScalar<double>(
+                    ResultFile("PRUNE_OFF"), "/comparison/source_surface/raw_luminosity");
+                double const rawRelDiff = std::abs(rawPruned - rawUnpruned) /
+                    std::max({std::abs(rawPruned), std::abs(rawUnpruned), 1.0e-300});
+                metrics << "prune_raw_rel " << rawRelDiff
+                        << " prune_L " << resPruned.forward.crossingLuminosity
+                        << " unprune_L " << resUnpruned.forward.crossingLuminosity << "\n";
+                check(resPruned.forward.ran && resPruned.forward.crossingLuminosity > 0.0 &&
+                      resPruned.grey.ran && resPruned.grey.crossingLuminosity > 0.0 &&
+                      rawRelDiff < 1.0e-10,
+                      "CER interior pruning preserves exact raw CER luminosity (rel=" +
+                      std::to_string(rawRelDiff) + ") and produces valid MG+Grey passes");
+                check(resPrunedRestart.forward.ran && resPrunedRestart.forward.crossingLuminosity > 0.0,
+                      "restarting from unpruned result with prune-interior=true succeeds cleanly");
+
+                size_t const fwdRan = ReadScalar<size_t>(ResultFile("NO_GREY"), "/passes/forward/summary/ran");
+                size_t const greyRan = ReadScalar<size_t>(ResultFile("NO_GREY"), "/passes/grey/summary/ran");
+                bool const vtkExists = !resNoGrey.vtkPath.empty() &&
+                    std::filesystem::exists(resNoGrey.vtkPath) &&
+                    std::filesystem::file_size(resNoGrey.vtkPath) > 0;
+                metrics << "no_grey_ran " << fwdRan << " " << greyRan
+                        << " vtk_exists " << (vtkExists ? 1 : 0) << "\n";
+                check(resNoGrey.forward.ran && !resNoGrey.grey.ran &&
+                      fwdRan == 1 && greyRan == 0 && vtkExists,
+                      "--grey.enabled false skips Grey pass cleanly and writes valid HDF5 + VTK");
+            }
+        }
     } catch (UniversalError const& eo) {
         reportError(eo, std::cerr);
         pass = false;

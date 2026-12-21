@@ -748,10 +748,11 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                     }
                 }
 
+                auto const mgLocalEmission = BuildLocalSourceCellEmission(
+                    cells, generationDiagnostics.sourcePhotonsPerCell);
                 auto mgUpdate = UpdateAdaptiveSourceScoresDistributed(
                     mgSourceStats,
-                    BuildLocalSourceCellEmission(
-                        cells, generationDiagnostics.sourcePhotonsPerCell),
+                    mgLocalEmission,
                     cfg, mgAdaptive, mgObserverQuality,
                     !burninThisGen, rank, mpiSize);
                 if (cfg.sourceDt > 0.0 && mgUpdate.totalEscapedEnergy > 0.0)
@@ -766,7 +767,7 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                 if (mgGroupUpdated) {
                     mgGroupUpdate = UpdateAdaptiveSourceGroupScores(
                         mgGroupSourceStats, mgGroupQuality, cfg,
-                        mgGroupSourceState, rank, mpiSize);
+                        mgGroupSourceState, rank, mpiSize, mgLocalEmission);
                     // This generation's state, so a later generation (or a
                     // restart) that fits under the cap stops reporting an
                     // earlier overflow. Whether any included generation fell
@@ -843,11 +844,7 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                     cfg.adaptiveSourceCells &&
                     learnedProbeThisGen &&
                     !mgAdaptive.postAdaptiveMeasuredLBDone;
-                bool const doAdaptivePeriodicMeasuredLB =
-                    measuredLBActive &&
-                    cfg.adaptiveSourceCells &&
-                    finalThisGen &&
-                    finalGenerationIndex + 1 < mgFinalGenerations &&
+                bool const periodicLBScheduled =
                     // The probe LB balances the probe's allocation, not the
                     // final one (240x rank imbalance until final step 10 with
                     // exploration splitting), so also rebalance after final
@@ -857,6 +854,25 @@ ForwardPostprocessResult RunForwardPostprocess(Config const& cfg, PostprocessRun
                      finalGenerationIndex == 1 ||
                      (finalGenerationIndex + 1) %
                          (cfg.measuredLBFinalPeriod > 0 ? cfg.measuredLBFinalPeriod : 10) == 0);
+                bool const periodicLBImbalanceExceedsThreshold =
+                    !(cfg.adaptiveLBImbalanceThreshold > 0.0) ||
+                    mgStepImbalance.maxOverMean >= cfg.adaptiveLBImbalanceThreshold;
+                bool const doAdaptivePeriodicMeasuredLB =
+                    measuredLBActive &&
+                    cfg.adaptiveSourceCells &&
+                    finalThisGen &&
+                    finalGenerationIndex + 1 < mgFinalGenerations &&
+                    periodicLBScheduled &&
+                    periodicLBImbalanceExceedsThreshold;
+                if (rank == 0 && measuredLBActive && cfg.adaptiveSourceCells &&
+                    finalThisGen && finalGenerationIndex + 1 < mgFinalGenerations &&
+                    periodicLBScheduled && !periodicLBImbalanceExceedsThreshold) {
+                    std::cout << "MG periodic final measured LB skipped after final step "
+                              << (finalGenerationIndex + 1)
+                              << ": rank_step_imbalance=" << mgStepImbalance.maxOverMean
+                              << " < threshold=" << cfg.adaptiveLBImbalanceThreshold
+                              << std::endl;
+                }
                 // With exploration splitting, the probe puts most packets in a
                 // few thick cells (ceil(E/cap) each), which cost almost nothing
                 // in the burn-in (1-3 packets per cell). At a small cap that

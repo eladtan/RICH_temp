@@ -233,6 +233,7 @@ bool ValidateConfig(Config &cfg, int rank)
     if (cfg.adaptiveObserverDeficitMax < 1.0 || !std::isfinite(cfg.adaptiveObserverDeficitMax)) { if (rank == 0) std::cerr << "--adaptive-observer-deficit-max must be finite and >= 1\n"; return false; }
     if (cfg.adaptiveObserverDeficitEma <= 0.0 || cfg.adaptiveObserverDeficitEma > 1.0 || !std::isfinite(cfg.adaptiveObserverDeficitEma)) { if (rank == 0) std::cerr << "--adaptive-observer-deficit-ema must be finite in (0,1]\n"; return false; }
     if (cfg.measuredLBWeightCompression != -1.0 && (cfg.measuredLBWeightCompression <= 0.0 || !std::isfinite(cfg.measuredLBWeightCompression))) { if (rank == 0) std::cerr << "--measured-lb-weight-compression must be finite and > 0\n"; return false; }
+    if (!std::isfinite(cfg.adaptiveLBImbalanceThreshold) || cfg.adaptiveLBImbalanceThreshold < 0.0) { if (rank == 0) std::cerr << "--load-balance.imbalance-threshold must be finite and >= 0\n"; return false; }
     if (cfg.greyOpacityDir.empty()) {
         std::string d = cfg.opacityDir;
         if (d.size() > 3 && d.substr(d.size() - 3) == "MG/")

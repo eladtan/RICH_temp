@@ -164,6 +164,28 @@ struct PackedAdaptiveCellGroupScoreDelta
     double delta = 0.0;
 };
 
+struct PackedCollapsedCellGroupStat
+{
+    unsigned long long cellID = 0;
+    unsigned long long groupIndex = 0;
+    double contribE = 0.0;
+    double contribW2 = 0.0;
+    unsigned long long statCount = 0;
+};
+
+static_assert(std::is_trivially_copyable<PackedCollapsedCellGroupStat>::value,
+              "PackedCollapsedCellGroupStat must be trivially copyable for MPI_BYTE exchange");
+
+struct LocalCollapsedCellGroupStat
+{
+    size_t cellID = 0;
+    size_t groupIndex = 0;
+    double contribE = 0.0;
+    double contribW2 = 0.0;
+    double rawEnergy = 0.0;
+    unsigned long long statCount = 0;
+};
+
 void AccumulateAdaptiveGroupSourceSummary(
     AdaptiveGroupSourceUpdateSummary& total,
     AdaptiveGroupSourceUpdateSummary const& gen)
@@ -230,6 +252,28 @@ struct AdaptiveSourceGroupKeyHash
         uint64_t x = static_cast<uint64_t>(key.cellID);
         x ^= static_cast<uint64_t>(key.observerIndex) + 0x9e3779b97f4a7c15ULL +
              (x << 6) + (x >> 2);
+        x ^= static_cast<uint64_t>(key.groupIndex) + 0x9e3779b97f4a7c15ULL +
+             (x << 6) + (x >> 2);
+        return static_cast<size_t>(SplitMix64(x));
+    }
+};
+
+struct AdaptiveCellGroupKey
+{
+    size_t cellID = 0;
+    size_t groupIndex = 0;
+
+    bool operator==(AdaptiveCellGroupKey const& other) const
+    {
+        return cellID == other.cellID && groupIndex == other.groupIndex;
+    }
+};
+
+struct AdaptiveCellGroupKeyHash
+{
+    size_t operator()(AdaptiveCellGroupKey const& key) const
+    {
+        uint64_t x = static_cast<uint64_t>(key.cellID);
         x ^= static_cast<uint64_t>(key.groupIndex) + 0x9e3779b97f4a7c15ULL +
              (x << 6) + (x >> 2);
         return static_cast<size_t>(SplitMix64(x));
@@ -403,6 +447,125 @@ ExchangeSourceGroupStatsByCellOwner(
     summary.maxPackedBytes =
         static_cast<unsigned long long>(result.size()) *
         sizeof(PackedSourceGroupEscapeStat);
+    return result;
+#endif
+}
+
+PackedCollapsedCellGroupStat PackCollapsedCellGroupStat(
+    LocalCollapsedCellGroupStat const& s)
+{
+    PackedCollapsedCellGroupStat p;
+    p.cellID = static_cast<unsigned long long>(s.cellID);
+    p.groupIndex = static_cast<unsigned long long>(s.groupIndex);
+    p.contribE = s.contribE;
+    p.contribW2 = s.contribW2;
+    p.statCount = s.statCount;
+    return p;
+}
+
+std::vector<PackedCollapsedCellGroupStat>
+ExchangeCollapsedCellGroupStatsByCellOwner(
+    std::vector<LocalCollapsedCellGroupStat> const& localStats,
+    AdaptiveGroupSourceUpdateSummary& summary)
+{
+    summary.maxLocalSourceGroupStats =
+        static_cast<unsigned long long>(localStats.size());
+
+#ifdef RICH_MPI
+    int ranks = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+
+    std::vector<size_t> sendElements(static_cast<size_t>(ranks), 0);
+    size_t sendTotal = 0;
+    for (auto const& s : localStats) {
+        if (s.statCount == 0 ||
+            !(s.contribE > 0.0 || s.contribW2 > 0.0) ||
+            !std::isfinite(s.contribE) || !std::isfinite(s.contribW2))
+            continue;
+        int const owner = AdaptiveCellOwner(s.cellID, ranks);
+        ++sendElements[static_cast<size_t>(owner)];
+        ++sendTotal;
+    }
+
+    std::vector<int> sendCounts(static_cast<size_t>(ranks), 0);
+    std::vector<int> recvCounts(static_cast<size_t>(ranks), 0);
+    for (int r = 0; r < ranks; ++r) {
+        sendCounts[static_cast<size_t>(r)] =
+            CheckedByteCount(sendElements[static_cast<size_t>(r)],
+                             sizeof(PackedCollapsedCellGroupStat),
+                             "Adaptive collapsed source-group shard");
+    }
+    MPI_Alltoall(sendCounts.data(), 1, MPI_INT, recvCounts.data(), 1, MPI_INT,
+                 MPI_COMM_WORLD);
+
+    std::vector<int> sendDispls(static_cast<size_t>(ranks), 0);
+    std::vector<int> recvDispls(static_cast<size_t>(ranks), 0);
+    unsigned long long totalSendBytes64 = 0;
+    unsigned long long totalRecvBytes64 = 0;
+    for (int r = 0; r < ranks; ++r) {
+        sendDispls[static_cast<size_t>(r)] =
+            CheckedByteTotal(totalSendBytes64, "Adaptive collapsed source-group shard send");
+        recvDispls[static_cast<size_t>(r)] =
+            CheckedByteTotal(totalRecvBytes64, "Adaptive collapsed source-group shard receive");
+        totalSendBytes64 += static_cast<unsigned long long>(sendCounts[static_cast<size_t>(r)]);
+        totalRecvBytes64 += static_cast<unsigned long long>(recvCounts[static_cast<size_t>(r)]);
+    }
+    int const totalSendBytes = CheckedByteTotal(totalSendBytes64,
+                                                "Adaptive collapsed source-group shard send");
+    int const totalRecvBytes = CheckedByteTotal(totalRecvBytes64,
+                                                "Adaptive collapsed source-group shard receive");
+
+    std::vector<PackedCollapsedCellGroupStat> sendData(sendTotal);
+    std::vector<size_t> nextSendIndex(static_cast<size_t>(ranks), 0);
+    for (int r = 0; r < ranks; ++r)
+        nextSendIndex[static_cast<size_t>(r)] =
+            static_cast<size_t>(sendDispls[static_cast<size_t>(r)]) /
+            sizeof(PackedCollapsedCellGroupStat);
+    for (auto const& s : localStats) {
+        if (s.statCount == 0 ||
+            !(s.contribE > 0.0 || s.contribW2 > 0.0) ||
+            !std::isfinite(s.contribE) || !std::isfinite(s.contribW2))
+            continue;
+        int const owner = AdaptiveCellOwner(s.cellID, ranks);
+        sendData[nextSendIndex[static_cast<size_t>(owner)]++] =
+            PackCollapsedCellGroupStat(s);
+    }
+
+    std::vector<PackedCollapsedCellGroupStat> recvData(
+        static_cast<size_t>(totalRecvBytes) / sizeof(PackedCollapsedCellGroupStat));
+    MPI_Alltoallv(sendData.empty() ? nullptr : sendData.data(), sendCounts.data(),
+                  sendDispls.data(), MPI_BYTE,
+                  recvData.empty() ? nullptr : recvData.data(), recvCounts.data(),
+                  recvDispls.data(), MPI_BYTE, MPI_COMM_WORLD);
+
+    unsigned long long localPairs = static_cast<unsigned long long>(localStats.size());
+    unsigned long long recvPairs = static_cast<unsigned long long>(recvData.size());
+    unsigned long long packedBytes = totalSendBytes64 + totalRecvBytes64;
+    MPI_Allreduce(&localPairs, &summary.maxLocalSourceGroupStats, 1,
+                  MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(&recvPairs, &summary.maxReceivedShardStats, 1,
+                  MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(&recvPairs, &summary.mpiStatsExchanged, 1,
+                  MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&packedBytes, &summary.maxPackedBytes, 1,
+                  MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    (void)totalSendBytes;
+    return recvData;
+#else
+    std::vector<PackedCollapsedCellGroupStat> result;
+    result.reserve(localStats.size());
+    for (auto const& s : localStats) {
+        if (s.statCount == 0 ||
+            !(s.contribE > 0.0 || s.contribW2 > 0.0) ||
+            !std::isfinite(s.contribE) || !std::isfinite(s.contribW2))
+            continue;
+        result.push_back(PackCollapsedCellGroupStat(s));
+    }
+    summary.maxReceivedShardStats = static_cast<unsigned long long>(result.size());
+    summary.mpiStatsExchanged = static_cast<unsigned long long>(result.size());
+    summary.maxPackedBytes =
+        static_cast<unsigned long long>(result.size()) *
+        sizeof(PackedCollapsedCellGroupStat);
     return result;
 #endif
 }
@@ -2759,7 +2922,8 @@ AdaptiveGroupSourceUpdateSummary UpdateAdaptiveSourceGroupScores(
     Config const& cfg,
     AdaptiveGroupSourceState& groupState,
     int rank,
-    [[maybe_unused]] int mpiSize)
+    [[maybe_unused]] int mpiSize,
+    std::vector<SourceCellEmission> const& localEmission)
 {
     AdaptiveGroupSourceUpdateSummary summary;
     if (!cfg.adaptiveGroupSourceCells || !groupQuality.enabled)
@@ -2768,34 +2932,91 @@ AdaptiveGroupSourceUpdateSummary UpdateAdaptiveSourceGroupScores(
     size_t const nObs = groupQuality.observerCount;
     size_t const nGrp = groupQuality.groupCount;
 
+    // Allocation-invariant variance bookkeeping (matching
+    // UpdateAdaptiveSourceScoresDistributed): multiplying measured weightSq by
+    // the cell's emitted packet count recovers the allocation-independent
+    // variance weight f_{c,o,g} E_{c,g}^2 so boosting a cell does not crush its
+    // w^2 score and fight Neyman allocation. When localEmission is globally
+    // empty (e.g. legacy 6-arg callers), every cell uses weight factor 1.0.
+    unsigned long long emissionSums[2] = {0ULL, 0ULL};
+    for (auto const& e : localEmission) {
+        if (e.photons == 0)
+            continue;
+        emissionSums[0] += static_cast<unsigned long long>(e.photons);
+        ++emissionSums[1];
+    }
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, emissionSums, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+                  MPI_COMM_WORLD);
+#endif
+    bool const hasEmissionCounts = (emissionSums[1] > 0);
+    double const referencePhotonsPerCell = hasEmissionCounts
+        ? static_cast<double>(emissionSums[0]) / static_cast<double>(emissionSums[1])
+        : 1.0;
+
+    std::unordered_map<size_t, unsigned long long> ownedEmittedByCell;
+    std::unordered_map<size_t, unsigned long long> localEmittedByCell;
+    if (hasEmissionCounts) {
+        ownedEmittedByCell = ExchangeSourceCellEmissionByOwner(localEmission);
+        std::unordered_set<size_t> seenCells;
+        for (auto const& s : localGroupStats) {
+            if (s.observerIndex < nObs && s.groupIndex < nGrp &&
+                s.energy > 0.0 && std::isfinite(s.energy))
+                seenCells.insert(s.cellID);
+        }
+        std::vector<size_t> wantedCells(seenCells.begin(), seenCells.end());
+        std::unordered_set<size_t>().swap(seenCells);
+        localEmittedByCell = FetchShardedValues(ownedEmittedByCell, wantedCells);
+    }
+
+    auto localEmittedPhotonsFor = [&](size_t cellID) -> double {
+        if (!hasEmissionCounts)
+            return 1.0;
+        auto const it = localEmittedByCell.find(cellID);
+        return (it != localEmittedByCell.end() && it->second > 0)
+            ? static_cast<double>(it->second)
+            : referencePhotonsPerCell;
+    };
+    auto ownedEmittedPhotonsFor = [&](size_t cellID) -> double {
+        if (!hasEmissionCounts)
+            return 1.0;
+        auto const it = ownedEmittedByCell.find(cellID);
+        return (it != ownedEmittedByCell.end() && it->second > 0)
+            ? static_cast<double>(it->second)
+            : referencePhotonsPerCell;
+    };
+
     std::vector<std::vector<double>> totalEnergyByOG(nObs, std::vector<double>(nGrp, 0.0));
     std::vector<std::vector<double>> totalW2ByOG(nObs, std::vector<double>(nGrp, 0.0));
 
     for (auto const& s : localGroupStats) {
         if (s.observerIndex < nObs && s.groupIndex < nGrp && s.energy > 0.0 && std::isfinite(s.energy)) {
             totalEnergyByOG[s.observerIndex][s.groupIndex] += s.energy;
+            double const statW2 = (s.weightSq > 0.0 && std::isfinite(s.weightSq))
+                ? s.weightSq
+                : s.energy * s.energy;
             totalW2ByOG[s.observerIndex][s.groupIndex] +=
-                (s.weightSq > 0.0 && std::isfinite(s.weightSq))
-                    ? s.weightSq
-                    : s.energy * s.energy;
+                localEmittedPhotonsFor(s.cellID) * statW2;
         }
     }
 
 #ifdef RICH_MPI
-    size_t flat = nObs * nGrp;
-    std::vector<double> flatE(flat, 0.0), flatW2(flat, 0.0);
-    for (size_t o = 0; o < nObs; ++o)
-        for (size_t g = 0; g < nGrp; ++g) {
-            flatE[o * nGrp + g] = totalEnergyByOG[o][g];
-            flatW2[o * nGrp + g] = totalW2ByOG[o][g];
-        }
-    MPI_Allreduce(MPI_IN_PLACE, flatE.data(), static_cast<int>(flat), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, flatW2.data(), static_cast<int>(flat), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    for (size_t o = 0; o < nObs; ++o)
-        for (size_t g = 0; g < nGrp; ++g) {
-            totalEnergyByOG[o][g] = flatE[o * nGrp + g];
-            totalW2ByOG[o][g] = flatW2[o * nGrp + g];
-        }
+    size_t const flat = nObs * nGrp;
+    if (flat > 0) {
+        std::vector<double> flatE(flat, 0.0), flatW2(flat, 0.0);
+        for (size_t o = 0; o < nObs; ++o)
+            for (size_t g = 0; g < nGrp; ++g) {
+                flatE[o * nGrp + g] = totalEnergyByOG[o][g];
+                flatW2[o * nGrp + g] = totalW2ByOG[o][g];
+            }
+        MPI_Allreduce(MPI_IN_PLACE, flatE.data(), static_cast<int>(flat), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, flatW2.data(), static_cast<int>(flat), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        for (size_t o = 0; o < nObs; ++o)
+            for (size_t g = 0; g < nGrp; ++g) {
+                totalEnergyByOG[o][g] = flatE[o * nGrp + g];
+                totalW2ByOG[o][g] = flatW2[o * nGrp + g];
+            }
+    }
 #endif
 
     bool const polMode = groupQuality.polarizationMode;
@@ -2803,123 +3024,257 @@ AdaptiveGroupSourceUpdateSummary UpdateAdaptiveSourceGroupScores(
     double const ema = cfg.adaptiveGroupScoreEma;
     double const decay = 1.0 - ema;
 
-    auto prunedLocalStats = PruneLocalSourceGroupStats(
-        localGroupStats, groupQuality, cfg, summary);
-
-    // Overflow on any rank, and the share of the escaping energy the kept
-    // stats carry. The totals above are summed before pruning, so the share
-    // is measured against every crossing of this generation.
-    double keptEnergy = 0.0;
-    for (auto const& s : prunedLocalStats)
-        keptEnergy += s.energy;
-    unsigned long long overflowMax[3] = {
-        summary.localStatsInput,
-        summary.capExceeded ? 1ULL : 0ULL,
-        summary.fallbackToIntegratedPath ? 1ULL : 0ULL};
-    double overflowSum[3] = {
-        keptEnergy,
-        static_cast<double>(summary.localStatsInput),
-        static_cast<double>(summary.localStatsAfterPrune)};
-#ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, overflowMax, 3, MPI_UNSIGNED_LONG_LONG, MPI_MAX,
-                  MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, overflowSum, 3, MPI_DOUBLE, MPI_SUM,
-                  MPI_COMM_WORLD);
-#endif
-    summary.maxLocalStatsInput = overflowMax[0];
-    summary.capExceeded = overflowMax[1] != 0;
-    if (overflowMax[2] != 0) {
-        summary.fallbackToIntegratedPath = true;
-        summary.fallbackReason = "local_group_stats_overflow";
-    }
-    double totalEnergy = 0.0;
-    for (auto const& row : totalEnergyByOG)
-        for (double e : row)
-            totalEnergy += e;
-    double const statsIn = overflowSum[1];
-    double const statsKept = summary.fallbackToIntegratedPath ? 0.0 : overflowSum[2];
-    summary.totalStatsDropped =
-        static_cast<unsigned long long>(std::max(0.0, statsIn - statsKept));
-    summary.keptEnergyFraction = summary.fallbackToIntegratedPath
-        ? 0.0
-        : (totalEnergy > 0.0 ? std::min(1.0, overflowSum[0] / totalEnergy) : 1.0);
-    if (rank == 0 && summary.capExceeded) {
-        std::cout << "GROUP_ADAPT source_group_overflow: action="
-                  << (summary.fallbackToIntegratedPath ? "fallback" : "truncate")
-                  << " max_local_group_stats=" << summary.maxLocalStatsInput
-                  << " cap=" << cfg.adaptiveGroupMaxLocalStats
-                  << " dropped=" << summary.totalStatsDropped
-                  << " energy_kept_frac=" << summary.keptEnergyFraction
-                  << std::endl;
-    }
-
-    if (summary.fallbackToIntegratedPath) {
-        groupState.scoreByCellGroup.clear();
-        groupState.cellScoreFromGroups.clear();
-        groupState.globalCellsWithGroupScores = 0;  // every rank falls back
-        return summary;
-    }
-
-    DecayAndPruneGroupSourceState(groupState, decay, 1e-20);
-
-    std::vector<PackedSourceGroupEscapeStat> received =
-        ExchangeSourceGroupStatsByCellOwner(prunedLocalStats, summary);
-    std::vector<SphericalObserver::SourceCellGroupEscapeStat>().swap(prunedLocalStats);
-
-    std::unordered_map<AdaptiveSourceGroupKey,
-                       SphericalObserver::SourceCellGroupEscapeStat,
-                       AdaptiveSourceGroupKeyHash> byGroupCell;
-    byGroupCell.reserve(received.size());
-    for (auto const& p : received) {
-        if (p.count == 0 || !(p.energy > 0.0) || !std::isfinite(p.energy))
-            continue;
-        size_t const observerIndex = static_cast<size_t>(p.observerIndex);
-        size_t const groupIndex = static_cast<size_t>(p.groupIndex);
-        size_t const cellID = static_cast<size_t>(p.cellID);
-        AdaptiveSourceGroupKey const key{observerIndex, groupIndex, cellID};
-        auto& s = byGroupCell[key];
-        s.cellID = cellID;
-        s.observerIndex = observerIndex;
-        s.groupIndex = groupIndex;
-        s.energy += p.energy;
-        s.weightSq += p.weightSq;
-        s.maxWeight = std::max(s.maxWeight, p.maxWeight);
-        s.count += static_cast<size_t>(p.count);
-    }
-    std::vector<PackedSourceGroupEscapeStat>().swap(received);
-
+    bool const useCollapsedPath = (cfg.adaptiveGroupStatMinCount <= 1);
     std::unordered_map<size_t, std::vector<double>> deltaByCellGroup;
-    for (auto const& kv : byGroupCell) {
-        auto const& s = kv.second;
-        if (s.observerIndex >= nObs || s.groupIndex >= nGrp)
-            continue;
-        if (!(s.energy > 0.0) || s.count < cfg.adaptiveGroupStatMinCount)
-            continue;
 
-        double const totE = totalEnergyByOG[s.observerIndex][s.groupIndex];
-        double const totW2 = totalW2ByOG[s.observerIndex][s.groupIndex];
-        double const eFrac = (totE > 0.0) ? s.energy / totE : 0.0;
-        double const statW2 = (s.weightSq > 0.0 && std::isfinite(s.weightSq))
-            ? s.weightSq
-            : s.energy * s.energy;
-        double const w2Frac = (totW2 > 0.0) ? statW2 / totW2 : eFrac;
-        double const sourceQuality = (1.0 - varianceMix) * eFrac + varianceMix * w2Frac;
+    auto reduceOverflowAndCheckFallback = [&](double keptEnergy) -> bool {
+        unsigned long long overflowMax[3] = {
+            summary.localStatsInput,
+            summary.capExceeded ? 1ULL : 0ULL,
+            summary.fallbackToIntegratedPath ? 1ULL : 0ULL};
+        double overflowSum[3] = {
+            keptEnergy,
+            static_cast<double>(summary.localStatsInput),
+            static_cast<double>(summary.localStatsAfterPrune)};
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, overflowMax, 3, MPI_UNSIGNED_LONG_LONG, MPI_MAX,
+                      MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, overflowSum, 3, MPI_DOUBLE, MPI_SUM,
+                      MPI_COMM_WORLD);
+#endif
+        summary.maxLocalStatsInput = overflowMax[0];
+        summary.capExceeded = overflowMax[1] != 0;
+        if (overflowMax[2] != 0) {
+            summary.fallbackToIntegratedPath = true;
+            summary.fallbackReason = "local_group_stats_overflow";
+        }
+        double totalEnergy = 0.0;
+        for (auto const& row : totalEnergyByOG)
+            for (double e : row)
+                totalEnergy += e;
+        double const statsIn = overflowSum[1];
+        double const statsKept = summary.fallbackToIntegratedPath ? 0.0 : overflowSum[2];
+        summary.totalStatsDropped =
+            static_cast<unsigned long long>(std::max(0.0, statsIn - statsKept));
+        summary.keptEnergyFraction = summary.fallbackToIntegratedPath
+            ? 0.0
+            : (totalEnergy > 0.0 ? std::min(1.0, overflowSum[0] / totalEnergy) : 1.0);
+        if (rank == 0 && summary.capExceeded) {
+            std::cout << "GROUP_ADAPT source_group_overflow: action="
+                      << (summary.fallbackToIntegratedPath ? "fallback" : "truncate")
+                      << " max_local_group_stats=" << summary.maxLocalStatsInput
+                      << " cap=" << cfg.adaptiveGroupMaxLocalStats
+                      << " dropped=" << summary.totalStatsDropped
+                      << " energy_kept_frac=" << summary.keptEnergyFraction
+                      << std::endl;
+        }
+        if (summary.fallbackToIntegratedPath) {
+            groupState.scoreByCellGroup.clear();
+            groupState.cellScoreFromGroups.clear();
+            groupState.globalCellsWithGroupScores = 0;  // every rank falls back
+            return true;
+        }
+        return false;
+    };
 
-        double const priority =
-            PredictedGroupPriority(groupQuality, s.observerIndex, s.groupIndex);
+    if (useCollapsedPath) {
+        std::unordered_map<size_t, unsigned long long>().swap(ownedEmittedByCell);
 
-        double delta = ema * (priority * sourceQuality);
-        if (!(delta > 0.0) || !std::isfinite(delta))
-            continue;
+        // Lossless (cellID, group) pre-aggregation across observers: when
+        // adaptiveGroupStatMinCount <= 1 there is no cross-rank per-observer
+        // count threshold, so fold P(o,g) * E / totE and P(o,g) * n_c * W2 / totW2
+        // over all observers locally before cap checks and MPI exchange.
+        std::unordered_map<AdaptiveCellGroupKey, LocalCollapsedCellGroupStat,
+                           AdaptiveCellGroupKeyHash> byCellGroup;
+        for (auto const& s : localGroupStats) {
+            if (s.observerIndex >= nObs || s.groupIndex >= nGrp ||
+                s.count == 0 || !(s.energy > 0.0) || !std::isfinite(s.energy))
+                continue;
 
-        auto& gvec = deltaByCellGroup[s.cellID];
-        if (gvec.empty()) gvec.assign(nGrp, 0.0);
-        gvec[s.groupIndex] += delta;
-        ++summary.passedStats;
+            double const totE = totalEnergyByOG[s.observerIndex][s.groupIndex];
+            double const totW2 = totalW2ByOG[s.observerIndex][s.groupIndex];
+            double const eFrac = (totE > 0.0 && std::isfinite(totE))
+                ? s.energy / totE
+                : 0.0;
+            double const statW2 = (s.weightSq > 0.0 && std::isfinite(s.weightSq))
+                ? s.weightSq
+                : s.energy * s.energy;
+            double const invariantW2 = localEmittedPhotonsFor(s.cellID) * statW2;
+            double const w2Frac = (totW2 > 0.0 && std::isfinite(totW2))
+                ? invariantW2 / totW2
+                : eFrac;
+            double const priority =
+                PredictedGroupPriority(groupQuality, s.observerIndex, s.groupIndex);
+            double const contribE = priority * eFrac;
+            double const contribW2 = priority * w2Frac;
+            if (!std::isfinite(contribE) || !std::isfinite(contribW2))
+                continue;
+
+            AdaptiveCellGroupKey const key{s.cellID, s.groupIndex};
+            auto& agg = byCellGroup[key];
+            agg.cellID = s.cellID;
+            agg.groupIndex = s.groupIndex;
+            agg.contribE += contribE;
+            agg.contribW2 += contribW2;
+            agg.rawEnergy += s.energy;
+            ++agg.statCount;
+        }
+        std::unordered_map<size_t, unsigned long long>().swap(localEmittedByCell);
+
+        std::vector<LocalCollapsedCellGroupStat> collapsed;
+        collapsed.reserve(byCellGroup.size());
+        for (auto const& kv : byCellGroup)
+            collapsed.push_back(kv.second);
+        std::unordered_map<AdaptiveCellGroupKey, LocalCollapsedCellGroupStat,
+                           AdaptiveCellGroupKeyHash>().swap(byCellGroup);
+
+        summary.localStatsInput = static_cast<unsigned long long>(collapsed.size());
+        if (collapsed.size() > cfg.adaptiveGroupMaxLocalStats) {
+            summary.capExceeded = true;
+            if (cfg.adaptiveGroupFallbackToIntegratedOnOverflow) {
+                summary.fallbackToIntegratedPath = true;
+                summary.fallbackReason = "local_group_stats_overflow";
+                summary.localStatsAfterPrune = 0ULL;
+                summary.localStatsDropped = summary.localStatsInput;
+                collapsed.clear();
+            } else {
+                if (cfg.adaptiveGroupMaxLocalStats > 0) {
+                    auto collapsedScore = [varianceMix](LocalCollapsedCellGroupStat const& s) {
+                        return (1.0 - varianceMix) * s.contribE + varianceMix * s.contribW2;
+                    };
+                    std::nth_element(
+                        collapsed.begin(),
+                        collapsed.begin() + static_cast<std::ptrdiff_t>(cfg.adaptiveGroupMaxLocalStats),
+                        collapsed.end(),
+                        [&](LocalCollapsedCellGroupStat const& a, LocalCollapsedCellGroupStat const& b) {
+                            return collapsedScore(a) > collapsedScore(b);
+                        });
+                }
+                collapsed.resize(cfg.adaptiveGroupMaxLocalStats);
+                summary.localStatsAfterPrune = static_cast<unsigned long long>(collapsed.size());
+                summary.localStatsDropped =
+                    summary.localStatsInput > summary.localStatsAfterPrune
+                        ? summary.localStatsInput - summary.localStatsAfterPrune
+                        : 0ULL;
+            }
+        } else {
+            summary.localStatsAfterPrune = static_cast<unsigned long long>(collapsed.size());
+            summary.localStatsDropped = 0ULL;
+        }
+
+        double keptEnergy = 0.0;
+        for (auto const& s : collapsed)
+            keptEnergy += s.rawEnergy;
+        if (reduceOverflowAndCheckFallback(keptEnergy))
+            return summary;
+
+        DecayAndPruneGroupSourceState(groupState, decay, 1e-20);
+
+        std::vector<PackedCollapsedCellGroupStat> received =
+            ExchangeCollapsedCellGroupStatsByCellOwner(collapsed, summary);
+        std::vector<LocalCollapsedCellGroupStat>().swap(collapsed);
+
+        for (auto const& p : received) {
+            size_t const groupIndex = static_cast<size_t>(p.groupIndex);
+            if (p.statCount == 0 || groupIndex >= nGrp ||
+                !std::isfinite(p.contribE) || !std::isfinite(p.contribW2))
+                continue;
+            double const sourceQuality =
+                (1.0 - varianceMix) * p.contribE + varianceMix * p.contribW2;
+            double const delta = ema * sourceQuality;
+            if (!(delta > 0.0) || !std::isfinite(delta))
+                continue;
+
+            size_t const cellID = static_cast<size_t>(p.cellID);
+            auto& gvec = deltaByCellGroup[cellID];
+            if (gvec.empty())
+                gvec.assign(nGrp, 0.0);
+            gvec[groupIndex] += delta;
+            summary.passedStats += static_cast<size_t>(p.statCount);
+        }
+        std::vector<PackedCollapsedCellGroupStat>().swap(received);
+    } else {
+        // Fallback path when adaptiveGroupStatMinCount > 1: cross-rank counts
+        // for each (cellID, observer, group) must be summed on the owning rank
+        // before applying the min-count filter.
+        std::unordered_map<size_t, unsigned long long>().swap(localEmittedByCell);
+
+        auto prunedLocalStats = PruneLocalSourceGroupStats(
+            localGroupStats, groupQuality, cfg, summary);
+
+        // Overflow on any rank, and the share of the escaping energy the kept
+        // stats carry. The totals above are summed before pruning, so the share
+        // is measured against every crossing of this generation.
+        double keptEnergy = 0.0;
+        for (auto const& s : prunedLocalStats)
+            keptEnergy += s.energy;
+        if (reduceOverflowAndCheckFallback(keptEnergy))
+            return summary;
+
+        DecayAndPruneGroupSourceState(groupState, decay, 1e-20);
+
+        std::vector<PackedSourceGroupEscapeStat> received =
+            ExchangeSourceGroupStatsByCellOwner(prunedLocalStats, summary);
+        std::vector<SphericalObserver::SourceCellGroupEscapeStat>().swap(prunedLocalStats);
+
+        std::unordered_map<AdaptiveSourceGroupKey,
+                           SphericalObserver::SourceCellGroupEscapeStat,
+                           AdaptiveSourceGroupKeyHash> byGroupCell;
+        byGroupCell.reserve(received.size());
+        for (auto const& p : received) {
+            if (p.count == 0 || !(p.energy > 0.0) || !std::isfinite(p.energy))
+                continue;
+            size_t const observerIndex = static_cast<size_t>(p.observerIndex);
+            size_t const groupIndex = static_cast<size_t>(p.groupIndex);
+            size_t const cellID = static_cast<size_t>(p.cellID);
+            AdaptiveSourceGroupKey const key{observerIndex, groupIndex, cellID};
+            auto& s = byGroupCell[key];
+            s.cellID = cellID;
+            s.observerIndex = observerIndex;
+            s.groupIndex = groupIndex;
+            s.energy += p.energy;
+            s.weightSq += p.weightSq;
+            s.maxWeight = std::max(s.maxWeight, p.maxWeight);
+            s.count += static_cast<size_t>(p.count);
+        }
+        std::vector<PackedSourceGroupEscapeStat>().swap(received);
+
+        for (auto const& kv : byGroupCell) {
+            auto const& s = kv.second;
+            if (s.observerIndex >= nObs || s.groupIndex >= nGrp)
+                continue;
+            if (!(s.energy > 0.0) || s.count < cfg.adaptiveGroupStatMinCount)
+                continue;
+
+            double const totE = totalEnergyByOG[s.observerIndex][s.groupIndex];
+            double const totW2 = totalW2ByOG[s.observerIndex][s.groupIndex];
+            double const eFrac = (totE > 0.0 && std::isfinite(totE)) ? s.energy / totE : 0.0;
+            double const statW2 = (s.weightSq > 0.0 && std::isfinite(s.weightSq))
+                ? s.weightSq
+                : s.energy * s.energy;
+            double const invariantW2 = ownedEmittedPhotonsFor(s.cellID) * statW2;
+            double const w2Frac = (totW2 > 0.0 && std::isfinite(totW2))
+                ? invariantW2 / totW2
+                : eFrac;
+            double const sourceQuality = (1.0 - varianceMix) * eFrac + varianceMix * w2Frac;
+
+            double const priority =
+                PredictedGroupPriority(groupQuality, s.observerIndex, s.groupIndex);
+
+            double const delta = ema * (priority * sourceQuality);
+            if (!(delta > 0.0) || !std::isfinite(delta))
+                continue;
+
+            auto& gvec = deltaByCellGroup[s.cellID];
+            if (gvec.empty()) gvec.assign(nGrp, 0.0);
+            gvec[s.groupIndex] += delta;
+            ++summary.passedStats;
+        }
+        std::unordered_map<AdaptiveSourceGroupKey,
+                           SphericalObserver::SourceCellGroupEscapeStat,
+                           AdaptiveSourceGroupKeyHash>().swap(byGroupCell);
+        std::unordered_map<size_t, unsigned long long>().swap(ownedEmittedByCell);
     }
-    std::unordered_map<AdaptiveSourceGroupKey,
-                       SphericalObserver::SourceCellGroupEscapeStat,
-                       AdaptiveSourceGroupKeyHash>().swap(byGroupCell);
 
     std::vector<PackedAdaptiveCellGroupScoreDelta> localDeltas;
     for (auto const& kv : deltaByCellGroup) {
@@ -2997,6 +3352,29 @@ std::string BandList(T const& values)
     return out.str();
 }
 
+struct CombinedScoreTotals
+{
+    double integratedSum = 0.0;
+    double groupSum = 0.0;
+};
+
+CombinedScoreTotals ComputeGlobalCombinedScoreTotals(
+    AdaptiveSourceState const& integratedState,
+    AdaptiveGroupSourceState const& groupState)
+{
+    double sums[2] = {0.0, 0.0};
+    for (auto const& kv : integratedState.scoreByCellID)
+        if (kv.second > 0.0 && std::isfinite(kv.second))
+            sums[0] += kv.second;
+    for (auto const& kv : groupState.cellScoreFromGroups)
+        if (kv.second > 0.0 && std::isfinite(kv.second))
+            sums[1] += kv.second;
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    return {sums[0], sums[1]};
+}
+
 } // namespace
 
 void PrintBandGenerationDiagnostics(
@@ -3072,24 +3450,31 @@ void PrintBandScoreShares(
     int rank)
 {
     // Both maps are sharded by the same owner hash: each rank sums its
-    // shard and rank 0 prints the totals (collective). These are raw score
-    // shares: the Neyman allocation takes a power of the combined score,
-    // with floors and caps, so they are not packet-budget fractions.
-    double integratedSum = 0.0;
-    for (auto const& kv : integratedState.scoreByCellID)
-        if (kv.second > 0.0 && std::isfinite(kv.second))
-            integratedSum += kv.second;
-    // Cells whose group-layer score exceeds their integrated score (missing
-    // integrated entries count as zero, so group-only cells are included).
+    // shard and rank 0 prints the totals (collective). These are the
+    // normalized score shares that BuildCombinedSourceScoresForIMC adds:
+    // the Neyman allocation takes a power of the combined score, with floors
+    // and caps, so they are not packet-budget fractions.
+    CombinedScoreTotals const totals =
+        ComputeGlobalCombinedScoreTotals(integratedState, groupState);
+    double const integratedSum = totals.integratedSum;
+    bool const normalizeGroup =
+        integratedSum > 0.0 && std::isfinite(integratedSum) &&
+        totals.groupSum > 0.0 && std::isfinite(totals.groupSum);
+
+    // Cells whose normalized group-layer score exceeds their integrated score
+    // (missing integrated entries count as zero, so group-only cells are included).
     size_t groupDominatedCells = 0;
     for (auto const& kv : groupState.cellScoreFromGroups) {
         if (!(kv.second > 0.0) || !std::isfinite(kv.second))
             continue;
+        double const scaledGroup = normalizeGroup
+            ? (kv.second / totals.groupSum) * integratedSum
+            : kv.second;
         auto const it = integratedState.scoreByCellID.find(kv.first);
         double const integrated = (it != integratedState.scoreByCellID.end() &&
                                    it->second > 0.0 && std::isfinite(it->second))
             ? it->second : 0.0;
-        if (kv.second > integrated)
+        if (scaledGroup > integrated)
             ++groupDominatedCells;
     }
     unsigned long long bands = ENERGY_GROUPS_NUM;
@@ -3106,16 +3491,23 @@ void PrintBandScoreShares(
     }
     unsigned long long dominated = static_cast<unsigned long long>(groupDominatedCells);
 #ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &integratedSum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, byBand.data(), static_cast<int>(byBand.size()), MPI_DOUBLE,
-                  MPI_SUM, MPI_COMM_WORLD);
+    if (!byBand.empty())
+        MPI_Allreduce(MPI_IN_PLACE, byBand.data(), static_cast<int>(byBand.size()), MPI_DOUBLE,
+                      MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &dominated, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 #endif
     if (rank != 0)
         return;
-    double groupSum = 0.0;
+    double rawBandSum = 0.0;
     for (double const s : byBand)
+        rawBandSum += s;
+    double const bandDenom = totals.groupSum > 0.0 ? totals.groupSum : rawBandSum;
+    double groupSum = 0.0;
+    for (double& s : byBand) {
+        if (normalizeGroup && bandDenom > 0.0)
+            s = (s / bandDenom) * integratedSum;
         groupSum += s;
+    }
     double const combined = integratedSum + groupSum;
     std::vector<double> bandShare(byBand.size(), 0.0);
     for (size_t g = 0; g < byBand.size(); ++g)
@@ -3279,12 +3671,40 @@ BuildGroupScoresForIMC(
 std::unordered_map<size_t, double>
 BuildCombinedSourceScoresForIMC(
     AdaptiveSourceState const& integratedState,
-    AdaptiveGroupSourceState const& groupState)
+    AdaptiveGroupSourceState const& groupState,
+    double groupToIntegratedWeight)
 {
-    std::unordered_map<size_t, double> combined = integratedState.scoreByCellID;
-    for (auto const& kv : groupState.cellScoreFromGroups) {
+    std::unordered_map<size_t, double> combined;
+    combined.reserve(integratedState.scoreByCellID.size() +
+                     groupState.cellScoreFromGroups.size());
+    for (auto const& kv : integratedState.scoreByCellID) {
         if (kv.second > 0.0 && std::isfinite(kv.second))
-            combined[kv.first] += kv.second;
+            combined[kv.first] = kv.second;
+    }
+
+    CombinedScoreTotals const totals =
+        ComputeGlobalCombinedScoreTotals(integratedState, groupState);
+    if (!(totals.groupSum > 0.0) || !std::isfinite(totals.groupSum))
+        return combined;
+
+    bool const normalizeAgainstIntegrated =
+        totals.integratedSum > 0.0 && std::isfinite(totals.integratedSum);
+    if (normalizeAgainstIntegrated &&
+        (!(groupToIntegratedWeight > 0.0) || !std::isfinite(groupToIntegratedWeight)))
+        return combined;
+
+    double const targetGroupSum = normalizeAgainstIntegrated
+        ? groupToIntegratedWeight * totals.integratedSum
+        : totals.groupSum;
+
+    for (auto const& kv : groupState.cellScoreFromGroups) {
+        if (!(kv.second > 0.0) || !std::isfinite(kv.second))
+            continue;
+        double const scaled = normalizeAgainstIntegrated
+            ? (kv.second / totals.groupSum) * targetGroupSum
+            : kv.second;
+        if (scaled > 0.0 && std::isfinite(scaled))
+            combined[kv.first] += scaled;
     }
     return combined;
 }
@@ -3347,6 +3767,17 @@ SourceAllocationPlan BuildNeymanSourceAllocation(
     if (plan.cells == 0)
         return plan;
 
+    double maxWeight = 0.0;
+    for (double const w : weight)
+        maxWeight = std::max(maxWeight, w);
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &maxWeight, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+#endif
+    if (maxWeight > 0.0 && std::isfinite(maxWeight)) {
+        for (double& w : weight)
+            w /= maxWeight;
+    }
+
     // Per-cell floor, cap and budget share: face cells follow the adaptive
     // source settings, volume cells the volume-emission settings.
     double const loFace = static_cast<double>(cfg.adaptiveSourceLearnedMinPhotons);
@@ -3355,6 +3786,9 @@ SourceAllocationPlan BuildNeymanSourceAllocation(
     double const hiVolume = static_cast<double>(cfg.volumeEmissionLearnedMaxPhotons);
     std::vector<double> lo(n), hi(n);
     plan.budgetPhotons = 0.0;
+    double minTotalPhotons = 0.0;
+    double maxTotalPhotons = 0.0;
+    double totalWeight = 0.0;
     for (size_t i = 0; i < n; ++i) {
         if (isVolume[i]) {
             lo[i] = loVolume;
@@ -3367,68 +3801,116 @@ SourceAllocationPlan BuildNeymanSourceAllocation(
             plan.budgetPhotons += static_cast<double>(cfg.adaptiveSourceLearnedPhotonsPerCellBudget);
             ++plan.faceCells;
         }
+        minTotalPhotons += lo[i];
+        maxTotalPhotons += hi[i];
+        totalWeight += weight[i];
     }
 #ifdef RICH_MPI
-    MPI_Allreduce(MPI_IN_PLACE, &plan.budgetPhotons, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    double budgetTotals[4] = {plan.budgetPhotons, minTotalPhotons, maxTotalPhotons, totalWeight};
+    MPI_Allreduce(MPI_IN_PLACE, budgetTotals, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    plan.budgetPhotons = budgetTotals[0];
+    minTotalPhotons = budgetTotals[1];
+    maxTotalPhotons = budgetTotals[2];
+    totalWeight = budgetTotals[3];
 #endif
     plan.volumeCells = static_cast<size_t>(GlobalSum(static_cast<unsigned long long>(plan.volumeCells)));
     plan.faceCells = static_cast<size_t>(GlobalSum(static_cast<unsigned long long>(plan.faceCells)));
 
+    bool const targetCapApplied =
+        cfg.volumeEmissionTargetPacketsPerGen > 0 &&
+        plan.budgetPhotons > static_cast<double>(cfg.volumeEmissionTargetPacketsPerGen);
+    if (targetCapApplied)
+        plan.budgetPhotons = static_cast<double>(cfg.volumeEmissionTargetPacketsPerGen);
+
     std::vector<double> photons(lo);
-    std::vector<char> pinned(n, 0);
-    double pinnedSum = 0.0;  // this rank's pinned packets
-    for (int iter = 0; iter < 64; ++iter) {
-        double freeWeight = 0.0;
-        size_t freeCells = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (pinned[i])
-                continue;
-            freeWeight += weight[i];
-            ++freeCells;
-        }
-        // Free weight, pinned packets and free cells of all ranks (the cell
-        // count is exact in a double).
-        double totals[3] = {freeWeight, pinnedSum, static_cast<double>(freeCells)};
-#ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, totals, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-#endif
-        double const globalFreeWeight = totals[0];
-        if (!(totals[2] > 0.0) || !(globalFreeWeight > 0.0))
-            break;
-        double const freeBudget = plan.budgetPhotons - totals[1];
-        freeWeight = globalFreeWeight;
-        bool changed = false;
-        for (size_t i = 0; i < n; ++i) {
-            if (pinned[i])
-                continue;
-            double const target = freeBudget * weight[i] / freeWeight;
-            if (!(target > lo[i])) {
-                photons[i] = lo[i];
-                pinned[i] = 1;
-                pinnedSum += lo[i];
-                changed = true;
-            } else if (target > hi[i]) {
-                photons[i] = hi[i];
-                pinned[i] = 1;
-                pinnedSum += hi[i];
-                changed = true;
-            } else {
-                photons[i] = target;
+    if (plan.budgetPhotons >= maxTotalPhotons) {
+        photons = hi;
+    } else if (plan.budgetPhotons > minTotalPhotons && totalWeight > 0.0) {
+        // Solve sum_i clamp(lambda * w_i, lo_i, hi_i) = plan.budgetPhotons by
+        // safeguarded Newton-bisection on the monotone piecewise-linear map
+        // S(lambda). Exact even when floor and cap constraints bind together.
+        double lambdaLo = 0.0;
+        double lambdaHi = 0.0;
+        bool hasUpperBracket = false;
+        double lambda = plan.budgetPhotons / totalWeight;
+        double const kMaxFiniteLambda = std::numeric_limits<double>::max() * 0.0625;
+        for (int iter = 0; iter < 96; ++iter) {
+            double clampedSum = 0.0;
+            double pinnedSum = 0.0;
+            double freeWeight = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                double const target = lambda * weight[i];
+                if (!(target > lo[i])) {
+                    clampedSum += lo[i];
+                    pinnedSum += lo[i];
+                } else if (target >= hi[i]) {
+                    clampedSum += hi[i];
+                    pinnedSum += hi[i];
+                } else {
+                    clampedSum += target;
+                    freeWeight += weight[i];
+                }
             }
-        }
-        int anyChanged = changed ? 1 : 0;
+            double sums[3] = {clampedSum, pinnedSum, freeWeight};
 #ifdef RICH_MPI
-        MPI_Allreduce(MPI_IN_PLACE, &anyChanged, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, sums, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 #endif
-        if (anyChanged == 0)
-            break;
+            double const globalSum = sums[0];
+            double const globalPinned = sums[1];
+            double const globalFreeWeight = sums[2];
+            double const residual = globalSum - plan.budgetPhotons;
+            if (std::abs(residual) <= 1e-9 * std::max(1.0, plan.budgetPhotons))
+                break;
+            if (residual < 0.0) {
+                lambdaLo = lambda;
+            } else {
+                lambdaHi = lambda;
+                hasUpperBracket = true;
+            }
+            if (hasUpperBracket &&
+                lambdaHi - lambdaLo <= 1e-13 * std::max(1.0, lambdaHi))
+                break;
+
+            double nextLambda = 0.0;
+            bool useNewton = false;
+            if (globalFreeWeight > 0.0) {
+                double const candidate = (plan.budgetPhotons - globalPinned) / globalFreeWeight;
+                bool const inBracket = hasUpperBracket
+                    ? (candidate > lambdaLo && candidate < lambdaHi)
+                    : (candidate > lambdaLo);
+                if (std::isfinite(candidate) && inBracket && candidate <= kMaxFiniteLambda) {
+                    nextLambda = candidate;
+                    useNewton = true;
+                }
+            }
+            if (!useNewton) {
+                if (hasUpperBracket) {
+                    if (lambdaLo > 0.0 && lambdaHi > 10.0 * lambdaLo)
+                        nextLambda = std::sqrt(lambdaLo * lambdaHi);
+                    else
+                        nextLambda = 0.5 * (lambdaLo + lambdaHi);
+                } else {
+                    nextLambda = (lambda < kMaxFiniteLambda / 16.0)
+                        ? lambda * 16.0
+                        : kMaxFiniteLambda;
+                }
+            }
+            if (!std::isfinite(nextLambda) || nextLambda == lambda)
+                break;
+            lambda = nextLambda;
+        }
+        for (size_t i = 0; i < n; ++i)
+            photons[i] = std::clamp(lambda * weight[i], lo[i], hi[i]);
     }
 
     double sumN = 0.0;
     double sumN2 = 0.0;
     std::vector<double> rounded(n);
     for (size_t i = 0; i < n; ++i) {
-        double const value = std::clamp(std::round(photons[i]), lo[i], hi[i]);
+        double const roundedVal = targetCapApplied
+            ? std::floor(photons[i] + 1e-12)
+            : std::round(photons[i]);
+        double const value = std::clamp(roundedVal, lo[i], hi[i]);
         rounded[i] = value;
         plan.photonsByCell[ids[i]] = value;
         plan.totalPhotons += static_cast<unsigned long long>(value);

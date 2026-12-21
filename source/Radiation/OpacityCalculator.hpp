@@ -87,6 +87,14 @@ public:
     virtual STORM::ThermalFrequencyLaw GetPortableThermalFrequencyLaw() const
     { return STORM::ThermalFrequencyLaw::Unsupported; }
 
+    // Opt-in contract for STORM's per-step flat (abs, scat) group opacity cache:
+    // absorption and scattering opacities at cell.temperature are piecewise-constant
+    // within each group of energy_groups_boundary, CalcPlanckOpacity(cell) is the
+    // Planck-integral-weighted mean of those group absorption opacities, and
+    // CalcScatteringOpacity(cell) is the unweighted mean of the group scattering
+    // opacities. Continuous-frequency opacity models must leave this false.
+    virtual bool hasPiecewiseConstantGroupOpacities() const { return false; }
+
     virtual double CalcDiffusionCoefficient(ComputationalCell3D const& cell, double energy) const
     { throw UniversalError("CalcDiffusionCoefficient(energy) not implemented"); }
 

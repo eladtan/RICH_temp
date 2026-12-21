@@ -1278,15 +1278,22 @@ void DistributeLoadBalanceMeasurements(
     for (size_t i = 0; i < nCells; ++i)
         localIndexByID.emplace(cells[i].ID, i);
 
-    unsigned long long localMatched = 0;
+    unsigned long long localMatchedActive = 0;
+    unsigned long long totalActive = 0;
     auto apply = [&](unsigned long long const* triplets, size_t count) {
         for (size_t k = 0; k < count; ++k) {
+            size_t const stepVal = static_cast<size_t>(triplets[3 * k + 1]);
+            size_t const partVal = static_cast<size_t>(triplets[3 * k + 2]);
+            bool const active = (stepVal > 0 || partVal > 0);
+            if (active)
+                ++totalActive;
             auto const it = localIndexByID.find(static_cast<size_t>(triplets[3 * k]));
             if (it == localIndexByID.end())
                 continue;
-            steps[it->second] = static_cast<size_t>(triplets[3 * k + 1]);
-            particles[it->second] = static_cast<size_t>(triplets[3 * k + 2]);
-            ++localMatched;
+            steps[it->second] = stepVal;
+            particles[it->second] = partVal;
+            if (active)
+                ++localMatchedActive;
         }
     };
 
@@ -1313,15 +1320,17 @@ void DistributeLoadBalanceMeasurements(
 #endif
         apply(buffer.data(), count);
     }
-    // Every stored cell is a local cell of exactly one rank on the same mesh.
-    unsigned long long matched = localMatched;
+    // Every stored active cell (steps > 0 or particles > 0) must be a local
+    // cell of exactly one rank on this mesh; zero-work entries (e.g. interior
+    // cells dropped by CER interior pruning) are safely ignored if absent.
+    unsigned long long matchedActive = localMatchedActive;
 #ifdef RICH_MPI
-    MPI_Allreduce(&localMatched, &matched, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&localMatchedActive, &matchedActive, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 #endif
-    if (matched != total) {
+    if (matchedActive != totalActive) {
         UniversalError eo("Restart load-balance measurements name cells that are not in this mesh");
-        eo.addEntry("stored cells", static_cast<double>(total));
-        eo.addEntry("cells found", static_cast<double>(matched));
+        eo.addEntry("stored cells", static_cast<double>(totalActive));
+        eo.addEntry("cells found", static_cast<double>(matchedActive));
         throw eo;
     }
 }

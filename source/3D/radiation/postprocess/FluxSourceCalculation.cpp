@@ -1,4 +1,5 @@
 #include "FluxSourceCalculation.hpp"
+#include "AdaptiveStatistics.hpp"
 #include "TransportStep.hpp"
 #include "CoolingLimit.hpp"
 #include "NearestCellOwner.hpp"
@@ -22,6 +23,9 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <malloc.h>
+#endif
 
 #include "source/3D/monte/MonteCarloManager3D.hpp"
 #ifdef RICH_MPI
@@ -1580,6 +1584,7 @@ void InitializeFluxSourceSurface(
     if(directions.size() != nSourceRays)
         throw UniversalError("Flux-source ray direction count mismatch");
     runtime.fluxSourceDirections = directions;
+    runtime.fluxSourcePatchDirections.clear();
 
     auto boundary = std::make_shared<
         VacuumBoundaryCondition<Vector3D, Tessellation3D>>(runtime.tess);
@@ -2411,8 +2416,13 @@ void ConfigureFluxSourceForCurrentDecomposition(
     std::vector<LocalCerFace> localFaces;
     std::vector<double> localFaceSignedFlux;
     std::vector<double> localFaceEnergy;
+    if(netReflective && (firstSetup || runtime.fluxSourcePatchDirections.empty()))
+    {
+        runtime.fluxSourcePatchDirections =
+            runtime.observer ? runtime.observer->getDirections() : runtime.fluxSourceDirections;
+    }
     std::vector<Vector3D> const& patchDirections =
-        runtime.observer ? runtime.observer->getDirections() : runtime.fluxSourceDirections;
+        netReflective ? runtime.fluxSourcePatchDirections : runtime.fluxSourceDirections;
     size_t const nPatches = netReflective ? patchDirections.size() : 0;
     std::vector<double> patchNet(nPatches * faceChannels, 0.0);
     std::vector<double> patchPos(nPatches * faceChannels, 0.0);
@@ -3430,6 +3440,325 @@ void ConfigureFluxSourceForCurrentDecomposition(
                   << " L_weighted_geomean_Trad=" << std::exp(spectrumSums[1] / rawGlobalLuminosity)
                   << " L_weighted_geomean_Tgas=" << std::exp(spectrumSums[2] / rawGlobalLuminosity)
                   << " K" << std::endl;
+}
+
+void PruneInteriorCellsAfterPhotosphere(
+    Config const& cfg,
+    PostprocessRuntime& runtime)
+{
+    if(!cfg.fluxSourceCompare || !cfg.fluxSourcePruneInterior || !runtime.fluxSourceEnabled)
+        return;
+    if(runtime.fluxSourceRadius.empty())
+        throw UniversalError("PruneInteriorCellsAfterPhotosphere: flux-source surface was not initialized");
+
+    size_t const nCells = runtime.tess.GetPointNo();
+    if(runtime.cells.size() < nCells)
+        throw UniversalError("PruneInteriorCellsAfterPhotosphere: owned cells fewer than tessellation points");
+    if(runtime.localCellStateInitialized && runtime.localCellState.size() < nCells)
+        throw UniversalError("PruneInteriorCellsAfterPhotosphere: localCellState size mismatch");
+    if(runtime.localComptonEgActive && runtime.localComptonEg.size() < nCells)
+        throw UniversalError("PruneInteriorCellsAfterPhotosphere: localComptonEg size mismatch");
+
+    // 1. Compute outside mask (local + ghost) and clear enclosed outside
+    //    pockets on both local and ghost points via stable cell IDs, matching
+    //    ConfigureFluxSourceForCurrentDecomposition.
+    std::vector<unsigned char> outside = BuildOutsideFluxSourceMask(cfg, runtime);
+    size_t const invalidCellID = std::numeric_limits<size_t>::max();
+    std::vector<size_t> pointCellIDs(nCells, invalidCellID);
+    for(size_t i = 0; i < nCells; ++i)
+        pointCellIDs[i] = runtime.cells[i].ID;
+#ifdef RICH_MPI
+    MPI_exchange_data(runtime.tess, pointCellIDs, true, 1, &invalidCellID);
+#endif
+    if(cfg.fluxSourceRemoveEnclosedOutside && !runtime.fluxSourceEnclosedCellIDs.empty())
+    {
+        for(size_t p = 0; p < outside.size() && p < pointCellIDs.size(); ++p)
+            if(outside[p] && runtime.fluxSourceEnclosedCellIDs.count(pointCellIDs[p]))
+                outside[p] = 0;
+    }
+
+    // Also include every interior cell ID present in the frozen CER face table
+    // so B_in is guaranteed to cover every CER face even across rank boundaries.
+    std::unordered_set<uint64_t> cerInteriorIDs;
+    cerInteriorIDs.reserve(runtime.fluxSourceFaceTable.keys.size());
+    for(auto const& key : runtime.fluxSourceFaceTable.keys)
+        cerInteriorIDs.insert(key.second);
+
+    // 2. Partition local cells into:
+    //    1 = E (exterior), 2 = B_in (interior Voronoi neighbors of E),
+    //    0 = I \ B_in (candidates for coarse interior subsample C or dropping).
+    std::vector<unsigned char> keepKind(nCells, 0);
+    std::vector<size_t> neighbors;
+    uint64_t localExterior = 0;
+    uint64_t localBoundaryShell = 0;
+    uint64_t localRemainingInterior = 0;
+    for(size_t i = 0; i < nCells; ++i)
+    {
+        if(i < outside.size() && outside[i] != 0)
+        {
+            keepKind[i] = 1;
+            ++localExterior;
+            continue;
+        }
+        bool touchesExterior =
+            cerInteriorIDs.count(static_cast<uint64_t>(runtime.cells[i].ID)) != 0;
+        if(!touchesExterior)
+        {
+            runtime.tess.GetNeighbors(i, neighbors);
+            for(size_t const j : neighbors)
+            {
+                if(!runtime.tess.IsPointOutsideBox(j) &&
+                   j < outside.size() && outside[j] != 0)
+                {
+                    touchesExterior = true;
+                    break;
+                }
+            }
+        }
+        if(touchesExterior)
+        {
+            keepKind[i] = 2;
+            ++localBoundaryShell;
+        }
+        else
+        {
+            ++localRemainingInterior;
+        }
+    }
+
+    uint64_t globalCounts[4] = {
+        static_cast<uint64_t>(nCells),
+        localExterior,
+        localBoundaryShell,
+        localRemainingInterior};
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, globalCounts, 4, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    uint64_t const globalBefore = globalCounts[0];
+    uint64_t const globalExterior = globalCounts[1];
+    uint64_t const globalBoundaryShell = globalCounts[2];
+    uint64_t const globalRemainingInterior = globalCounts[3];
+    uint64_t const coarseTarget = static_cast<uint64_t>(cfg.fluxSourcePruneInteriorCoarseTarget);
+
+    if(globalRemainingInterior <= coarseTarget)
+    {
+        if(runtime.rank == 0)
+        {
+            std::cout << "CER_INTERIOR_PRUNE before=" << globalBefore
+                      << " after=" << globalBefore
+                      << " exterior=" << globalExterior
+                      << " boundary_shell=" << globalBoundaryShell
+                      << " coarse_interior=" << globalRemainingInterior
+                      << " dropped=0" << std::endl;
+        }
+        return;
+    }
+
+    // 3. Deterministic, rank-invariant SplitMix64 hash subsample C of I \ B_in.
+    auto hashCellID = [](uint64_t cellID) -> uint64_t {
+        uint64_t x = cellID ^ 0x4345525052554e45ULL; // "CERPRUNE"
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    };
+
+    uint64_t localCoarseInterior = 0;
+    if(coarseTarget > 0)
+    {
+        double const keepFraction =
+            static_cast<double>(coarseTarget) / static_cast<double>(globalRemainingInterior);
+        for(size_t i = 0; i < nCells; ++i)
+        {
+            if(keepKind[i] != 0)
+                continue;
+            uint64_t const h = hashCellID(static_cast<uint64_t>(runtime.cells[i].ID));
+            double const u = static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+            if(u < keepFraction)
+            {
+                keepKind[i] = 3;
+                ++localCoarseInterior;
+            }
+        }
+    }
+
+    uint64_t const localAfter = localExterior + localBoundaryShell + localCoarseInterior;
+    uint64_t const localDropped = static_cast<uint64_t>(nCells) - localAfter;
+    uint64_t postCounts[3] = {localCoarseInterior, localAfter, localDropped};
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, postCounts, 3, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    uint64_t const globalCoarseInterior = postCounts[0];
+    uint64_t const globalAfter = postCounts[1];
+    uint64_t const globalDropped = postCounts[2];
+
+    uint64_t const minKeptCells = std::max<uint64_t>(
+        16ULL, static_cast<uint64_t>(std::max(1, runtime.mpiSize)) * 4ULL);
+    if(globalDropped == 0 || globalAfter < minKeptCells)
+    {
+        if(runtime.rank == 0)
+        {
+            std::cout << "CER_INTERIOR_PRUNE before=" << globalBefore
+                      << " after=" << globalBefore
+                      << " exterior=" << globalExterior
+                      << " boundary_shell=" << globalBoundaryShell
+                      << " coarse_interior=" << globalRemainingInterior
+                      << " dropped=0"
+                      << (globalAfter < minKeptCells ? " skipped_too_few_kept_cells=1" : "")
+                      << std::endl;
+        }
+        return;
+    }
+
+    // 4. Compact kept mesh points and parallel cell arrays into identical order
+    //    BEFORE calling BuildParallel/Build so MPI_exchange_data(..., false, ...)
+    //    aligns 1-to-1 with BuildParallel's pre-build indices.
+    std::vector<Vector3D> keptPoints;
+    std::vector<ComputationalCell3D> keptCells;
+    std::vector<PostprocessRuntime::LocalCellPostProcessState> keptLocalCellState;
+    std::vector<std::array<double, ENERGY_GROUPS_NUM>> keptLocalComptonEg;
+    keptPoints.reserve(static_cast<size_t>(localAfter));
+    keptCells.reserve(static_cast<size_t>(localAfter));
+    if(runtime.localCellStateInitialized)
+        keptLocalCellState.reserve(static_cast<size_t>(localAfter));
+    if(runtime.localComptonEgActive)
+        keptLocalComptonEg.reserve(static_cast<size_t>(localAfter));
+    for(size_t i = 0; i < nCells; ++i)
+    {
+        if(keepKind[i] == 0)
+            continue;
+        keptPoints.push_back(runtime.tess.GetMeshPoint(i));
+        keptCells.push_back(std::move(runtime.cells[i]));
+        if(runtime.localCellStateInitialized)
+            keptLocalCellState.push_back(runtime.localCellState[i]);
+        if(runtime.localComptonEgActive)
+            keptLocalComptonEg.push_back(runtime.localComptonEg[i]);
+    }
+    std::vector<unsigned char>().swap(outside);
+    std::vector<size_t>().swap(pointCellIDs);
+    std::vector<unsigned char>().swap(keepKind);
+    cerInteriorIDs.clear();
+
+    runtime.cells = std::move(keptCells);
+    runtime.cells.shrink_to_fit();
+    if(runtime.localCellStateInitialized)
+    {
+        runtime.localCellState = std::move(keptLocalCellState);
+        runtime.localCellState.shrink_to_fit();
+    }
+    if(runtime.localComptonEgActive)
+    {
+        runtime.localComptonEg = std::move(keptLocalComptonEg);
+        runtime.localComptonEg.shrink_to_fit();
+    }
+
+    // Release old transport objects and old tessellation buffers (including
+    // stale per-point radii/CMs) before rebuilding on the pruned point set.
+    runtime.manager.reset();
+    runtime.physics.reset();
+    runtime.popControl.reset();
+    runtime.boundary.reset();
+    runtime.extensives.clear();
+    runtime.extensives.shrink_to_fit();
+    runtime.volumeEmissionCellLuminosity.clear();
+    runtime.fluxSourceCellLuminosity.clear();
+
+    std::pair<Vector3D, Vector3D> const box = runtime.tess.GetBoxCoordinates();
+    runtime.tess.engine().ReleaseMemory();
+    runtime.tess.SetBox(box.first, box.second);
+#ifdef __linux__
+    malloc_trim(0);
+#endif
+
+#ifdef RICH_MPI
+    runtime.tess.BuildParallel(keptPoints);
+    runtime.tess.ShrinkToFit();
+    std::vector<Vector3D>().swap(keptPoints);
+
+    MPI_exchange_data(runtime.tess, runtime.cells, false, 1, &runtime.dummyCell);
+    MigrateLocalPostProcessState(runtime);
+#else
+    runtime.tess.Build(keptPoints);
+    runtime.tess.ShrinkToFit();
+    std::vector<Vector3D>().swap(keptPoints);
+#endif
+
+    size_t const newN = runtime.tess.GetPointNo();
+    runtime.nCells = newN;
+    if(runtime.cells.size() != newN)
+    {
+        UniversalError eo("PruneInteriorCellsAfterPhotosphere: cell count mismatch after rebuild");
+        eo.addEntry("cells.size()", static_cast<double>(runtime.cells.size()));
+        eo.addEntry("tess.GetPointNo()", static_cast<double>(newN));
+        throw eo;
+    }
+    if(runtime.localCellStateInitialized && runtime.localCellState.size() != newN)
+    {
+        UniversalError eo("PruneInteriorCellsAfterPhotosphere: localCellState count mismatch after rebuild");
+        eo.addEntry("localCellState.size()", static_cast<double>(runtime.localCellState.size()));
+        eo.addEntry("tess.GetPointNo()", static_cast<double>(newN));
+        throw eo;
+    }
+    if(runtime.localComptonEgActive && runtime.localComptonEg.size() != newN)
+    {
+        UniversalError eo("PruneInteriorCellsAfterPhotosphere: localComptonEg count mismatch after rebuild");
+        eo.addEntry("localComptonEg.size()", static_cast<double>(runtime.localComptonEg.size()));
+        eo.addEntry("tess.GetPointNo()", static_cast<double>(newN));
+        throw eo;
+    }
+    runtime.cells.shrink_to_fit();
+
+    runtime.extensives.resize(newN);
+    for(size_t i = 0; i < newN; ++i)
+        PrimitiveToConserved(runtime.cells[i], runtime.tess.GetVolume(i), runtime.extensives[i]);
+    runtime.extensives.shrink_to_fit();
+#ifdef __linux__
+    malloc_trim(0);
+#endif
+
+#if ENERGY_GROUPS_NUM > 1
+    if(cfg.opacityScaleMode != OpacityScaleMode::None)
+    {
+        RecomputeOpacityScaleFactors(
+            *runtime.opacity, *runtime.greyOpacity, runtime.cells, newN, runtime.rank,
+            cfg.opacityScaleMode,
+            cfg.opacityScaleAlphaMin, cfg.opacityScaleAlphaMax,
+            runtime.applyOpacityScaleFactors,
+            "after CER interior pruning");
+    }
+#endif
+
+    runtime.boundary = std::make_shared<VacuumBoundaryCondition<Vector3D, Tessellation3D>>(runtime.tess);
+    runtime.physics = std::make_shared<RadiationIMC>(
+        runtime.tess, runtime.boundary, runtime.cells, runtime.extensives,
+        runtime.eos, runtime.opacity, runtime.params);
+    runtime.physics->setObserver(runtime.observer);
+    runtime.popControl = std::make_shared<STORM::NoPopulationControl<Vector3D, Tessellation3D>>(runtime.tess);
+
+    MonteCarloConfig monteCarloConfig;
+    monteCarloConfig.maxGeneratedParticlesPerRank = cfg.generationBatchPackets;
+#ifdef RICH_MPI
+    std::unique_ptr<STORM::CommunicationEngine<Vector3D>> engine =
+        MakeCommunicationEngine(runtime.tess, monteCarloConfig, cfg.communication, MPI_COMM_WORLD);
+    runtime.manager = std::make_shared<MonteCarloManager3D>(
+        runtime.tess, runtime.physics, runtime.popControl, runtime.boundary,
+        monteCarloConfig, std::move(engine));
+#else
+    runtime.manager = std::make_shared<MonteCarloManager3D>(
+        runtime.tess, runtime.physics, runtime.popControl, runtime.boundary,
+        monteCarloConfig);
+#endif
+
+    if(runtime.rank == 0)
+    {
+        std::cout << "CER_INTERIOR_PRUNE before=" << globalBefore
+                  << " after=" << globalAfter
+                  << " exterior=" << globalExterior
+                  << " boundary_shell=" << globalBoundaryShell
+                  << " coarse_interior=" << globalCoarseInterior
+                  << " dropped=" << globalDropped
+                  << std::endl;
+    }
 }
 
 char const* const kLuminosityWeightedDegreeDefinition =
