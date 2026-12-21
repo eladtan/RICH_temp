@@ -985,58 +985,127 @@ void MassTransferTracker::reconcileTracerOwnersFromSubstep(
 	for(auto const& kv : pre_cell_masses)
 		local_owned.insert(kv.first);
 
-	std::vector<std::uint64_t> missing_ids;
+	std::uint64_t local_missing = 0;
 	for(MassTracer const& tr : tracers_)
 	{
 		if(tr.status != static_cast<std::uint8_t>(MassTracerStatus::Active))
 			continue;
 		if(local_owned.find(tr.host_cell_id) == local_owned.end())
-			missing_ids.push_back(tr.host_cell_id);
+			++local_missing;
 	}
 	if(carry_effective_mass)
 	{
 		for(auto const& kv : effective_masses)
 		{
 			if(local_owned.find(kv.first) == local_owned.end())
-				missing_ids.push_back(kv.first);
+				++local_missing;
 		}
 	}
-	std::sort(missing_ids.begin(), missing_ids.end());
-	missing_ids.erase(std::unique(missing_ids.begin(), missing_ids.end()), missing_ids.end());
 
-	std::uint64_t local_missing = static_cast<std::uint64_t>(missing_ids.size());
-	std::uint64_t global_missing = local_missing;
-	MPI_Allreduce(MPI_IN_PLACE, &global_missing, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
-	if(global_missing == 0ULL)
-		return;
-
-	std::vector<IdOnlyPacket> local_queries;
-	local_queries.reserve(missing_ids.size());
-	for(std::uint64_t id : missing_ids)
-		local_queries.push_back(IdOnlyPacket{id});
-	std::vector<IdOnlyPacket> all_queries = AllgatherSerializedVector(local_queries);
-
-	std::vector<std::uint64_t> unique_queries;
-	unique_queries.reserve(all_queries.size());
-	for(IdOnlyPacket const& q : all_queries)
-		unique_queries.push_back(q.cell_id);
-	std::sort(unique_queries.begin(), unique_queries.end());
-	unique_queries.erase(std::unique(unique_queries.begin(), unique_queries.end()), unique_queries.end());
-
-	std::vector<CellOwnerPacket> local_answers;
-	for(std::uint64_t qid : unique_queries)
-	{
-		if(local_owned.find(qid) != local_owned.end())
-			local_answers.push_back(CellOwnerPacket{qid, static_cast<std::int32_t>(my_rank)});
-	}
-	std::vector<CellOwnerPacket> all_answers = AllgatherSerializedVector(local_answers);
-	if(all_answers.empty())
+	std::uint64_t counts[2] = {local_missing, static_cast<std::uint64_t>(pre_cell_masses.size())};
+	MPI_Allreduce(MPI_IN_PLACE, counts, 2, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+	if(counts[0] == 0ULL || counts[1] == 0ULL)
 		return;
 
 	std::unordered_map<std::uint64_t, int> remote_owner;
-	remote_owner.reserve(all_answers.size());
-	for(CellOwnerPacket const& ans : all_answers)
-		remote_owner[ans.cell_id] = static_cast<int>(ans.owner_rank);
+	if(counts[0] <= counts[1])
+	{
+		// Fewer missing-host entries than active cells (e.g., Global moving-mesh):
+		// query only missing cell IDs and answer from local_owned.
+		std::vector<std::uint64_t> missing_ids;
+		missing_ids.reserve(static_cast<std::size_t>(local_missing));
+		for(MassTracer const& tr : tracers_)
+		{
+			if(tr.status != static_cast<std::uint8_t>(MassTracerStatus::Active))
+				continue;
+			if(local_owned.find(tr.host_cell_id) == local_owned.end())
+				missing_ids.push_back(tr.host_cell_id);
+		}
+		if(carry_effective_mass)
+		{
+			for(auto const& kv : effective_masses)
+			{
+				if(local_owned.find(kv.first) == local_owned.end())
+					missing_ids.push_back(kv.first);
+			}
+		}
+		std::sort(missing_ids.begin(), missing_ids.end());
+		missing_ids.erase(std::unique(missing_ids.begin(), missing_ids.end()), missing_ids.end());
+
+		std::vector<IdOnlyPacket> local_queries;
+		local_queries.reserve(missing_ids.size());
+		for(std::uint64_t id : missing_ids)
+			local_queries.push_back(IdOnlyPacket{id});
+		std::vector<IdOnlyPacket> all_queries = AllgatherSerializedVector(local_queries);
+
+		std::vector<std::uint64_t> unique_queries;
+		unique_queries.reserve(all_queries.size());
+		for(IdOnlyPacket const& q : all_queries)
+			unique_queries.push_back(q.cell_id);
+		std::sort(unique_queries.begin(), unique_queries.end());
+		unique_queries.erase(std::unique(unique_queries.begin(), unique_queries.end()), unique_queries.end());
+
+		std::vector<CellOwnerPacket> local_answers;
+		for(std::uint64_t qid : unique_queries)
+		{
+			if(local_owned.find(qid) != local_owned.end())
+				local_answers.push_back(CellOwnerPacket{qid, static_cast<std::int32_t>(my_rank)});
+		}
+		std::vector<CellOwnerPacket> all_answers = AllgatherSerializedVector(local_answers);
+		if(all_answers.empty())
+			return;
+
+		remote_owner.reserve(all_answers.size());
+		for(CellOwnerPacket const& ans : all_answers)
+			remote_owner[ans.cell_id] = static_cast<int>(ans.owner_rank);
+	}
+	else
+	{
+		// Fewer active/touched cells than sleeping tracer hosts (e.g., partial ITS event):
+		// announce only active pre_cell_masses owners in a single Allgather.
+		std::vector<CellOwnerPacket> local_owners;
+		local_owners.reserve(pre_cell_masses.size());
+		for(auto const& kv : pre_cell_masses)
+			local_owners.push_back(CellOwnerPacket{kv.first, static_cast<std::int32_t>(my_rank)});
+		std::vector<CellOwnerPacket> all_owners = AllgatherSerializedVector(local_owners);
+		remote_owner.reserve(all_owners.size());
+		for(CellOwnerPacket const& pkt : all_owners)
+		{
+			if(static_cast<int>(pkt.owner_rank) != my_rank)
+				remote_owner[pkt.cell_id] = static_cast<int>(pkt.owner_rank);
+		}
+	}
+
+	int any_migrate = 0;
+	for(MassTracer const& tr : tracers_)
+	{
+		if(tr.status != static_cast<std::uint8_t>(MassTracerStatus::Active) ||
+			local_owned.find(tr.host_cell_id) != local_owned.end())
+			continue;
+		auto const it = remote_owner.find(tr.host_cell_id);
+		if(it != remote_owner.end() && it->second >= 0 && it->second < nprocs && it->second != my_rank)
+		{
+			any_migrate = 1;
+			break;
+		}
+	}
+	if(!any_migrate && carry_effective_mass)
+	{
+		for(auto const& kv : effective_masses)
+		{
+			if(local_owned.find(kv.first) != local_owned.end())
+				continue;
+			auto const it = remote_owner.find(kv.first);
+			if(it != remote_owner.end() && it->second >= 0 && it->second < nprocs && it->second != my_rank)
+			{
+				any_migrate = 1;
+				break;
+			}
+		}
+	}
+	MPI_Allreduce(MPI_IN_PLACE, &any_migrate, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+	if(any_migrate == 0)
+		return;
 
 	std::vector<MassTracer> retained;
 	retained.reserve(tracers_.size());
@@ -2844,14 +2913,12 @@ void MassTransferTracker::loadCheckpointFile(std::string const& filepath)
 
 void MassTransferTracker::canonicalizeTracerStorage()
 {
-	std::sort(tracers_.begin(), tracers_.end(),
-		[](MassTracer const& a, MassTracer const& b)
-		{
-			return a.tracer_id < b.tracer_id;
-		});
-	std::sort(exited_tracers_.begin(), exited_tracers_.end(),
-		[](MassTracer const& a, MassTracer const& b)
-		{
-			return a.tracer_id < b.tracer_id;
-		});
+	auto const less_id = [](MassTracer const& a, MassTracer const& b)
+	{
+		return a.tracer_id < b.tracer_id;
+	};
+	if(!std::is_sorted(tracers_.begin(), tracers_.end(), less_id))
+		std::sort(tracers_.begin(), tracers_.end(), less_id);
+	if(!std::is_sorted(exited_tracers_.begin(), exited_tracers_.end(), less_id))
+		std::sort(exited_tracers_.begin(), exited_tracers_.end(), less_id);
 }

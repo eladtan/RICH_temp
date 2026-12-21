@@ -18,6 +18,7 @@
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
+#include "source/newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/PhysicsStep.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/RadiationStep.hpp"
 #include "source/Radiation/MultigroupDiffusion.hpp"
@@ -31,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -74,7 +76,7 @@ std::string const kDefaultOpacityDir12g =
 
 struct PilotConfig
 {
-    std::string mode = "smoke"; // "smoke", "control", "breakout"
+    std::string mode = "smoke"; // "smoke", "control", "breakout", "passive_fate_check"
     std::string profile_path = kDefaultBoundProfile;
     std::string wind_profile_path = kDefaultWindProfile;
     std::string out_dir;
@@ -83,6 +85,7 @@ struct PilotConfig
     std::string uv_bracket = "fiducial_uv_cak";
     std::string eos_mode = "saha"; // "saha" or "ideal"
     std::string mesh_motion = "eulerian"; // "eulerian", "hybrid_ale", "round", or "lagrangian"
+    std::string time_stepping = "global"; // "global", "individual", or "adaptive"
 
     std::size_t n_shells = 0;         // 0 => mode default (10 in smoke, 16 in control/breakout)
     std::size_t n_ang = 0;            // 0 => mode default (24 in smoke, 40 in control/breakout)
@@ -153,6 +156,7 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
     cfg.uv_bracket = GetEnvString("RSG_PILOT_UV_BRACKET", cfg.uv_bracket);
     cfg.eos_mode = GetEnvString("RSG_PILOT_EOS", cfg.eos_mode);
     cfg.mesh_motion = GetEnvString("RSG_PILOT_MESH_MOTION", cfg.mesh_motion);
+    cfg.time_stepping = GetEnvString("RSG_PILOT_TIME_STEPPING", cfg.time_stepping);
     if (std::string v = GetEnvString("RSG_PILOT_R_SOFT_FRAC", ""); !v.empty())
         cfg.r_soft_frac = std::stod(v);
     if (std::string v = GetEnvString("RSG_PILOT_RUN_LINE_DRIVER", ""); !v.empty())
@@ -219,6 +223,8 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
             cfg.eos_mode = val;
         else if (parse_flag("--mesh_motion=", val))
             cfg.mesh_motion = val;
+        else if (parse_flag("--time_stepping=", val))
+            cfg.time_stepping = val;
         else if (parse_flag("--r_soft_frac=", val))
             cfg.r_soft_frac = std::stod(val);
         else if (parse_flag("--run_line_driver=", val))
@@ -277,13 +283,17 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
     if (!cfg.run_line_driver_set)
         cfg.run_line_driver = is_smoke;
 
-    AssertTrue(cfg.mode == "smoke" || cfg.mode == "control" || cfg.mode == "breakout",
-               "mode must be smoke, control, or breakout");
+    AssertTrue(cfg.mode == "smoke" || cfg.mode == "control" ||
+                   cfg.mode == "breakout" || cfg.mode == "passive_fate_check",
+               "mode must be smoke, control, breakout, or passive_fate_check");
     AssertTrue(cfg.eos_mode == "saha" || cfg.eos_mode == "ideal",
                "eos must be saha or ideal");
     AssertTrue(cfg.mesh_motion == "eulerian" || cfg.mesh_motion == "hybrid_ale" ||
                    cfg.mesh_motion == "round" || cfg.mesh_motion == "lagrangian",
                "mesh_motion must be eulerian, hybrid_ale, round, or lagrangian");
+    AssertTrue(cfg.time_stepping == "global" || cfg.time_stepping == "individual" ||
+                   cfg.time_stepping == "adaptive",
+               "time_stepping must be global, individual, or adaptive");
     AssertTrue(std::isfinite(cfg.r_max_rstar) && cfg.r_max_rstar >= 0.0,
                "r_max_rstar must be finite and >= 0");
     AssertTrue(cfg.r_soft_frac > 0.0 && cfg.r_soft_frac < 1.0,
@@ -571,17 +581,100 @@ class RadAccelProbeStep final : public PhysicsStep
 public:
     RadAccelProbeStep(Tessellation3D const& tess,
                       std::vector<ComputationalCell3D> const& cells,
+                      std::vector<Conserved3D> const& extensives,
                       double r_star_cm,
                       double r_outer_phys_cm,
                       bool is_post,
                       RadAccelDiagnostics& diag)
         : tess_(tess),
           cells_(cells),
+          extensives_(extensives),
           r_star_cm_(r_star_cm),
           r_outer_phys_cm_(r_outer_phys_cm),
           is_post_(is_post),
           diag_(diag)
     {}
+
+    bool supportsIndividualTimeSteps(void) const override { return true; }
+
+    void suggestIndividualTimeSteps(IndividualStepContext const& /*context*/,
+                                    std::vector<double>& /*timeStepLimits*/) const override
+    {}
+
+    void stepIndividual(IndividualStepContext const& context) override
+    {
+        std::size_t const n_canon = cells_.size();
+        if (!is_post_)
+        {
+            if (diag_.pre_vel.size() < n_canon)
+                diag_.pre_vel.resize(n_canon);
+            for (std::size_t const idx : context.active_indices)
+            {
+                if (idx < n_canon)
+                    diag_.pre_vel[idx] = cells_[idx].velocity;
+            }
+            return;
+        }
+
+        double max_vals[3] = {0.0, 0.0, 0.0}; // all, env, csm
+        double sum_vals[2] = {0.0, 0.0};      // sum_csm_m_dv, total_csm_mass
+        bool const have_grav_pts = (context.gravity_source_points.size() >= n_canon);
+
+        for (std::size_t const idx : context.active_indices)
+        {
+            if (idx >= n_canon || idx >= diag_.pre_vel.size())
+                continue;
+            Vector3D const p = have_grav_pts
+                                   ? context.gravity_source_points[idx]
+                                   : ((idx < tess_.GetPointNo()) ? tess_.GetCellCM(idx)
+                                                                 : Vector3D(0.0, 0.0, 0.0));
+            double const r = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+            if (r <= 0.0)
+                continue;
+            Vector3D const dv = cells_[idx].velocity - diag_.pre_vel[idx];
+            double const dv_r = (dv.x * p.x + dv.y * p.y + dv.z * p.z) / r;
+            if (dv_r > max_vals[0])
+                max_vals[0] = dv_r;
+            if (r >= 0.25 * r_star_cm_ && r <= r_star_cm_)
+            {
+                if (dv_r > max_vals[1])
+                    max_vals[1] = dv_r;
+            }
+            if (r > r_star_cm_ && r <= r_outer_phys_cm_)
+            {
+                if (dv_r > max_vals[2])
+                    max_vals[2] = dv_r;
+                double const m_i = (idx < extensives_.size()) ? extensives_[idx].mass : 0.0;
+                sum_vals[0] += m_i * dv_r;
+            }
+        }
+        // Denominator is full canonical CSM mass so summing partial events matches Global mean dv_rad.
+        std::size_t const n_ext = std::min(n_canon, extensives_.size());
+        for (std::size_t i = 0; i < n_ext; ++i)
+        {
+            Vector3D const p = have_grav_pts
+                                   ? context.gravity_source_points[i]
+                                   : ((i < tess_.GetPointNo()) ? tess_.GetCellCM(i)
+                                                               : Vector3D(0.0, 0.0, 0.0));
+            double const r = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+            if (r > r_star_cm_ && r <= r_outer_phys_cm_)
+                sum_vals[1] += extensives_[i].mass;
+        }
+
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, max_vals, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, sum_vals, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+
+        diag_.max_dv_rad_all_cms = max_vals[0];
+        diag_.max_dv_rad_env_cms = max_vals[1];
+        diag_.max_dv_rad_csm_cms = max_vals[2];
+        diag_.mean_dv_rad_csm_cms = (sum_vals[1] > 0.0) ? (sum_vals[0] / sum_vals[1]) : 0.0;
+        diag_.cumulative_mean_dv_rad_csm_cms += diag_.mean_dv_rad_csm_cms;
+        diag_.cumulative_max_dv_rad_env_cms = std::max(diag_.cumulative_max_dv_rad_env_cms, max_vals[1]);
+        diag_.cumulative_max_dv_rad_csm_cms = std::max(diag_.cumulative_max_dv_rad_csm_cms, max_vals[2]);
+        ++diag_.n_rad_steps;
+    }
 
     void step(double /*dt*/) override
     {
@@ -658,11 +751,37 @@ public:
 private:
     Tessellation3D const& tess_;
     std::vector<ComputationalCell3D> const& cells_;
+    std::vector<Conserved3D> const& extensives_;
     double r_star_cm_;
     double r_outer_phys_cm_;
     bool is_post_;
     RadAccelDiagnostics& diag_;
 };
+
+void ClampTerminalTick(Simulation& simulation, double tf)
+{
+    if (GetTimeIntegrationMode(simulation) != TimeIntegrationMode::Individual)
+        return;
+    IndividualTimeStepScheduler* const sched = GetIndividualTimeStepScheduler(simulation);
+    if (sched == nullptr || !sched->initialized())
+        return;
+    double const q = sched->timeQuantum();
+    if (!(q > 0.0))
+        return;
+    long double const rel =
+        (static_cast<long double>(tf) - static_cast<long double>(sched->timeOrigin())) /
+        static_cast<long double>(q);
+    if (rel <= 0.0L || rel >= 4.0e18L)
+        return;
+    std::uint64_t target = static_cast<std::uint64_t>(std::round(rel));
+    long double const t_target =
+        static_cast<long double>(sched->timeOrigin()) +
+        static_cast<long double>(target) * static_cast<long double>(q);
+    if (t_target < static_cast<long double>(tf) * (1.0L - 1.0e-12L))
+        ++target;
+    if (target > sched->currentTick())
+        sched->clampToTerminalTick(target);
+}
 
 // Build 3D concentric spherical-shell Fibonacci Voronoi mesh with deterministic ordering.
 // Returns global point list (populated on every rank so rank-invariant cell IDs match 1-to-1).
@@ -815,12 +934,19 @@ struct RunSummary
     std::string model_name;
     std::string mode;
     std::string mesh_motion;
+    std::string time_stepping = "global";
     std::string opacity_backend;
     std::string eos_mode;
     double r_soft_frac = 0.03;
     std::size_t num_energy_groups = ENERGY_GROUPS_NUM;
     std::size_t n_cells_global = 0;
     std::size_t n_cycles = 0;
+    std::uint64_t its_events = 0;
+    std::uint64_t its_partial_events = 0;
+    std::uint64_t its_dirichlet_accepted = 0;
+    std::uint8_t its_max_bin_spread = 0;
+    double loop_wall_seconds = 0.0;
+    double total_wall_seconds = 0.0;
     double final_time_s = 0.0;
     double initial_mass_g = 0.0;
     double final_mass_g = 0.0;
@@ -993,6 +1119,7 @@ void WriteSnapshotFrameJSON(
     out << "  \"family\": \"" << profile.family << "\",\n";
     out << "  \"mode\": \"" << mode << "\",\n";
     out << "  \"mesh_motion\": \"" << mesh_motion << "\",\n";
+    out << "  \"time_stepping\": \"" << diag_summary.time_stepping << "\",\n";
     out << "  \"eos\": \"" << diag_summary.eos_mode << "\",\n";
     out << "  \"r_soft_frac\": " << diag_summary.r_soft_frac << ",\n";
     out << "  \"plumes_enabled\": " << (plumes_enabled ? "true" : "false") << ",\n";
@@ -1078,19 +1205,24 @@ RunSummary RunPilotSimulation(
     bool attach_tracker,
     std::size_t override_cycles,
     std::string const& snapshot_dir,
-    bool capture_state_for_bitwise)
+    bool capture_state_for_bitwise,
+    bool enable_passive_fate_tracers = true)
 {
+    auto const run_wall_start = std::chrono::steady_clock::now();
     int rank = 0;
 #ifdef RICH_MPI
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
+    if (!enable_passive_fate_tracers)
+        attach_tracker = false;
 
-    // Configure sorted passive fate tracers (8 total: Entropy, X_H, fate_cap..fate_unk).
+    // Configure sorted tracers (2 base tracers when passive fate disabled; 8 total when enabled).
     std::vector<std::string> const base_tracers{"Entropy", "X_H"};
     std::vector<std::string> const fate_list(
         rsg_pilot::kSortedFateNames.begin(), rsg_pilot::kSortedFateNames.end());
-    ComputationalCell3D::tracerNames =
-        PassiveFateTracers::BuildSortedTracerNames(base_tracers, fate_list);
+    ComputationalCell3D::tracerNames = enable_passive_fate_tracers
+                                           ? PassiveFateTracers::BuildSortedTracerNames(base_tracers, fate_list)
+                                           : base_tracers;
     PassiveFateTracers::Configure(ComputationalCell3D::tracerNames);
     bool const use_hybrid_freeze_sticker = (cfg.mesh_motion == "hybrid_ale");
     ComputationalCell3D::stickerNames.clear();
@@ -1110,8 +1242,11 @@ RunSummary RunPilotSimulation(
     std::size_t const entropy_slot = find_slot("Entropy");
     std::size_t const xh_slot = find_slot("X_H");
     std::array<std::size_t, rsg_pilot::kFateCount> fate_slots{};
-    for (std::size_t k = 0; k < rsg_pilot::kFateCount; ++k)
-        fate_slots[k] = find_slot(rsg_pilot::kSortedFateNames[k]);
+    if (enable_passive_fate_tracers)
+    {
+        for (std::size_t k = 0; k < rsg_pilot::kFateCount; ++k)
+            fate_slots[k] = find_slot(rsg_pilot::kSortedFateNames[k]);
+    }
 
     // Build deterministic 3D concentric spherical-shell Fibonacci mesh.
     double const r_outer = (cfg.r_max_cm > 0.0)
@@ -1253,8 +1388,11 @@ RunSummary RunPilotSimulation(
                 init_cells[i].stickers[0] = true;
         }
         init_cells[i].tracers[xh_slot] = profile.X_H;
-        for (std::size_t k = 0; k < rsg_pilot::kFateCount; ++k)
-            init_cells[i].tracers[fate_slots[k]] = s.fates[k];
+        if (enable_passive_fate_tracers)
+        {
+            for (std::size_t k = 0; k < rsg_pilot::kFateCount; ++k)
+                init_cells[i].tracers[fate_slots[k]] = s.fates[k];
+        }
 
         init_cells[i].internal_energy = eos.dT2e(init_cells[i].density, init_cells[i].temperature,
                                                  init_cells[i].tracers, ComputationalCell3D::tracerNames);
@@ -1344,11 +1482,20 @@ RunSummary RunPilotSimulation(
     }
 
     // Hydro, gravity, multigroup FLD radiation, and MassTransferTracker setup.
+    bool const use_its_driver = (cfg.time_stepping != "global");
+    if (use_its_driver)
+    {
+        for (std::size_t g = 0; g <= G && g < group_boundaries.size(); ++g)
+            ComputationalCell3D::energyBoundaries[g] = group_boundaries[g];
+    }
     Hllc3D rs;
     RigidWallGenerator3D ghost;
     std::vector<std::string> calc_tracers{"X_H"};
-    for (std::string const& fn : fate_list)
-        calc_tracers.push_back(fn);
+    if (enable_passive_fate_tracers)
+    {
+        for (std::string const& fn : fate_list)
+            calc_tracers.push_back(fn);
+    }
     LinearGauss3D interp(eos, ghost, true, 0.2, 0.25, 0.75, false, calc_tracers);
 
     IsBoundaryFace3D is_boundary;
@@ -1436,7 +1583,8 @@ RunSummary RunPilotSimulation(
     auto hydro_step = std::make_shared<HydroStep>(sim, HydroStep::TIMEADVANCE_2);
     RadAccelDiagnostics rad_diag;
     auto rad_probe_pre = std::make_shared<RadAccelProbeStep>(
-        tess, simulation.getCells(), profile.R_star_cm, r_outer, false, rad_diag);
+        tess, simulation.getCells(), simulation.getExtensives(),
+        profile.R_star_cm, r_outer, false, rad_diag);
     auto rad_step = std::make_shared<RadiationStep>(
         tess, simulation.getCells(), simulation.getExtensives(), simulation.getTracker(),
 #ifdef RICH_MPI
@@ -1444,12 +1592,31 @@ RunSummary RunPilotSimulation(
 #endif
         diffusion, false);
     auto rad_probe_post = std::make_shared<RadAccelProbeStep>(
-        tess, simulation.getCells(), profile.R_star_cm, r_outer, true, rad_diag);
+        tess, simulation.getCells(), simulation.getExtensives(),
+        profile.R_star_cm, r_outer, true, rad_diag);
 
     simulation.addPhysics(hydro_step);
     simulation.addPhysics(rad_probe_pre);
     simulation.addPhysics(rad_step);
     simulation.addPhysics(rad_probe_post);
+
+    // Individual Time-Stepping (ITS) / Adaptive Global-ITS configuration.
+    IndividualTimeStepOptions its_opts;
+    its_opts.time_quantum = 0.0;
+    its_opts.initial_bin = 30;
+    its_opts.maximum_bin = 40;
+    its_opts.mesh_build_policy = IndividualMeshBuildPolicy::AutoPartial;
+    its_opts.radiation_entry_probe = true;
+    its_opts.radiation_anchor_band = 0.125;
+    if (capture_state_for_bitwise)
+    {
+        // Keep 0-bit determinism checks free of wall-clock-timed Hilbert ownership switches.
+        its_opts.active_hilbert_cache = false;
+    }
+    bool its_enabled = false;
+    std::uint64_t its_events = 0;
+    std::uint64_t its_partial_events = 0;
+    std::uint8_t its_max_bin_spread = 0;
 
     // Compute initial total hydro mass globally.
     double initial_mass = 0.0;
@@ -1463,8 +1630,77 @@ RunSummary RunPilotSimulation(
     double const init_dt = (run_mode == "breakout") ? 5.0e2 : 2.0e3;
     simulation.SetTimeStep(init_dt);
 
+    if (cfg.time_stepping == "adaptive")
+    {
+        SetAdaptiveIntegrationMode(simulation, true, its_opts);
+        its_enabled = true;
+    }
+
     std::size_t const n_steps = (override_cycles > 0) ? override_cycles : cfg.cycles;
     double last_dt = init_dt;
+
+    auto record_its_telemetry = [&]() {
+        if (!use_its_driver || GetTimeIntegrationMode(simulation) != TimeIntegrationMode::Individual)
+            return;
+        ++its_events;
+        int loc_partial = (tess.GetPointNo() < simulation.getCells().size()) ? 1 : 0;
+        int loc_neg_bmin = -255;
+        int loc_bmax = 0;
+        IndividualTimeStepScheduler const* const sc = GetIndividualTimeStepScheduler(simulation);
+        if (sc != nullptr && sc->initialized())
+        {
+            int bmin = 255;
+            int bmax = 0;
+            for (CellTimeState const& cs : sc->states())
+            {
+                bmin = std::min(bmin, static_cast<int>(cs.time_bin));
+                bmax = std::max(bmax, static_cast<int>(cs.time_bin));
+            }
+            loc_neg_bmin = -bmin;
+            loc_bmax = bmax;
+        }
+        int red[3] = {loc_partial, loc_neg_bmin, loc_bmax};
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, red, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+        if (red[0] != 0)
+            ++its_partial_events;
+        int const glob_bmin = -red[1];
+        int const glob_bmax = red[2];
+        if (glob_bmax >= glob_bmin && glob_bmin < 255)
+        {
+            its_max_bin_spread = std::max<std::uint8_t>(
+                its_max_bin_spread, static_cast<std::uint8_t>(glob_bmax - glob_bmin));
+        }
+    };
+
+    auto synchronize_with_tracker = [&]() {
+        if (!use_its_driver || !its_enabled || simulation.GetCycle() == 0)
+            return;
+        if (StateSynchronized(simulation))
+            return;
+        IndividualTimeStepScheduler const* const sc = GetIndividualTimeStepScheduler(simulation);
+        if (GetTimeIntegrationMode(simulation) == TimeIntegrationMode::Individual &&
+            sc != nullptr && !sc->initialized())
+            return;
+        for (int attempt = 0; attempt < 2 && !StateSynchronized(simulation); ++attempt)
+        {
+            if (GetTimeIntegrationMode(simulation) == TimeIntegrationMode::Individual)
+                RequestSynchronizedIndividualEvent(simulation);
+            double const t_before = simulation.GetTime();
+            if (attach_tracker)
+                tracker.beginTransaction();
+            simulation.step();
+            double const t_after = simulation.GetTime();
+            double const dt_actual = t_after - t_before;
+            last_dt = dt_actual;
+            if (attach_tracker)
+                tracker.commitTransaction(t_after, dt_actual);
+            record_its_telemetry();
+        }
+        AssertTrue(StateSynchronized(simulation),
+                   "Failed to reach synchronized individual state");
+    };
 
     // Optional in-situ capture of time-ordered 3D SnapshotFrames for MultiSnapshotLineDriver.
     bool const run_line_driver_now =
@@ -1561,6 +1797,7 @@ RunSummary RunPilotSimulation(
         std::size_t const n_cur = tess.GetPointNo();
         RunSummary snap_diag;
         snap_diag.mesh_motion = cfg.mesh_motion;
+        snap_diag.time_stepping = cfg.time_stepping;
         snap_diag.eos_mode = cfg.eos_mode;
         snap_diag.r_soft_frac = cfg.r_soft_frac;
         snap_diag.rad_diag = rad_diag;
@@ -1616,8 +1853,27 @@ RunSummary RunPilotSimulation(
     if (use_periodic_snapshots)
         write_periodic_snapshot(simulation.GetCycle(), simulation.GetTime(), init_dt);
 
+    auto const loop_wall_start = std::chrono::steady_clock::now();
     for (std::size_t step = 0; step < n_steps; ++step)
     {
+        if (use_its_driver && cfg.t_end_s > 0.0 && its_enabled)
+        {
+            if (GetTimeIntegrationMode(simulation) == TimeIntegrationMode::Individual)
+            {
+                ClampTerminalTick(simulation, cfg.t_end_s);
+            }
+            else if (cfg.time_stepping == "adaptive")
+            {
+                double const rem = cfg.t_end_s - simulation.GetTime();
+                double const est_dt = std::max(last_dt, simulation.GetTimeStep());
+                if (rem <= 2.0 * est_dt)
+                {
+                    if (IndividualStep* ind = FindIndividualStep(simulation))
+                        ind->SetAdaptiveDecisionsDeferred(true);
+                }
+            }
+        }
+
         double const t_before = simulation.GetTime();
         if (attach_tracker)
             tracker.beginTransaction();
@@ -1629,24 +1885,49 @@ RunSummary RunPilotSimulation(
         last_dt = dt_actual;
         if (attach_tracker)
             tracker.commitTransaction(t_after, dt_actual);
-        if (run_line_driver_now)
-            capture_line_frame(t_after, dt_actual);
+        record_its_telemetry();
 
+        // In forced individual mode, step 0 is the global CFL anchor step; enable ITS right after.
+        if (cfg.time_stepping == "individual" && !its_enabled && step == 0)
+        {
+            EnableIndividualTimeSteps(simulation, its_opts);
+            its_enabled = true;
+        }
+
+        if (run_line_driver_now)
+        {
+            synchronize_with_tracker();
+            capture_line_frame(simulation.GetTime(), last_dt);
+        }
+
+        double const t_check = simulation.GetTime();
         std::size_t const cyc_after = simulation.GetCycle();
-        bool const stop_reached =
-            (cfg.t_end_s > 0.0 && t_after >= cfg.t_end_s) || (step + 1 == n_steps);
+        double const t_end_threshold = use_its_driver ? (cfg.t_end_s * (1.0 - 1.0e-11)) : cfg.t_end_s;
+        bool stop_reached =
+            (cfg.t_end_s > 0.0 && t_check >= t_end_threshold) || (step + 1 == n_steps);
         if (use_periodic_snapshots)
         {
             bool const due_time =
-                (cfg.snapshot_interval_s > 0.0 && (t_after - last_snap_time) >= cfg.snapshot_interval_s);
+                (cfg.snapshot_interval_s > 0.0 && (t_check - last_snap_time) >= cfg.snapshot_interval_s);
             bool const due_cycle =
                 (cfg.snapshot_every > 0 && (cyc_after % cfg.snapshot_every == 0));
-            if ((due_time || due_cycle || stop_reached) && cyc_after != last_snap_cycle)
-                write_periodic_snapshot(cyc_after, t_after, dt_actual);
+            if (due_time || due_cycle || stop_reached)
+            {
+                synchronize_with_tracker();
+                std::size_t const cyc_snap = simulation.GetCycle();
+                double const t_snap = simulation.GetTime();
+                if (cyc_snap != last_snap_cycle)
+                    write_periodic_snapshot(cyc_snap, t_snap, last_dt);
+                if (cfg.t_end_s > 0.0 && t_snap >= t_end_threshold)
+                    stop_reached = true;
+            }
         }
         if (stop_reached)
             break;
     }
+    synchronize_with_tracker();
+    double loop_wall_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_wall_start).count();
     if (!run_line_driver_now)
         AssertTrue(line_frames.empty(), "line_frames must stay empty when --run_line_driver=0");
 
@@ -1655,12 +1936,18 @@ RunSummary RunPilotSimulation(
     summary.model_name = profile.model_name;
     summary.mode = run_mode;
     summary.mesh_motion = cfg.mesh_motion;
+    summary.time_stepping = cfg.time_stepping;
     summary.opacity_backend = opacity_backend_label;
     summary.eos_mode = cfg.eos_mode;
     summary.r_soft_frac = cfg.r_soft_frac;
     summary.num_energy_groups = G;
     summary.n_cells_global = global_points.size();
     summary.n_cycles = simulation.GetCycle();
+    summary.its_events = its_events;
+    summary.its_partial_events = its_partial_events;
+    summary.its_max_bin_spread = its_max_bin_spread;
+    if (IndividualTimeStepScheduler const* sc = GetIndividualTimeStepScheduler(simulation))
+        summary.its_dirichlet_accepted = sc->radiationDefectAccounting().accepted_dirichlet_candidates;
     summary.final_time_s = simulation.GetTime();
     summary.initial_mass_g = initial_mass;
     summary.rad_diag = rad_diag;
@@ -1730,23 +2017,26 @@ RunSummary RunPilotSimulation(
             local_csm_mass += e.mass;
         }
 
-        double y_sum = 0.0;
-        double m_sum = 0.0;
-        for (std::size_t k = 0; k < rsg_pilot::kFateCount; ++k)
+        if (enable_passive_fate_tracers)
         {
-            double const yk = c.tracers[fate_slots[k]];
-            double const mk = e.tracers[fate_slots[k]];
-            AssertTrue(std::isfinite(yk) && yk >= -1e-15, "Invalid fate fraction");
-            AssertTrue(std::isfinite(mk) && mk >= -1e-15 * e.mass, "Invalid extensive fate mass");
-            y_sum += yk;
-            m_sum += mk;
-            local_fate_mass[k] += mk;
-            if (r > profile.R_star_cm && r <= r_outer)
-                local_csm_fate_mass[k] += mk;
+            double y_sum = 0.0;
+            double m_sum = 0.0;
+            for (std::size_t k = 0; k < rsg_pilot::kFateCount; ++k)
+            {
+                double const yk = c.tracers[fate_slots[k]];
+                double const mk = e.tracers[fate_slots[k]];
+                AssertTrue(std::isfinite(yk) && yk >= -1e-15, "Invalid fate fraction");
+                AssertTrue(std::isfinite(mk) && mk >= -1e-15 * e.mass, "Invalid extensive fate mass");
+                y_sum += yk;
+                m_sum += mk;
+                local_fate_mass[k] += mk;
+                if (r > profile.R_star_cm && r <= r_outer)
+                    local_csm_fate_mass[k] += mk;
+            }
+            local_max_simplex = std::max(local_max_simplex, std::abs(y_sum - 1.0));
+            local_max_ext_simplex =
+                std::max(local_max_ext_simplex, std::abs(m_sum - e.mass) / std::max(e.mass, 1e-300));
         }
-        local_max_simplex = std::max(local_max_simplex, std::abs(y_sum - 1.0));
-        local_max_ext_simplex =
-            std::max(local_max_ext_simplex, std::abs(m_sum - e.mass) / std::max(e.mass, 1e-300));
     }
 
 #ifdef RICH_MPI
@@ -1999,13 +2289,28 @@ RunSummary RunPilotSimulation(
         summary.owned_extensives.assign(final_exts.begin(), final_exts.begin() + static_cast<std::ptrdiff_t>(n_final));
     }
 
+    double total_wall_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - run_wall_start).count();
+#ifdef RICH_MPI
+    double wall_pair[2] = {loop_wall_seconds, total_wall_seconds};
+    MPI_Allreduce(MPI_IN_PLACE, wall_pair, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    loop_wall_seconds = wall_pair[0];
+    total_wall_seconds = wall_pair[1];
+#endif
+    summary.loop_wall_seconds = loop_wall_seconds;
+    summary.total_wall_seconds = total_wall_seconds;
+
     return summary;
 }
 
-std::uint64_t CountBitwiseHydroDiffs(RunSummary const& a, RunSummary const& b)
+std::uint64_t CountBitwiseHydroDiffs(RunSummary const& a, RunSummary const& b,
+                                     bool compare_all_tracers = true)
 {
     AssertTrue(a.owned_cells.size() == b.owned_cells.size(), "Bitwise check: owned cell count mismatch");
     AssertTrue(a.owned_extensives.size() == b.owned_extensives.size(), "Bitwise check: extensive count mismatch");
+    std::size_t const n_tr_compare = compare_all_tracers
+                                         ? ComputationalCell3D::tracerNames.size()
+                                         : std::min<std::size_t>(2, ComputationalCell3D::tracerNames.size());
     unsigned long long local_diffs = 0;
     for (std::size_t i = 0; i < a.owned_cells.size(); ++i)
     {
@@ -2034,7 +2339,7 @@ std::uint64_t CountBitwiseHydroDiffs(RunSummary const& a, RunSummary const& b)
             if (!SameDoubleBits(ca.Eg[g], cb.Eg[g]) || !SameDoubleBits(ea.Eg[g], eb.Eg[g]))
                 ++local_diffs;
         }
-        for (std::size_t t = 0; t < ComputationalCell3D::tracerNames.size(); ++t)
+        for (std::size_t t = 0; t < n_tr_compare; ++t)
         {
             if (!SameDoubleBits(ca.tracers[t], cb.tracers[t]) ||
                 !SameDoubleBits(ea.tracers[t], eb.tracers[t]))
@@ -2126,6 +2431,7 @@ void PrintRunSummary(RunSummary const& s, int rank, int nprocs)
               << " model=" << s.model_name
               << " mode=" << s.mode
               << " mesh_motion=" << s.mesh_motion
+              << " time_stepping=" << s.time_stepping
               << " eos=" << s.eos_mode
               << " r_soft=" << s.r_soft_frac
               << " groups=" << s.num_energy_groups
@@ -2155,7 +2461,16 @@ void PrintRunSummary(RunSummary const& s, int rank, int nprocs)
               << " csm_M_ret_Msun=" << (s.csm_fate_mass_g[4] / rsg_pilot::kSolarMass)
               << " csm_M_esc_Msun=" << (s.csm_fate_mass_g[1] / rsg_pilot::kSolarMass)
               << " L_phot_rad=" << s.photosphere_rad_luminosity_erg_s
-              << " max_cm_off=" << s.max_cm_offset;
+              << " max_cm_off=" << s.max_cm_offset
+              << " loop_wall_s=" << s.loop_wall_seconds
+              << " total_wall_s=" << s.total_wall_seconds;
+    if (s.time_stepping != "global")
+    {
+        std::cout << " its_events=" << s.its_events
+                  << " its_partial=" << s.its_partial_events
+                  << " its_max_spread=" << static_cast<unsigned>(s.its_max_bin_spread)
+                  << " its_dirichlet=" << s.its_dirichlet_accepted;
+    }
     if (s.line_driver_ran)
     {
         std::cout << " line_frames=" << s.line_frames_processed
@@ -2248,11 +2563,12 @@ int main(int argc, char* argv[])
                 rsg_pilot::ApplyPlumeJsonParameters(wind_prof, cfg.plume_json_path);
             }
 
-            // 1. Exact zero-perturbation check: 2-cycle control with tracker OFF vs ON.
+            // 1. Exact zero-perturbation check: control with tracker OFF vs ON.
+            std::size_t const bw_cycles = (cfg.time_stepping == "global") ? 2 : 4;
             RunSummary const ctrl_off = RunPilotSimulation(
-                bound_prof, "control", cfg, false, 2, "", true);
+                bound_prof, "control", cfg, false, bw_cycles, "", true);
             RunSummary const ctrl_on = RunPilotSimulation(
-                bound_prof, "control", cfg, true, 2, "", true);
+                bound_prof, "control", cfg, true, bw_cycles, "", true);
             std::uint64_t const bit_diffs = CountBitwiseHydroDiffs(ctrl_off, ctrl_on);
             AssertTrue(bit_diffs == 0, "MassTransferTracker perturbed hydro/radiation state");
 
@@ -2373,6 +2689,58 @@ int main(int argc, char* argv[])
                               << " wind_q_frac=" << wind_bo.line_q_frac;
                 }
                 std::cout << std::endl;
+            }
+        }
+        else if (cfg.mode == "passive_fate_check")
+        {
+            rsg_pilot::RSGProfile1D prof = rsg_pilot::LoadRSGProfileHDF5(cfg.profile_path);
+            if (!cfg.plume_json_path.empty())
+                rsg_pilot::ApplyPlumeJsonParameters(prof, cfg.plume_json_path);
+
+            // Compare 2-tracer control vs 8-tracer passive-fate (tracker OFF) vs 8-tracer + MassTransferTracker.
+            RunSummary const run_2tr = RunPilotSimulation(
+                prof, "breakout", cfg, false, cfg.cycles, "", true, false);
+            RunSummary const run_8tr_off = RunPilotSimulation(
+                prof, "breakout", cfg, false, cfg.cycles, "", true, true);
+            RunSummary const run_8tr_on = RunPilotSimulation(
+                prof, "breakout", cfg, true, cfg.cycles, "", true, true);
+
+            std::uint64_t const passive_fate_bit_diffs =
+                CountBitwiseHydroDiffs(run_2tr, run_8tr_off, false);
+            std::uint64_t const tracker_bit_diffs =
+                CountBitwiseHydroDiffs(run_8tr_off, run_8tr_on, true);
+
+            AssertTrue(passive_fate_bit_diffs == 0,
+                       "Passive fate tracers perturbed hydro/radiation state (2-tracer vs 8-tracer)");
+            AssertTrue(tracker_bit_diffs == 0,
+                       "MassTransferTracker perturbed hydro/radiation/fate state");
+            AssertTrue(run_8tr_on.max_simplex_err < 1e-13, "fate simplex error >= 1e-13");
+            AssertTrue(run_8tr_on.max_ext_simplex_err < 1e-13, "extensive fate simplex error >= 1e-13");
+            AssertTrue(run_8tr_on.rel_hydro_mass_err < 1e-13, "hydro mass conservation error >= 1e-13");
+            AssertTrue(run_8tr_on.rel_tracker_mass_err < 1e-13, "tracker mass conservation error >= 1e-13");
+            AssertTrue(run_8tr_on.max_tracker_class_rel_err < 1e-13, "tracker class error >= 1e-13");
+
+            if (rank == 0)
+            {
+                std::cout << std::setprecision(6) << std::scientific
+                          << "RSG_PILOT_PASSIVE_FATE_CHECK_PASS"
+                          << " model=" << run_8tr_on.model_name
+                          << " mesh_motion=" << run_8tr_on.mesh_motion
+                          << " time_stepping=" << run_8tr_on.time_stepping
+                          << " nprocs=" << nprocs
+                          << " cells=" << run_8tr_on.n_cells_global
+                          << " cycles=" << run_8tr_on.n_cycles
+                          << " t_s=" << run_8tr_on.final_time_s
+                          << " its_events=" << run_8tr_on.its_events
+                          << " its_partial=" << run_8tr_on.its_partial_events
+                          << " its_max_spread=" << static_cast<unsigned>(run_8tr_on.its_max_bin_spread)
+                          << " passive_fate_bit_diffs=" << passive_fate_bit_diffs
+                          << " tracker_bit_diffs=" << tracker_bit_diffs
+                          << " max_simplex_err=" << run_8tr_on.max_simplex_err
+                          << " hydro_mass_err=" << run_8tr_on.rel_hydro_mass_err
+                          << " tracker_mass_err=" << run_8tr_on.rel_tracker_mass_err
+                          << " tracker_cls_err=" << run_8tr_on.max_tracker_class_rel_err
+                          << std::endl;
             }
         }
         else
