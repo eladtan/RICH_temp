@@ -89,6 +89,9 @@ struct PilotConfig
     double r_soft_frac = 0.03;        // Plummer gravity softening radius / R_star
     double e_exp_erg = 1.0e51;
     double cfl = 0.25;
+    double t_end_s = 0.0;             // <= 0 => disabled (run full --cycles)
+    double snapshot_interval_s = 0.0; // > 0 => periodic snapshots in <out_dir>/snapshots/
+    std::size_t snapshot_every = 0;   // > 0 => periodic snapshots every N cycles in <out_dir>/snapshots/
     bool enable_plumes = true;
     bool uv_line_force = true;
     bool run_line_driver = false;
@@ -164,6 +167,12 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
         cfg.r_max_cm = std::stod(v);
     if (std::string v = GetEnvString("RSG_PILOT_E_EXP", ""); !v.empty())
         cfg.e_exp_erg = std::stod(v);
+    if (std::string v = GetEnvString("RSG_PILOT_T_END_S", ""); !v.empty())
+        cfg.t_end_s = std::stod(v);
+    if (std::string v = GetEnvString("RSG_PILOT_SNAPSHOT_INTERVAL_S", ""); !v.empty())
+        cfg.snapshot_interval_s = std::stod(v);
+    if (std::string v = GetEnvString("RSG_PILOT_SNAPSHOT_EVERY", ""); !v.empty())
+        cfg.snapshot_every = static_cast<std::size_t>(std::stoull(v));
     if (std::string v = GetEnvString("RSG_PILOT_PLUMES", ""); !v.empty())
         cfg.enable_plumes = ParseBoolString(v);
     if (std::string v = GetEnvString("RSG_PILOT_UV_LINE_FORCE", ""); !v.empty())
@@ -221,6 +230,12 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
             cfg.e_exp_erg = std::stod(val);
         else if (parse_flag("--cfl=", val))
             cfg.cfl = std::stod(val);
+        else if (parse_flag("--t_end_s=", val))
+            cfg.t_end_s = std::stod(val);
+        else if (parse_flag("--snapshot_interval_s=", val))
+            cfg.snapshot_interval_s = std::stod(val);
+        else if (parse_flag("--snapshot_every=", val))
+            cfg.snapshot_every = static_cast<std::size_t>(std::stoull(val));
         else if (parse_flag("--plumes=", val))
             cfg.enable_plumes = ParseBoolString(val);
         else if (parse_flag("--uv_line_force=", val))
@@ -260,6 +275,10 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
     AssertTrue(cfg.n_ang >= 12, "n_ang must be >= 12");
     AssertTrue(cfg.cycles >= 1, "cycles must be >= 1");
     AssertTrue(cfg.cfl > 0.0 && cfg.cfl < 1.0, "cfl must be in (0, 1)");
+    AssertTrue(std::isfinite(cfg.t_end_s) && cfg.t_end_s >= 0.0,
+               "t_end_s must be finite and >= 0");
+    AssertTrue(std::isfinite(cfg.snapshot_interval_s) && cfg.snapshot_interval_s >= 0.0,
+               "snapshot_interval_s must be finite and >= 0");
     return cfg;
 }
 
@@ -748,6 +767,7 @@ struct RunSummary
     std::uint64_t tracers_escaped_outer = 0;
 
     std::string last_snapshot_path;
+    std::size_t snapshots_written = 0;
 
     // Optional MultiSnapshotLineDriver provenance summary
     bool line_driver_ran = false;
@@ -1359,6 +1379,83 @@ RunSummary RunPilotSimulation(
         capture_line_frame(simulation.GetTime(), init_dt);
     }
 
+    bool const use_periodic_snapshots =
+        !snapshot_dir.empty() && (cfg.snapshot_interval_s > 0.0 || cfg.snapshot_every > 0);
+    std::string const periodic_dir =
+        use_periodic_snapshots ? (snapshot_dir + "/snapshots") : std::string();
+    std::size_t periodic_snapshots_written = 0;
+    std::size_t last_snap_cycle = std::numeric_limits<std::size_t>::max();
+    double last_snap_time = simulation.GetTime();
+    std::string last_periodic_snap_path;
+
+    if (use_periodic_snapshots)
+    {
+        if (rank == 0)
+            std::filesystem::create_directories(periodic_dir);
+#ifdef RICH_MPI
+        MPI_Barrier(MPI_COMM_WORLD);
+#endif
+    }
+
+    auto write_periodic_snapshot = [&](std::size_t cyc_now, double t_now, double dt_now) {
+        auto const& cur_cells = simulation.getCells();
+        auto const& cur_exts = simulation.getExtensives();
+        RunSummary snap_diag;
+        snap_diag.eos_mode = cfg.eos_mode;
+        snap_diag.r_soft_frac = cfg.r_soft_frac;
+        snap_diag.rad_diag = rad_diag;
+        double loc_m = 0.0;
+        double loc_erad = 0.0;
+        double loc_simp = 0.0;
+        std::array<double, rsg_pilot::kFateCount> loc_fm{};
+        for (std::size_t idx = 0; idx < n_owned; ++idx)
+        {
+            loc_m += cur_exts[idx].mass;
+            loc_erad += cur_exts[idx].Erad;
+            double y_s = 0.0;
+            for (std::size_t fk = 0; fk < rsg_pilot::kFateCount; ++fk)
+            {
+                y_s += cur_cells[idx].tracers[fate_slots[fk]];
+                loc_fm[fk] += cur_exts[idx].tracers[fate_slots[fk]];
+            }
+            loc_simp = std::max(loc_simp, std::abs(y_s - 1.0));
+        }
+#ifdef RICH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &loc_m, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &loc_erad, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &loc_simp, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, loc_fm.data(),
+                      static_cast<int>(rsg_pilot::kFateCount), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+        snap_diag.final_mass_g = loc_m;
+        snap_diag.rel_hydro_mass_err = std::abs(loc_m - initial_mass) / std::max(initial_mass, 1e-300);
+        snap_diag.max_simplex_err = loc_simp;
+        snap_diag.total_erad_erg = loc_erad;
+        snap_diag.hydro_fate_mass_g = loc_fm;
+        if (attach_tracker)
+        {
+            snap_diag.tracker_final_budget = tracker.computeGlobalMassBudget();
+            snap_diag.rel_tracker_mass_err =
+                std::abs(snap_diag.tracker_final_budget.total_mass - init_budget.total_mass) /
+                std::max(init_budget.total_mass, 1e-300);
+        }
+
+        std::ostringstream pfname;
+        pfname << periodic_dir << "/snapshot_c"
+               << std::setw(6) << std::setfill('0') << cyc_now << ".json";
+        last_periodic_snap_path = pfname.str();
+        WriteSnapshotFrameJSON(last_periodic_snap_path, profile, run_mode, cfg.enable_plumes,
+                               (run_mode == "breakout" ? cfg.e_exp_erg : 0.0),
+                               cyc_now, t_now, std::max(dt_now, 1.0),
+                               tess, cur_cells, fate_slots, xh_slot, snap_diag);
+        last_snap_time = t_now;
+        last_snap_cycle = cyc_now;
+        ++periodic_snapshots_written;
+    };
+
+    if (use_periodic_snapshots)
+        write_periodic_snapshot(simulation.GetCycle(), simulation.GetTime(), init_dt);
+
     for (std::size_t step = 0; step < n_steps; ++step)
     {
         double const t_before = simulation.GetTime();
@@ -1367,13 +1464,31 @@ RunSummary RunPilotSimulation(
 
         simulation.step();
 
-        double const dt_actual = simulation.GetTime() - t_before;
+        double const t_after = simulation.GetTime();
+        double const dt_actual = t_after - t_before;
         last_dt = dt_actual;
         if (attach_tracker)
-            tracker.commitTransaction(simulation.GetTime(), dt_actual);
+            tracker.commitTransaction(t_after, dt_actual);
         if (run_line_driver_now)
-            capture_line_frame(simulation.GetTime(), dt_actual);
+            capture_line_frame(t_after, dt_actual);
+
+        std::size_t const cyc_after = simulation.GetCycle();
+        bool const stop_reached =
+            (cfg.t_end_s > 0.0 && t_after >= cfg.t_end_s) || (step + 1 == n_steps);
+        if (use_periodic_snapshots)
+        {
+            bool const due_time =
+                (cfg.snapshot_interval_s > 0.0 && (t_after - last_snap_time) >= cfg.snapshot_interval_s);
+            bool const due_cycle =
+                (cfg.snapshot_every > 0 && (cyc_after % cfg.snapshot_every == 0));
+            if ((due_time || due_cycle || stop_reached) && cyc_after != last_snap_cycle)
+                write_periodic_snapshot(cyc_after, t_after, dt_actual);
+        }
+        if (stop_reached)
+            break;
     }
+    if (!run_line_driver_now)
+        AssertTrue(line_frames.empty(), "line_frames must stay empty when --run_line_driver=0");
 
     // Gather comprehensive post-run physical & conservation diagnostics.
     RunSummary summary;
@@ -1650,7 +1765,12 @@ RunSummary RunPilotSimulation(
         }
     }
 
-    if (!snapshot_dir.empty())
+    if (use_periodic_snapshots)
+    {
+        summary.last_snapshot_path = last_periodic_snap_path;
+        summary.snapshots_written = periodic_snapshots_written;
+    }
+    else if (!snapshot_dir.empty())
     {
         if (rank == 0)
             std::filesystem::create_directories(snapshot_dir);
@@ -1665,6 +1785,7 @@ RunSummary RunPilotSimulation(
                                (run_mode == "breakout" ? cfg.e_exp_erg : 0.0),
                                simulation.GetCycle(), simulation.GetTime(), last_dt,
                                tess, simulation.getCells(), fate_slots, xh_slot, summary);
+        summary.snapshots_written = 1;
     }
 
     if (capture_state_for_bitwise)
@@ -1834,6 +1955,8 @@ void PrintRunSummary(RunSummary const& s, int rank, int nprocs)
                   << " line_q_frac=" << s.line_q_frac
                   << " line_u_frac=" << s.line_u_frac;
     }
+    if (s.snapshots_written > 1)
+        std::cout << " snapshots_written=" << s.snapshots_written;
     std::cout << std::endl;
 }
 
