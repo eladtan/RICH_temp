@@ -446,6 +446,7 @@ public:
             ::ObserverCrossingRecord oldRecord;
             oldRecord.crossingPoint = record.crossingPoint;
             oldRecord.direction = record.direction;
+            oldRecord.crossingTime = record.crossingTime;
             oldRecord.weight = record.weight;
             oldRecord.frequency = record.frequency;
             oldRecord.sourceCellID = record.sourceCellID;
@@ -628,6 +629,10 @@ public:
     }
 
     void setNewPhotonsPerCell(std::size_t n) { this->impl_.setNewPhotonsPerCell(n); }
+    void setStepStartTime(double startTime) { this->impl_.setStepStartTime(startTime); }
+    void setStepTimeRange(double startTime, double endTime) { this->impl_.setStepTimeRange(startTime, endTime); }
+    double getStepStartTime() const { return this->impl_.getStepStartTime(); }
+    double getStepEndTime() const { return this->impl_.getStepEndTime(); }
 
     void reseedRNG(std::uint64_t seed)
     {

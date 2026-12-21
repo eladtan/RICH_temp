@@ -1,5 +1,6 @@
 #include "flux_calculator_3d.hpp"
 #include "HllcKernels.hpp"
+#include "PassiveFateTracers.hpp"
 #include "../common/LagrangianHLLC3D.hpp"
 #include "VOLT/Host.hpp"
 
@@ -32,14 +33,17 @@ void FluxCalculator3D::CalculateIndividual(
 
 void AddTracers3D(ComputationalCell3D const& left, ComputationalCell3D const& right, Conserved3D &res)
 {
-		size_t ntracers = left.tracers.size();
-		res.Erad = (res.mass > 0 ? left.Erad : right.Erad) * res.mass;
-		res.Erad_dt = (res.mass > 0 ? left.Erad_dt : right.Erad_dt) * res.mass;
-		res.Erad_dt_dt = (res.mass > 0 ? left.Erad_dt_dt : right.Erad_dt_dt) * res.mass;
+		size_t const ntracers = left.tracers.size();
+		ComputationalCell3D const& upwind = (res.mass > 0) ? left : right;
+		res.Erad = upwind.Erad * res.mass;
+		res.Erad_dt = upwind.Erad_dt * res.mass;
+		res.Erad_dt_dt = upwind.Erad_dt_dt * res.mass;
 		for (size_t i = 0; i < ntracers; ++i)
-			res.tracers[i] = (res.mass > 0 ? left.tracers[i] : right.tracers[i]) * res.mass;
+			res.tracers[i] = upwind.tracers[i] * res.mass;
+		if (PassiveFateTracers::HasFateSimplex())
+			PassiveFateTracers::RenormalizeFateFaceFlux(upwind, res);
 		for(size_t i = 0; i < ENERGY_GROUPS_NUM; ++i)
-			res.Eg[i] = (res.mass > 0 ? left.Eg[i] : right.Eg[i]) * res.mass;
+			res.Eg[i] = upwind.Eg[i] * res.mass;
 }
 
 namespace

@@ -12,6 +12,7 @@
 #include "newtonian/three_dimensional/simulation/ActiveMeshView.hpp"
 #include "newtonian/three_dimensional/default_extensive_updater.hpp"
 #include "newtonian/three_dimensional/default_cell_updater.hpp"
+#include "newtonian/three_dimensional/PassiveFateTracers.hpp"
 #include "newtonian/three_dimensional/ConditionActionFlux1.hpp"
 #include "newtonian/three_dimensional/ConditionExtensiveUpdater3D.hpp"
 #include "newtonian/three_dimensional/ConservativeForce3D.hpp"
@@ -1376,6 +1377,8 @@ void HDSim3D::ApplySphericalBackgroundCorrection(
 			std::abs(stage_input_extensives[i].internal_energy -
 				background_extensives[i].internal_energy);
 		for (size_t tracer = 0; tracer < MAX_TRACERS; ++tracer) {
+			if (PassiveFateTracers::IsPassive(tracer))
+				continue;
 			scale += std::abs(background_extensives[i].tracers[tracer]);
 			deviation += std::abs(stage_input_extensives[i].tracers[tracer] -
 				background_extensives[i].tracers[tracer]);

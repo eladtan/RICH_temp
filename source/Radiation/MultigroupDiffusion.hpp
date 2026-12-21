@@ -127,6 +127,12 @@ public:
     // ComptonInducedMode::RadiationField.
     void SetComptonPlanckFallback(bool const on) { compton_planck_fallback_ = on; }
 
+    // Compatibility toggle for PostCG radiative momentum flux limiting: false (default) evaluates the
+    // Levermore-Pomraning limiter on the post-step (gradEg_new / volume, Eg_i_new) state; true restores the
+    // legacy pre-step (gradEg, Eg_i) evaluation for A/B diagnostics.
+    void setUsePreStepMomentumLimiter(bool const use_prestep) { use_prestep_momentum_limiter_ = use_prestep; }
+    bool getUsePreStepMomentumLimiter() const { return use_prestep_momentum_limiter_; }
+
     double GetLengthScale() const override { return length_scale_; }
 
     bool supportsIndividualTimeSteps() const override { return true; }
@@ -223,6 +229,7 @@ public:
     double compton_occupation_max_ = 0.0;
     double compton_pair_throttle_occupation_ = 100.0;
     bool compton_planck_fallback_ = true;
+    bool use_prestep_momentum_limiter_ = false;
     std::optional<bool> scattering_in_rosseland_;
     mutable bool scattering_in_rosseland_reported_ = false;
     mutable std::vector<std::vector<double>> planck_integal_group;   // the integral of the Planck distribution on each group per cell [group][cell]

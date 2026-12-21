@@ -1,4 +1,5 @@
 #include "default_cell_updater.hpp"
+#include "PassiveFateTracers.hpp"
 #include "../../misc/utils.hpp"
 #include <algorithm>
 #include <array>
@@ -139,13 +140,22 @@ namespace
 				unfloored.momentum[slot] = extensive.momentum;
 			}
 			double const d_factor = 2e-21 / res[i].density;
+			double const old_mass = extensive.mass;
 			res[i].density = 2e-21;
 			extensive.mass *= d_factor;
 			extensive.momentum *= d_factor;
 			extensive.energy *= d_factor;
 			extensive.internal_energy *= d_factor;
+			double const added_floor_mass = extensive.mass - old_mass;
+			bool const has_fate_simplex = PassiveFateTracers::HasFateSimplex();
 			for (size_t j = 0; j < Ntracers; ++j)
+			{
+				if (has_fate_simplex && PassiveFateTracers::IsFateSlot(j))
+					continue;
 				extensive.tracers[j] *= d_factor;
+			}
+			if (has_fate_simplex)
+				PassiveFateTracers::ApplyDensityFloorToFateSlots(extensive, added_floor_mass, Ntracers);
 		}
 	}
 
@@ -168,6 +178,8 @@ namespace
 			// extensive.energy = extensive.mass*(energy + 0.5*ScalarProd(res[i].velocity, res[i].velocity));
 			for (size_t j = 0; j < Ntracers; ++j)
 				res[i].tracers[j] = extensive.tracers[j] / extensive.mass;
+			if (PassiveFateTracers::HasFateSimplex())
+				PassiveFateTracers::RenormalizeFateCell(res[i], extensive);
 			// Entropy fix if needed
 			if (entropy_index < ComputationalCell3D::tracerNames.size())
 			{
@@ -539,6 +551,7 @@ namespace
         size_t const Ntracers = ComputationalCell3D::tracerNames.size();
         size_t const EntropyIdx = entropy_index;
         bool const has_entropy = EntropyIdx < Ntracers;
+        bool const has_fate_simplex = PassiveFateTracers::HasFateSimplex();
         bool const save_rad = includes_temperature && diffusion != nullptr;
         bool const all_active = Nactive == OwnedCount;
         double const dt_ref = (context != nullptr && context->anchor_time_step > 0.0 &&
@@ -551,11 +564,15 @@ namespace
         thread_local std::vector<SavedActiveState> saved_scratch;
         SavedScratchSoftCapGuard saved_scratch_guard{saved_scratch};
         saved_scratch.resize(Nactive);
+        SavedActiveState* const saved_scratch_data = saved_scratch.data();
+        std::vector<std::array<double, MAX_TRACERS>> saved_fate_ext;
+        if (has_fate_simplex)
+            saved_fate_ext.resize(Nactive);
         VOLT::HostParallelFor("rich.hydro.update", Nactive, [&](size_t Position) {
             size_t const Index = ActiveIndices[Position];
             ComputationalCell3D const& c = Cells[Index];
             Conserved3D const& e = Extensives[Index];
-            SavedActiveState& s = saved_scratch[Position];
+            SavedActiveState& s = saved_scratch_data[Position];
             s.density = c.density;
             s.pressure = c.pressure;
             s.internal_energy = c.internal_energy;
@@ -575,6 +592,12 @@ namespace
             s.ext_internal_energy = e.internal_energy;
             if (has_entropy)
                 s.ext_entropy = e.tracers[EntropyIdx];
+            if (has_fate_simplex)
+            {
+                auto const& fstate = PassiveFateTracers::GetState();
+                for (size_t k = 0; k < fstate.fate_count; ++k)
+                    saved_fate_ext[Position][k] = e.tracers[fstate.fate_indices[k]];
+            }
         });
 
         Unfloored ActiveUnfloored;
@@ -704,6 +727,12 @@ namespace
                 e.internal_energy = s.ext_internal_energy;
                 if (has_entropy)
                     e.tracers[EntropyIdx] = s.ext_entropy;
+                if (has_fate_simplex)
+                {
+                    auto const& fstate = PassiveFateTracers::GetState();
+                    for (size_t k = 0; k < fstate.fate_count; ++k)
+                        e.tracers[fstate.fate_indices[k]] = saved_fate_ext[Position][k];
+                }
             }
             for(auto const& floored_entry : saved_floored_ext)
                 Extensives[floored_entry.first] = floored_entry.second;

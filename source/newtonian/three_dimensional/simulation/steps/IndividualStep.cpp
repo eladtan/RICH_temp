@@ -1,5 +1,6 @@
 #include "newtonian/three_dimensional/simulation/steps/IndividualStep.hpp"
 #include "newtonian/three_dimensional/CourantFriedrichsLewy.hpp"
+#include "newtonian/three_dimensional/PassiveFateTracers.hpp"
 #include "newtonian/three_dimensional/simulation/RuntimeLog.hpp"
 #include "misc/universal_error.hpp"
 #include "misc/memory_debug.hpp"
@@ -3682,9 +3683,28 @@ IndividualFullSourceSweepReport LimitIndividualTreeWakeTimeStepsFast(
                 SameBits(Cache.SoundSpeedDensity[cell_index], cell.density) &&
                 SameBits(Cache.SoundSpeedPressure[cell_index], cell.pressure);
             if(CacheHit && ActiveTracerCount > 0)
-                CacheHit = std::memcmp(&Cache.SoundSpeedTracers[cell_index * ActiveTracerCount],
-                                       cell.tracers.data(),
-                                       ActiveTracerCount * sizeof(double)) == 0;
+            {
+                if(!PassiveFateTracers::HasPassiveTracers())
+                {
+                    CacheHit = std::memcmp(&Cache.SoundSpeedTracers[cell_index * ActiveTracerCount],
+                                           cell.tracers.data(),
+                                           ActiveTracerCount * sizeof(double)) == 0;
+                }
+                else
+                {
+                    double const* cached_tr = &Cache.SoundSpeedTracers[cell_index * ActiveTracerCount];
+                    for(std::size_t tr = 0; tr < ActiveTracerCount; ++tr)
+                    {
+                        if(PassiveFateTracers::IsPassive(tr))
+                            continue;
+                        if(!SameBits(cached_tr[tr], cell.tracers[tr]))
+                        {
+                            CacheHit = false;
+                            break;
+                        }
+                    }
+                }
+            }
             if(CacheHit)
             {
                 source.sound_speed = Cache.SoundSpeedValues[cell_index];

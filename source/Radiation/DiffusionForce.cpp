@@ -1,5 +1,6 @@
 #include "DiffusionForce.hpp"
 #include "STAgreyOpacity.hpp"
+#include "newtonian/three_dimensional/PassiveFateTracers.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1224,6 +1225,8 @@ void DiffusionForce::ApplyImpl(const Tessellation3D& tess,
             size_t const n_tr = std::min(cells[i].tracers.size(), extensives[i].tracers.size());
             for(size_t tr = 0; tr < n_tr; ++tr)
             {
+                if(PassiveFateTracers::IsPassive(tr))
+                    continue;
                 double const pred_tr = extensives[i].tracers[tr] / mass;
                 if(!(std::abs(pred_tr - cells[i].tracers[tr]) <=
                      1e-12 * std::max(1.0, std::abs(cells[i].tracers[tr]))))

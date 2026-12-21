@@ -669,6 +669,9 @@ SphericalObserver::SphericalObserver(Vector3D center, double radius,
     observerEnergyWeightSq_.assign(numObservers_, 0.0);
     observerMaxPacketEnergy_.assign(numObservers_, 0.0);
     observerCrossingCount_.assign(numObservers_, 0);
+    observerArrivalTimeWeightedSum_.assign(numObservers_, 0.0);
+    observerMinArrivalTime_.assign(numObservers_, std::numeric_limits<double>::infinity());
+    observerMaxArrivalTime_.assign(numObservers_, -std::numeric_limits<double>::infinity());
     observerSolidAngle_ = computePerObserverSolidAngles(directions_, numObservers_);
     groupEnergy_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
     groupEnergyWeightSq_.assign(numObservers_, std::vector<double>(numGroups_, 0.0));
@@ -799,6 +802,14 @@ void SphericalObserver::recordCrossing(::ObserverCrossingRecord const& rec)
     if (rec.weight > observerMaxPacketEnergy_[obs])
         observerMaxPacketEnergy_[obs] = rec.weight;
     ++observerCrossingCount_[obs];
+    if (std::isfinite(rec.crossingTime) && arrivalLightSpeed_ > 0.0 && std::isfinite(arrivalLightSpeed_)) {
+        double const tArr = computeRetardedArrivalTime(rec);
+        observerArrivalTimeWeightedSum_[obs] += rec.weight * tArr;
+        if (tArr < observerMinArrivalTime_[obs])
+            observerMinArrivalTime_[obs] = tArr;
+        if (tArr > observerMaxArrivalTime_[obs])
+            observerMaxArrivalTime_[obs] = tArr;
+    }
     recordHeavyCrossing(obs, findGroup(rec.frequency), rec);
     if (provenanceEnabled_)
         provenanceGeneration_.record(findGroup(rec.frequency), rec.weight, rec.splitFactor,
@@ -1640,6 +1651,11 @@ void SphericalObserver::resetTallies()
     std::fill(observerEnergyWeightSq_.begin(), observerEnergyWeightSq_.end(), 0.0);
     std::fill(observerMaxPacketEnergy_.begin(), observerMaxPacketEnergy_.end(), 0.0);
     std::fill(observerCrossingCount_.begin(), observerCrossingCount_.end(), 0);
+    std::fill(observerArrivalTimeWeightedSum_.begin(), observerArrivalTimeWeightedSum_.end(), 0.0);
+    std::fill(observerMinArrivalTime_.begin(), observerMinArrivalTime_.end(),
+              std::numeric_limits<double>::infinity());
+    std::fill(observerMaxArrivalTime_.begin(), observerMaxArrivalTime_.end(),
+              -std::numeric_limits<double>::infinity());
     for (auto& row : groupEnergy_)
         std::fill(row.begin(), row.end(), 0.0);
     for (auto& row : groupEnergyWeightSq_)
@@ -2480,10 +2496,61 @@ std::vector<double> const& SphericalObserver::getMaxPacketEnergy() const
     return observerMaxPacketEnergy_;
 }
 
+double SphericalObserver::computeRetardedArrivalTime(
+    double eventTime,
+    Vector3D const& eventPosition,
+    Vector3D const& propagationDirection,
+    Vector3D const& referenceOrigin,
+    double lightSpeed,
+    double referencePlaneOffset)
+{
+    if (!std::isfinite(eventTime) || !std::isfinite(lightSpeed) || !(lightSpeed > 0.0) ||
+        !std::isfinite(referencePlaneOffset))
+        throw UniversalError("SphericalObserver::computeRetardedArrivalTime: invalid clock inputs");
+    double const dirNorm = abs(propagationDirection);
+    if (!(dirNorm > 0.0) || !std::isfinite(dirNorm))
+        throw UniversalError("SphericalObserver::computeRetardedArrivalTime: invalid propagation direction");
+    Vector3D const khat = propagationDirection * (1.0 / dirNorm);
+    double const proj = ScalarProd(eventPosition - referenceOrigin, khat);
+    return eventTime - (proj - referencePlaneOffset) / lightSpeed;
+}
+
+void SphericalObserver::setArrivalClockParameters(double lightSpeed, double referencePlaneOffset)
+{
+    if (!std::isfinite(lightSpeed) || !(lightSpeed > 0.0) || !std::isfinite(referencePlaneOffset))
+        throw UniversalError("SphericalObserver::setArrivalClockParameters: invalid parameters");
+    arrivalLightSpeed_ = lightSpeed;
+    arrivalReferenceOffset_ = referencePlaneOffset;
+}
+
+double SphericalObserver::computeRetardedArrivalTime(::ObserverCrossingRecord const& rec) const
+{
+    return computeRetardedArrivalTime(rec, arrivalLightSpeed_, arrivalReferenceOffset_);
+}
+
+double SphericalObserver::computeRetardedArrivalTime(::ObserverCrossingRecord const& rec,
+                                                     double lightSpeed,
+                                                     double referencePlaneOffset) const
+{
+    return computeRetardedArrivalTime(
+        rec.crossingTime, rec.crossingPoint, rec.direction, center_, lightSpeed, referencePlaneOffset);
+}
+
+std::vector<double> SphericalObserver::getObserverMeanArrivalTime() const
+{
+    std::vector<double> mean(numObservers_, 0.0);
+    for (size_t i = 0; i < numObservers_; ++i) {
+        if (observerEnergy_[i] != 0.0)
+            mean[i] = observerArrivalTimeWeightedSum_[i] / observerEnergy_[i];
+    }
+    return mean;
+}
+
 void SphericalObserver::scale(double factor)
 {
     for (auto& e : observerEnergy_) e *= factor;
     for (auto& e : observerEnergyWeightSq_) e *= factor * factor;
+    for (auto& e : observerArrivalTimeWeightedSum_) e *= factor;
     for (auto& gv : groupEnergy_)
         for (auto& e : gv) e *= factor;
     for (auto& gv : groupEnergyWeightSq_)
@@ -2543,6 +2610,25 @@ void SphericalObserver::mpiReduceToRank0()
                MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if (rank == 0)
         observerMaxPacketEnergy_ = maxRecvBuf;
+
+    MPI_Reduce(observerArrivalTimeWeightedSum_.data(), recvBuf.data(), count,
+               MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if (rank == 0)
+        observerArrivalTimeWeightedSum_ = recvBuf;
+
+    std::vector<double> minTimeRecvBuf(static_cast<size_t>(count),
+                                       std::numeric_limits<double>::infinity());
+    MPI_Reduce(observerMinArrivalTime_.data(), minTimeRecvBuf.data(), count,
+               MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
+    if (rank == 0)
+        observerMinArrivalTime_ = minTimeRecvBuf;
+
+    std::vector<double> maxTimeRecvBuf(static_cast<size_t>(count),
+                                       -std::numeric_limits<double>::infinity());
+    MPI_Reduce(observerMaxArrivalTime_.data(), maxTimeRecvBuf.data(), count,
+               MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    if (rank == 0)
+        observerMaxArrivalTime_ = maxTimeRecvBuf;
 
 #ifdef MONTECARLO_POLARIZATION
     MPI_Reduce(observerStokesQ_.data(), recvBuf.data(), count,

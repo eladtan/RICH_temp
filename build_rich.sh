@@ -88,6 +88,10 @@ for arg in "${@:2}"; do
             val="${arg#--energy_groups_num=}"
             CMAKE_FLAGS+=" -DENERGY_GROUPS_NUM=$val "
             ;;
+        --max_tracers=*)
+            val="${arg#--max_tracers=}"
+            CMAKE_FLAGS+=" -DMAX_TRACERS=$val "
+            ;;
         --debug_files=*)
             val="${arg#--debug_files=}"
             MIXED_DEBUG_FILES=$(realpath "$val")
@@ -169,7 +173,7 @@ CMAKE_ERR="$BUILD_DIR/${CONFIG}_cmake.err"
 # ==================== Validate arguments ====================
 
 if [[ $# -lt 2 || -z "$TEST_NAME" ]]; then
-    echo -e "${RED}Usage: $0 <config> --test_name=<name> [--with_asan] [--energy_groups_num=<N>] [--mc_debug] [--mc_trace_debug=<N>] [--shared] [--high-res] [--memory_debug] [--memory_profile] [--assert] [--timing] [--montecarlo-polarization] [--with-gpu] [--build-subdir=<name>] [--jobs=<N>]${NC}"
+    echo -e "${RED}Usage: $0 <config> --test_name=<name> [--with_asan] [--energy_groups_num=<N>] [--max_tracers=<N>] [--mc_debug] [--mc_trace_debug=<N>] [--shared] [--high-res] [--memory_debug] [--memory_profile] [--assert] [--timing] [--montecarlo-polarization] [--with-gpu] [--build-subdir=<name>] [--jobs=<N>]${NC}"
     exit 1
 fi
 

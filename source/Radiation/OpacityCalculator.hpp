@@ -90,6 +90,12 @@ public:
     virtual double CalcDiffusionCoefficient(ComputationalCell3D const& cell, double energy) const
     { throw UniversalError("CalcDiffusionCoefficient(energy) not implemented"); }
 
+    // Dimensionless flux-force opacity multiplier M_{F,g} = sigma_{F,g}^{cont+line} / sigma_{R,g}^{trans} >= 0
+    // applied exclusively to radiative momentum deposition in MultigroupDiffusion::PostCG
+    // without modifying spatial diffusion coefficients D_g in BuildMatrix.
+    virtual double CalcFluxForceMultiplier(ComputationalCell3D const& /*cell*/, double /*energy*/) const
+    { return 1.0; }
+
     virtual Vector3D getRandomVelocity(ComputationalCell3D const& /*cell*/) const
     {
         // Sampling three Cartesian components uniformly and normalizing maps a

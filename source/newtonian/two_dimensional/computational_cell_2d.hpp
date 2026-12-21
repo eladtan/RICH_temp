@@ -12,8 +12,12 @@
 #include <vector>
 #include <array>
 #include <string>
+#ifndef MAX_TRACERS
 #define MAX_TRACERS 5
+#endif
+#ifndef MAX_STICKERS
 #define MAX_STICKERS 5
+#endif
 
 using std::vector;
 using std::string;

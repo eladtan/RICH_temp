@@ -4166,11 +4166,13 @@ void MultigroupDiffusion::PostCG(Tessellation3D const& tess,
         // momentum term
         if (hydro_on_) {
             size_t print_id = -1;
-            Vector3D dP;
+            dP = Vector3D(0.0, 0.0, 0.0);
             for (size_t group = 0; group < ENERGY_GROUPS_NUM; ++group) {
                 Vector3D gradEg, gradEg_new;
-                double Eg_j, Eg_i = cells_cgs[i].Eg[group] * cells_cgs[i].density;
-                double Eg_j_new, Eg_i_new = std::max(
+                double Eg_j = 0.0;
+                double const Eg_i = cells_cgs[i].Eg[group] * cells_cgs[i].density;
+                double Eg_j_new = 0.0;
+                double const Eg_i_new = std::max(
                     CG_result[i * ENERGY_GROUPS_NUM + group],
                     std::numeric_limits<double>::min()*1e100);
                 for (size_t j=0; j<Nneighbors; ++j) {
@@ -4179,25 +4181,41 @@ void MultigroupDiffusion::PostCG(Tessellation3D const& tess,
                     double const A_ij = tess.GetArea(faces[j]) * pow<2>(length_scale_);
                     bool const is_outside = tess.IsPointOutsideBox(neighbor_j);
                     if (!is_outside) {
-                        gradEg += A_ij * 0.5 * (Eg_i + cells_cgs[neighbor_j].Eg[group] * cells_cgs[neighbor_j].density) * r_ij;
+                        if (use_prestep_momentum_limiter_)
+                            gradEg += A_ij * 0.5 * (Eg_i + cells_cgs[neighbor_j].Eg[group] * cells_cgs[neighbor_j].density) * r_ij;
                         gradEg_new += A_ij * 0.5 *
                             (Eg_i_new + std::max(
                                 CG_result[neighbor_j * ENERGY_GROUPS_NUM + group],
                                 std::numeric_limits<double>::min()*1e100)) * r_ij;
                     } else {
-                        Vector3D dummy_v;
-                        boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i, Eg_j, dummy_v);
-                        gradEg += A_ij * 0.5 * (Eg_i + Eg_j) * r_ij;
+                        if (use_prestep_momentum_limiter_) {
+                            boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i, Eg_j, dummy_v);
+                            gradEg += A_ij * 0.5 * (Eg_i + Eg_j) * r_ij;
+                        }
                         boundary_calculator.getOutsideValuesGroup(group, tess, i, neighbor_j, cells_cgs, Eg_i_new, Eg_j_new, dummy_v);
                         gradEg_new += A_ij * 0.5 * (Eg_i_new + Eg_j_new) * r_ij;
                     }
                 }
-                gradEg *= 1.0 / volume;
+                if (use_prestep_momentum_limiter_)
+                    gradEg *= 1.0 / volume;
+                Vector3D const gradEg_new_density = gradEg_new * (1.0 / volume);
                 double const D = calcEffectiveDiffusionCoefficient(cells_cgs[i], i, group);
-                double const flux_limit = CG::CalcSingleFluxLimiter(gradEg, D, Eg_i);
+                double flux_limit = 1.0;
+                if (flux_limiter_) {
+                    flux_limit = use_prestep_momentum_limiter_
+                        ? CG::CalcSingleFluxLimiter(gradEg, D, Eg_i)
+                        : CG::CalcSingleFluxLimiter(gradEg_new_density, D, Eg_i_new);
+                }
+                double const group_energy = (group < coefficient_calculator.energy_groups_center.size())
+                    ? coefficient_calculator.energy_groups_center[group]
+                    : ((group < energy_groups_center.size()) ? energy_groups_center[group] : 0.0);
+                double const raw_force_mult = coefficient_calculator.CalcFluxForceMultiplier(cells_cgs[i], group_energy);
+                double const force_mult = (std::isfinite(raw_force_mult) && raw_force_mult >= 0.0)
+                    ? raw_force_mult
+                    : 0.0;
                 if(cells[i].ID == print_id)
-                    std::clog<<"Group "<<group<<" flux_limit "<<flux_limit<<" sigma rossland "<<units::clight / (3 * D)<<" Eg_i "<<Eg_i<<" gradEg "<<gradEg<<std::endl;
-                dP += (flux_limit / 3) * gradEg_new;
+                    std::clog<<"Group "<<group<<" flux_limit "<<flux_limit<<" force_mult "<<force_mult<<" sigma rossland "<<units::clight / (3 * D)<<" Eg_i "<<Eg_i<<" Eg_i_new "<<Eg_i_new<<" gradEg "<<gradEg<<" gradEg_new_density "<<gradEg_new_density<<std::endl;
+                dP += force_mult * (flux_limit / 3.0) * gradEg_new;
             }
             dP *= dt_cgs * time_scale_ / (length_scale_ * mass_scale_);
             double const mass_i = extensives[i].mass;

@@ -1,4 +1,5 @@
 #include "default_extensive_updater.hpp"
+#include "MassTransferTracker.hpp"
 #include "newtonian/three_dimensional/simulation/ActiveMeshView.hpp"
 #include "ExtensiveUpdaterKernels.hpp"
 #include "VOLT/VOLT.hpp"
@@ -573,6 +574,216 @@ void report_applied_individual_hydro_deltas(
 		<< " actual_post_mass=" << post_mass << '\n';
 	PersistIndividualHydroDiagnosticRecord(record_id, record.str());
 }
+
+void RecordGlobalMassTransfers(
+	MassTransferTracker& tracker,
+	double stage_weight,
+	vector<Conserved3D> const& fluxes,
+	Tessellation3D const& tess,
+	double dt,
+	double time,
+	vector<ComputationalCell3D> const& cells,
+	std::vector<double> const& pre_masses)
+{
+	int my_rank = 0;
+#ifdef RICH_MPI
+	MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
+#endif
+	std::size_t const n_owned = tess.GetPointNo();
+	std::size_t const n_fluxes = fluxes.size();
+
+	std::vector<std::pair<std::uint64_t, double>> pre_cell_masses;
+	pre_cell_masses.reserve(n_owned);
+	for(std::size_t i = 0; i < n_owned && i < cells.size() && i < pre_masses.size(); ++i)
+		pre_cell_masses.emplace_back(static_cast<std::uint64_t>(cells[i].ID), pre_masses[i]);
+
+	std::vector<MassTransferEntry> transfers;
+	if(n_owned == 0 || n_fluxes == 0 || stage_weight == 0.0 || dt == 0.0)
+	{
+		tracker.recordHydroSubstep(time, dt, stage_weight,
+			std::move(pre_cell_masses), std::move(transfers));
+		return;
+	}
+
+	std::size_t const point_count = tess.getMeshPoints().size();
+	std::vector<int> pt_owner(point_count, -1);
+	for(std::size_t i = 0; i < n_owned && i < point_count; ++i)
+		pt_owner[i] = my_rank;
+#ifdef RICH_MPI
+	{
+		std::vector<int> const& dup_procs = tess.GetDuplicatedProcs();
+		std::vector<std::vector<std::size_t>> const& ghost_idx = tess.GetGhostIndeces();
+		for(std::size_t p = 0; p < dup_procs.size() && p < ghost_idx.size(); ++p)
+		{
+			for(std::size_t g : ghost_idx[p])
+				if(g < point_count)
+					pt_owner[g] = dup_procs[p];
+		}
+	}
+#endif
+
+	auto resolve_endpoint = [&](std::size_t idx, bool is_bnd_face,
+		std::uint64_t& out_id, int& out_rank, bool& out_phys)
+	{
+		if(idx < n_owned && idx < cells.size())
+		{
+			out_phys = true;
+			out_id = static_cast<std::uint64_t>(cells[idx].ID);
+			out_rank = my_rank;
+			return;
+		}
+		if(is_bnd_face)
+		{
+			out_phys = false;
+			out_id = MassTransferTracker::kBoundaryCellId;
+			out_rank = -1;
+			return;
+		}
+		if(idx < point_count && pt_owner[idx] >= 0 && idx < cells.size())
+		{
+			out_phys = true;
+			out_id = static_cast<std::uint64_t>(cells[idx].ID);
+			out_rank = pt_owner[idx];
+			return;
+		}
+		if(tess.IsPeriodicImage(idx))
+		{
+			std::size_t const phys = tess.ResolvePeriodicImageIndex(idx);
+			if(phys < n_owned && phys < cells.size())
+			{
+				out_phys = true;
+				out_id = static_cast<std::uint64_t>(cells[phys].ID);
+				out_rank = my_rank;
+				return;
+			}
+			if(phys < cells.size())
+			{
+				out_phys = true;
+				out_id = static_cast<std::uint64_t>(cells[phys].ID);
+				out_rank = (phys < point_count && pt_owner[phys] >= 0) ? pt_owner[phys] : my_rank;
+				return;
+			}
+		}
+		if(!tess.IsPointOutsideBox(idx) && idx < cells.size())
+		{
+			out_phys = true;
+			out_id = static_cast<std::uint64_t>(cells[idx].ID);
+			out_rank = (idx < point_count && pt_owner[idx] >= 0) ? pt_owner[idx] : my_rank;
+			return;
+		}
+		out_phys = false;
+		out_id = MassTransferTracker::kBoundaryCellId;
+		out_rank = -1;
+	};
+
+	transfers.reserve(n_fluxes);
+	for(std::size_t face = 0; face < n_fluxes; ++face)
+	{
+		auto const nb = tess.GetFaceNeighbors(face);
+		bool const first_owned = nb.first < n_owned;
+		bool const second_owned = nb.second < n_owned;
+		if(!first_owned && !second_owned)
+			continue;
+
+		double const dm_raw = stage_weight * fluxes[face].mass * dt * tess.GetArea(face);
+		if(dm_raw == 0.0 || !std::isfinite(dm_raw))
+			continue;
+
+		bool const is_bnd = tess.BoundaryFace(face);
+		std::uint64_t first_id = 0;
+		std::uint64_t second_id = 0;
+		int first_rank = -1;
+		int second_rank = -1;
+		bool first_phys = false;
+		bool second_phys = false;
+		resolve_endpoint(nb.first, is_bnd, first_id, first_rank, first_phys);
+		resolve_endpoint(nb.second, is_bnd, second_id, second_rank, second_phys);
+
+		if(first_phys && second_phys)
+		{
+			// Interior face (local, periodic, or MPI cross-rank): record strictly on donor's owning rank.
+			if(dm_raw > 0.0 && first_owned)
+			{
+				MassTransferEntry e;
+				e.donor_cell_id = first_id;
+				e.receiver_cell_id = second_id;
+				e.mass = dm_raw;
+				e.donor_owner_rank = my_rank;
+				e.receiver_owner_rank = second_rank;
+				e.kind = static_cast<std::uint8_t>(MassTransferKind::InteriorFace);
+				e.face_centroid = tess.FaceCM(face);
+				transfers.push_back(e);
+			}
+			else if(dm_raw < 0.0 && second_owned)
+			{
+				MassTransferEntry e;
+				e.donor_cell_id = second_id;
+				e.receiver_cell_id = first_id;
+				e.mass = -dm_raw;
+				e.donor_owner_rank = my_rank;
+				e.receiver_owner_rank = first_rank;
+				e.kind = static_cast<std::uint8_t>(MassTransferKind::InteriorFace);
+				e.face_centroid = tess.FaceCM(face);
+				transfers.push_back(e);
+			}
+		}
+		else if(first_phys && !second_phys && first_owned)
+		{
+			Vector3D const outward = tess.GetMeshPoint(nb.second) - tess.GetMeshPoint(nb.first);
+			MassTransferEntry e;
+			e.boundary_tag = MassTransferTracker::ComputeBoundaryTag(outward);
+			e.face_centroid = tess.FaceCM(face);
+			if(dm_raw > 0.0)
+			{
+				e.donor_cell_id = first_id;
+				e.receiver_cell_id = MassTransferTracker::kBoundaryCellId;
+				e.mass = dm_raw;
+				e.donor_owner_rank = my_rank;
+				e.receiver_owner_rank = -1;
+				e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryOutflow);
+			}
+			else
+			{
+				e.donor_cell_id = MassTransferTracker::kBoundaryCellId;
+				e.receiver_cell_id = first_id;
+				e.mass = -dm_raw;
+				e.donor_owner_rank = -1;
+				e.receiver_owner_rank = my_rank;
+				e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryInflow);
+			}
+			transfers.push_back(e);
+		}
+		else if(second_phys && !first_phys && second_owned)
+		{
+			Vector3D const outward = tess.GetMeshPoint(nb.first) - tess.GetMeshPoint(nb.second);
+			MassTransferEntry e;
+			e.boundary_tag = MassTransferTracker::ComputeBoundaryTag(outward);
+			e.face_centroid = tess.FaceCM(face);
+			if(dm_raw < 0.0)
+			{
+				e.donor_cell_id = second_id;
+				e.receiver_cell_id = MassTransferTracker::kBoundaryCellId;
+				e.mass = -dm_raw;
+				e.donor_owner_rank = my_rank;
+				e.receiver_owner_rank = -1;
+				e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryOutflow);
+			}
+			else
+			{
+				e.donor_cell_id = MassTransferTracker::kBoundaryCellId;
+				e.receiver_cell_id = second_id;
+				e.mass = dm_raw;
+				e.donor_owner_rank = -1;
+				e.receiver_owner_rank = my_rank;
+				e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryInflow);
+			}
+			transfers.push_back(e);
+		}
+	}
+
+	tracker.recordHydroSubstep(time, dt, stage_weight,
+		std::move(pre_cell_masses), std::move(transfers));
+}
 }
 
 std::uint64_t IndividualHydroInvalidComponentMask(Conserved3D const& state)
@@ -640,7 +851,7 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	const IndividualStepContext& context,
 	const vector<ComputationalCell3D>& cells,
 	vector<Conserved3D>& extensives,
-	double /*time*/,
+	double time,
 	const vector<Vector3D>& edge_velocities,
 	const vector<Vector3D>& point_velocities,
 	const std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> >& interp_values,
@@ -1422,6 +1633,133 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 					std::to_string(invalid_cell_id) + group_detail +
 					" component mask " +
 					std::to_string(invalid_component_mask));
+			}
+
+			if(mass_transfer_tracker_ != nullptr && mass_transfer_tracker_->isEnabled())
+			{
+				std::vector<std::pair<std::uint64_t, double>> mt_pre_masses;
+				mt_pre_masses.reserve(norg);
+				for(std::size_t i = 0; i < norg; ++i)
+					mt_pre_masses.emplace_back(static_cast<std::uint64_t>(cells[i].ID), (*canonical_extensives)[i].mass);
+
+				std::vector<int> mt_pt_owner(point_count, -1);
+				for(std::size_t i = 0; i < norg && i < point_count; ++i)
+					mt_pt_owner[i] = fast_rank;
+#ifdef RICH_MPI
+				for(std::size_t p = 0; p < fast_dup_procs.size() && p < fast_ghost_indices.size(); ++p)
+					for(std::size_t g : fast_ghost_indices[p])
+						if(g < point_count)
+							mt_pt_owner[g] = fast_dup_procs[p];
+#endif
+				std::vector<MassTransferEntry> mt_transfers;
+				mt_transfers.reserve(nfluxes);
+				for(std::size_t face = 0; face < nfluxes; ++face)
+				{
+					auto const nb = tess.GetFaceNeighbors(face);
+					bool const f_owned = nb.first < norg;
+					bool const s_owned = nb.second < norg;
+					if(!f_owned && !s_owned)
+						continue;
+					bool const f_phys = !tess.IsPointOutsideBox(nb.first);
+					bool const s_phys = !tess.IsPointOutsideBox(nb.second);
+					if(!f_phys && !s_phys)
+						continue;
+					double f_dt = 0.0;
+					if(f_phys && s_phys)
+						f_dt = context.hydroFaceTimeStep(nb.first, nb.second);
+					else if(f_phys)
+						f_dt = context.cellTimeStep(nb.first);
+					else
+						f_dt = context.cellTimeStep(nb.second);
+					double const dm_raw = fluxes[face].mass * (f_dt * tess.GetArea(face));
+					if(dm_raw == 0.0 || !std::isfinite(dm_raw))
+						continue;
+
+					if(f_phys && s_phys)
+					{
+						if(dm_raw > 0.0 && f_owned)
+						{
+							MassTransferEntry e;
+							e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+							e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+							e.mass = dm_raw;
+							e.donor_owner_rank = fast_rank;
+							e.receiver_owner_rank = (nb.second < point_count && mt_pt_owner[nb.second] >= 0)
+								? mt_pt_owner[nb.second] : fast_rank;
+							e.kind = static_cast<std::uint8_t>(MassTransferKind::InteriorFace);
+							e.face_centroid = tess.FaceCM(face);
+							mt_transfers.push_back(e);
+						}
+						else if(dm_raw < 0.0 && s_owned)
+						{
+							MassTransferEntry e;
+							e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+							e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+							e.mass = -dm_raw;
+							e.donor_owner_rank = fast_rank;
+							e.receiver_owner_rank = (nb.first < point_count && mt_pt_owner[nb.first] >= 0)
+								? mt_pt_owner[nb.first] : fast_rank;
+							e.kind = static_cast<std::uint8_t>(MassTransferKind::InteriorFace);
+							e.face_centroid = tess.FaceCM(face);
+							mt_transfers.push_back(e);
+						}
+					}
+					else if(f_phys && !s_phys && f_owned)
+					{
+						Vector3D const outward = tess.GetMeshPoint(nb.second) - tess.GetMeshPoint(nb.first);
+						MassTransferEntry e;
+						e.boundary_tag = MassTransferTracker::ComputeBoundaryTag(outward);
+						e.face_centroid = tess.FaceCM(face);
+						if(dm_raw > 0.0)
+						{
+							e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+							e.receiver_cell_id = MassTransferTracker::kBoundaryCellId;
+							e.mass = dm_raw;
+							e.donor_owner_rank = fast_rank;
+							e.receiver_owner_rank = -1;
+							e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryOutflow);
+						}
+						else
+						{
+							e.donor_cell_id = MassTransferTracker::kBoundaryCellId;
+							e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+							e.mass = -dm_raw;
+							e.donor_owner_rank = -1;
+							e.receiver_owner_rank = fast_rank;
+							e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryInflow);
+						}
+						mt_transfers.push_back(e);
+					}
+					else if(s_phys && !f_phys && s_owned)
+					{
+						Vector3D const outward = tess.GetMeshPoint(nb.first) - tess.GetMeshPoint(nb.second);
+						MassTransferEntry e;
+						e.boundary_tag = MassTransferTracker::ComputeBoundaryTag(outward);
+						e.face_centroid = tess.FaceCM(face);
+						if(dm_raw < 0.0)
+						{
+							e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+							e.receiver_cell_id = MassTransferTracker::kBoundaryCellId;
+							e.mass = -dm_raw;
+							e.donor_owner_rank = fast_rank;
+							e.receiver_owner_rank = -1;
+							e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryOutflow);
+						}
+						else
+						{
+							e.donor_cell_id = MassTransferTracker::kBoundaryCellId;
+							e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+							e.mass = dm_raw;
+							e.donor_owner_rank = -1;
+							e.receiver_owner_rank = fast_rank;
+							e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryInflow);
+						}
+						mt_transfers.push_back(e);
+					}
+				}
+				double const mt_dt = std::max(0.0, context.event_time - context.previous_event_time);
+				mass_transfer_tracker_->recordHydroSubstep(
+					time, mt_dt, 1.0, std::move(mt_pre_masses), std::move(mt_transfers));
 			}
 
 			std::size_t write_count = 0;
@@ -3341,6 +3679,16 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 	});
 	}
 
+	std::vector<double> mt_pre_touched_masses;
+	bool const mt_individual_active =
+		(mass_transfer_tracker_ != nullptr && mass_transfer_tracker_->isEnabled());
+	if(mt_individual_active && touched_count > 0)
+	{
+		mt_pre_touched_masses.resize(touched_count);
+		for(std::size_t t = 0; t < touched_count; ++t)
+			mt_pre_touched_masses[t] = extensives[TouchedIndices[t]].mass;
+	}
+
 	std::vector<double>& serial_old_ek = scratch.serial_old_ek;
 	std::vector<double>& serial_old_etherm = scratch.serial_old_etherm;
 	std::vector<double>& serial_old_e = scratch.serial_old_e;
@@ -3861,11 +4209,282 @@ void DefaultExtensiveUpdater::UpdateIndividual(
 		}
 		LastCanonicalWritesComplete_ = true;
 	}
+	if(mt_individual_active)
+	{
+		auto const mt_get_cell_id = [&](std::size_t work_idx) -> std::uint64_t
+		{
+			if(use_streaming_partial && !streaming_has_full_deltas)
+				return static_cast<std::uint64_t>(
+					work_idx < norg ? cells[work_idx].ID : (*canonical_cells)[WorkToCanonical[work_idx]].ID);
+			return static_cast<std::uint64_t>(work_cell_ids[work_idx]);
+		};
+
+		std::vector<std::pair<std::uint64_t, double>> mt_pre_masses;
+		mt_pre_masses.reserve(touched_count);
+		for(std::size_t t = 0; t < touched_count; ++t)
+			mt_pre_masses.emplace_back(mt_get_cell_id(TouchedIndices[t]), mt_pre_touched_masses[t]);
+
+		std::vector<MassTransferEntry> mt_transfers;
+		mt_transfers.reserve(active_faces.size() + local_deltas.size());
+
+		if(use_streaming_partial && !streaming_has_full_deltas)
+		{
+			// Locally applied face updates for owned endpoints (< norg)
+			for(std::size_t const face : active_faces)
+			{
+				auto const nb = get_face_neighbors(face);
+				bool const f_phys =
+					nb.first < context.cell_time_steps.size() && !tess.IsPointOutsideBox(nb.first);
+				bool const s_phys =
+					nb.second < context.cell_time_steps.size() && !tess.IsPointOutsideBox(nb.second);
+				if(!f_phys && !s_phys)
+					continue;
+				double f_dt = 0.0;
+				if(f_phys && s_phys)
+					f_dt = context.hydroFaceTimeStep(nb.first, nb.second);
+				else if(f_phys)
+					f_dt = context.cellTimeStep(nb.first);
+				else
+					f_dt = context.cellTimeStep(nb.second);
+				double const dm_raw = fluxes[face].mass * (f_dt * tess.GetArea(face));
+				if(dm_raw == 0.0 || !std::isfinite(dm_raw))
+					continue;
+
+				bool const f_owned = nb.first < norg;
+				bool const s_owned = nb.second < norg;
+				if(f_phys && s_phys)
+				{
+					if(dm_raw > 0.0 && f_owned)
+					{
+						MassTransferEntry e;
+						e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+						e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+						e.mass = dm_raw;
+						e.donor_owner_rank = rank;
+#ifdef RICH_MPI
+						e.receiver_owner_rank = point_owner[nb.second];
+#else
+						e.receiver_owner_rank = rank;
+#endif
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::InteriorFace);
+						e.face_centroid = tess.FaceCM(face);
+						mt_transfers.push_back(e);
+					}
+					else if(dm_raw < 0.0 && s_owned)
+					{
+						MassTransferEntry e;
+						e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+						e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+						e.mass = -dm_raw;
+						e.donor_owner_rank = rank;
+#ifdef RICH_MPI
+						e.receiver_owner_rank = point_owner[nb.first];
+#else
+						e.receiver_owner_rank = rank;
+#endif
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::InteriorFace);
+						e.face_centroid = tess.FaceCM(face);
+						mt_transfers.push_back(e);
+					}
+				}
+				else if(f_phys && !s_phys && f_owned)
+				{
+					Vector3D const outward = tess.GetMeshPoint(nb.second) - tess.GetMeshPoint(nb.first);
+					MassTransferEntry e;
+					e.boundary_tag = MassTransferTracker::ComputeBoundaryTag(outward);
+					e.face_centroid = tess.FaceCM(face);
+					if(dm_raw > 0.0)
+					{
+						e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+						e.receiver_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.mass = dm_raw;
+						e.donor_owner_rank = rank;
+						e.receiver_owner_rank = -1;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryOutflow);
+					}
+					else
+					{
+						e.donor_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+						e.mass = -dm_raw;
+						e.donor_owner_rank = -1;
+						e.receiver_owner_rank = rank;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryInflow);
+					}
+					mt_transfers.push_back(e);
+				}
+				else if(s_phys && !f_phys && s_owned)
+				{
+					Vector3D const outward = tess.GetMeshPoint(nb.first) - tess.GetMeshPoint(nb.second);
+					MassTransferEntry e;
+					e.boundary_tag = MassTransferTracker::ComputeBoundaryTag(outward);
+					e.face_centroid = tess.FaceCM(face);
+					if(dm_raw < 0.0)
+					{
+						e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+						e.receiver_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.mass = -dm_raw;
+						e.donor_owner_rank = rank;
+						e.receiver_owner_rank = -1;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryOutflow);
+					}
+					else
+					{
+						e.donor_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+						e.mass = dm_raw;
+						e.donor_owner_rank = -1;
+						e.receiver_owner_rank = rank;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryInflow);
+					}
+					mt_transfers.push_back(e);
+				}
+			}
+			// Incoming MPI and self-routed non-target IndividualHydroDelta packets:
+			// record strictly when this owned cell is the donor (delta.mass < 0).
+			for(PendingIndividualHydroDelta const& pending : local_deltas)
+			{
+				double const dm_applied = pending.delta.mass;
+				if(dm_applied == 0.0 || !std::isfinite(dm_applied))
+					continue;
+				std::uint64_t const my_cid = mt_get_cell_id(pending.cell_index);
+				if(pending.counterpart_owner >= 0)
+				{
+					if(dm_applied < 0.0)
+					{
+						MassTransferEntry e;
+						e.donor_cell_id = my_cid;
+						e.receiver_cell_id = static_cast<std::uint64_t>(pending.counterpart_cell_id);
+						e.mass = -dm_applied;
+						e.donor_owner_rank = rank;
+						e.receiver_owner_rank = pending.counterpart_owner;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::InteriorFace);
+						mt_transfers.push_back(e);
+					}
+				}
+				else
+				{
+					MassTransferEntry e;
+					if(dm_applied < 0.0)
+					{
+						e.donor_cell_id = my_cid;
+						e.receiver_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.mass = -dm_applied;
+						e.donor_owner_rank = rank;
+						e.receiver_owner_rank = -1;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryOutflow);
+					}
+					else
+					{
+						e.donor_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.receiver_cell_id = my_cid;
+						e.mass = dm_applied;
+						e.donor_owner_rank = -1;
+						e.receiver_owner_rank = rank;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryInflow);
+					}
+					mt_transfers.push_back(e);
+				}
+			}
+		}
+		else
+		{
+			// Full local_deltas path (includes both local and MPI-received IndividualHydroDelta):
+			// interior transfers recorded strictly on donor side (delta.mass < 0).
+			for(PendingIndividualHydroDelta const& pending : local_deltas)
+			{
+				if(pending.counterpart_owner < 0)
+					continue;
+				double const dm_applied = pending.delta.mass;
+				if(!(dm_applied < 0.0) || !std::isfinite(dm_applied))
+					continue;
+				MassTransferEntry e;
+				e.donor_cell_id = mt_get_cell_id(pending.cell_index);
+				e.receiver_cell_id = static_cast<std::uint64_t>(pending.counterpart_cell_id);
+				e.mass = -dm_applied;
+				e.donor_owner_rank = rank;
+				e.receiver_owner_rank = pending.counterpart_owner;
+				e.kind = static_cast<std::uint8_t>(MassTransferKind::InteriorFace);
+				mt_transfers.push_back(e);
+			}
+			// Outer physical boundary faces are always local in active_faces and provide exact centroid + tag.
+			for(std::size_t const face : active_faces)
+			{
+				auto const nb = get_face_neighbors(face);
+				bool const f_phys =
+					nb.first < context.cell_time_steps.size() && !tess.IsPointOutsideBox(nb.first);
+				bool const s_phys =
+					nb.second < context.cell_time_steps.size() && !tess.IsPointOutsideBox(nb.second);
+				if(f_phys == s_phys)
+					continue;
+				double const f_dt = f_phys ? context.cellTimeStep(nb.first) : context.cellTimeStep(nb.second);
+				double const dm_raw = fluxes[face].mass * (f_dt * tess.GetArea(face));
+				if(dm_raw == 0.0 || !std::isfinite(dm_raw))
+					continue;
+				if(f_phys && nb.first < norg)
+				{
+					Vector3D const outward = tess.GetMeshPoint(nb.second) - tess.GetMeshPoint(nb.first);
+					MassTransferEntry e;
+					e.boundary_tag = MassTransferTracker::ComputeBoundaryTag(outward);
+					e.face_centroid = tess.FaceCM(face);
+					if(dm_raw > 0.0)
+					{
+						e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+						e.receiver_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.mass = dm_raw;
+						e.donor_owner_rank = rank;
+						e.receiver_owner_rank = -1;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryOutflow);
+					}
+					else
+					{
+						e.donor_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.first].ID);
+						e.mass = -dm_raw;
+						e.donor_owner_rank = -1;
+						e.receiver_owner_rank = rank;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryInflow);
+					}
+					mt_transfers.push_back(e);
+				}
+				else if(s_phys && nb.second < norg)
+				{
+					Vector3D const outward = tess.GetMeshPoint(nb.first) - tess.GetMeshPoint(nb.second);
+					MassTransferEntry e;
+					e.boundary_tag = MassTransferTracker::ComputeBoundaryTag(outward);
+					e.face_centroid = tess.FaceCM(face);
+					if(dm_raw < 0.0)
+					{
+						e.donor_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+						e.receiver_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.mass = -dm_raw;
+						e.donor_owner_rank = rank;
+						e.receiver_owner_rank = -1;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryOutflow);
+					}
+					else
+					{
+						e.donor_cell_id = MassTransferTracker::kBoundaryCellId;
+						e.receiver_cell_id = static_cast<std::uint64_t>(cells[nb.second].ID);
+						e.mass = dm_raw;
+						e.donor_owner_rank = -1;
+						e.receiver_owner_rank = rank;
+						e.kind = static_cast<std::uint8_t>(MassTransferKind::BoundaryInflow);
+					}
+					mt_transfers.push_back(e);
+				}
+			}
+		}
+
+		double const mt_dt = std::max(0.0, context.event_time - context.previous_event_time);
+		mass_transfer_tracker_->recordHydroSubstep(
+			time, mt_dt, 1.0, std::move(mt_pre_masses), std::move(mt_transfers));
+	}
 	extensives.resize(norg);
 }
 
 void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, const Tessellation3D& tess,
-	const double dt, const vector<ComputationalCell3D>& cells, vector<Conserved3D>& extensives, double /*time*/,
+	const double dt, const vector<ComputationalCell3D>& cells, vector<Conserved3D>& extensives, double time,
 				 std::vector<Vector3D> const& /*face_vel*/,
 				 const vector<Vector3D>& /*point_velocities*/,
 				 std::vector<std::pair<ComputationalCell3D, ComputationalCell3D> > const& /*interp_values*/) const
@@ -3929,10 +4548,25 @@ void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, cons
 		}
 	});
 #endif
+	bool const mt_active =
+		(mass_transfer_tracker_ != nullptr && mass_transfer_tracker_->isEnabled());
 	if (N == 0)
 	{
 		extensives.resize(0);
+		if (mt_active)
+		{
+			std::vector<double> const empty_pre;
+			RecordGlobalMassTransfers(*mass_transfer_tracker_, mass_transfer_stage_weight_,
+				fluxes, tess, dt, time, cells, empty_pre);
+		}
 		return;
+	}
+	std::vector<double> mt_pre_masses;
+	if (mt_active)
+	{
+		mt_pre_masses.resize(N);
+		for (size_t i = 0; i < N; ++i)
+			mt_pre_masses[i] = extensives[i].mass;
 	}
 	if (ExtensiveUpdateRunsSerial())
 	{
@@ -3981,6 +4615,11 @@ void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, cons
 			}
 		}
 		extensives.resize(tess.GetPointNo());
+		if (mt_active)
+		{
+			RecordGlobalMassTransfers(*mass_transfer_tracker_, mass_transfer_stage_weight_,
+				fluxes, tess, dt, time, cells, mt_pre_masses);
+		}
 		return;
 	}
 	if (!arrays_)
@@ -4055,4 +4694,9 @@ void DefaultExtensiveUpdater::operator()(const vector<Conserved3D>& fluxes, cons
 		FromFields(updated.data() + i * K, extensives[i]);
 	});
 	extensives.resize(tess.GetPointNo());
+	if (mt_active)
+	{
+		RecordGlobalMassTransfers(*mass_transfer_tracker_, mass_transfer_stage_weight_,
+			fluxes, tess, dt, time, cells, mt_pre_masses);
+	}
 }

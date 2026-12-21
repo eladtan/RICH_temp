@@ -33,6 +33,11 @@ endif()
 
 add_definitions("-DENERGY_GROUPS_NUM=${ENERGY_GROUPS_NUM}")
 
+if(DEFINED MAX_TRACERS)
+    add_definitions("-DMAX_TRACERS=${MAX_TRACERS}")
+    message(STATUS "Configured MAX_TRACERS=${MAX_TRACERS}")
+endif()
+
 if(DEFINED HIGH_RES)
     message(STATUS "High-resolution mode enabled")
     add_definitions("-DHIGH_RES")

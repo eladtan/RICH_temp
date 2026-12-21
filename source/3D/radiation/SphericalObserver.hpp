@@ -23,6 +23,9 @@ struct ObserverCrossingRecord
 {
     Vector3D crossingPoint;
     Vector3D direction;
+    // Lab-frame time [s] when the packet crosses the observer surface
+    // (populated as stepEndTime - particle.timeLeft at crossing).
+    double crossingTime = 0.0;
     double weight = 0.0;
     double frequency = 0.0;
     size_t sourceCellID = std::numeric_limits<size_t>::max();
@@ -45,6 +48,64 @@ struct ObserverCrossingRecord
     double stokesU = 0.0;
     Vector3D polBasis;
     bool polarizationInitialized = false;
+#endif
+
+#ifdef RICH_MPI
+    size_t dump(Serializer* serializer) const
+    {
+        size_t bytes = 0;
+        bytes += crossingPoint.dump(serializer);
+        bytes += direction.dump(serializer);
+        bytes += serializer->insert(crossingTime);
+        bytes += serializer->insert(weight);
+        bytes += serializer->insert(frequency);
+        bytes += serializer->insert(sourceCellID);
+        bytes += serializer->insert(initialWeight);
+        bytes += serializer->insert(steps);
+        bytes += serializer->insert(splitFactor);
+        std::uint8_t const convertedByte = compressionConverted ? 1u : 0u;
+        bytes += serializer->insert(convertedByte);
+        bytes += serializer->insert(birthGroup);
+        bytes += serializer->insert(provenance0);
+        bytes += serializer->insert(provenance1);
+#ifdef MONTECARLO_POLARIZATION
+        bytes += serializer->insert(stokesQ);
+        bytes += serializer->insert(stokesU);
+        bytes += polBasis.dump(serializer);
+        std::uint8_t const polInitByte = polarizationInitialized ? 1u : 0u;
+        bytes += serializer->insert(polInitByte);
+#endif
+        return bytes;
+    }
+
+    size_t load(const Serializer* serializer, std::size_t byteOffset)
+    {
+        size_t bytes = 0;
+        bytes += crossingPoint.load(serializer, byteOffset + bytes);
+        bytes += direction.load(serializer, byteOffset + bytes);
+        bytes += serializer->extract(crossingTime, byteOffset + bytes);
+        bytes += serializer->extract(weight, byteOffset + bytes);
+        bytes += serializer->extract(frequency, byteOffset + bytes);
+        bytes += serializer->extract(sourceCellID, byteOffset + bytes);
+        bytes += serializer->extract(initialWeight, byteOffset + bytes);
+        bytes += serializer->extract(steps, byteOffset + bytes);
+        bytes += serializer->extract(splitFactor, byteOffset + bytes);
+        std::uint8_t convertedByte = 0u;
+        bytes += serializer->extract(convertedByte, byteOffset + bytes);
+        compressionConverted = (convertedByte != 0u);
+        bytes += serializer->extract(birthGroup, byteOffset + bytes);
+        bytes += serializer->extract(provenance0, byteOffset + bytes);
+        bytes += serializer->extract(provenance1, byteOffset + bytes);
+#ifdef MONTECARLO_POLARIZATION
+        bytes += serializer->extract(stokesQ, byteOffset + bytes);
+        bytes += serializer->extract(stokesU, byteOffset + bytes);
+        bytes += polBasis.load(serializer, byteOffset + bytes);
+        std::uint8_t polInitByte = 0u;
+        bytes += serializer->extract(polInitByte, byteOffset + bytes);
+        polarizationInitialized = (polInitByte != 0u);
+#endif
+        return bytes;
+    }
 #endif
 };
 
@@ -463,6 +524,32 @@ public:
     std::vector<double> const& getMaxPacketEnergy() const;
     std::vector<double> const& getObserverEnergy() const { return observerEnergy_; }
     std::vector<size_t> const& getObserverCrossingCount() const { return observerCrossingCount_; }
+
+    static constexpr double kDefaultLightSpeed = 2.99792458e10;
+    // Retarded observer arrival time:
+    //   t_obs = eventTime - ((eventPosition - referenceOrigin) . k_hat - referencePlaneOffset) / lightSpeed
+    static double computeRetardedArrivalTime(
+        double eventTime,
+        Vector3D const& eventPosition,
+        Vector3D const& propagationDirection,
+        Vector3D const& referenceOrigin,
+        double lightSpeed = kDefaultLightSpeed,
+        double referencePlaneOffset = 0.0);
+
+    void setArrivalClockParameters(double lightSpeed, double referencePlaneOffset = 0.0);
+    double getArrivalLightSpeed() const { return arrivalLightSpeed_; }
+    double getArrivalReferenceOffset() const { return arrivalReferenceOffset_; }
+    double computeRetardedArrivalTime(::ObserverCrossingRecord const& rec) const;
+    double computeRetardedArrivalTime(::ObserverCrossingRecord const& rec,
+                                      double lightSpeed,
+                                      double referencePlaneOffset) const;
+    std::vector<double> const& getObserverArrivalTimeWeightedSum() const
+    {
+        return observerArrivalTimeWeightedSum_;
+    }
+    std::vector<double> const& getObserverMinArrivalTime() const { return observerMinArrivalTime_; }
+    std::vector<double> const& getObserverMaxArrivalTime() const { return observerMaxArrivalTime_; }
+    std::vector<double> getObserverMeanArrivalTime() const;
 #ifdef MONTECARLO_POLARIZATION
     std::vector<double> const& getObserverStokesQ() const { return observerStokesQ_; }
     std::vector<double> const& getObserverStokesU() const { return observerStokesU_; }
@@ -485,6 +572,11 @@ private:
     std::vector<double> observerEnergyWeightSq_;
     std::vector<double> observerMaxPacketEnergy_;
     std::vector<size_t> observerCrossingCount_;
+    double arrivalLightSpeed_ = kDefaultLightSpeed;
+    double arrivalReferenceOffset_ = 0.0;
+    std::vector<double> observerArrivalTimeWeightedSum_;
+    std::vector<double> observerMinArrivalTime_;
+    std::vector<double> observerMaxArrivalTime_;
     std::unordered_map<size_t, std::unordered_map<size_t, SourceCellEscapeStat>> generationSourceCellEscape_;
     std::unordered_map<SourceObserverGroupCellKey, SourceCellGroupEscapeStat, SourceObserverGroupCellKeyHash> generationSourceCellGroupEscape_;
     bool generationSourceCellGroupStatsEnabled_ = false;

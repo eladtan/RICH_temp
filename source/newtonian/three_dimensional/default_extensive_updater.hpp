@@ -17,6 +17,7 @@
 
 // The flat VOLT arrays of DefaultExtensiveUpdater (default_extensive_updater.cpp)
 struct DefaultExtensiveUpdaterArrays;
+class MassTransferTracker;
 
 // Bits: Erad=1, radiation derivatives=2/4, groups=8, mass=16,
 // nonfinite total energy=32, tracked thermal energy=64, momentum=128.
@@ -115,12 +116,38 @@ public:
         AllActiveIdentity_ = Enabled;
         return true;
     }
+
+    //! \brief Attach an optional passive committed mass-transfer tracker (nullptr disables with zero overhead).
+    void SetMassTransferTracker(MassTransferTracker* tracker) const noexcept
+    {
+        mass_transfer_tracker_ = tracker;
+    }
+
+    //! \brief Return the currently attached MassTransferTracker, or nullptr when disabled.
+    MassTransferTracker* GetMassTransferTracker(void) const noexcept
+    {
+        return mass_transfer_tracker_;
+    }
+
+    //! \brief Set global operator() stage weight for mass-transfer recording (default 1.0; e.g. 0.5 for RK2 stages).
+    void SetMassTransferStageWeight(double stage_weight) const noexcept
+    {
+        mass_transfer_stage_weight_ = stage_weight;
+    }
+
+    //! \brief Return the global operator() stage weight for mass-transfer recording.
+    double GetMassTransferStageWeight(void) const noexcept
+    {
+        return mass_transfer_stage_weight_;
+    }
 private:
     mutable bool AllActiveIdentity_ = false;
 	mutable std::vector<double> oldEk_, oldEtherm_, oldE_;
 	mutable std::vector<CanonicalWrite> LastCanonicalWrites_;
 	mutable bool LastCanonicalWritesComplete_ = false;
 	mutable std::shared_ptr<DefaultExtensiveUpdaterArrays> arrays_;
+	mutable MassTransferTracker* mass_transfer_tracker_ = nullptr;
+	mutable double mass_transfer_stage_weight_ = 1.0;
 };
 
 #endif // DEFAULT_EXTENSIVE_UPDATER_HPP
