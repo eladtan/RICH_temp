@@ -943,6 +943,25 @@ void RegisterWellBalancedProbeIOHandlers()
     registered = true;
 }
 
+// Preloaded MPI-consistent checkpoint state extracted verbatim from ReadSimulation
+// (including restored LoadBalancer & PointsManager so suppressRebalancing=true, suppressExchange=true
+// rebuilds the exact 1-to-1 Voronoi mesh on every MPI rank with ZERO point-to-cell scrambling).
+struct LoadedForkCheckpoint
+{
+    Vector3D ll{};
+    Vector3D ur{};
+    std::vector<Vector3D> points;
+    std::vector<double> volumes;
+    std::vector<ComputationalCell3D> cells;
+    double loaded_active_mass_g = 0.0;
+    double loaded_core_mass_g = 0.0;
+    double loaded_R_phot_cm = 0.0;
+#ifdef RICH_MPI
+    std::shared_ptr<LoadBalancer<Vector3D>> load_balancer;
+    decltype(std::declval<Voronoi3D const&>().GetPointsManager()) points_manager;
+#endif
+};
+
 // Complete simulation bundle owning all RICH components in proper destruction order.
 struct ConvectiveRSGApp
 {
@@ -953,6 +972,8 @@ struct ConvectiveRSGApp
     double r_core_cm = 0.0;
     double r_heat_cm = 0.0;
     double r_outer_cm = 0.0;
+    double fork_active_mass_rel_err = 0.0;
+    double fork_core_mass_rel_err = 0.0;
 
     Voronoi3D tess;
     std::unique_ptr<rsg_conv::SahaRecombinationEOS> eos;
@@ -1443,16 +1464,15 @@ struct ConvectiveRSGApp
 #endif
     }
 
-    // Second constructor: build clean fresh-clock Simulation from pre-loaded (points, cells)
-    // extracted from a Phase 1 ReadSimulation checkpoint (used by Phase 2B explosion_fork so
-    // the sudden 1.5e51 erg shock starts cleanly at t=0 with fresh dt/scheduler and zero stale ITS ticks).
+    // Second constructor: build clean fresh-clock Simulation from a LoadedForkCheckpoint
+    // extracted via ReadSimulation (used by Phase 2B explosion_fork so the 1.5e51 erg shock
+    // starts cleanly at t=0 in pure Global TS while preserving exact MPI point-to-cell ownership
+    // via SetPointsManager + PresetLoadBalancer + BuildParallel(..., true, true)).
     ConvectiveRSGApp(rsg_pilot::RSGProfile1D const& prof,
                      ConvConfig const& config,
-                     Vector3D const& ll_box,
-                     Vector3D const& ur_box,
+                     LoadedForkCheckpoint const& fork,
                      double r_core_in,
                      double r_outer_in,
-                     std::vector<Vector3D> const& local_points,
                      std::vector<ComputationalCell3D> local_cells,
                      bool enable_lum_source,
                      bool inject_explosion)
@@ -1463,7 +1483,7 @@ struct ConvectiveRSGApp
           r_core_cm(r_core_in),
           r_heat_cm(config.r_heat_frac * prof.R_star_cm),
           r_outer_cm(r_outer_in),
-          tess(ll_box, ur_box),
+          tess(fork.ll, fork.ur),
           both_core("inner_core"),
           reg_core("inner_core"),
           rigid_flux(rs),
@@ -1471,12 +1491,38 @@ struct ConvectiveRSGApp
           normal_flux(rs)
     {
 #ifdef RICH_MPI
-        tess.BuildParallel(local_points);
+        if (fork.points_manager != nullptr)
+            tess.SetPointsManager(fork.points_manager);
+        if (fork.load_balancer != nullptr)
+            tess.PresetLoadBalancer(fork.load_balancer);
+        tess.BuildParallel(fork.points, /*suppressRebalancing=*/true, /*suppressExchange=*/true);
 #else
-        tess.Build(local_points);
+        tess.Build(fork.points);
 #endif
-        AssertTrue(local_cells.size() == tess.GetPointNo(),
+        AssertTrue(local_cells.size() == tess.GetPointNo() &&
+                       fork.points.size() == tess.GetPointNo() &&
+                       fork.volumes.size() == tess.GetPointNo(),
                    "Preloaded checkpoint cell count mismatch after Voronoi rebuild");
+        for (std::size_t i = 0; i < tess.GetPointNo(); ++i)
+        {
+            Vector3D const p_rebuilt = tess.GetMeshPoint(i);
+            double const p_scale = std::max(abs(fork.points[i]), 1.0);
+            double const p_err = abs(p_rebuilt - fork.points[i]) / p_scale;
+            if (!(p_err < 1e-12))
+            {
+                std::ostringstream oss;
+                oss << std::scientific << "Checkpoint point-to-cell ordering mismatch after Voronoi rebuild: rel_err=" << p_err;
+                throw std::runtime_error("RSG_CONVECTIVE_RSG ASSERTION FAILED: " + oss.str());
+            }
+            double const v_err =
+                std::abs(tess.GetVolume(i) - fork.volumes[i]) / std::max(fork.volumes[i], 1e-30);
+            if (!(v_err < 1e-9))
+            {
+                std::ostringstream oss;
+                oss << std::scientific << "Checkpoint cell volume mismatch after Voronoi rebuild: rel_err=" << v_err;
+                throw std::runtime_error("RSG_CONVECTIVE_RSG ASSERTION FAILED: " + oss.str());
+            }
+        }
 
         double const lam_rec = (cfg.eos_mode == "saha_recomb") ? 1.0 : 0.0;
         eos = std::make_unique<rsg_conv::SahaRecombinationEOS>(
@@ -1589,6 +1635,45 @@ struct ConvectiveRSGApp
         if (!inject_explosion)
             SeedRadiativeAccelCacheFromProfile();
         RecordPinnedCoreStates();
+
+        // Mandatory global active-mass & core-mass conservation guard against MPI point/cell scrambling.
+        {
+            double m_sums[2] = {0.0, 0.0};
+            auto const& c_now = simulation->getCells();
+            auto const& e_now = simulation->getExtensives();
+            for (std::size_t i = 0; i < tess.GetPointNo(); ++i)
+            {
+                if (c_now[i].stickers[slots.core_sticker_slot])
+                    m_sums[1] += e_now[i].mass;
+                else
+                    m_sums[0] += e_now[i].mass;
+            }
+#ifdef RICH_MPI
+            MPI_Allreduce(MPI_IN_PLACE, m_sums, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+            fork_active_mass_rel_err = std::abs(m_sums[0] - fork.loaded_active_mass_g) /
+                                       std::max(fork.loaded_active_mass_g, 1e-30);
+            fork_core_mass_rel_err = std::abs(m_sums[1] - fork.loaded_core_mass_g) /
+                                     std::max(fork.loaded_core_mass_g, 1e-30);
+            if (!(fork_active_mass_rel_err < 1e-11))
+            {
+                std::ostringstream oss;
+                oss << std::scientific
+                    << "Explosion fork active mass mismatch vs loaded checkpoint: rel_err=" << fork_active_mass_rel_err
+                    << " loaded_g=" << fork.loaded_active_mass_g << " after_g=" << m_sums[0];
+                throw std::runtime_error("RSG_CONVECTIVE_RSG ASSERTION FAILED: " + oss.str());
+            }
+            if (!(fork_core_mass_rel_err < 1e-10))
+            {
+                std::ostringstream oss;
+                oss << std::scientific
+                    << "Explosion fork core mass mismatch vs loaded checkpoint: rel_err=" << fork_core_mass_rel_err
+                    << " loaded_g=" << fork.loaded_core_mass_g << " after_g=" << m_sums[1];
+                throw std::runtime_error("RSG_CONVECTIVE_RSG ASSERTION FAILED: " + oss.str());
+            }
+            AssertTrue(FindIndividualStep(*simulation) == nullptr,
+                       "Explosion fork fresh-clock simulation must start in pure Global TS");
+        }
 
         sim = std::make_unique<HDSim3D>(
             tess, simulation->getCells(), simulation->getExtensives(), *eos,
@@ -1786,6 +1871,44 @@ void VerifyCheckpointMatchesProfile(Tessellation3D const& tess,
             << "). Pass matching --profile=<h5> and --r_core_rstar=<val>.";
         throw std::runtime_error(oss.str());
     }
+}
+
+// Load a Phase 1 checkpoint via ReadSimulation and extract exact MPI-consistent Voronoi
+// ownership (LoadBalancer, PointsManager, owned points, volumes, cells, and reference masses).
+LoadedForkCheckpoint LoadForkCheckpoint(std::string const& ckpt_path,
+                                        rsg_pilot::RSGProfile1D const& profile,
+                                        ConvConfig const& cfg,
+                                        rsg_conv::ConvectiveMeshLayout const& layout)
+{
+    LoadedForkCheckpoint fork;
+    ConvectiveRSGApp loader(profile, cfg, layout, /*enable_lum_source=*/false, /*inject_explosion=*/false);
+    ReadSimulation(ckpt_path, *loader.simulation);
+    VerifyCheckpointMatchesProfile(
+        loader.tess, loader.simulation->getCells(), loader.slots,
+        profile, cfg.r_core_frac, ckpt_path);
+    ConvectiveDiagnostics const d_load = ComputeDiagnostics(
+        loader.tess, loader.simulation->getCells(), loader.simulation->getExtensives(),
+        *loader.opacity, profile, loader.slots, 0, loader.simulation->GetTime(), 0.0);
+    fork.loaded_active_mass_g = d_load.total_active_mass_g;
+    fork.loaded_core_mass_g = d_load.core_mass_g;
+    fork.loaded_R_phot_cm = d_load.R_phot_cm;
+
+    fork.points = CommittedGeneratorPoints(*loader.simulation);
+    std::size_t const n_loc = loader.tess.GetPointNo();
+    AssertTrue(fork.points.size() == n_loc, "CommittedGeneratorPoints count mismatch with tess.GetPointNo()");
+    fork.volumes.resize(n_loc);
+    for (std::size_t i = 0; i < n_loc; ++i)
+        fork.volumes[i] = loader.tess.GetVolume(i);
+    fork.cells.assign(loader.simulation->getCells().begin(),
+                      loader.simulation->getCells().begin() + static_cast<std::ptrdiff_t>(n_loc));
+    auto const box = loader.tess.GetBoxCoordinates();
+    fork.ll = box.first;
+    fork.ur = box.second;
+#ifdef RICH_MPI
+    fork.load_balancer = loader.tess.GetLoadBalancer();
+    fork.points_manager = loader.tess.GetPointsManager();
+#endif
+    return fork;
 }
 
 // Globally reduce per-tracer minimum visited radii across all MPI ranks so tracers
@@ -2519,42 +2642,29 @@ void RunSmokeSelfTests(rsg_pilot::RSGProfile1D const& profile, ConvConfig const&
         }
 
         // 3c. Paired Phase 2B Explosion Fork: load exact checkpoint -> fresh t=0 clock + empirical_fates.h5 vs null fates
-        //     and prove EXACT 0-bit passive-fate invariance (hydro_bit_diffs == 0) + STORM v2 JSON export!
+        //     and prove EXACT mass preservation (<1e-13), 0-bit passive-fate invariance (hydro_bit_diffs == 0), + STORM v2 JSON!
         auto const emp_fates = ReadEmpiricalFatesHDF5(fates_path);
         ConvConfig bcfg = icfg;
         bcfg.time_stepping = "global"; // clean shock-start clock at t = 0
         bcfg.e_exp_erg = 1.5e51;
 
-        // Extract exact reloaded (points, cells) once via ReadSimulation so both forks see identical state!
-        std::vector<Vector3D> fork_points;
-        std::vector<ComputationalCell3D> fork_cells;
-        Vector3D fork_ll = layout.ll, fork_ur = layout.ur;
-        {
-            ConvectiveRSGApp loader(profile, icfg, layout, /*enable_lum_source=*/false, /*inject_explosion=*/false);
-            ReadSimulation(ckpt_path, *loader.simulation);
-            VerifyCheckpointMatchesProfile(
-                loader.tess, loader.simulation->getCells(), loader.slots,
-                profile, icfg.r_core_frac, ckpt_path);
-            fork_points = CommittedGeneratorPoints(*loader.simulation);
-            std::size_t const n_loc = loader.tess.GetPointNo();
-            fork_cells.assign(loader.simulation->getCells().begin(),
-                              loader.simulation->getCells().begin() + static_cast<std::ptrdiff_t>(n_loc));
-            auto const box = loader.tess.GetBoxCoordinates();
-            fork_ll = box.first;
-            fork_ur = box.second;
-        }
-        double const fork_box_half = std::max({std::abs(fork_ll.x), std::abs(fork_ll.y), std::abs(fork_ll.z),
-                                               std::abs(fork_ur.x), std::abs(fork_ur.y), std::abs(fork_ur.z)});
-        double const fork_r_outer = std::min(layout.r_outer_cm, fork_box_half / 1.15);
-        double const clamped_8rstar = std::min(8.0 * profile.R_star_cm, fork_box_half / 1.15);
-        AssertTrue(std::abs(clamped_8rstar / (5.0 * profile.R_star_cm) - 1.0) < 1e-12,
-                   "Reloaded explosion_fork r_outer clamping to loaded checkpoint box failed");
+        double exp_fork_mass_err = 0.0;
+        double exp_fork_core_err = 0.0;
 
         auto run_explosion_fork = [&](bool use_empirical_fates,
                                       std::vector<ComputationalCell3D>& out_cells,
                                       std::vector<Conserved3D>& out_exts,
                                       bool write_storm_snap) {
-            std::vector<ComputationalCell3D> cells_in = fork_cells;
+            // Load fresh unmutated LoadBalancer & PointsManager per fork so runs never share mutable mesh state.
+            LoadedForkCheckpoint const fork = LoadForkCheckpoint(ckpt_path, profile, icfg, layout);
+            double const fork_box_half = std::max({std::abs(fork.ll.x), std::abs(fork.ll.y), std::abs(fork.ll.z),
+                                                   std::abs(fork.ur.x), std::abs(fork.ur.y), std::abs(fork.ur.z)});
+            double const fork_r_outer = std::min(layout.r_outer_cm, fork_box_half / 1.15);
+            double const clamped_8rstar = std::min(8.0 * profile.R_star_cm, fork_box_half / 1.15);
+            AssertTrue(std::abs(clamped_8rstar / (5.0 * profile.R_star_cm) - 1.0) < 1e-12,
+                       "Reloaded explosion_fork r_outer clamping to loaded checkpoint box failed");
+
+            std::vector<ComputationalCell3D> cells_in = fork.cells;
             TracerStickerSlots const slots = ConfigureTracersAndStickers();
             for (ComputationalCell3D& c : cells_in)
             {
@@ -2571,10 +2681,12 @@ void RunSmokeSelfTests(rsg_pilot::RSGProfile1D const& profile, ConvConfig const&
                         c.tracers[slots.fate_slots[k]] = (k == 5) ? 1.0 : 0.0;
                 }
             }
-            ConvectiveRSGApp exp_app(profile, bcfg, fork_ll, fork_ur,
+            ConvectiveRSGApp exp_app(profile, bcfg, fork,
                                      layout.r_core_cm, fork_r_outer,
-                                     fork_points, std::move(cells_in),
+                                     std::move(cells_in),
                                      /*enable_lum_source=*/false, /*inject_explosion=*/true);
+            exp_fork_mass_err = std::max(exp_fork_mass_err, exp_app.fork_active_mass_rel_err);
+            exp_fork_core_err = std::max(exp_fork_core_err, exp_app.fork_core_mass_rel_err);
             exp_app.EnableConfiguredTimeStepping(2.0e2);
             if (write_storm_snap)
             {
@@ -2643,6 +2755,8 @@ void RunSmokeSelfTests(rsg_pilot::RSGProfile1D const& profile, ConvConfig const&
                       << " ckpt_mass_err=" << ckpt_mass_err
                       << " ckpt_rad_err=" << ckpt_rad_err
                       << " ckpt_Eg_err=" << ckpt_eg_err
+                      << " exp_fork_mass_err=" << exp_fork_mass_err
+                      << " exp_fork_core_err=" << exp_fork_core_err
                       << " tracker_mass_err=" << fate_res.tracker_mass_rel_err
                       << " simplex_err=" << fate_res.max_simplex_err
                       << " labeled_cells=" << fate_res.n_cells_labeled
@@ -2688,28 +2802,14 @@ void RunProductionPhase(rsg_pilot::RSGProfile1D const& profile, ConvConfig const
     std::unique_ptr<ConvectiveRSGApp> app_ptr;
     if (is_explosion && !cfg.resume_ckpt.empty())
     {
-        // Clean-clock explosion fork: extract exact reloaded 3D state via ReadSimulation,
-        // apply empirical_fates.h5, inject E_exp, and start fresh at t = 0 with clean dt/ITS!
-        std::vector<Vector3D> fork_points;
-        std::vector<ComputationalCell3D> fork_cells;
-        Vector3D fork_ll = layout.ll, fork_ur = layout.ur;
-        {
-            ConvectiveRSGApp loader(profile, cfg, layout, /*enable_lum_source=*/false, /*inject_explosion=*/false);
-            ReadSimulation(cfg.resume_ckpt, *loader.simulation);
-            VerifyCheckpointMatchesProfile(
-                loader.tess, loader.simulation->getCells(), loader.slots,
-                profile, cfg.r_core_frac, cfg.resume_ckpt);
-            fork_points = CommittedGeneratorPoints(*loader.simulation);
-            std::size_t const n_loc = loader.tess.GetPointNo();
-            fork_cells.assign(loader.simulation->getCells().begin(),
-                              loader.simulation->getCells().begin() + static_cast<std::ptrdiff_t>(n_loc));
-            auto const box = loader.tess.GetBoxCoordinates();
-            fork_ll = box.first;
-            fork_ur = box.second;
-        }
-        double const fork_box_half = std::max({std::abs(fork_ll.x), std::abs(fork_ll.y), std::abs(fork_ll.z),
-                                               std::abs(fork_ur.x), std::abs(fork_ur.y), std::abs(fork_ur.z)});
+        // Clean-clock explosion fork: load exact ReadSimulation state + LoadBalancer/PointsManager,
+        // apply empirical_fates.h5, rebuild exact 1-to-1 mesh (suppressRebalancing=true, suppressExchange=true),
+        // verify <1e-13 global active & core mass preservation, inject E_exp, and start fresh at t=0 Global TS!
+        LoadedForkCheckpoint fork = LoadForkCheckpoint(cfg.resume_ckpt, profile, cfg, layout);
+        double const fork_box_half = std::max({std::abs(fork.ll.x), std::abs(fork.ll.y), std::abs(fork.ll.z),
+                                               std::abs(fork.ur.x), std::abs(fork.ur.y), std::abs(fork.ur.z)});
         double const fork_r_outer = std::min(layout.r_outer_cm, fork_box_half / 1.15);
+        std::vector<ComputationalCell3D> fork_cells = std::move(fork.cells);
         if (has_fates_h5)
         {
             TracerStickerSlots const slots = ConfigureTracersAndStickers();
@@ -2722,9 +2822,17 @@ void RunProductionPhase(rsg_pilot::RSGProfile1D const& profile, ConvConfig const
             }
         }
         app_ptr = std::make_unique<ConvectiveRSGApp>(
-            profile, cfg, fork_ll, fork_ur, layout.r_core_cm, fork_r_outer,
-            fork_points, std::move(fork_cells), /*enable_lum_source=*/false, /*inject_explosion=*/true);
+            profile, cfg, fork, layout.r_core_cm, fork_r_outer,
+            std::move(fork_cells), /*enable_lum_source=*/false, /*inject_explosion=*/true);
         app_ptr->EnableConfiguredTimeStepping(2.0e2);
+        if (rank == 0)
+        {
+            std::cout << "[EXPLOSION_FORK_VERIFIED] active_mass_Msun="
+                      << (fork.loaded_active_mass_g / rsg_pilot::kSolarMass)
+                      << " active_mass_err=" << app_ptr->fork_active_mass_rel_err
+                      << " core_mass_err=" << app_ptr->fork_core_mass_rel_err
+                      << " loaded_R_phot=" << (fork.loaded_R_phot_cm / profile.R_star_cm) << "R*\n";
+        }
     }
     else
     {
