@@ -663,6 +663,7 @@ struct StandaloneCliOptions
     std::size_t timeSubSamples = 8;
     std::size_t max3DLOSCells = 8192;
     double overrideContLum = -1.0; // < 0 => auto from snapshot JSON metadata
+    double haEscapeProb = 1.0;     // RC-1C Balmer H-alpha escape probability beta_esc in (0, 1]
 };
 
 void PrintCliUsage(char const* argv0)
@@ -671,10 +672,11 @@ void PrintCliUsage(char const* argv0)
         << "Usage:\n"
         << "  Self-test mode (default with no args):\n"
         << "    " << argv0 << " [--self_test]\n\n"
-        << "  Standalone multi-snapshot post-processing mode (Campaign 04):\n"
+        << "  Standalone multi-snapshot post-processing mode (Campaign 04 / 05):\n"
         << "    " << argv0 << " --snapshots=<dir_or_json> --out_json=<path> [--n_sightlines=24]\n"
         << "        [--n_time_bins=auto] [--n_vel_bins=80] [--v_min_kms=-600] [--v_max_kms=600]\n"
-        << "        [--time_subsamples=8] [--max_3d_los_cells=8192] [--cont_lum=auto]\n";
+        << "        [--time_subsamples=8] [--max_3d_los_cells=8192] [--cont_lum=auto]\n"
+        << "        [--ha_escape_prob=1.0]\n";
 }
 
 std::size_t ParseSizeArg(std::string const& flag, std::string const& val)
@@ -756,6 +758,9 @@ StandaloneCliOptions ParseCliOptions(int argc, char* argv[])
         } else if (key == "--cont_lum") {
             opts.overrideContLum = ParseDoubleArg(key, val);
             opts.standaloneMode = true;
+        } else if (key == "--ha_escape_prob" || key == "--ha-escape-prob") {
+            opts.haEscapeProb = ParseDoubleArg(key, val);
+            opts.standaloneMode = true;
         } else {
             throw std::runtime_error("Unknown CLI option: " + arg);
         }
@@ -770,6 +775,8 @@ StandaloneCliOptions ParseCliOptions(int argc, char* argv[])
         AssertTrue(opts.nVelBins >= 1, "--n_vel_bins must be >= 1");
         AssertTrue(opts.vMaxKmS > opts.vMinKmS, "--v_max_kms must exceed --v_min_kms");
         AssertTrue(opts.timeSubSamples >= 1, "--time_subsamples must be >= 1");
+        AssertTrue(opts.haEscapeProb > 0.0 && opts.haEscapeProb <= 1.0,
+                   "--ha_escape_prob must be in (0, 1]");
     }
     return opts;
 }
@@ -782,6 +789,8 @@ struct LoadedSnapshotFile
     std::size_t cycle = 0;
     double rStarCm = 0.0;
     double totalEradErg = 0.0;
+    double photosphereRadLuminosity = -1.0; // RC-1D: radiative_diagnostics.photosphere_rad_luminosity_erg_s
+    double headerBreakoutTimeSec = -1.0;    // optional header t_breakout_s [s]
     bool hasExplicitContLum = false;
     bool hasCellsArray = false;
     multi_snapshot_line::SnapshotFrame frame;
@@ -835,6 +844,8 @@ public:
                 out.hasExplicitContLum = true;
             } else if (key == "center") {
                 out.frame.center = parseVec3();
+            } else if (key == "t_breakout_s") {
+                out.headerBreakoutTimeSec = parseOptionalNumberValue(-1.0);
             } else if (key == "radiative_diagnostics") {
                 parseRadiativeDiagnostics(out);
             } else if (key == "cells") {
@@ -971,6 +982,16 @@ private:
         return val;
     }
 
+    double parseOptionalNumberValue(double fallback)
+    {
+        skipWs();
+        if (peek() == 'n') {
+            expectLiteral("null");
+            return fallback;
+        }
+        return parseNumberValue();
+    }
+
     Vector3D parseVec3()
     {
         skipWs();
@@ -1061,7 +1082,11 @@ private:
             ++pos_;
             skipWs();
             if (k == "total_erad_erg") {
-                out.totalEradErg = parseNumberValue();
+                out.totalEradErg = parseOptionalNumberValue(0.0);
+            } else if (k == "photosphere_rad_luminosity_erg_s" || k == "L_rad_phot") {
+                out.photosphereRadLuminosity = parseOptionalNumberValue(-1.0);
+            } else if (k == "t_breakout_s") {
+                out.headerBreakoutTimeSec = parseOptionalNumberValue(-1.0);
             } else {
                 skipValue();
             }
@@ -1154,6 +1179,10 @@ private:
                 cell.electronScatterFraction = parseNumberValue();
             } else if (k == "isFleckPseudoEmission") {
                 cell.isFleckPseudoEmission = parseBoolValue();
+            } else if (k == "radiationTemperature" || k == "T_rad") {
+                cell.radiationTemperature = parseOptionalNumberValue(-1.0);
+            } else if (k == "euvEnergyDensity54eV" || k == "u_EUV" || k == "euv_energy_density_54eV") {
+                cell.euvEnergyDensity54eV = parseOptionalNumberValue(-1.0);
             } else {
                 skipValue();
             }
@@ -1328,33 +1357,104 @@ std::vector<std::string> DiscoverSnapshotFiles(std::string const& snapshotsPath)
 
 double EstimateCentralContinuumLuminosity(LoadedSnapshotFile const& loaded)
 {
+    // RC-1D primary path: prefer true photospheric radiative luminosity exported by RICH
+    // MultigroupDiffusion (radiative_diagnostics.photosphere_rad_luminosity_erg_s).
+    if (std::isfinite(loaded.photosphereRadLuminosity) && loaded.photosphereRadLuminosity > 0.0)
+        return loaded.photosphereRadLuminosity;
+
     constexpr double kRadConstA = 7.565733250033928e-15; // erg cm^-3 K^-4
+    constexpr double kLegacyMaxPhotTempK = 7.5e4;        // physical RSG SBO color-temp ceiling
+    constexpr double kLegacyMaxLuminosityErgS = 1.0e45;  // physical RSG breakout luminosity ceiling
+    double const floorLum = (loaded.mode == "breakout") ? 1.0e41 : 1.0e38;
     double const rPhot = loaded.frame.photosphereRadius;
     if (!(rPhot > 0.0))
-        return (loaded.mode == "breakout") ? 1.0e41 : 1.0e38;
+        return floorLum;
 
-    double uPhotSum = 0.0;
-    double volPhot = 0.0;
-    double totalVol = 0.0;
+    // Legacy fallback: prefer per-cell radiationTemperature when present; otherwise use
+    // T_eff-capped gas temperature so optically thick 10^7 K shock crossing never spikes to 10^53 erg/s.
+    double uRadPhotSum = 0.0;
+    double volRadPhot = 0.0;
+    double uGasPhotSum = 0.0;
+    double volGasPhot = 0.0;
     for (auto const& c : loaded.frame.cells) {
-        if (!(c.volume > 0.0) || !(c.temperature > 0.0))
+        if (!(c.volume > 0.0))
             continue;
-        totalVol += c.volume;
         Vector3D const rel = c.position - loaded.frame.center;
         double const r = std::sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z);
-        if (r >= 0.85 * rPhot && r <= 1.35 * rPhot) {
-            double const T2 = c.temperature * c.temperature;
-            uPhotSum += (kRadConstA * T2 * T2) * c.volume;
-            volPhot += c.volume;
+        if (r < 0.85 * rPhot || r > 1.35 * rPhot)
+            continue;
+        if (std::isfinite(c.radiationTemperature) && c.radiationTemperature > 0.0) {
+            double const tRad = std::min(c.radiationTemperature, 1.5e5);
+            double const t2 = tRad * tRad;
+            uRadPhotSum += (kRadConstA * t2 * t2) * c.volume;
+            volRadPhot += c.volume;
+        }
+        if (std::isfinite(c.temperature) && c.temperature > 0.0) {
+            double const tEff = std::min(c.temperature, kLegacyMaxPhotTempK);
+            double const t2 = tEff * tEff;
+            uGasPhotSum += (kRadConstA * t2 * t2) * c.volume;
+            volGasPhot += c.volume;
         }
     }
-    double uPhot = (volPhot > 0.0) ? (uPhotSum / volPhot) : 0.0;
-    if (loaded.totalEradErg > 0.0 && totalVol > 0.0)
-        uPhot = std::max(uPhot, loaded.totalEradErg / totalVol);
+
+    double uPhot = 0.0;
+    if (volRadPhot > 0.0)
+        uPhot = uRadPhotSum / volRadPhot;
+    else if (volGasPhot > 0.0)
+        uPhot = uGasPhotSum / volGasPhot;
 
     double const lPhot = line_provenance::kPi * rPhot * rPhot * kLightSpeedCgs * uPhot;
-    double const floorLum = (loaded.mode == "breakout") ? 1.0e41 : 1.0e38;
-    return std::max(lPhot, floorLum);
+    return std::clamp(lPhot, floorLum, kLegacyMaxLuminosityErgS);
+}
+
+// Auto-detect shock-breakout clock t_breakout_s [s] from sorted snapshot frames.
+// Prefers explicit header t_breakout_s when present; otherwise interpolates the first
+// crossing of r_sh(98th percentile of cells with v_r > 1000 km/s, r > 0.25 R_phot) == R_phot.
+double DetectShockBreakoutTimeSec(std::vector<LoadedSnapshotFile> const& frames)
+{
+    for (auto const& lf : frames) {
+        if (std::isfinite(lf.headerBreakoutTimeSec) && lf.headerBreakoutTimeSec >= 0.0)
+            return lf.headerBreakoutTimeSec;
+    }
+
+    constexpr double kShockVrThresholdCms = 1.0e8; // 1000 km/s
+    double prevRshRatio = 0.25;
+    double prevTimeSec = frames.empty() ? 0.0 : frames.front().frame.time;
+
+    for (auto const& lf : frames) {
+        double const rPhot = (lf.frame.photosphereRadius > 0.0) ? lf.frame.photosphereRadius : lf.rStarCm;
+        if (!(rPhot > 0.0))
+            continue;
+
+        std::vector<double> shockRadii;
+        shockRadii.reserve(lf.frame.cells.size() / 8 + 16);
+        for (auto const& c : lf.frame.cells) {
+            Vector3D const rel = c.position - lf.frame.center;
+            double const r = std::sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z);
+            if (!(r > 0.25 * rPhot))
+                continue;
+            double const vr = (c.velocity.x * rel.x + c.velocity.y * rel.y + c.velocity.z * rel.z) / r;
+            if (vr > kShockVrThresholdCms)
+                shockRadii.push_back(r);
+        }
+
+        double rShRatio = 0.25;
+        if (!shockRadii.empty()) {
+            std::size_t const idx = static_cast<std::size_t>(
+                std::floor(0.98 * static_cast<double>(shockRadii.size() - 1)));
+            std::nth_element(shockRadii.begin(), shockRadii.begin() + static_cast<std::ptrdiff_t>(idx),
+                             shockRadii.end());
+            rShRatio = shockRadii[idx] / rPhot;
+        }
+
+        if (rShRatio >= 1.0 && prevRshRatio < 1.0) {
+            double const frac = (1.0 - prevRshRatio) / std::max(rShRatio - prevRshRatio, 1.0e-6);
+            return prevTimeSec + std::clamp(frac, 0.0, 1.0) * (lf.frame.time - prevTimeSec);
+        }
+        prevRshRatio = rShRatio;
+        prevTimeSec = lf.frame.time;
+    }
+    return -1.0;
 }
 
 void RunStandaloneSnapshotMode(StandaloneCliOptions const& opts, int mpiRank, int mpiSize)
@@ -1362,12 +1462,13 @@ void RunStandaloneSnapshotMode(StandaloneCliOptions const& opts, int mpiRank, in
     using namespace multi_snapshot_line;
     using namespace line_provenance;
 
-    constexpr std::size_t kDoublesPerCell = 23;
+    constexpr std::size_t kDoublesPerCell = 25;
 
     std::vector<LoadedSnapshotFile> rootLoaded;
     std::uint64_t nFrames = 0;
     std::uint64_t totalCellsLoaded = 0;
     double globalMaxR = 0.0;
+    double detectedBreakoutTimeSec = -1.0;
 
     if (mpiRank == 0) {
         std::vector<std::string> const filePaths = DiscoverSnapshotFiles(opts.snapshotsPath);
@@ -1410,12 +1511,14 @@ void RunStandaloneSnapshotMode(StandaloneCliOptions const& opts, int mpiRank, in
                           return a.cycle < b.cycle;
                       return a.path < b.path;
                   });
+        detectedBreakoutTimeSec = DetectShockBreakoutTimeSec(rootLoaded);
         nFrames = static_cast<std::uint64_t>(rootLoaded.size());
     }
 
 #ifdef RICH_MPI
     MPI_Bcast(&nFrames, 1, MPI_UINT64_T, 0, MPI_COMM_WORLD);
     MPI_Bcast(&globalMaxR, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&detectedBreakoutTimeSec, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 #endif
 
     std::vector<SnapshotFrame> localFrames(static_cast<std::size_t>(nFrames));
@@ -1490,6 +1593,8 @@ void RunStandaloneSnapshotMode(StandaloneCliOptions const& opts, int mpiRank, in
                 dst[20] = c.continuumEmissivity;
                 dst[21] = c.resonantScatterFraction;
                 dst[22] = c.isFleckPseudoEmission ? -999.0 : c.electronScatterFraction;
+                dst[23] = c.radiationTemperature;
+                dst[24] = c.euvEnergyDensity54eV;
             }
             // Free rank-0 full cell vector immediately after packing to keep peak RAM low.
             std::vector<SnapshotCellState>().swap(rootLoaded[f].frame.cells);
@@ -1547,6 +1652,8 @@ void RunStandaloneSnapshotMode(StandaloneCliOptions const& opts, int mpiRank, in
                 c.isFleckPseudoEmission = false;
                 c.electronScatterFraction = src[22];
             }
+            c.radiationTemperature = src[23];
+            c.euvEnergyDensity54eV = src[24];
         }
 #endif
     }
@@ -1593,6 +1700,8 @@ void RunStandaloneSnapshotMode(StandaloneCliOptions const& opts, int mpiRank, in
     cfg.includeThomsonContinuumScattering = true;
     cfg.coreWindowVMinKmS = -150.0;
     cfg.coreWindowVMaxKmS = 150.0;
+    cfg.haEscapeProbability = opts.haEscapeProb;
+    cfg.breakoutTimeSec = detectedBreakoutTimeSec;
 
     MultiSnapshotLineDriver driver(cfg);
 #ifdef RICH_MPI
@@ -1627,11 +1736,410 @@ void RunStandaloneSnapshotMode(StandaloneCliOptions const& opts, int mpiRank, in
                   << " cells=" << totalCellsLoaded
                   << " sightlines=" << opts.nSightlines
                   << " np=" << mpiSize
+                  << " ha_esc=" << std::fixed << std::setprecision(4) << opts.haEscapeProb
+                  << " t_bo_h=" << std::setprecision(3)
+                  << (detectedBreakoutTimeSec >= 0.0 ? (detectedBreakoutTimeSec / kSecondsPerHour) : -1.0)
                   << " peak_ha=" << std::scientific << std::setprecision(4) << best.bounds.haTotal
                   << " ha_cen=" << std::fixed << std::setprecision(3) << best.haCentroidKmS << " km/s"
                   << " R=[" << std::setprecision(6) << best.bounds.R_low << "," << best.bounds.R_high << "]"
                   << " fleck_leak=" << std::scientific << driver.hAlphaTally().excludedFleckEnergy()
                   << " out_json=" << opts.outJsonPath << std::endl;
+    }
+}
+
+// Test 3 (Stage 8A): Comprehensive verification of RC-1A (EUV photoionization x_HeIII & T_rad),
+// RC-1B (exact single exp(-tau) attenuation & pure-scattering omega=1 ES-wing photon conservation
+// at tau_es = 5.0 with and without photosphere occultation + mirror v -> -v invariance),
+// RC-1C (Balmer H-alpha escape probability beta_esc), RC-1D (L_rad_phot & shock-spike cap),
+// and auto-detected t_breakout_s + MPI np=4 vs np=1 parity.
+void TestStage8ARadiativeTransferFixes(int mpiRank, int mpiSize)
+{
+    using namespace multi_snapshot_line;
+    using namespace line_provenance;
+
+    // -------------------------------------------------------------------------
+    // Part A (RC-1A): EUV photoionization vs legacy thermal logistic & Saha floor
+    // -------------------------------------------------------------------------
+    {
+        SnapshotCellState baseCell;
+        baseCell.cellID = 1;
+        baseCell.position = Vector3D(0.0, 0.0, 2.0e14);
+        baseCell.volume = 1.0e39;
+        baseCell.density = 1.0e-13; // n_e ~ 5.0e10 cm^-3
+        baseCell.temperature = 1.5e4; // cool unshocked CSM
+        baseCell.electronFraction = 1.0;
+
+        // 1. Legacy mode (both radiationTemperature and euvEnergyDensity54eV unset < 0):
+        auto const legacyProps = ComputeCellRadiationProperties(baseCell);
+        double const legacyRatio = legacyProps.emissivityHeII4686 / legacyProps.emissivityHa;
+        AssertTrue(legacyRatio < 0.01,
+                   "Legacy 15 kK logistic proxy should stay suppressed (< 0.01) for backward compatibility");
+
+        // 2. Stage 8A EUV-irradiated unshocked CSM (T_gas = 15 kK, u_EUV = 100 erg/cm^3):
+        SnapshotCellState euvCell = baseCell;
+        euvCell.radiationTemperature = 4.0e4;
+        euvCell.euvEnergyDensity54eV = 100.0;
+        double const xHeIIIEuv = ComputePhotoionizedHeIIIFraction(euvCell, legacyProps.nElectron, 1.0);
+        AssertTrue(xHeIIIEuv > 0.99, "EUV-irradiated 15 kK CSM must reach x_HeIII > 0.99");
+        auto const euvProps = ComputeCellRadiationProperties(euvCell);
+        double const euvRatio = euvProps.emissivityHeII4686 / euvProps.emissivityHa;
+        AssertTrue(euvRatio > 0.35 && euvRatio < 0.45,
+                   "EUV-photoionized thin Case-B L(4686)/L(Ha) must lie in [0.35, 0.45]");
+        AssertTrue(euvRatio / legacyRatio > 40.0,
+                   "RC-1A EUV photoionization must cure >40x suppression at 15 kK");
+
+        // 3. Cold un-irradiated pre-breakout CSM (T_gas = T_rad = 4 kK, u_EUV = 0):
+        SnapshotCellState coldCell = baseCell;
+        coldCell.temperature = 4.0e3;
+        coldCell.radiationTemperature = 4.0e3;
+        coldCell.euvEnergyDensity54eV = 0.0;
+        coldCell.electronFraction = 1.0e-3;
+        double const xHeIIICold = ComputePhotoionizedHeIIIFraction(coldCell, 1.0e7, 1.0e-3);
+        AssertTrue(xHeIIICold < 1.0e-12, "Cold un-irradiated pre-breakout gas must have negligible x_HeIII");
+
+        // 4. Thermal Saha floor at max(T_gas, T_rad) when u_EUV = 0 and T_rad = 45 kK:
+        SnapshotCellState sahaCell = baseCell;
+        sahaCell.radiationTemperature = 4.5e4;
+        sahaCell.euvEnergyDensity54eV = 0.0;
+        double const xHeIIISaha = ComputePhotoionizedHeIIIFraction(sahaCell, legacyProps.nElectron, 1.0);
+        AssertTrue(xHeIIISaha > 0.99, "Thermal Saha floor at T_rad=45 kK must yield x_HeIII > 0.99");
+    }
+
+    // -------------------------------------------------------------------------
+    // Part B (RC-1B + RC-1C + Mirror + MPI Parity): Exact photon conservation at tau_es = 5.0
+    // -------------------------------------------------------------------------
+    constexpr double kTauTarget = 5.0;
+    constexpr double kEmitRadius = 2.0e14;
+    constexpr double kScreenRadius = 5.0e13;
+    constexpr double kEmitCellEffR = 1.0e12;
+    double const emitVol = (4.0 / 3.0) * kPi * kEmitCellEffR * kEmitCellEffR * kEmitCellEffR;
+    double const screenVol = (4.0 / 3.0) * kPi * kScreenRadius * kScreenRadius * kScreenRadius;
+    double const emitRho = 1.0e-15; // tiny self-opacity tau_self ~ 3.3e-4; exact analytic tau_self included below
+    double const emitTemp = 1.5e4;
+    double const resFrac = 0.20;
+    FateWeights const emitFate = {0.05, 0.15, 0.02, 0.03, 0.65, 0.10};
+
+    // Build prototype emitter to compute exact analytic self-opacity and intrinsic emissivities:
+    SnapshotCellState protoEmit;
+    protoEmit.cellID = 0;
+    protoEmit.position = Vector3D(0.0, 0.0, kEmitRadius);
+    protoEmit.volume = emitVol;
+    protoEmit.density = emitRho;
+    protoEmit.temperature = emitTemp;
+    protoEmit.electronFraction = 1.0;
+    protoEmit.radiationTemperature = 4.0e4;
+    protoEmit.euvEnergyDensity54eV = 100.0;
+    protoEmit.fateFractions = emitFate;
+    protoEmit.resonantScatterFraction = resFrac;
+    auto const protoProps = ComputeCellRadiationProperties(protoEmit);
+
+    double const tauSelf = protoProps.sigmaThomson * kEmitCellEffR;
+    double const tauScreenNeeded = kTauTarget - tauSelf;
+    double const sigmaScreenNeeded = tauScreenNeeded / (2.0 * kScreenRadius);
+    double const nePerRho = (0.70 + 0.5 * 0.28) / kProtonMassG; // n_e / rho at X_H=0.70, Y_He=0.28, x_e=1
+    double const screenRho = sigmaScreenNeeded / (nePerRho * kThomsonCrossSection);
+
+    // 4 identical (emitter, foreground-screen) pairs at separate transverse offsets so each ray along +z
+    // hits ONLY its own emitter (half-chord = kEmitCellEffR) + its own screen (chord = 2*kScreenRadius),
+    // giving EXACT tau_LOS == 5.000000000000000 across all 4 MPI ranks!
+    auto buildTau5Frames = [&](double photRadius, double vSign, bool splitByRank) -> std::vector<SnapshotFrame> {
+        SnapshotFrame frame;
+        frame.time = 10000.0;
+        frame.dt = 1000.0;
+        frame.photosphereRadius = photRadius;
+        frame.center = Vector3D(0.0, 0.0, 0.0);
+
+        // Place 4 emitters at radius kEmitRadius with theta = 60 deg (r_perp = 1.732e14 cm,
+        // z = 1.0e14 cm, |r| = 2.0e14 cm) so transverse separation >= 2.45e14 > 2*kScreenRadius
+        // and each ray along +z traverses ONLY its own emitter + foreground screen.
+        double const theta = kPi / 3.0;
+        double const sinT = std::sin(theta);
+        double const cosT = std::cos(theta);
+
+        std::size_t cid = 0;
+        for (int k = 0; k < 4; ++k) {
+            double const phi = 0.5 * kPi * static_cast<double>(k);
+            Vector3D const emitPos(kEmitRadius * sinT * std::cos(phi),
+                                   kEmitRadius * sinT * std::sin(phi),
+                                   kEmitRadius * cosT);
+            Vector3D const screenPos = emitPos + Vector3D(0.0, 0.0, 1.5e14);
+
+            // Emitter cell (v_z = +/-115 km/s sits cleanly at bin centers of [-120,-110] and [+110,+120]):
+            {
+                std::size_t const myId = cid++;
+                if (!splitByRank || static_cast<int>(myId % static_cast<std::size_t>(mpiSize)) == mpiRank) {
+                    SnapshotCellState ec = protoEmit;
+                    ec.cellID = myId;
+                    ec.position = emitPos;
+                    ec.velocity = Vector3D(0.0, 0.0, vSign * 115.0 * kKmPerSecToCmPerSec);
+                    frame.cells.push_back(ec);
+                }
+            }
+            // Pure-scattering foreground screen cell (xHII = 0, xHeIII = 0 => zero line emission):
+            {
+                std::size_t const myId = cid++;
+                if (!splitByRank || static_cast<int>(myId % static_cast<std::size_t>(mpiSize)) == mpiRank) {
+                    SnapshotCellState sc;
+                    sc.cellID = myId;
+                    sc.position = screenPos;
+                    sc.volume = screenVol;
+                    sc.density = screenRho;
+                    sc.temperature = 1.5e4;
+                    sc.electronFraction = 1.0;
+                    sc.xHII = 0.0;
+                    sc.xHeIII = 0.0;
+                    sc.fateFractions = {0.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+                    frame.cells.push_back(sc);
+                }
+            }
+        }
+        // Inject one Fleck pseudo-emission cell on rank 0 (must contribute exact 0.0):
+        if (!splitByRank || mpiRank == 0) {
+            SnapshotCellState fc = protoEmit;
+            fc.cellID = 7777;
+            fc.isFleckPseudoEmission = true;
+            frame.cells.push_back(fc);
+        }
+        return {frame};
+    };
+
+    auto makeTau5Cfg = [&](double haEscProb, double tBreakout, bool includeFreeFree = false) {
+        MultiSnapshotLineDriver::Config cfg;
+        cfg.observerDirections = {Vector3D(0.0, 0.0, 1.0)};
+        cfg.timeEdges = {0.0, 50000.0};
+        cfg.velocityEdgesKmS = MakeUniformEdges(-300.0, 300.0, 60);
+        cfg.referenceOrigin = Vector3D(0.0, 0.0, 0.0);
+        cfg.referencePlaneOffset = 3.0e14;
+        cfg.lightSpeed = kLightSpeedCgs;
+        cfg.timeSubSamplesPerFrame = 4;
+        cfg.use3DLOSCellIntegration = true;
+        cfg.max3DLOSCells = 256;
+        cfg.includeCentralDirectContinuum = false;
+        cfg.includeThomsonContinuumScattering = false;
+        cfg.includeFreeFreeThermalization = includeFreeFree;
+        cfg.haEscapeProbability = haEscProb;
+        cfg.breakoutTimeSec = tBreakout;
+        return cfg;
+    };
+
+    auto sumChannel = [](LineProvenanceObserverTally const& tally, ProvenanceChannel ch) -> double {
+        auto const prof = tally.computeChannelVelocityProfile(0, ch, 0, tally.numTimeBins());
+        double tot = 0.0;
+        for (double v : prof)
+            tot += v;
+        return tot;
+    };
+
+    double const frameDt = 1000.0;
+    double const intrinsicHa = 4.0 * protoProps.emissivityHa * emitVol * frameDt;
+    double const intrinsicHe4686 = 4.0 * protoProps.emissivityHeII4686 * emitVol * frameDt;
+    double const intrinsicHe6560 = 4.0 * protoProps.emissivityHeII6560 * emitVol * frameDt;
+    double const expNeg5 = std::exp(-kTauTarget);
+    double const oneMinusExpNeg5 = -std::expm1(-kTauTarget);
+
+    // Case 1: R_phot = 0.0, beta_esc = 1.0 (exact pure-scattering photon conservation at tau = 5.0 + MPI parity):
+    MultiSnapshotLineDriver drvNoPhotMpi(makeTau5Cfg(1.0, 100692.0));
+    MultiSnapshotLineDriver drvNoPhotRef(makeTau5Cfg(1.0, 100692.0));
+    drvNoPhotMpi.processSnapshots(buildTau5Frames(0.0, +1.0, true));
+#ifdef RICH_MPI
+    drvNoPhotRef.processSnapshots(buildTau5Frames(0.0, +1.0, false), MPI_COMM_SELF, false);
+#else
+    drvNoPhotRef.processSnapshots(buildTau5Frames(0.0, +1.0, false), false);
+#endif
+
+    double const eDir = 4.0 * kPi * sumChannel(drvNoPhotMpi.hAlphaTally(), ProvenanceChannel::HaUnscattered);
+    double const eRes = 4.0 * kPi * sumChannel(drvNoPhotMpi.hAlphaTally(), ProvenanceChannel::HaResScattered);
+    double const eEs  = 4.0 * kPi * sumChannel(drvNoPhotMpi.hAlphaTally(), ProvenanceChannel::HaEsScattered);
+    double const eHe4686 = 4.0 * kPi * sumChannel(drvNoPhotMpi.heII4686Tally(), ProvenanceChannel::OtherLines);
+    double const eHe6560 = 4.0 * kPi * (
+        sumChannel(drvNoPhotMpi.hAlphaTally(), ProvenanceChannel::HeII6560Unscattered) +
+        sumChannel(drvNoPhotMpi.hAlphaTally(), ProvenanceChannel::HeII6560ResScattered) +
+        sumChannel(drvNoPhotMpi.hAlphaTally(), ProvenanceChannel::HeII6560EsScattered));
+
+    // Exact single exp(-5) attenuation on unscattered core (NOT exp(-10)!) and exact ES conservation:
+    AssertNear(eDir / intrinsicHa, expNeg5 * (1.0 - resFrac), 1.0e-12, "RC-1B tau=5 direct fraction");
+    AssertNear(eRes / intrinsicHa, expNeg5 * resFrac, 1.0e-12, "RC-1B tau=5 resonant fraction");
+    AssertNear(eEs / intrinsicHa, oneMinusExpNeg5, 1.0e-12, "RC-1B tau=5 ES-wing fraction (no exp(-tau) destruction)");
+    AssertNear((eDir + eRes + eEs) / intrinsicHa, 1.0, 1.0e-12, "RC-1B tau=5 H-alpha exact photon conservation");
+    AssertNear(eHe4686 / intrinsicHe4686, 1.0, 1.0e-12, "RC-1B tau=5 He II 4686 exact photon conservation");
+    AssertNear(eHe6560 / intrinsicHe6560, 1.0, 1.0e-12, "RC-1B tau=5 He II 6560 exact photon conservation");
+    AssertTrue(drvNoPhotMpi.hAlphaTally().excludedFleckCount() == 1 &&
+                   drvNoPhotMpi.hAlphaTally().excludedFleckEnergy() > 0.0,
+               "Fleck pseudo-emission must be intercepted and excluded from provenance");
+    double totalTalliedAllBins = 0.0;
+    for (std::size_t v = 0; v < drvNoPhotMpi.hAlphaTally().numVelocityBins(); ++v)
+        totalTalliedAllBins += drvNoPhotMpi.hAlphaTally().totalValue(0, 0, v);
+    AssertNear(4.0 * kPi * totalTalliedAllBins,
+               intrinsicHa + intrinsicHe6560,
+               1.0e-12 * (intrinsicHa + intrinsicHe6560),
+               "Zero Fleck energy may leak into tallied total bin energy");
+    AssertTrue(drvNoPhotMpi.hAlphaTally().maxFateChannelSumResidual() < 1.0e-13, "Sum residual must be < 1e-13");
+    double const mpiErrTau5 = std::max(
+        CompareTalliesMaxRelDiff(drvNoPhotMpi.hAlphaTally(), drvNoPhotRef.hAlphaTally()),
+        CompareTalliesMaxRelDiff(drvNoPhotMpi.heII4686Tally(), drvNoPhotRef.heII4686Tally()));
+    AssertTrue(mpiErrTau5 < 1.0e-12, "RC-1B tau=5 MPI parity must be < 1e-12");
+
+    // Case 2: Mirror velocity reversal (v -> -v) at tau = 5.0:
+    MultiSnapshotLineDriver drvMirror(makeTau5Cfg(1.0, 100692.0));
+    drvMirror.processSnapshots(buildTau5Frames(0.0, -1.0, true));
+    auto const pPos = drvNoPhotMpi.hAlphaTally().computeChannelVelocityProfile(0, ProvenanceChannel::HaEsScattered, 0, 1);
+    auto const pNeg = drvMirror.hAlphaTally().computeChannelVelocityProfile(0, ProvenanceChannel::HaEsScattered, 0, 1);
+    double maxMirrorRel = 0.0;
+    double const pPeak = *std::max_element(pPos.begin(), pPos.end());
+    for (std::size_t v = 0; v < pPos.size(); ++v) {
+        std::size_t const vRev = pPos.size() - 1 - v;
+        maxMirrorRel = std::max(maxMirrorRel, std::abs(pPos[v] - pNeg[vRev]) / std::max(pPeak, 1.0e-30));
+    }
+    AssertTrue(maxMirrorRel < 1.0e-13, "RC-1B mirror v -> -v symmetry must hold to < 1e-13");
+
+    // Case 3: Photosphere occultation R_phot = 0.5 * r_emit (exact geometric non-occultation escape):
+    double const rPhotHalf = 0.5 * kEmitRadius;
+    double const fOccExact = 0.5 * (1.0 - std::sqrt(1.0 - 0.25)); // 0.06698729810778...
+    double const fEscGeomExact = 1.0 - fOccExact;
+    MultiSnapshotLineDriver drvPhot(makeTau5Cfg(1.0, 100692.0));
+    drvPhot.processSnapshots(buildTau5Frames(rPhotHalf, +1.0, true));
+    double const eDirPhot = 4.0 * kPi * sumChannel(drvPhot.hAlphaTally(), ProvenanceChannel::HaUnscattered);
+    double const eResPhot = 4.0 * kPi * sumChannel(drvPhot.hAlphaTally(), ProvenanceChannel::HaResScattered);
+    double const eEsPhot  = 4.0 * kPi * sumChannel(drvPhot.hAlphaTally(), ProvenanceChannel::HaEsScattered);
+    AssertNear(eDirPhot / intrinsicHa, expNeg5 * (1.0 - resFrac), 1.0e-12, "RC-1B photosphere direct fraction");
+    AssertNear(eEsPhot / intrinsicHa, oneMinusExpNeg5 * fEscGeomExact, 1.0e-12, "RC-1B photosphere ES geom escape");
+    AssertNear((eDirPhot + eResPhot + eEsPhot) / intrinsicHa + oneMinusExpNeg5 * fOccExact, 1.0, 1.0e-12,
+               "RC-1B exact direct + res + es_wing + photosphere_occult == intrinsic");
+
+    // Case 4 (RC-1C): Balmer escape probability beta_esc = 0.25 scales H-alpha only, leaves He II untouched:
+    constexpr double kBetaEsc = 0.25;
+    MultiSnapshotLineDriver drvBeta(makeTau5Cfg(kBetaEsc, 100692.0));
+    drvBeta.processSnapshots(buildTau5Frames(0.0, +1.0, true));
+    double const eHaBeta = 4.0 * kPi * (
+        sumChannel(drvBeta.hAlphaTally(), ProvenanceChannel::HaUnscattered) +
+        sumChannel(drvBeta.hAlphaTally(), ProvenanceChannel::HaResScattered) +
+        sumChannel(drvBeta.hAlphaTally(), ProvenanceChannel::HaEsScattered));
+    double const eHe4686Beta = 4.0 * kPi * sumChannel(drvBeta.heII4686Tally(), ProvenanceChannel::OtherLines);
+    double const eHe6560Beta = 4.0 * kPi * (
+        sumChannel(drvBeta.hAlphaTally(), ProvenanceChannel::HeII6560Unscattered) +
+        sumChannel(drvBeta.hAlphaTally(), ProvenanceChannel::HeII6560ResScattered) +
+        sumChannel(drvBeta.hAlphaTally(), ProvenanceChannel::HeII6560EsScattered));
+    AssertNear(eHaBeta / intrinsicHa, kBetaEsc, 1.0e-12, "RC-1C H-alpha beta_esc scaling");
+    AssertNear(eHe4686Beta / intrinsicHe4686, 1.0, 1.0e-12, "RC-1C He II 4686 must remain unattenuated");
+    AssertNear(eHe6560Beta / intrinsicHe6560, 1.0, 1.0e-12, "RC-1C He II 6560 must remain unattenuated");
+    double const ratio4686OverHa = eHe4686Beta / eHaBeta;
+    AssertTrue(ratio4686OverHa > 1.45 && ratio4686OverHa < 1.80,
+               "RC-1A + RC-1C (beta=0.25) L(4686)/L(Ha) must reach SN 2013fs empirical range [1.45, 1.80]");
+
+    if (mpiRank == 0) {
+        std::string const betaJson = drvBeta.buildProvenanceJson();
+        StrictJsonValidator val(betaJson);
+        val.validate();
+        AssertTrue(betaJson.find("\"ha_escape_prob\": 0.25") != std::string::npos,
+                   "Provenance JSON must record ha_escape_prob");
+        AssertTrue(betaJson.find("\"t_breakout_s\": 100692") != std::string::npos,
+                   "Provenance JSON must record t_breakout_s");
+        AssertTrue(betaJson.find("\"t_breakout_h\": 27.97") != std::string::npos,
+                   "Provenance JSON must record t_breakout_h");
+    }
+
+    // Case 5 (RC-1B Physical Free-Free Thermalization tau_* = sqrt(3 * tau_ff * (tau_ff + tau_es))):
+    //   5a. Unshocked CSM density (rho ~ 1.5e-13, tau_es = 5.0): exact match to exp(-tau_*) (~0.948 > 0.90)!
+    //   5b. Deep opaque ejecta (1000x denser screen, tau_es = 5000, tau_ff ~ 190, tau_* ~ 1700): <1e-18!
+    double esSurvCsm = 0.0;
+    double esSurvDeep = 0.0;
+    {
+        SnapshotCellState protoScreen;
+        protoScreen.volume = screenVol;
+        protoScreen.density = screenRho;
+        protoScreen.temperature = 1.5e4;
+        protoScreen.electronFraction = 1.0;
+        protoScreen.xHII = 0.0;
+        protoScreen.xHeIII = 0.0;
+        auto const screenProps = ComputeCellRadiationProperties(protoScreen);
+        double const tauFfExact = protoProps.alphaFreeFreeHa * kEmitCellEffR +
+                                  screenProps.alphaFreeFreeHa * (2.0 * kScreenRadius);
+        double const tauStarExact = std::sqrt(3.0 * tauFfExact * (tauFfExact + kTauTarget));
+        double const expectedCsmSurv = std::exp(-tauStarExact);
+
+        MultiSnapshotLineDriver drvFfCsm(makeTau5Cfg(1.0, 100692.0, /*includeFreeFree=*/true));
+        drvFfCsm.processSnapshots(buildTau5Frames(0.0, +1.0, true));
+        double const eEsCsm = 4.0 * kPi * sumChannel(drvFfCsm.hAlphaTally(), ProvenanceChannel::HaEsScattered);
+        esSurvCsm = eEsCsm / (intrinsicHa * oneMinusExpNeg5);
+        AssertTrue(esSurvCsm > 0.50 && esSurvCsm < 1.0,
+                   "Unshocked CSM (rho~1.5e-13, tau_es=5) must preserve >50% of ES wing under free-free thermalization (>70x above exp(-5))");
+        AssertNear(esSurvCsm, expectedCsmSurv, 1.0e-12, "RC-1B exact Rybicki-Lightman exp(-tau_*) survival");
+
+        auto deepFrames = buildTau5Frames(0.0, +1.0, true);
+        for (auto& c : deepFrames[0].cells) {
+            if (c.xHII == 0.0 && !c.isFleckPseudoEmission)
+                c.density *= 1000.0; // dense opaque ejecta screen (tau_es ~ 5000, tau_* >> 50)
+        }
+        MultiSnapshotLineDriver drvFfDeep(makeTau5Cfg(1.0, 100692.0, /*includeFreeFree=*/true));
+        drvFfDeep.processSnapshots(deepFrames);
+        double const eTotDeep = 4.0 * kPi * (
+            sumChannel(drvFfDeep.hAlphaTally(), ProvenanceChannel::HaUnscattered) +
+            sumChannel(drvFfDeep.hAlphaTally(), ProvenanceChannel::HaResScattered) +
+            sumChannel(drvFfDeep.hAlphaTally(), ProvenanceChannel::HaEsScattered));
+        esSurvDeep = eTotDeep / intrinsicHa;
+        AssertTrue(esSurvDeep < 1.0e-18,
+                   "Deep opaque shocked ejecta (tau_* >> 50) must thermalize completely (< 1e-18)");
+    }
+
+    // -------------------------------------------------------------------------
+    // Part C (RC-1D + t_breakout_s parser & auto-detection):
+    // -------------------------------------------------------------------------
+    {
+        // 1. Stage 8A snapshot with photosphere_rad_luminosity_erg_s + shocked 10^7 K cells + EUV fields:
+        std::string const snapS8A =
+            "{\"mode\":\"breakout\",\"time\":90000.0,\"R_star_cm\":6.88743e13,"
+            "\"photosphereRadius\":6.88743e13,"
+            "\"radiative_diagnostics\":{\"total_erad_erg\":5.0e50,\"photosphere_rad_luminosity_erg_s\":3.2e43},"
+            "\"cells\":[{\"cellID\":0,\"position\":[0,0,7.0e13],\"volume\":1.0e40,\"density\":1.0e-11,"
+            "\"temperature\":1.0e7,\"velocity\":[0,0,1.5e8],\"electronFraction\":1.0,"
+            "\"radiationTemperature\":4.2e4,\"euvEnergyDensity54eV\":125.5,"
+            "\"fateFractions\":[0,0,0,0,1,0]}]}";
+        SnapshotJsonParser p1(snapS8A);
+        LoadedSnapshotFile lf1 = p1.parse("synthetic_s8a.json");
+        AssertNear(lf1.photosphereRadLuminosity, 3.2e43, 1.0e30, "Parsed photosphere_rad_luminosity_erg_s");
+        AssertNear(lf1.frame.cells[0].radiationTemperature, 4.2e4, 1.0e-9, "Parsed radiationTemperature");
+        AssertNear(lf1.frame.cells[0].euvEnergyDensity54eV, 125.5, 1.0e-12, "Parsed euvEnergyDensity54eV");
+        double const lContS8A = EstimateCentralContinuumLuminosity(lf1);
+        AssertNear(lContS8A, 3.2e43, 1.0e30, "RC-1D must prefer photosphere_rad_luminosity_erg_s");
+
+        // 2. Legacy shocked snapshot WITHOUT photosphere_rad_luminosity_erg_s (must NOT spike to 10^53!):
+        std::string const snapLegacy =
+            "{\"mode\":\"breakout\",\"time\":108000.0,\"R_star_cm\":6.88743e13,"
+            "\"photosphereRadius\":6.88743e13,"
+            "\"radiative_diagnostics\":{\"total_erad_erg\":5.0e50},"
+            "\"cells\":[{\"cellID\":0,\"position\":[0,0,7.0e13],\"volume\":1.0e40,\"density\":1.0e-11,"
+            "\"temperature\":1.0e7,\"velocity\":[0,0,2.0e8],\"electronFraction\":1.0,"
+            "\"fateFractions\":[0,0,0,0,1,0]}]}";
+        SnapshotJsonParser p2(snapLegacy);
+        LoadedSnapshotFile lf2 = p2.parse("synthetic_legacy.json");
+        AssertTrue(lf2.photosphereRadLuminosity < 0.0, "Legacy snapshot has no photosphere_rad_luminosity_erg_s");
+        AssertTrue(lf2.frame.cells[0].radiationTemperature < 0.0 && lf2.frame.cells[0].euvEnergyDensity54eV < 0.0,
+                   "Legacy snapshot defaults T_rad and u_EUV to < 0");
+        double const lContLegacy = EstimateCentralContinuumLuminosity(lf2);
+        AssertTrue(lContLegacy >= 1.0e41 && lContLegacy <= 1.0e45,
+                   "RC-1D legacy fallback must stay physically bounded in [1e41, 1e45] erg/s");
+
+        // 3. Auto-detect t_breakout_s interpolation across r_sh = 0.8 R_* (t=90000 s) -> 1.2 R_* (t=108000 s):
+        LoadedSnapshotFile fPre = lf2;
+        fPre.frame.time = 90000.0;
+        fPre.frame.cells[0].position = Vector3D(0.0, 0.0, 0.8 * 6.88743e13);
+        LoadedSnapshotFile fPost = lf2;
+        fPost.frame.time = 108000.0;
+        fPost.frame.cells[0].position = Vector3D(0.0, 0.0, 1.2 * 6.88743e13);
+        double const tBoAuto = DetectShockBreakoutTimeSec({fPre, fPost});
+        AssertNear(tBoAuto, 99000.0, 1.0e-6, "Auto-detected t_breakout_s exact linear interpolation");
+    }
+
+    if (mpiRank == 0) {
+        std::cout << "[PASS 3] Stage 8A RC-1A/1B/1C/1D physics fixes (np=" << mpiSize
+                  << "): tau=5 photon_cons=" << std::fixed << std::setprecision(12)
+                  << ((eDir + eRes + eEs) / intrinsicHa)
+                  << ", phot_cons=" << ((eDirPhot + eResPhot + eEsPhot) / intrinsicHa + oneMinusExpNeg5 * fOccExact)
+                  << ", ff_csm_surv=" << std::setprecision(4) << esSurvCsm
+                  << ", ff_deep_surv=" << std::scientific << esSurvDeep
+                  << ", L4686/LHa(beta=0.25)=" << std::fixed << std::setprecision(4) << ratio4686OverHa
+                  << ", mirror_err=" << std::scientific << maxMirrorRel
+                  << ", mpi_err=" << mpiErrTau5 << std::endl;
     }
 }
 
@@ -1664,6 +2172,7 @@ int main(int argc, char* argv[])
         } else {
             TestThreeSnapshotAcceleratingShell(mpiRank, mpiSize);
             TestOblateAnd3DPlumePolarization(mpiRank, mpiSize);
+            TestStage8ARadiativeTransferFixes(mpiRank, mpiSize);
 #ifdef RICH_MPI
             MPI_Barrier(MPI_COMM_WORLD);
 #endif

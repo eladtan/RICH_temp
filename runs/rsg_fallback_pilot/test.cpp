@@ -13,6 +13,8 @@
 #include "source/newtonian/three_dimensional/default_cell_updater.hpp"
 #include "source/newtonian/three_dimensional/default_extensive_updater.hpp"
 #include "source/newtonian/three_dimensional/eulerian_3d.hpp"
+#include "source/newtonian/three_dimensional/Lagrangian3D.hpp"
+#include "source/newtonian/three_dimensional/RoundCells3D.hpp"
 #include "source/newtonian/three_dimensional/hdsim_3d.hpp"
 #include "source/newtonian/three_dimensional/simulation/Simulation.hpp"
 #include "source/newtonian/three_dimensional/simulation/steps/HydroStep.hpp"
@@ -43,6 +45,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -79,13 +82,15 @@ struct PilotConfig
     std::string opacity_dir;
     std::string uv_bracket = "fiducial_uv_cak";
     std::string eos_mode = "saha"; // "saha" or "ideal"
+    std::string mesh_motion = "eulerian"; // "eulerian", "hybrid_ale", "round", or "lagrangian"
 
     std::size_t n_shells = 0;         // 0 => mode default (10 in smoke, 16 in control/breakout)
     std::size_t n_ang = 0;            // 0 => mode default (24 in smoke, 40 in control/breakout)
     std::size_t cycles = 0;           // 0 => mode default (6 in smoke, 12 in control/breakout)
     std::size_t tracers_per_cell = 0; // 0 => mode default (4 in smoke, 8 in control/breakout)
 
-    double r_max_cm = 0.0;            // <= 0 => 4.5 * R_star
+    double r_max_cm = 0.0;            // <= 0 => r_max_rstar * R_star (or 4.5 * R_star)
+    double r_max_rstar = 0.0;         // > 0 => r_max_rstar * R_star when r_max_cm <= 0
     double r_soft_frac = 0.03;        // Plummer gravity softening radius / R_star
     double e_exp_erg = 1.0e51;
     double cfl = 0.25;
@@ -147,6 +152,7 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
     }
     cfg.uv_bracket = GetEnvString("RSG_PILOT_UV_BRACKET", cfg.uv_bracket);
     cfg.eos_mode = GetEnvString("RSG_PILOT_EOS", cfg.eos_mode);
+    cfg.mesh_motion = GetEnvString("RSG_PILOT_MESH_MOTION", cfg.mesh_motion);
     if (std::string v = GetEnvString("RSG_PILOT_R_SOFT_FRAC", ""); !v.empty())
         cfg.r_soft_frac = std::stod(v);
     if (std::string v = GetEnvString("RSG_PILOT_RUN_LINE_DRIVER", ""); !v.empty())
@@ -165,6 +171,8 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
         cfg.tracers_per_cell = static_cast<std::size_t>(std::stoull(v));
     if (std::string v = GetEnvString("RSG_PILOT_R_MAX", ""); !v.empty())
         cfg.r_max_cm = std::stod(v);
+    if (std::string v = GetEnvString("RSG_PILOT_R_MAX_RSTAR", ""); !v.empty())
+        cfg.r_max_rstar = std::stod(v);
     if (std::string v = GetEnvString("RSG_PILOT_E_EXP", ""); !v.empty())
         cfg.e_exp_erg = std::stod(v);
     if (std::string v = GetEnvString("RSG_PILOT_T_END_S", ""); !v.empty())
@@ -209,6 +217,8 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
             cfg.uv_bracket = val;
         else if (parse_flag("--eos=", val))
             cfg.eos_mode = val;
+        else if (parse_flag("--mesh_motion=", val))
+            cfg.mesh_motion = val;
         else if (parse_flag("--r_soft_frac=", val))
             cfg.r_soft_frac = std::stod(val);
         else if (parse_flag("--run_line_driver=", val))
@@ -226,6 +236,8 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
             cfg.tracers_per_cell = static_cast<std::size_t>(std::stoull(val));
         else if (parse_flag("--r_max=", val))
             cfg.r_max_cm = std::stod(val);
+        else if (parse_flag("--r_max_rstar=", val) || parse_flag("--r-max-rstar=", val))
+            cfg.r_max_rstar = std::stod(val);
         else if (parse_flag("--e_exp=", val))
             cfg.e_exp_erg = std::stod(val);
         else if (parse_flag("--cfl=", val))
@@ -269,6 +281,11 @@ PilotConfig ParsePilotConfig(int argc, char* argv[])
                "mode must be smoke, control, or breakout");
     AssertTrue(cfg.eos_mode == "saha" || cfg.eos_mode == "ideal",
                "eos must be saha or ideal");
+    AssertTrue(cfg.mesh_motion == "eulerian" || cfg.mesh_motion == "hybrid_ale" ||
+                   cfg.mesh_motion == "round" || cfg.mesh_motion == "lagrangian",
+               "mesh_motion must be eulerian, hybrid_ale, round, or lagrangian");
+    AssertTrue(std::isfinite(cfg.r_max_rstar) && cfg.r_max_rstar >= 0.0,
+               "r_max_rstar must be finite and >= 0");
     AssertTrue(cfg.r_soft_frac > 0.0 && cfg.r_soft_frac < 1.0,
                "r_soft_frac must be in (0, 1)");
     AssertTrue(cfg.n_shells >= 6, "n_shells must be >= 6");
@@ -336,6 +353,67 @@ public:
 private:
     rsg_pilot::RSGProfile1D const& profile_;
     double r_soft_cubed_;
+};
+
+// Core- and boundary-clamped ALE point motion:
+//   - w_i = 0 for r <= 0.25 R_* (explosion core) and r >= 0.99 r_outer (guard shell)
+//   - smooth C^1 cubic smoothstep ramp 0 -> 1 on [0.25, 0.50] R_*
+//   - smooth C^1 cubic smoothstep taper 1 -> 0 on [0.92, 0.99] r_outer
+//   - pure Lagrangian (w_i = v_i) across [0.50 R_*, 0.92 r_outer]
+//   - honors "freeze_mesh" stickers strictly (w_i = 0).
+class RadialDampedALE3D final : public PointMotion3D
+{
+public:
+    RadialDampedALE3D(double r_star_cm, double r_outer_cm, std::size_t freeze_sticker_slot)
+        : r_core_lo_(0.25 * r_star_cm),
+          r_core_hi_(0.50 * r_star_cm),
+          r_out_lo_(0.92 * r_outer_cm),
+          r_out_hi_(0.99 * r_outer_cm),
+          freeze_slot_(freeze_sticker_slot)
+    {}
+
+    void operator()(const Tessellation3D& tess,
+                    const vector<ComputationalCell3D>& cells,
+                    double /*time*/,
+                    vector<Vector3D>& res) const override
+    {
+        std::size_t const n = tess.GetPointNo();
+        res.resize(n);
+        auto smoothstep = [](double x) noexcept -> double {
+            double const t = std::clamp(x, 0.0, 1.0);
+            return t * t * (3.0 - 2.0 * t);
+        };
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (freeze_slot_ < MAX_STICKERS && cells[i].stickers[freeze_slot_])
+            {
+                res[i] = Vector3D(0.0, 0.0, 0.0);
+                continue;
+            }
+            Vector3D const p = tess.GetMeshPoint(i);
+            double const r = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+            if (r <= r_core_lo_ || r >= r_out_hi_)
+            {
+                res[i] = Vector3D(0.0, 0.0, 0.0);
+                continue;
+            }
+            double alpha = 1.0;
+            if (r < r_core_hi_)
+                alpha = smoothstep((r - r_core_lo_) / (r_core_hi_ - r_core_lo_));
+            else if (r > r_out_lo_)
+                alpha = smoothstep((r_out_hi_ - r) / (r_out_hi_ - r_out_lo_));
+            res[i] = cells[i].velocity * alpha;
+        }
+    }
+
+    bool MovedPoints() const override { return true; }
+
+private:
+    double r_core_lo_;
+    double r_core_hi_;
+    double r_out_lo_;
+    double r_out_hi_;
+    std::size_t freeze_slot_;
 };
 
 // Multigroup RSG + CSM opacity model (Thomson scattering + Kramers free-free/bound-free
@@ -717,6 +795,9 @@ struct PackedSnapshotCell
     double volume = 0.0;
     double density = 0.0;
     double temperature = 0.0;
+    double T_rad = 0.0;
+    double u_rad = 0.0;
+    double u_euv_54ev = 0.0;
     double vx = 0.0;
     double vy = 0.0;
     double vz = 0.0;
@@ -726,11 +807,14 @@ struct PackedSnapshotCell
     double Y_He = 0.0;
     double fates[rsg_pilot::kFateCount]{};
 };
+static_assert(std::is_trivially_copyable_v<PackedSnapshotCell>,
+              "PackedSnapshotCell must remain trivially copyable for MPI_Gatherv");
 
 struct RunSummary
 {
     std::string model_name;
     std::string mode;
+    std::string mesh_motion;
     std::string opacity_backend;
     std::string eos_mode;
     double r_soft_frac = 0.03;
@@ -752,6 +836,8 @@ struct RunSummary
     double max_vr_kms = 0.0;
     double csm_mean_vr_kms = 0.0;
     double total_erad_erg = 0.0;
+    double photosphere_rad_luminosity_erg_s = 0.0;
+    double max_cm_offset = 0.0;
     std::array<double, rsg_pilot::kFateCount> hydro_fate_mass_g{};
     std::array<double, rsg_pilot::kFateCount> csm_fate_mass_g{};
     MassBudgetSummary tracker_init_budget{};
@@ -791,6 +877,7 @@ void WriteSnapshotFrameJSON(
     std::string const& filepath,
     rsg_pilot::RSGProfile1D const& profile,
     std::string const& mode,
+    std::string const& mesh_motion,
     bool plumes_enabled,
     double e_exp_erg,
     std::size_t cycle,
@@ -798,6 +885,7 @@ void WriteSnapshotFrameJSON(
     double dt_s,
     Tessellation3D const& tess,
     std::vector<ComputationalCell3D> const& cells,
+    std::vector<double> const& group_boundaries,
     std::array<std::size_t, rsg_pilot::kFateCount> const& fate_slots,
     std::size_t xh_slot,
     RunSummary const& diag_summary)
@@ -809,6 +897,7 @@ void WriteSnapshotFrameJSON(
     MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 #endif
 
+    double const e_heii_threshold = 54.0 * rsg_pilot::kEvToErg;
     std::size_t const n_local = tess.GetPointNo();
     std::vector<PackedSnapshotCell> local_packed(n_local);
     for (std::size_t i = 0; i < n_local; ++i)
@@ -824,6 +913,15 @@ void WriteSnapshotFrameJSON(
         pc.volume = tess.GetVolume(i);
         pc.density = cells[i].density;
         pc.temperature = cells[i].temperature;
+        pc.u_rad = std::max(pc.density * cells[i].Erad, 0.0);
+        pc.T_rad = std::pow(pc.u_rad / rsg_pilot::kRadiationConstant, 0.25);
+        double u_euv = 0.0;
+        for (std::size_t g = 0; g < ENERGY_GROUPS_NUM && g + 1 < group_boundaries.size(); ++g)
+        {
+            if (group_boundaries[g] >= e_heii_threshold)
+                u_euv += std::max(pc.density * cells[i].Eg[g], 0.0);
+        }
+        pc.u_euv_54ev = u_euv;
         pc.vx = cells[i].velocity.x;
         pc.vy = cells[i].velocity.y;
         pc.vz = cells[i].velocity.z;
@@ -832,7 +930,8 @@ void WriteSnapshotFrameJSON(
                      : 0.0;
         pc.X_H = cells[i].tracers[xh_slot];
         pc.Y_He = profile.Y_He;
-        pc.x_e = rsg_pilot::ComputeElectronFractionSaha(pc.density, pc.temperature, pc.X_H, pc.Y_He);
+        double const T_ion = std::max(pc.temperature, pc.T_rad);
+        pc.x_e = rsg_pilot::ComputeElectronFractionSaha(pc.density, T_ion, pc.X_H, pc.Y_He);
         for (std::size_t k = 0; k < rsg_pilot::kFateCount; ++k)
             pc.fates[k] = cells[i].tracers[fate_slots[k]];
     }
@@ -868,6 +967,21 @@ void WriteSnapshotFrameJSON(
                   return a.cell_id < b.cell_id;
               });
 
+    // Rank-invariant photospheric radiative luminosity L_rad_phot = pi * R_*^2 * c * <u_rad>_{0.85..1.35 R_*}.
+    double phot_u_sum = 0.0;
+    double phot_vol = 0.0;
+    for (PackedSnapshotCell const& pc : all_packed)
+    {
+        if (pc.r >= 0.85 * profile.R_star_cm && pc.r <= 1.35 * profile.R_star_cm)
+        {
+            phot_u_sum += pc.u_rad * pc.volume;
+            phot_vol += pc.volume;
+        }
+    }
+    double const u_rad_phot = (phot_vol > 0.0) ? (phot_u_sum / phot_vol) : 0.0;
+    double const L_rad_phot = rsg_pilot::kPi * profile.R_star_cm * profile.R_star_cm *
+                              rsg_pilot::kSpeedOfLight * u_rad_phot;
+
     std::ofstream out(filepath);
     if (!out)
         throw std::runtime_error("Failed to open snapshot JSON for writing: " + filepath);
@@ -878,6 +992,7 @@ void WriteSnapshotFrameJSON(
     out << "  \"model_name\": \"" << profile.model_name << "\",\n";
     out << "  \"family\": \"" << profile.family << "\",\n";
     out << "  \"mode\": \"" << mode << "\",\n";
+    out << "  \"mesh_motion\": \"" << mesh_motion << "\",\n";
     out << "  \"eos\": \"" << diag_summary.eos_mode << "\",\n";
     out << "  \"r_soft_frac\": " << diag_summary.r_soft_frac << ",\n";
     out << "  \"plumes_enabled\": " << (plumes_enabled ? "true" : "false") << ",\n";
@@ -920,7 +1035,8 @@ void WriteSnapshotFrameJSON(
     out << "    \"rad_dv_env_max_cms\": " << diag_summary.rad_diag.cumulative_max_dv_rad_env_cms << ",\n";
     out << "    \"rad_dv_csm_max_cms\": " << diag_summary.rad_diag.cumulative_max_dv_rad_csm_cms << ",\n";
     out << "    \"rad_dv_csm_cum_mean_cms\": " << diag_summary.rad_diag.cumulative_mean_dv_rad_csm_cms << ",\n";
-    out << "    \"total_erad_erg\": " << diag_summary.total_erad_erg << "\n";
+    out << "    \"total_erad_erg\": " << diag_summary.total_erad_erg << ",\n";
+    out << "    \"photosphere_rad_luminosity_erg_s\": " << L_rad_phot << "\n";
     out << "  },\n";
 
     out << "  \"cells\": [\n";
@@ -933,6 +1049,8 @@ void WriteSnapshotFrameJSON(
             << ", \"volume\": " << pc.volume
             << ", \"density\": " << pc.density
             << ", \"temperature\": " << pc.temperature
+            << ", \"radiationTemperature\": " << pc.T_rad
+            << ", \"euvEnergyDensity54eV\": " << pc.u_euv_54ev
             << ", \"velocity\": [" << pc.vx << ", " << pc.vy << ", " << pc.vz << "]"
             << ", \"v_r\": " << pc.v_r
             << ", \"electronFraction\": " << pc.x_e
@@ -974,7 +1092,10 @@ RunSummary RunPilotSimulation(
     ComputationalCell3D::tracerNames =
         PassiveFateTracers::BuildSortedTracerNames(base_tracers, fate_list);
     PassiveFateTracers::Configure(ComputationalCell3D::tracerNames);
+    bool const use_hybrid_freeze_sticker = (cfg.mesh_motion == "hybrid_ale");
     ComputationalCell3D::stickerNames.clear();
+    if (use_hybrid_freeze_sticker)
+        ComputationalCell3D::stickerNames.push_back("freeze_mesh");
 
     AssertTrue(std::is_sorted(ComputationalCell3D::tracerNames.begin(),
                               ComputationalCell3D::tracerNames.end()),
@@ -993,18 +1114,14 @@ RunSummary RunPilotSimulation(
         fate_slots[k] = find_slot(rsg_pilot::kSortedFateNames[k]);
 
     // Build deterministic 3D concentric spherical-shell Fibonacci mesh.
-    double const r_outer = (cfg.r_max_cm > 0.0) ? cfg.r_max_cm : (4.5 * profile.R_star_cm);
+    double const r_outer = (cfg.r_max_cm > 0.0)
+                               ? cfg.r_max_cm
+                               : ((cfg.r_max_rstar > 0.0) ? (cfg.r_max_rstar * profile.R_star_cm)
+                                                          : (4.5 * profile.R_star_cm));
+    AssertTrue(r_outer >= 1.5 * profile.R_star_cm, "r_outer must be >= 1.5 * R_star");
     Vector3D ll, ur;
     std::vector<Vector3D> const global_points =
         BuildConcentricFibonacciPoints(profile.R_star_cm, r_outer, cfg.n_shells, cfg.n_ang, ll, ur);
-
-    // Precompute exact cell_id -> radius map for excursion diagnostics.
-    std::vector<double> global_cell_radii(global_points.size(), 0.0);
-    for (std::size_t idx = 0; idx < global_points.size(); ++idx)
-    {
-        Vector3D const& p = global_points[idx];
-        global_cell_radii[idx] = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
-    }
 
     std::vector<Vector3D> local_points;
     if (rank == 0)
@@ -1020,10 +1137,10 @@ RunSummary RunPilotSimulation(
     tess.Build(local_points);
 #endif
 
-    std::size_t const n_owned = tess.GetPointNo();
-    std::size_t n_global_check = n_owned;
+    std::size_t const n_owned_init = tess.GetPointNo();
+    std::size_t n_global_check = n_owned_init;
 #ifdef RICH_MPI
-    unsigned long long local_n_ull = static_cast<unsigned long long>(n_owned);
+    unsigned long long local_n_ull = static_cast<unsigned long long>(n_owned_init);
     unsigned long long global_n_ull = 0;
     MPI_Allreduce(&local_n_ull, &global_n_ull, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     n_global_check = static_cast<std::size_t>(global_n_ull);
@@ -1100,13 +1217,15 @@ RunSummary RunPilotSimulation(
     }
     EquationOfState& eos = *eos_ptr;
 
-    // Populate initial primitive cells from RSG HDF5 profile.
-    std::vector<ComputationalCell3D> init_cells(n_owned);
-    for (std::size_t i = 0; i < n_owned; ++i)
+    // Populate initial primitive cells from RSG HDF5 profile and record exact t=0 centroid radii.
+    std::vector<double> global_init_cm_radii(global_points.size(), 0.0);
+    std::vector<ComputationalCell3D> init_cells(n_owned_init);
+    for (std::size_t i = 0; i < n_owned_init; ++i)
     {
         Vector3D const mp = tess.GetMeshPoint(i);
         Vector3D const cm = tess.GetCellCM(i);
         init_cells[i].ID = resolve_global_id(mp);
+        global_init_cm_radii[init_cells[i].ID] = std::sqrt(cm.x * cm.x + cm.y * cm.y + cm.z * cm.z);
 
         rsg_pilot::RSGSample3D const s =
             rsg_pilot::SampleRSGProfile3D(profile, cm, cfg.enable_plumes);
@@ -1126,6 +1245,13 @@ RunSummary RunPilotSimulation(
         }
 
         init_cells[i].tracers.fill(0.0);
+        init_cells[i].stickers.fill(false);
+        if (use_hybrid_freeze_sticker)
+        {
+            double const r_mp = std::sqrt(mp.x * mp.x + mp.y * mp.y + mp.z * mp.z);
+            if (r_mp <= 0.25 * profile.R_star_cm || r_mp >= 0.99 * r_outer)
+                init_cells[i].stickers[0] = true;
+        }
         init_cells[i].tracers[xh_slot] = profile.X_H;
         for (std::size_t k = 0; k < rsg_pilot::kFateCount; ++k)
             init_cells[i].tracers[fate_slots[k]] = s.fates[k];
@@ -1146,6 +1272,10 @@ RunSummary RunPilotSimulation(
             init_cells[i].Eg[g] = std::max(ug / init_cells[i].density, init_cells[i].Erad * 1e-10);
         }
     }
+#ifdef RICH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, global_init_cm_radii.data(),
+                  static_cast<int>(global_init_cm_radii.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
 
     // In breakout mode, inject E_exp (40% radial kinetic + 60% thermal/radiation) smoothly inside r < 0.25 * R_star.
     if (run_mode == "breakout" && cfg.e_exp_erg > 0.0)
@@ -1153,7 +1283,7 @@ RunSummary RunPilotSimulation(
         double const r_inj = 0.25 * profile.R_star_cm;
         double local_V_inj = 0.0;
         double local_M_inj = 0.0;
-        for (std::size_t i = 0; i < n_owned; ++i)
+        for (std::size_t i = 0; i < n_owned_init; ++i)
         {
             Vector3D const cm = tess.GetCellCM(i);
             double const r = std::sqrt(cm.x * cm.x + cm.y * cm.y + cm.z * cm.z);
@@ -1176,7 +1306,7 @@ RunSummary RunPilotSimulation(
         double const v_kick = std::sqrt(2.0 * E_kin / local_M_inj);
         double const du_th_rad = E_th_rad / local_V_inj;
 
-        for (std::size_t i = 0; i < n_owned; ++i)
+        for (std::size_t i = 0; i < n_owned_init; ++i)
         {
             Vector3D const cm = tess.GetCellCM(i);
             double const r = std::sqrt(cm.x * cm.x + cm.y * cm.y + cm.z * cm.z);
@@ -1250,7 +1380,34 @@ RunSummary RunPilotSimulation(
     RadialProfileGravity3D grav_acc(profile, cfg.r_soft_frac * profile.R_star_cm);
     ConservativeForce3D force(grav_acc, false);
     auto tsf = std::make_shared<CourantFriedrichsLewy>(cfg.cfl, 1.0, force);
-    Eulerian3D pm;
+
+    std::unique_ptr<PointMotion3D> base_pm_ptr;
+    std::unique_ptr<PointMotion3D> pm_ptr;
+    if (cfg.mesh_motion == "eulerian")
+    {
+        pm_ptr = std::make_unique<Eulerian3D>();
+    }
+    else if (cfg.mesh_motion == "hybrid_ale")
+    {
+        base_pm_ptr = std::make_unique<RadialDampedALE3D>(profile.R_star_cm, r_outer, 0);
+        auto rc = std::make_unique<RoundCells3D>(
+            *base_pm_ptr, eos, 1.0, 0.05, false, 0.0, 0.01,
+            std::vector<std::string>{"freeze_mesh"});
+        rc->SetRelativeVelocitySpeed(true);
+        pm_ptr = std::move(rc);
+    }
+    else if (cfg.mesh_motion == "round")
+    {
+        base_pm_ptr = std::make_unique<Lagrangian3D>();
+        auto rc = std::make_unique<RoundCells3D>(*base_pm_ptr, eos, 1.0, 0.05);
+        rc->SetRelativeVelocitySpeed(true);
+        pm_ptr = std::move(rc);
+    }
+    else
+    {
+        pm_ptr = std::make_unique<Lagrangian3D>();
+    }
+    PointMotion3D& pm = *pm_ptr;
 
     // Pass new_start=false so Simulation preserves our exact rank-invariant cell IDs.
     Simulation simulation(tess, init_cells, eos, false);
@@ -1296,7 +1453,7 @@ RunSummary RunPilotSimulation(
 
     // Compute initial total hydro mass globally.
     double initial_mass = 0.0;
-    for (std::size_t i = 0; i < n_owned; ++i)
+    for (std::size_t i = 0; i < n_owned_init; ++i)
         initial_mass += simulation.getExtensives()[i].mass;
 #ifdef RICH_MPI
     MPI_Allreduce(MPI_IN_PLACE, &initial_mass, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -1316,9 +1473,10 @@ RunSummary RunPilotSimulation(
     std::vector<multi_snapshot_line::SnapshotFrame> line_frames;
     auto capture_line_frame = [&](double frame_time, double frame_dt) {
         auto const& cur_cells = simulation.getCells();
+        std::size_t const n_cur = tess.GetPointNo();
         double local_phot_u_sum = 0.0;
         double local_phot_vol = 0.0;
-        for (std::size_t idx = 0; idx < n_owned; ++idx)
+        for (std::size_t idx = 0; idx < n_cur; ++idx)
         {
             Vector3D const cm = tess.GetCellCM(idx);
             double const r = std::sqrt(cm.x * cm.x + cm.y * cm.y + cm.z * cm.z);
@@ -1346,9 +1504,9 @@ RunSummary RunPilotSimulation(
         frame.center = Vector3D(0.0, 0.0, 0.0);
         frame.photosphereRadius = profile.R_star_cm;
         frame.centralContinuumLuminosity = l_cont;
-        frame.cells.reserve(n_owned);
+        frame.cells.reserve(n_cur);
 
-        for (std::size_t idx = 0; idx < n_owned; ++idx)
+        for (std::size_t idx = 0; idx < n_cur; ++idx)
         {
             ComputationalCell3D const& cell = cur_cells[idx];
             multi_snapshot_line::SnapshotCellState sc;
@@ -1400,7 +1558,9 @@ RunSummary RunPilotSimulation(
     auto write_periodic_snapshot = [&](std::size_t cyc_now, double t_now, double dt_now) {
         auto const& cur_cells = simulation.getCells();
         auto const& cur_exts = simulation.getExtensives();
+        std::size_t const n_cur = tess.GetPointNo();
         RunSummary snap_diag;
+        snap_diag.mesh_motion = cfg.mesh_motion;
         snap_diag.eos_mode = cfg.eos_mode;
         snap_diag.r_soft_frac = cfg.r_soft_frac;
         snap_diag.rad_diag = rad_diag;
@@ -1408,7 +1568,7 @@ RunSummary RunPilotSimulation(
         double loc_erad = 0.0;
         double loc_simp = 0.0;
         std::array<double, rsg_pilot::kFateCount> loc_fm{};
-        for (std::size_t idx = 0; idx < n_owned; ++idx)
+        for (std::size_t idx = 0; idx < n_cur; ++idx)
         {
             loc_m += cur_exts[idx].mass;
             loc_erad += cur_exts[idx].Erad;
@@ -1444,10 +1604,10 @@ RunSummary RunPilotSimulation(
         pfname << periodic_dir << "/snapshot_c"
                << std::setw(6) << std::setfill('0') << cyc_now << ".json";
         last_periodic_snap_path = pfname.str();
-        WriteSnapshotFrameJSON(last_periodic_snap_path, profile, run_mode, cfg.enable_plumes,
+        WriteSnapshotFrameJSON(last_periodic_snap_path, profile, run_mode, cfg.mesh_motion, cfg.enable_plumes,
                                (run_mode == "breakout" ? cfg.e_exp_erg : 0.0),
                                cyc_now, t_now, std::max(dt_now, 1.0),
-                               tess, cur_cells, fate_slots, xh_slot, snap_diag);
+                               tess, cur_cells, group_boundaries, fate_slots, xh_slot, snap_diag);
         last_snap_time = t_now;
         last_snap_cycle = cyc_now;
         ++periodic_snapshots_written;
@@ -1494,6 +1654,7 @@ RunSummary RunPilotSimulation(
     RunSummary summary;
     summary.model_name = profile.model_name;
     summary.mode = run_mode;
+    summary.mesh_motion = cfg.mesh_motion;
     summary.opacity_backend = opacity_backend_label;
     summary.eos_mode = cfg.eos_mode;
     summary.r_soft_frac = cfg.r_soft_frac;
@@ -1506,6 +1667,9 @@ RunSummary RunPilotSimulation(
 
     double local_mass = 0.0;
     double local_erad = 0.0;
+    double local_phot_u_sum = 0.0;
+    double local_phot_vol = 0.0;
+    double local_max_cm_offset = 0.0;
     double local_min_rho = std::numeric_limits<double>::infinity();
     double local_min_p = std::numeric_limits<double>::infinity();
     double local_min_T = std::numeric_limits<double>::infinity();
@@ -1520,13 +1684,26 @@ RunSummary RunPilotSimulation(
 
     auto const& final_cells = simulation.getCells();
     auto const& final_exts = simulation.getExtensives();
+    std::size_t const n_final = tess.GetPointNo();
 
-    for (std::size_t i = 0; i < n_owned; ++i)
+    for (std::size_t i = 0; i < n_final; ++i)
     {
         ComputationalCell3D const& c = final_cells[i];
         Conserved3D const& e = final_exts[i];
         Vector3D const cm = tess.GetCellCM(i);
+        Vector3D const mp = tess.GetMeshPoint(i);
         double const r = std::sqrt(cm.x * cm.x + cm.y * cm.y + cm.z * cm.z);
+        double const vol = tess.GetVolume(i);
+        double const cell_R = std::max(tess.GetWidth(i), 1e-30);
+        Vector3D const cm_diff = cm - mp;
+        double const cm_off =
+            std::sqrt(cm_diff.x * cm_diff.x + cm_diff.y * cm_diff.y + cm_diff.z * cm_diff.z) / cell_R;
+        local_max_cm_offset = std::max(local_max_cm_offset, cm_off);
+        if (r >= 0.85 * profile.R_star_cm && r <= 1.35 * profile.R_star_cm)
+        {
+            local_phot_u_sum += std::max(c.density * c.Erad, 0.0) * vol;
+            local_phot_vol += vol;
+        }
 
         AssertTrue(std::isfinite(c.density) && c.density > 0.0, "Non-positive or NaN density");
         AssertTrue(std::isfinite(c.pressure) && c.pressure > 0.0, "Non-positive or NaN pressure");
@@ -1575,6 +1752,9 @@ RunSummary RunPilotSimulation(
 #ifdef RICH_MPI
     MPI_Allreduce(MPI_IN_PLACE, &local_mass, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &local_erad, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &local_phot_u_sum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &local_phot_vol, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &local_max_cm_offset, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &local_min_rho, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &local_min_p, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &local_min_T, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
@@ -1602,11 +1782,17 @@ RunSummary RunPilotSimulation(
     summary.max_vr_kms = local_max_vr * 1e-5;
     summary.csm_mean_vr_kms = (local_csm_mass > 0.0) ? ((local_csm_vr_num / local_csm_mass) * 1e-5) : 0.0;
     summary.total_erad_erg = local_erad;
+    double const u_phot_final = (local_phot_vol > 0.0) ? (local_phot_u_sum / local_phot_vol) : 0.0;
+    summary.photosphere_rad_luminosity_erg_s =
+        rsg_pilot::kPi * profile.R_star_cm * profile.R_star_cm * rsg_pilot::kSpeedOfLight * u_phot_final;
+    summary.max_cm_offset = local_max_cm_offset;
     summary.hydro_fate_mass_g = local_fate_mass;
     summary.csm_fate_mass_g = local_csm_fate_mass;
 
     if (attach_tracker)
     {
+        tracker.syncTracerOwnership(tess, final_cells);
+
         summary.tracker_init_budget = init_budget;
         summary.tracker_final_budget = tracker.computeGlobalMassBudget();
         summary.tracker_stats = tracker.stats();
@@ -1625,23 +1811,38 @@ RunSummary RunPilotSimulation(
         }
         summary.max_tracker_class_rel_err = max_cls_err;
 
+        // Build live host cell_id -> centroid radius map for exact moving-mesh & Eulerian excursions.
+        std::unordered_map<std::uint64_t, double> live_radius_by_id;
+        live_radius_by_id.reserve(n_final);
+        for (std::size_t i = 0; i < n_final; ++i)
+        {
+            Vector3D const cm = tess.GetCellCM(i);
+            live_radius_by_id[static_cast<std::uint64_t>(final_cells[i].ID)] =
+                std::sqrt(cm.x * cm.x + cm.y * cm.y + cm.z * cm.z);
+        }
+
         // Excursion & return/escape counts across active tracers.
         unsigned long long local_moved = 0;
         unsigned long long local_inward = 0;
         unsigned long long local_outward = 0;
         unsigned long long local_ret_star = 0;
         unsigned long long local_esc_outer = 0;
+        double const move_tol_cm = 1.0e-6 * profile.R_star_cm;
         for (MassTracer const& tr : tracker.tracers())
         {
-            if (tr.hop_count > 0)
-                ++local_moved;
-            if (tr.parent_cell_id < global_cell_radii.size() &&
-                tr.host_cell_id < global_cell_radii.size())
+            if (tr.parent_cell_id < global_init_cm_radii.size())
             {
-                double const r0 = global_cell_radii[tr.parent_cell_id];
-                double const r1 = global_cell_radii[tr.host_cell_id];
-                if (tr.hop_count > 0)
+                double const r0 = global_init_cm_radii[tr.parent_cell_id];
+                auto const it_r1 = live_radius_by_id.find(tr.host_cell_id);
+                double const r1 = (it_r1 != live_radius_by_id.end())
+                                      ? it_r1->second
+                                      : ((tr.host_cell_id < global_init_cm_radii.size())
+                                             ? global_init_cm_radii[tr.host_cell_id]
+                                             : r0);
+                bool const moved = (tr.hop_count > 0) || (std::abs(r1 - r0) > move_tol_cm);
+                if (moved)
                 {
+                    ++local_moved;
                     if (r1 < r0)
                         ++local_inward;
                     else if (r1 > r0)
@@ -1651,6 +1852,10 @@ RunSummary RunPilotSimulation(
                     ++local_ret_star;
                 if (r0 <= 0.95 * r_outer && r1 > 0.95 * r_outer)
                     ++local_esc_outer;
+            }
+            else if (tr.hop_count > 0)
+            {
+                ++local_moved;
             }
         }
         local_esc_outer += tracker.exitedTracers().size();
@@ -1781,17 +1986,17 @@ RunSummary RunPilotSimulation(
         fname << snapshot_dir << "/snapshot_" << profile.model_name << "_" << run_mode
               << "_cycle_" << std::setw(4) << std::setfill('0') << simulation.GetCycle() << ".json";
         summary.last_snapshot_path = fname.str();
-        WriteSnapshotFrameJSON(summary.last_snapshot_path, profile, run_mode, cfg.enable_plumes,
+        WriteSnapshotFrameJSON(summary.last_snapshot_path, profile, run_mode, cfg.mesh_motion, cfg.enable_plumes,
                                (run_mode == "breakout" ? cfg.e_exp_erg : 0.0),
                                simulation.GetCycle(), simulation.GetTime(), last_dt,
-                               tess, simulation.getCells(), fate_slots, xh_slot, summary);
+                               tess, simulation.getCells(), group_boundaries, fate_slots, xh_slot, summary);
         summary.snapshots_written = 1;
     }
 
     if (capture_state_for_bitwise)
     {
-        summary.owned_cells.assign(final_cells.begin(), final_cells.begin() + static_cast<std::ptrdiff_t>(n_owned));
-        summary.owned_extensives.assign(final_exts.begin(), final_exts.begin() + static_cast<std::ptrdiff_t>(n_owned));
+        summary.owned_cells.assign(final_cells.begin(), final_cells.begin() + static_cast<std::ptrdiff_t>(n_final));
+        summary.owned_extensives.assign(final_exts.begin(), final_exts.begin() + static_cast<std::ptrdiff_t>(n_final));
     }
 
     return summary;
@@ -1859,6 +2064,9 @@ void VerifySnapshotFile(std::string const& path, std::size_t expected_cells, int
             std::string const txt = ss.str();
             bool const has_schema = txt.find("\"rsg_pilot_snapshot_v1\"") != std::string::npos;
             bool const has_budget = txt.find("\"global_fate_mass_budget\"") != std::string::npos;
+            bool const has_trad = txt.find("\"radiationTemperature\":") != std::string::npos;
+            bool const has_euv = txt.find("\"euvEnergyDensity54eV\":") != std::string::npos;
+            bool const has_lphot = txt.find("\"photosphere_rad_luminosity_erg_s\":") != std::string::npos;
             bool const has_ncells =
                 txt.find("\"n_cells\": " + std::to_string(expected_cells)) != std::string::npos;
             std::size_t cell_entries = 0;
@@ -1868,7 +2076,8 @@ void VerifySnapshotFile(std::string const& path, std::size_t expected_cells, int
                 ++cell_entries;
                 pos += 10;
             }
-            if (!(has_schema && has_budget && has_ncells && cell_entries == expected_cells))
+            if (!(has_schema && has_budget && has_trad && has_euv && has_lphot &&
+                  has_ncells && cell_entries == expected_cells))
                 ok = 0;
         }
     }
@@ -1916,6 +2125,7 @@ void PrintRunSummary(RunSummary const& s, int rank, int nprocs)
               << "RSG_PILOT_RUN"
               << " model=" << s.model_name
               << " mode=" << s.mode
+              << " mesh_motion=" << s.mesh_motion
               << " eos=" << s.eos_mode
               << " r_soft=" << s.r_soft_frac
               << " groups=" << s.num_energy_groups
@@ -1943,7 +2153,9 @@ void PrintRunSummary(RunSummary const& s, int rank, int nprocs)
               << " ret_star=" << s.tracers_returned_to_star
               << " esc_out=" << s.tracers_escaped_outer
               << " csm_M_ret_Msun=" << (s.csm_fate_mass_g[4] / rsg_pilot::kSolarMass)
-              << " csm_M_esc_Msun=" << (s.csm_fate_mass_g[1] / rsg_pilot::kSolarMass);
+              << " csm_M_esc_Msun=" << (s.csm_fate_mass_g[1] / rsg_pilot::kSolarMass)
+              << " L_phot_rad=" << s.photosphere_rad_luminosity_erg_s
+              << " max_cm_off=" << s.max_cm_offset;
     if (s.line_driver_ran)
     {
         std::cout << " line_frames=" << s.line_frames_processed

@@ -25,6 +25,105 @@ CaseBRecombinationRates ComputeCaseBRecombinationRates(double temperatureK)
     return rates;
 }
 
+namespace
+{
+
+double PlanckEuvEnergyDensity54eV(double radiationTemperatureK)
+{
+    constexpr double kRadiationConstantA = 7.565733250033928e-15; // [erg cm^-3 K^-4]
+    constexpr double kChiHeIIOverKbK = 6.31491908e5;              // 54.41776 eV / k_B [K]
+    constexpr double kFifteenOverPi4 = 0.15398973382026503;       // 15 / pi^4
+
+    if (!std::isfinite(radiationTemperatureK) || !(radiationTemperatureK > 0.0))
+        return 0.0;
+    double const x0 = kChiHeIIOverKbK / radiationTemperatureK;
+    if (x0 > 500.0)
+        return 0.0;
+
+    // Exact Bose-Einstein tail series: int_{x0}^{inf} x^3/(e^x - 1) dx
+    // = sum_{m=1}^{inf} exp(-m*x0) / m^4 * ((m*x0)^3 + 3*(m*x0)^2 + 6*(m*x0) + 6).
+    double integral = 0.0;
+    for (int m = 1; m <= 12; ++m) {
+        double const dm = static_cast<double>(m);
+        double const mx = dm * x0;
+        if (mx > 700.0)
+            break;
+        double const invM4 = 1.0 / (dm * dm * dm * dm);
+        integral += std::exp(-mx) * invM4 * (mx * mx * mx + 3.0 * mx * mx + 6.0 * mx + 6.0);
+    }
+    double const t2 = radiationTemperatureK * radiationTemperatureK;
+    double const frac = std::clamp(kFifteenOverPi4 * integral, 0.0, 1.0);
+    return (kRadiationConstantA * t2 * t2) * frac;
+}
+
+} // anonymous namespace
+
+double ComputePhotoionizedHeIIIFraction(SnapshotCellState const& cell,
+                                        double nElectron,
+                                        double xElectron)
+{
+    // Physical CGS constants for He II <-> He III photoionization & Saha equilibrium:
+    constexpr double kEvToErg = 1.602176634e-12;
+    constexpr double kBoltzmannEvPerK = 8.617333262e-5;
+    constexpr double kChiHeIIEv = 54.41776;
+    constexpr double kChiHeIIOverKbK = kChiHeIIEv / kBoltzmannEvPerK; // 6.314919e5 K
+    constexpr double kSigmaHeIIThresholdCm2 = 1.576e-18;              // sigma_0(H) / Z^2 (Z=2)
+    constexpr double kSahaPrefactorCm3K32 = 2.414683e15;              // (2*pi*m_e*k_B / h^2)^(3/2)
+
+    double const xeClamped = std::clamp(std::isfinite(xElectron) ? xElectron : 0.0, 0.0, 1.0);
+    if (!std::isfinite(nElectron) || !(nElectron > 0.0) || !(xeClamped > 0.0))
+        return 0.0;
+
+    bool const hasTrad = (cell.radiationTemperature > 0.0 && std::isfinite(cell.radiationTemperature));
+    bool const hasEuv = (cell.euvEnergyDensity54eV >= 0.0 && std::isfinite(cell.euvEnergyDensity54eV));
+
+    // 100% backward compatibility with legacy Stage 6D/7A snapshots lacking T_rad and u_EUV:
+    if (!hasTrad && !hasEuv) {
+        double const arg = std::clamp((cell.temperature - 3.5e4) / 5.0e3, -60.0, 60.0);
+        double const logistic = 1.0 / (1.0 + std::exp(-arg));
+        return xeClamped * logistic;
+    }
+
+    double const tGas = (std::isfinite(cell.temperature) && cell.temperature > 0.0) ? cell.temperature : 1.0e4;
+    double const tIon = hasTrad ? std::max(tGas, cell.radiationTemperature) : tGas;
+
+    // 1. Photoionization equilibrium R_pi / (R_pi + R_rec) from EUV photons (h*nu >= 54.42 eV):
+    double const uEuv = hasEuv
+        ? std::max(0.0, cell.euvEnergyDensity54eV)
+        : PlanckEuvEnergyDensity54eV(cell.radiationTemperature);
+
+    double xPi = 0.0;
+    if (uEuv > 0.0) {
+        double const tColor = std::max(tIon, 5.0e4);
+        double const eBarEv = std::clamp(kChiHeIIEv + kBoltzmannEvPerK * tColor, 65.0, 250.0);
+        double const eBarErg = eBarEv * kEvToErg;
+        double const thresholdRatio = kChiHeIIEv / eBarEv;
+        double const sigmaEff = kSigmaHeIIThresholdCm2 * thresholdRatio * thresholdRatio * thresholdRatio;
+        double const nPhotonEuv = uEuv / eBarErg;
+        double const rPi = line_provenance::kSpeedOfLight * sigmaEff * nPhotonEuv;
+
+        // Case-B total He III -> He II recombination coefficient (Osterbrock & Ferland 2006):
+        double const t4 = std::clamp(tGas * 1.0e-4, 0.4, 25.0);
+        double const alphaBHeIII = 1.53e-12 * std::pow(t4, -0.76);
+        double const rRec = alphaBHeIII * nElectron;
+        double const denom = rPi + rRec;
+        if (denom > 0.0)
+            xPi = std::clamp(rPi / denom, 0.0, 1.0);
+    }
+
+    // 2. Thermal Saha equilibrium floor at T_ion = max(T_gas, T_rad) (2*g_HeIII/g_HeII = 1):
+    double xSaha = 0.0;
+    double const exponent = kChiHeIIOverKbK / tIon;
+    if (exponent < 700.0) {
+        double const sHeII = kSahaPrefactorCm3K32 * std::pow(tIon, 1.5) * std::exp(-exponent);
+        double const denom = sHeII + nElectron;
+        if (denom > 0.0)
+            xSaha = std::clamp(sHeII / denom, 0.0, 1.0);
+    }
+
+    return std::clamp(std::max(xPi, xSaha), 0.0, 1.0);
+}
+
 CellRadiationProperties ComputeCellRadiationProperties(SnapshotCellState const& cell)
 {
     CellRadiationProperties props;
@@ -52,10 +151,7 @@ CellRadiationProperties ComputeCellRadiationProperties(SnapshotCellState const& 
     if (cell.xHeIII >= 0.0 && std::isfinite(cell.xHeIII)) {
         xHeIIIEff = std::clamp(cell.xHeIII, 0.0, 1.0);
     } else {
-        // Smooth thermal-ionization proxy for He III (negligible below ~1.5e4 K, ~xe above 4.5e4 K).
-        double const arg = std::clamp((cell.temperature - 3.5e4) / 5.0e3, -60.0, 60.0);
-        double const logistic = 1.0 / (1.0 + std::exp(-arg));
-        xHeIIIEff = std::clamp(xe, 0.0, 1.0) * logistic;
+        xHeIIIEff = ComputePhotoionizedHeIIIFraction(cell, props.nElectron, xe);
     }
 
     props.nHII = xHIIEff * nH;
@@ -72,6 +168,22 @@ CellRadiationProperties ComputeCellRadiationProperties(SnapshotCellState const& 
     props.emissivityContinuum = (std::isfinite(cell.continuumEmissivity) && cell.continuumEmissivity > 0.0)
         ? cell.continuumEmissivity
         : 0.0;
+
+    // Free-free continuum true-absorption coefficient at H-alpha (Rybicki & Lightman eq. 5.18b, g_ff = 1.2):
+    //   alpha_ff = 3.7e8 * T^(-1/2) * n_e * Z^2 n_i * nu^(-3) * (1 - exp(-h*nu/(k_B*T))) * g_ff.
+    if (props.nElectron > 0.0) {
+        constexpr double kFreeFreeConstCgs = 3.7e8;
+        constexpr double kGauntFreeFree = 1.2;
+        constexpr double kBoltzmannErgPerK = 1.380649e-16;
+        double const nuHa = line_provenance::kSpeedOfLight /
+            (line_provenance::kHAlphaVacAngstrom * line_provenance::kAngstromToCm);
+        double const tEffFf = std::max(cell.temperature, 100.0);
+        double const hnuOverKt = std::min(eHa / (kBoltzmannErgPerK * tEffFf), 500.0);
+        double const stimFactor = -std::expm1(-hnuOverKt);
+        double const nIonZ2 = std::clamp(xe, 0.0, 1.0) * (nH + 4.0 * nHe);
+        props.alphaFreeFreeHa = kFreeFreeConstCgs * std::pow(tEffFf, -0.5) *
+            props.nElectron * nIonZ2 * std::pow(nuHa, -3.0) * stimFactor * kGauntFreeFree;
+    }
     return props;
 }
 
@@ -182,6 +294,9 @@ MultiSnapshotLineDriver::MultiSnapshotLineDriver(Config config)
         throw UniversalError("MultiSnapshotLineDriver: losRadialBins must be >= 1");
     if (!std::isfinite(config_.losMaxOpticalDepth) || !(config_.losMaxOpticalDepth > 0.0))
         throw UniversalError("MultiSnapshotLineDriver: losMaxOpticalDepth must be finite and positive");
+    if (!std::isfinite(config_.haEscapeProbability) || !(config_.haEscapeProbability > 0.0) ||
+        config_.haEscapeProbability > 1.0)
+        throw UniversalError("MultiSnapshotLineDriver: haEscapeProbability must be finite in (0, 1]");
     config_.observerDirections = haTally_.observerDirections();
 }
 
@@ -235,17 +350,28 @@ bool MultiSnapshotLineDriver::FrameLosModel::isOccludedByPhotosphere(Vector3D co
     return impactSq < rPhotSq;
 }
 
-double MultiSnapshotLineDriver::FrameLosModel::computeOpticalDepth(Vector3D const& origin,
-                                                                   Vector3D const& unitDir,
-                                                                   double maxTau) const
+MultiSnapshotLineDriver::LosOpticalDepths
+MultiSnapshotLineDriver::FrameLosModel::computeOpticalDepths(Vector3D const& origin,
+                                                             Vector3D const& unitDir,
+                                                             double maxTau) const
 {
-    if (isOccludedByPhotosphere(origin, unitDir))
-        return std::numeric_limits<double>::infinity();
+    if (isOccludedByPhotosphere(origin, unitDir)) {
+        double const inf = std::numeric_limits<double>::infinity();
+        return LosOpticalDepths{inf, inf};
+    }
 
-    double tau = 0.0;
+    double tauEs = 0.0;
+    double tauFf = 0.0;
+    auto canEarlyExit = [&]() -> bool {
+        if (tauEs < maxTau)
+            return false;
+        double const tauStar = (tauFf > 0.0) ? std::sqrt(3.0 * tauFf * (tauFf + tauEs)) : 0.0;
+        return (tauStar >= maxTau);
+    };
+
     if (use3DCells) {
         for (RayCellOccluder const& cell : cells3D) {
-            if (!(cell.sigmaThomson > 0.0) || !(cell.effRadius > 0.0))
+            if ((!(cell.sigmaThomson > 0.0) && !(cell.alphaFreeFreeHa > 0.0)) || !(cell.effRadius > 0.0))
                 continue;
             double const dx = cell.x - origin.x;
             double const dy = cell.y - origin.y;
@@ -263,17 +389,18 @@ double MultiSnapshotLineDriver::FrameLosModel::computeOpticalDepth(Vector3D cons
                 continue;
             double const ds = s2 - std::max(0.0, s1);
             if (ds > 0.0) {
-                tau += cell.sigmaThomson * ds;
-                if (tau >= maxTau)
-                    return maxTau;
+                tauEs += cell.sigmaThomson * ds;
+                tauFf += cell.alphaFreeFreeHa * ds;
+                if (canEarlyExit())
+                    return LosOpticalDepths{tauEs, tauFf};
             }
         }
-        return std::min(tau, maxTau);
+        return LosOpticalDepths{tauEs, tauFf};
     }
 
     // Concentric radial-shell analytical ray integration for large meshes.
     if (radialEdges.size() < 2 || radialSigmaThomson.empty())
-        return 0.0;
+        return LosOpticalDepths{0.0, 0.0};
     Vector3D const rel = origin - center;
     double const rSq = ScalarProd(rel, rel);
     double const bPar = ScalarProd(rel, unitDir);
@@ -287,7 +414,8 @@ double MultiSnapshotLineDriver::FrameLosModel::computeOpticalDepth(Vector3D cons
 
     for (std::size_t sh = 0; sh < radialSigmaThomson.size(); ++sh) {
         double const sig = radialSigmaThomson[sh];
-        if (!(sig > 0.0))
+        double const aff = (sh < radialAlphaFreeFreeHa.size()) ? radialAlphaFreeFreeHa[sh] : 0.0;
+        if (!(sig > 0.0) && !(aff > 0.0))
             continue;
         double const rIn = radialEdges[sh];
         double const rOut = radialEdges[sh + 1];
@@ -306,12 +434,23 @@ double MultiSnapshotLineDriver::FrameLosModel::computeOpticalDepth(Vector3D cons
             ds -= positiveIntervalLength(sInLo, sInHi);
         }
         if (ds > 0.0) {
-            tau += sig * ds;
-            if (tau >= maxTau)
-                return maxTau;
+            tauEs += sig * ds;
+            tauFf += aff * ds;
+            if (canEarlyExit())
+                return LosOpticalDepths{tauEs, tauFf};
         }
     }
-    return std::min(tau, maxTau);
+    return LosOpticalDepths{tauEs, tauFf};
+}
+
+double MultiSnapshotLineDriver::FrameLosModel::computeOpticalDepth(Vector3D const& origin,
+                                                                   Vector3D const& unitDir,
+                                                                   double maxTau) const
+{
+    LosOpticalDepths const d = computeOpticalDepths(origin, unitDir, maxTau);
+    if (!std::isfinite(d.tauEs))
+        return std::numeric_limits<double>::infinity();
+    return std::min(d.tauEs, maxTau);
 }
 
 double MultiSnapshotLineDriver::FrameLosModel::computeRadialInwardOpticalDepth(Vector3D const& targetPoint,
@@ -387,7 +526,7 @@ MultiSnapshotLineDriver::buildFrameLosModel(SnapshotFrame const& frame) const
         double const rDist = abs(cell.position - frame.center) + effR;
         if (std::isfinite(rDist) && rDist > localMaxR)
             localMaxR = rDist;
-        if (props.sigmaThomson > 0.0 && effR > 0.0) {
+        if ((props.sigmaThomson > 0.0 || props.alphaFreeFreeHa > 0.0) && effR > 0.0) {
             RayCellOccluder occ;
             occ.cellID = cell.cellID;
             occ.x = cell.position.x;
@@ -395,6 +534,7 @@ MultiSnapshotLineDriver::buildFrameLosModel(SnapshotFrame const& frame) const
             occ.z = cell.position.z;
             occ.effRadius = effR;
             occ.sigmaThomson = props.sigmaThomson;
+            occ.alphaFreeFreeHa = props.alphaFreeFreeHa;
             localCells.push_back(occ);
         }
     }
@@ -425,15 +565,17 @@ MultiSnapshotLineDriver::buildFrameLosModel(SnapshotFrame const& frame) const
         }
 
         // Pack into flat doubles + uint64_t IDs for portable alignment-safe MPI_Allgatherv.
+        constexpr std::size_t kPackStride = 6;
         std::vector<std::uint64_t> localIds(localCells.size(), 0);
-        std::vector<double> localPack(localCells.size() * 5, 0.0);
+        std::vector<double> localPack(localCells.size() * kPackStride, 0.0);
         for (std::size_t i = 0; i < localCells.size(); ++i) {
             localIds[i] = static_cast<std::uint64_t>(localCells[i].cellID);
-            localPack[5 * i + 0] = localCells[i].x;
-            localPack[5 * i + 1] = localCells[i].y;
-            localPack[5 * i + 2] = localCells[i].z;
-            localPack[5 * i + 3] = localCells[i].effRadius;
-            localPack[5 * i + 4] = localCells[i].sigmaThomson;
+            localPack[kPackStride * i + 0] = localCells[i].x;
+            localPack[kPackStride * i + 1] = localCells[i].y;
+            localPack[kPackStride * i + 2] = localCells[i].z;
+            localPack[kPackStride * i + 3] = localCells[i].effRadius;
+            localPack[kPackStride * i + 4] = localCells[i].sigmaThomson;
+            localPack[kPackStride * i + 5] = localCells[i].alphaFreeFreeHa;
         }
 
         std::vector<std::uint64_t> globalIds(static_cast<std::size_t>(totalInt), 0);
@@ -444,22 +586,23 @@ MultiSnapshotLineDriver::buildFrameLosModel(SnapshotFrame const& frame) const
         std::vector<int> packCounts(static_cast<std::size_t>(mpiSize), 0);
         std::vector<int> packDispls(static_cast<std::size_t>(mpiSize), 0);
         for (int r = 0; r < mpiSize; ++r) {
-            packCounts[static_cast<std::size_t>(r)] = recvCounts[static_cast<std::size_t>(r)] * 5;
-            packDispls[static_cast<std::size_t>(r)] = displs[static_cast<std::size_t>(r)] * 5;
+            packCounts[static_cast<std::size_t>(r)] = recvCounts[static_cast<std::size_t>(r)] * static_cast<int>(kPackStride);
+            packDispls[static_cast<std::size_t>(r)] = displs[static_cast<std::size_t>(r)] * static_cast<int>(kPackStride);
         }
-        std::vector<double> globalPack(static_cast<std::size_t>(totalInt) * 5, 0.0);
-        MPI_Allgatherv(localPack.empty() ? nullptr : localPack.data(), localInt * 5, MPI_DOUBLE,
+        std::vector<double> globalPack(static_cast<std::size_t>(totalInt) * kPackStride, 0.0);
+        MPI_Allgatherv(localPack.empty() ? nullptr : localPack.data(), localInt * static_cast<int>(kPackStride), MPI_DOUBLE,
                        globalPack.empty() ? nullptr : globalPack.data(), packCounts.data(),
                        packDispls.data(), MPI_DOUBLE, comm);
 
         model.cells3D.resize(static_cast<std::size_t>(totalInt));
         for (std::size_t i = 0; i < model.cells3D.size(); ++i) {
             model.cells3D[i].cellID = static_cast<std::size_t>(globalIds[i]);
-            model.cells3D[i].x = globalPack[5 * i + 0];
-            model.cells3D[i].y = globalPack[5 * i + 1];
-            model.cells3D[i].z = globalPack[5 * i + 2];
-            model.cells3D[i].effRadius = globalPack[5 * i + 3];
-            model.cells3D[i].sigmaThomson = globalPack[5 * i + 4];
+            model.cells3D[i].x = globalPack[kPackStride * i + 0];
+            model.cells3D[i].y = globalPack[kPackStride * i + 1];
+            model.cells3D[i].z = globalPack[kPackStride * i + 2];
+            model.cells3D[i].effRadius = globalPack[kPackStride * i + 3];
+            model.cells3D[i].sigmaThomson = globalPack[kPackStride * i + 4];
+            model.cells3D[i].alphaFreeFreeHa = globalPack[kPackStride * i + 5];
         }
 #else
         model.cells3D = std::move(localCells);
@@ -481,6 +624,7 @@ MultiSnapshotLineDriver::buildFrameLosModel(SnapshotFrame const& frame) const
         model.radialEdges[b] = rMax * static_cast<double>(b) / static_cast<double>(nBins);
 
     std::vector<double> sigVol(nBins, 0.0);
+    std::vector<double> affVol(nBins, 0.0);
     std::vector<double> volSum(nBins, 0.0);
     for (SnapshotCellState const& cell : frame.cells) {
         if (cell.isFleckPseudoEmission || !(cell.volume > 0.0))
@@ -491,20 +635,27 @@ MultiSnapshotLineDriver::buildFrameLosModel(SnapshotFrame const& frame) const
             std::floor((r / rMax) * static_cast<double>(nBins)));
         bin = std::min(bin, nBins - 1);
         sigVol[bin] += props.sigmaThomson * cell.volume;
+        affVol[bin] += props.alphaFreeFreeHa * cell.volume;
         volSum[bin] += cell.volume;
     }
 #ifdef RICH_MPI
     std::vector<double> sigVolGlobal(nBins, 0.0);
+    std::vector<double> affVolGlobal(nBins, 0.0);
     std::vector<double> volSumGlobal(nBins, 0.0);
     MPI_Allreduce(sigVol.data(), sigVolGlobal.data(), static_cast<int>(nBins), MPI_DOUBLE, MPI_SUM, comm);
+    MPI_Allreduce(affVol.data(), affVolGlobal.data(), static_cast<int>(nBins), MPI_DOUBLE, MPI_SUM, comm);
     MPI_Allreduce(volSum.data(), volSumGlobal.data(), static_cast<int>(nBins), MPI_DOUBLE, MPI_SUM, comm);
     sigVol.swap(sigVolGlobal);
+    affVol.swap(affVolGlobal);
     volSum.swap(volSumGlobal);
 #endif
     model.radialSigmaThomson.assign(nBins, 0.0);
+    model.radialAlphaFreeFreeHa.assign(nBins, 0.0);
     for (std::size_t b = 0; b < nBins; ++b) {
-        if (volSum[b] > 0.0)
+        if (volSum[b] > 0.0) {
             model.radialSigmaThomson[b] = sigVol[b] / volSum[b];
+            model.radialAlphaFreeFreeHa[b] = affVol[b] / volSum[b];
+        }
     }
     return model;
 }
@@ -574,7 +725,7 @@ void MultiSnapshotLineDriver::accumulateFrame(SnapshotFrame const& frame,
         }
 
         auto const props = multi_snapshot_line::ComputeCellRadiationProperties(cell);
-        double const lHa = props.emissivityHa * cell.volume;
+        double const lHa = props.emissivityHa * cell.volume * config_.haEscapeProbability;
         double const lHeII6560 = props.emissivityHeII6560 * cell.volume;
         double const lHeII4686 = props.emissivityHeII4686 * cell.volume;
         double const lContVol = props.emissivityContinuum * cell.volume;
@@ -599,19 +750,58 @@ void MultiSnapshotLineDriver::accumulateFrame(SnapshotFrame const& frame,
         double const resFrac = std::clamp(
             std::isfinite(cell.resonantScatterFraction) ? cell.resonantScatterFraction : 0.0, 0.0, 1.0);
 
+        // RC-1B geometric non-occultation escape factor for isotropically electron-scattered
+        // (pure-scattering omega = 1) line photons emitted outside an opaque central photosphere R_phot:
+        //   f_occ = 0.5 * (1 - sqrt(max(0, 1 - (R_phot / r)^2))),   f_esc_geom = 1 - f_occ.
+        double esGeomEscape = 1.0;
+        if (losModel.photosphereRadius > 0.0) {
+            if (rCell > losModel.photosphereRadius) {
+                double const ratio = losModel.photosphereRadius / rCell;
+                double const occFrac = 0.5 * (1.0 - std::sqrt(std::max(0.0, 1.0 - ratio * ratio)));
+                esGeomEscape = std::clamp(1.0 - occFrac, 0.0, 1.0);
+            } else {
+                esGeomEscape = 0.0;
+            }
+        }
+
         for (std::size_t o = 0; o < nObs; ++o) {
             Vector3D const& nhat = config_.observerDirections[o];
-            double const tauLos = losModel.computeOpticalDepth(cell.position, nhat, config_.losMaxOpticalDepth);
-            if (!std::isfinite(tauLos))
+            LosOpticalDepths const losDepths = losModel.computeOpticalDepths(
+                cell.position, nhat, config_.losMaxOpticalDepth);
+            if (!std::isfinite(losDepths.tauEs))
                 continue;
 
-            // Channel fraction partition preserving exact creation-parcel fate weights.
-            double const esFrac = (cell.electronScatterFraction >= 0.0 && std::isfinite(cell.electronScatterFraction))
+            double const tauLos = std::min(losDepths.tauEs, config_.losMaxOpticalDepth);
+            double const tauFf = config_.includeFreeFreeThermalization
+                ? std::max(0.0, losDepths.tauFf)
+                : 0.0;
+
+            // RC-1B channel fraction partition preserving exact creation-parcel fate weights and
+            // pure-scattering photon conservation (direct + res + es_wing + photosphere_occult == intrinsic
+            // in the tau_ff -> 0 limit):
+            //   - Unscattered core (direct + resonant) attenuated by exp(-(tau_es + tau_ff)) EXACTLY ONCE.
+            //   - ES-wing photons (1 - exp(-tau_es)) weighted by geometric non-occultation escape
+            //     esGeomEscape and Rybicki-Lightman free-free thermalization survival exp(-tau_*),
+            //     where tau_* = sqrt(3 * tau_ff * (tau_ff + tau_es)) (never a second exp(-tau_es)!).
+            double const expNegTauCore = std::exp(-(tauLos + std::min(tauFf, config_.losMaxOpticalDepth)));
+            double const tauStar = (tauFf > 0.0)
+                ? std::sqrt(3.0 * tauFf * (tauFf + losDepths.tauEs))
+                : 0.0;
+            double const esThermalSurv = (tauStar > 0.0)
+                ? std::exp(-std::min(tauStar, 700.0))
+                : 1.0;
+
+            bool const explicitEsOverride =
+                (cell.electronScatterFraction >= 0.0 && std::isfinite(cell.electronScatterFraction));
+            double const esFrac = explicitEsOverride
                 ? std::clamp(cell.electronScatterFraction, 0.0, 1.0)
                 : std::clamp(-std::expm1(-tauLos), 0.0, 1.0);
-            double const nonEsFrac = std::max(0.0, 1.0 - esFrac);
-            double const resShare = nonEsFrac * resFrac;
-            double const directShare = std::max(0.0, nonEsFrac - resShare);
+            double const unscatteredCoreFrac = explicitEsOverride
+                ? (std::max(0.0, 1.0 - esFrac) * expNegTauCore)
+                : expNegTauCore;
+            double const resShare = unscatteredCoreFrac * resFrac;
+            double const directShare = std::max(0.0, unscatteredCoreFrac - resShare);
+            double const esWingShare = esFrac * esThermalSurv * esGeomEscape;
 
             auto peelLineSpecies = [&](LineProvenanceObserverTally& targetTally,
                                        LineSpecies species,
@@ -633,24 +823,26 @@ void MultiSnapshotLineDriver::accumulateFrame(SnapshotFrame const& frame,
                     ev.comovingEnergyErg = restEnergyErg;
                     ev.phaseWeight = 1.0;
 
+                    // All line-channel shares already incorporate exact single-pass attenuation / escape;
+                    // pass tauLOS = 0.0 to recordPeelOff so exp(-tauLos) is NEVER applied twice.
                     if (directShare > 0.0) {
                         ev.emittedWeight = eSub * directShare;
                         ev.provenance = baseProv;
-                        targetTally.recordPeelOff(ev, o, tauLos);
+                        targetTally.recordPeelOff(ev, o, 0.0);
                     }
                     if (resShare > 0.0) {
                         LinePacketProvenance resProv = baseProv;
                         resProv.recordResonantScattering();
                         ev.emittedWeight = eSub * resShare;
                         ev.provenance = resProv;
-                        targetTally.recordPeelOff(ev, o, tauLos);
+                        targetTally.recordPeelOff(ev, o, 0.0);
                     }
-                    if (esFrac > 0.0) {
+                    if (esWingShare > 0.0) {
                         LinePacketProvenance esProv = baseProv;
                         esProv.recordElectronScattering();
-                        ev.emittedWeight = eSub * esFrac;
+                        ev.emittedWeight = eSub * esWingShare;
                         ev.provenance = esProv;
-                        targetTally.recordPeelOff(ev, o, tauLos);
+                        targetTally.recordPeelOff(ev, o, 0.0);
                     }
                 }
             };
@@ -852,6 +1044,20 @@ std::string MultiSnapshotLineDriver::buildProvenanceJson() const
     os << "{\n";
     os << "  \"schema_version\": \"1.0-STORM-MULTISNAP\",\n";
     os << "  \"processed_frames\": " << processedFrames_ << ",\n";
+    os << "  \"ha_escape_prob\": ";
+    WriteJsonDouble(os, config_.haEscapeProbability);
+    os << ",\n";
+    if (std::isfinite(config_.breakoutTimeSec) && config_.breakoutTimeSec >= 0.0) {
+        os << "  \"t_breakout_s\": ";
+        WriteJsonDouble(os, config_.breakoutTimeSec);
+        os << ",\n";
+        os << "  \"t_breakout_h\": ";
+        WriteJsonDouble(os, config_.breakoutTimeSec / 3600.0);
+        os << ",\n";
+    } else {
+        os << "  \"t_breakout_s\": null,\n";
+        os << "  \"t_breakout_h\": null,\n";
+    }
     os << "  \"fleck_pseudo_emission_excluded\": true,\n";
     os << "  \"fleck_provenance_contribution\": 0.0,\n";
     os << "  \"excluded_fleck_count\": " << haTally_.excludedFleckCount() << ",\n";

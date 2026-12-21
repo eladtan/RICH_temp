@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_set>
 
 #ifdef RICH_MPI
 #include "../../mpi/mpi_commands.hpp"
@@ -966,6 +967,142 @@ void MassTransferTracker::recordDensityFloor(DensityFloorEvent const& event, dou
 	recordDensityFloor(single, time);
 }
 
+void MassTransferTracker::reconcileTracerOwnersFromSubstep(
+	std::vector<std::pair<std::uint64_t, double>> const& pre_cell_masses,
+	std::unordered_map<std::uint64_t, double>& effective_masses,
+	bool carry_effective_mass)
+{
+#ifdef RICH_MPI
+	int my_rank = 0;
+	int nprocs = 1;
+	MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
+	MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+	if(nprocs <= 1)
+		return;
+
+	std::unordered_set<std::uint64_t> local_owned;
+	local_owned.reserve(pre_cell_masses.size());
+	for(auto const& kv : pre_cell_masses)
+		local_owned.insert(kv.first);
+
+	std::vector<std::uint64_t> missing_ids;
+	for(MassTracer const& tr : tracers_)
+	{
+		if(tr.status != static_cast<std::uint8_t>(MassTracerStatus::Active))
+			continue;
+		if(local_owned.find(tr.host_cell_id) == local_owned.end())
+			missing_ids.push_back(tr.host_cell_id);
+	}
+	if(carry_effective_mass)
+	{
+		for(auto const& kv : effective_masses)
+		{
+			if(local_owned.find(kv.first) == local_owned.end())
+				missing_ids.push_back(kv.first);
+		}
+	}
+	std::sort(missing_ids.begin(), missing_ids.end());
+	missing_ids.erase(std::unique(missing_ids.begin(), missing_ids.end()), missing_ids.end());
+
+	std::uint64_t local_missing = static_cast<std::uint64_t>(missing_ids.size());
+	std::uint64_t global_missing = local_missing;
+	MPI_Allreduce(MPI_IN_PLACE, &global_missing, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+	if(global_missing == 0ULL)
+		return;
+
+	std::vector<IdOnlyPacket> local_queries;
+	local_queries.reserve(missing_ids.size());
+	for(std::uint64_t id : missing_ids)
+		local_queries.push_back(IdOnlyPacket{id});
+	std::vector<IdOnlyPacket> all_queries = AllgatherSerializedVector(local_queries);
+
+	std::vector<std::uint64_t> unique_queries;
+	unique_queries.reserve(all_queries.size());
+	for(IdOnlyPacket const& q : all_queries)
+		unique_queries.push_back(q.cell_id);
+	std::sort(unique_queries.begin(), unique_queries.end());
+	unique_queries.erase(std::unique(unique_queries.begin(), unique_queries.end()), unique_queries.end());
+
+	std::vector<CellOwnerPacket> local_answers;
+	for(std::uint64_t qid : unique_queries)
+	{
+		if(local_owned.find(qid) != local_owned.end())
+			local_answers.push_back(CellOwnerPacket{qid, static_cast<std::int32_t>(my_rank)});
+	}
+	std::vector<CellOwnerPacket> all_answers = AllgatherSerializedVector(local_answers);
+	if(all_answers.empty())
+		return;
+
+	std::unordered_map<std::uint64_t, int> remote_owner;
+	remote_owner.reserve(all_answers.size());
+	for(CellOwnerPacket const& ans : all_answers)
+		remote_owner[ans.cell_id] = static_cast<int>(ans.owner_rank);
+
+	std::vector<MassTracer> retained;
+	retained.reserve(tracers_.size());
+	std::vector<std::vector<MassTracer>> outgoing_tracers(static_cast<std::size_t>(nprocs));
+	for(MassTracer const& tr : tracers_)
+	{
+		if(tr.status != static_cast<std::uint8_t>(MassTracerStatus::Active) ||
+			local_owned.find(tr.host_cell_id) != local_owned.end())
+		{
+			retained.push_back(tr);
+			continue;
+		}
+		auto const it = remote_owner.find(tr.host_cell_id);
+		if(it != remote_owner.end() && it->second >= 0 && it->second < nprocs && it->second != my_rank)
+		{
+			outgoing_tracers[static_cast<std::size_t>(it->second)].push_back(tr);
+			++stats_.mpi_migrated_tracers;
+		}
+		else
+		{
+			retained.push_back(tr);
+		}
+	}
+	tracers_.swap(retained);
+	std::vector<std::vector<MassTracer>> incoming_tracers =
+		MPI_Exchange_all_to_all(outgoing_tracers, MPI_COMM_WORLD);
+	for(auto const& bucket : incoming_tracers)
+		tracers_.insert(tracers_.end(), bucket.begin(), bucket.end());
+	canonicalizeTracerStorage();
+
+	if(carry_effective_mass)
+	{
+		std::vector<std::vector<CellDoublePacket>> outgoing_eff(static_cast<std::size_t>(nprocs));
+		for(auto it = effective_masses.begin(); it != effective_masses.end(); )
+		{
+			if(local_owned.find(it->first) != local_owned.end())
+			{
+				++it;
+				continue;
+			}
+			auto const owner_it = remote_owner.find(it->first);
+			if(owner_it != remote_owner.end() && owner_it->second >= 0 &&
+				owner_it->second < nprocs && owner_it->second != my_rank)
+			{
+				outgoing_eff[static_cast<std::size_t>(owner_it->second)].push_back(
+					CellDoublePacket{it->first, it->second});
+				it = effective_masses.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+		std::vector<std::vector<CellDoublePacket>> incoming_eff =
+			MPI_Exchange_all_to_all(outgoing_eff, MPI_COMM_WORLD);
+		for(auto const& bucket : incoming_eff)
+			for(CellDoublePacket const& pkt : bucket)
+				effective_masses[pkt.cell_id] = pkt.value;
+	}
+#else
+	(void)pre_cell_masses;
+	(void)effective_masses;
+	(void)carry_effective_mass;
+#endif
+}
+
 void MassTransferTracker::applyHydroSubstep(
 	StagedSubstep const& substep,
 	std::uint64_t step_id,
@@ -977,6 +1114,10 @@ void MassTransferTracker::applyHydroSubstep(
 	int nprocs = 1;
 	GetMpiRankAndSize(my_rank, nprocs);
 	(void)nprocs;
+
+	// Reconcile tracers & carried effective masses if moving-mesh UpdateTessellation or Rebalance
+	// migrated cells across MPI ranks before this substep (fast-paths on Eulerian with 1 Allreduce).
+	reconcileTracerOwnersFromSubstep(substep.pre_cell_masses, effective_masses, carry_effective_mass);
 
 	// Resolve donor pre-step masses (using carried effective mass for multi-stage weighted RK steps).
 	std::unordered_map<std::uint64_t, double> pre_mass_map;

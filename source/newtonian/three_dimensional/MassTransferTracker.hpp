@@ -454,6 +454,11 @@ private:
 		std::vector<DensityFloorEvent> floors;
 	};
 
+	void reconcileTracerOwnersFromSubstep(
+		std::vector<std::pair<std::uint64_t, double>> const& pre_cell_masses,
+		std::unordered_map<std::uint64_t, double>& effective_masses,
+		bool carry_effective_mass);
+
 	void applyHydroSubstep(
 		StagedSubstep const& substep,
 		std::uint64_t step_id,

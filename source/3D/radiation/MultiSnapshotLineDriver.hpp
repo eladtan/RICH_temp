@@ -37,6 +37,7 @@ struct CellRadiationProperties
     double nHII = 0.0;                   // [cm^-3]
     double nHeIII = 0.0;                 // [cm^-3]
     double sigmaThomson = 0.0;           // [cm^-1]
+    double alphaFreeFreeHa = 0.0;        // [cm^-1] H+He free-free true continuum absorption at H-alpha
     double emissivityHa = 0.0;           // [erg cm^-3 s^-1]
     double emissivityHeII6560 = 0.0;     // [erg cm^-3 s^-1]
     double emissivityHeII4686 = 0.0;     // [erg cm^-3 s^-1]
@@ -64,6 +65,10 @@ struct SnapshotCellState
     double resonantScatterFraction = 0.0;            // fraction of H-alpha/HeII tagged resonant-scattered
     double electronScatterFraction = -1.0;           // < 0 => auto 1 - exp(-tau_LOS) single-scatter split
     bool isFleckPseudoEmission = false;              // strictly excluded from creation-parcel provenance if true
+
+    // Optional Stage 8A (RC-1A) radiation-field inputs (backward compatible: < 0 => absent in legacy snapshots):
+    double radiationTemperature = -1.0;              // T_rad [K] derived from (rho * Erad / a_rad)^(1/4)
+    double euvEnergyDensity54eV = -1.0;              // u_EUV [erg/cm^3] for h*nu >= 54.42 eV (GLOW groups 9..11)
 };
 
 // One time-stamped 3D snapshot slice in a multi-snapshot breakout sequence.
@@ -76,6 +81,12 @@ struct SnapshotFrame
     Vector3D center = Vector3D(0.0, 0.0, 0.0);       // stellar/explosion center r_0 [cm]
     std::vector<SnapshotCellState> cells;            // local MPI rank's owned cells
 };
+
+// EUV photoionization equilibrium x_HeIII = R_pi / (R_pi + R_rec), floored by thermal Saha
+// equilibrium at max(T_gas, T_rad). Returns a value in [0, 1].
+double ComputePhotoionizedHeIIIFraction(SnapshotCellState const& cell,
+                                        double nElectron,
+                                        double xElectron);
 
 CellRadiationProperties ComputeCellRadiationProperties(SnapshotCellState const& cell);
 
@@ -136,6 +147,20 @@ public:
         bool includeThomsonContinuumScattering = true; // include single-scattered central continuum Stokes (I,Q,U)
         double coreWindowVMinKmS = -150.0;
         double coreWindowVMaxKmS = 150.0;
+
+        // Stage 8A (RC-1B): attenuate ES-wing photons by exact Rybicki-Lightman free-free
+        // thermalization optical depth tau_* = sqrt(3 * tau_ff * (tau_ff + tau_es)) so
+        // unshocked CSM (tau_* << 1) conserves ES-wing photons while deep opaque ejecta
+        // (tau_* >> 1) thermalizes physically into the continuum. Set false for pure-scattering
+        // (tau_abs == 0) photon-conservation benchmarks.
+        bool includeFreeFreeThermalization = true;
+
+        // Stage 8A (RC-1C) Balmer H-alpha escape probability beta_esc in (0, 1] (default 1.0 = optically thin Case B;
+        // scales H-alpha emissivity only while leaving He II 4686 and He II 6560 unattenuated).
+        double haEscapeProbability = 1.0;
+
+        // Optional detected shock-breakout time t_breakout_s [s] recorded in output JSON metadata (< 0 => null).
+        double breakoutTimeSec = -1.0;
     };
 
     explicit MultiSnapshotLineDriver(Config config);
@@ -174,6 +199,13 @@ private:
         double z = 0.0;
         double effRadius = 0.0;
         double sigmaThomson = 0.0;
+        double alphaFreeFreeHa = 0.0;
+    };
+
+    struct LosOpticalDepths
+    {
+        double tauEs = 0.0;
+        double tauFf = 0.0;
     };
 
     struct FrameLosModel
@@ -185,8 +217,12 @@ private:
         std::vector<RayCellOccluder> cells3D;
         std::vector<double> radialEdges;
         std::vector<double> radialSigmaThomson;
+        std::vector<double> radialAlphaFreeFreeHa;
 
         bool isOccludedByPhotosphere(Vector3D const& origin, Vector3D const& unitDir) const;
+        LosOpticalDepths computeOpticalDepths(Vector3D const& origin,
+                                              Vector3D const& unitDir,
+                                              double maxTau) const;
         double computeOpticalDepth(Vector3D const& origin,
                                    Vector3D const& unitDir,
                                    double maxTau) const;
