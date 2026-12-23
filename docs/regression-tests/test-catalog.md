@@ -224,7 +224,7 @@ All three physics benchmarks are dual-tagged (`serial mpi`), scaling down point 
 | `fmm_quadrupole_benchmark` | `serial`, `benchmark` | 1 | Serial FMM vs. `GravityTree<Vector3D>` quadrupole tree at `N = 256..16384` against long-double direct sum; bounded errors (`< 5e-3` FMM, `< 5e-2` quad), competitive runtime and better scaling at `N = 16384` |
 | `fmm_trace_smoke` | `mpi` | 8 | Full `HDSim3D` + FMM smoke run validating complete trace records across steps and LET rebuilds |
 
-### Radiation, DDMC, Opacity, and IMC Post-Processing Correctness (12 Tests)
+### Radiation, DDMC, Opacity, and IMC Post-Processing Correctness (13 Tests)
 
 | Test ID | Tags | Ranks / Build Args | Purpose & Pass Criterion |
 |---------|------|--------------------|--------------------------|
@@ -235,6 +235,7 @@ All three physics benchmarks are dual-tagged (`serial mpi`), scaling down point 
 | `radiation_direction_sampling` | `serial` | 1 | Isotropy of sampled radiation directions (4th moments, chi-square) and observer Voronoi solid angles (`pass=1`) |
 | `radiation_pressure_gradient_3d` | `serial` | 1 | 3D radiation pressure-gradient `postStep` accuracy for IMC, MMC, and DDMC (`<= 1e-10`, `RADIATION_PRESSURE_GRADIENT_3D_MAX_ABS`) |
 | `imc_postprocess_band_window_unit` | `serial` | 1, `--energy_groups_num=4 --montecarlo-polarization` | Deterministic unit checks (without transport) of per-group weight windows (`ComputeGroupWeightWindows`), packet provenance diagnostics, and seed offsets (`failures == 0`) |
+| `imc_postprocess_cell_dt_and_its_rung_mpi` | `mpi` | 4, `--energy_groups_num=4 --montecarlo-polarization` | Per-cell time step (`/CellDt`) stamping and snapshot round trip, and snapshots with more or fewer pieces than MPI ranks: every cell read exactly once and spread evenly (`failures == 0`) |
 | `imc_postprocess_group_adaptation` | `serial` | 1, `--energy_groups_num=4 --montecarlo-polarization` | Analytic source records exercising group-adaptation production scoring, energy-unit invariance, and overflow handling |
 | `imc_postprocess_group_adaptation_mpi` | `mpi` | 4, `--energy_groups_num=4 --montecarlo-polarization` | MPI totals and parity for group-adaptation scoring and overflow handling |
 | `imc_postprocess_nearest_cell_mpi` | `mpi` | 4 | `NearestLocalCells` (`NearestCellOwner.hpp`): every query point assigned exactly once to the rank owning its global nearest generator |

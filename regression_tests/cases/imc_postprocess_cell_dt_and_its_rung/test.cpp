@@ -457,19 +457,15 @@ void TestSnapshotCellDtPersistence(fs::path const& workDir)
         CheckAll(fewerOk, "mpiSize >= fileRanks ReadSnapshot3DParallel + Auto->Snapshot safe on empty ranks");
     }
     {
-        Snapshot3D more = ReadSnapshot3DParallel(moreRanksPath);
+        Snapshot3D more = ReadSnapshot3DParallelAllPieces(moreRanksPath);
         int const fileRanks = GetNumberOfRanksInHDF(moreRanksPath);
-        if (gSize < fileRanks && gRank == 0) {
-            for (int fr = gSize; fr < fileRanks; ++fr) {
-                Snapshot3D extra = ReadSnapshot3DParallel(moreRanksPath, fr);
-                more.cells.insert(more.cells.end(), extra.cells.begin(), extra.cells.end());
-            }
-        }
         unsigned long long localCells = more.cells.size();
         unsigned long long totalCells = 0;
         MPI_Allreduce(&localCells, &totalCells, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         bool moreOk = (fileRanks == moreFileRanks) &&
-                      (totalCells == static_cast<unsigned long long>(moreFileRanks) * 3ULL);
+                      (totalCells == static_cast<unsigned long long>(moreFileRanks) * 3ULL) &&
+                      (more.mesh_points.size() == more.cells.size()) &&
+                      (more.volumes.size() == more.cells.size());
         for (auto const& c : more.cells) {
             double const expected = 0.5 * static_cast<double>(c.ID - 100 + 1);
             if (RelDiff(c.dt, expected) > 1e-15)
@@ -478,7 +474,23 @@ void TestSnapshotCellDtPersistence(fs::path const& workDir)
         auto const resolved = imc_postprocess_tde::ResolveCoolingLimitTimeMode(
             imc_postprocess_tde::CoolingLimitTimeMode::Auto, more.cells, more.cells.size(), false);
         moreOk = moreOk && (resolved == imc_postprocess_tde::CoolingLimitTimeMode::Snapshot);
-        CheckAll(moreOk, "mpiSize < fileRanks ReadSnapshot3DParallel + extra-rank append preserves /CellDt");
+        CheckAll(moreOk, "mpiSize < fileRanks ReadSnapshot3DParallelAllPieces reads every piece and preserves /CellDt");
+
+        // Every cell exactly once, and no rank left with the remainder.
+        std::vector<int> seen(static_cast<size_t>(moreFileRanks) * 3, 0);
+        bool idsOk = true;
+        for (auto const& c : more.cells) {
+            size_t const slot = static_cast<size_t>(c.ID) - 100;
+            if (slot < seen.size()) ++seen[slot];
+            else idsOk = false;
+        }
+        MPI_Allreduce(MPI_IN_PLACE, seen.data(), static_cast<int>(seen.size()), MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        for (int const count : seen)
+            idsOk = idsOk && (count == 1);
+        CheckAll(idsOk, "ReadSnapshot3DParallelAllPieces returns every cell exactly once");
+        size_t const maxPieces = static_cast<size_t>((moreFileRanks + gSize - 1) / gSize);
+        CheckAll(more.cells.size() <= maxPieces * 3,
+                 "ReadSnapshot3DParallelAllPieces spreads the pieces evenly over the ranks");
     }
 #endif
 }

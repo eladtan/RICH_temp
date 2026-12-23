@@ -318,4 +318,32 @@ rank_t GetNumberOfRanksInHDF(std::string const& fname)
     return counter;
 }
 
+Snapshot3D ReadSnapshot3DParallelAllPieces(const string &fname)
+{
+    int rank = 0, size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    int const pieces = GetNumberOfRanksInHDF(fname);
+    if(size >= pieces)
+    {
+        return ReadSnapshot3DParallel(fname);
+    }
+
+    // Giving the remainder to one rank would put most of the snapshot there: its
+    // memory grows with the whole mesh, and its first point exchange overflows
+    // the 32-bit byte counts of MPI_Alltoallv.
+    int const first = static_cast<int>(static_cast<long long>(rank) * pieces / size);
+    int const last = static_cast<int>(static_cast<long long>(rank + 1) * pieces / size);
+    Snapshot3D snapshot = ReadSnapshot3DParallel(fname, first);
+    for(int piece = first + 1; piece < last; ++piece)
+    {
+        Snapshot3D const extra = ReadSnapshot3DParallel(fname, piece);
+        snapshot.cells.insert(snapshot.cells.end(), extra.cells.begin(), extra.cells.end());
+        snapshot.mesh_points.insert(snapshot.mesh_points.end(), extra.mesh_points.begin(), extra.mesh_points.end());
+        snapshot.volumes.insert(snapshot.volumes.end(), extra.volumes.begin(), extra.volumes.end());
+    }
+    return snapshot;
+}
+
 #endif // RICH_MPI

@@ -470,23 +470,10 @@ PostProcessIMC::PostProcessScenario PostProcessIMC::MakeStaSnapshotScenario(
 
     scenario.factories.loadSnapshot = [](
         PostProcessConfig::Input const& input,
-        ParallelContext const& parallel) {
+        ParallelContext const&) {
 #ifdef RICH_MPI
-        Snapshot3D snapshot = ReadSnapshot3DParallel(input.snapshot);
-        int const fileRanks = GetNumberOfRanksInHDF(input.snapshot);
-        if (parallel.size < fileRanks && parallel.rank == 0) {
-            for (int fileRank = parallel.size; fileRank < fileRanks; ++fileRank) {
-                Snapshot3D extra = ReadSnapshot3DParallel(input.snapshot, fileRank);
-                snapshot.cells.insert(snapshot.cells.end(),
-                                      extra.cells.begin(), extra.cells.end());
-                snapshot.mesh_points.insert(snapshot.mesh_points.end(),
-                                            extra.mesh_points.begin(),
-                                            extra.mesh_points.end());
-            }
-        }
-        return snapshot;
+        return ReadSnapshot3DParallelAllPieces(input.snapshot);
 #else
-        (void)parallel;
         return ReadSnapshot3D(input.snapshot);
 #endif
     };

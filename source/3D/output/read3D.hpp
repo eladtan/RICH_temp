@@ -31,6 +31,16 @@
 #ifdef RICH_MPI
   Snapshot3D ReadSnapshot3DParallel(const string &fname, int fake_rank = -1);
 
+  /*! \brief Read a whole parallel snapshot, whatever number of ranks wrote it.
+  \details With at least as many ranks as the snapshot has pieces, every rank reads
+  its own piece, as ReadSnapshot3DParallel does. With fewer ranks, the pieces are
+  split between the ranks in contiguous blocks that differ by at most one piece,
+  so no single rank holds the remainder. Collective on MPI_COMM_WORLD.
+  \param fname File name
+  \return This rank's part of the snapshot
+  */
+  Snapshot3D ReadSnapshot3DParallelAllPieces(const string &fname);
+
   Snapshot3D ReadSnapshot3DParallel_AOS(const string &fname, int fake_rank = -1);
 #endif
 
